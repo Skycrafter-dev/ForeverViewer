@@ -1,0 +1,808 @@
+#include "app/viewer/authored_shader_compiler.h"
+
+#include <vkd3d_shader.h>
+#include <spirv_glsl.hpp>
+#include <GLSL.std.450.h>
+#include <mojoshader_assembler.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <memory>
+#include <stdexcept>
+
+namespace foreverviewer {
+namespace {
+
+class CompileError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+void Require(bool condition, const std::string &message) {
+    if (!condition) throw CompileError(message);
+}
+
+bool IdentifierStart(char value) {
+    return (value >= 'A' && value <= 'Z') ||
+            (value >= 'a' && value <= 'z') || value == '_';
+}
+
+bool IdentifierPart(char value) {
+    return IdentifierStart(value) || (value >= '0' && value <= '9');
+}
+
+std::string FoldCase(std::string value) {
+    for (char &letter : value)
+        if (letter >= 'A' && letter <= 'Z') letter += 'a' - 'A';
+    return value;
+}
+
+struct SourceToken {
+    std::size_t start, end;
+    std::string_view text;
+};
+
+std::vector<SourceToken> Tokens(std::string_view source) {
+    std::vector<SourceToken> result;
+    for (std::size_t position = 0; position < source.size();) {
+        const std::size_t start = position;
+        const char value = source[position++];
+        if (value == ' ' || value == '\t' || value == '\r' || value == '\n' ||
+                value == '\v' || value == '\f') continue;
+        if (value == '/' && position < source.size()) {
+            if (source[position] == '/') {
+                while (position < source.size() && source[position] != '\r' &&
+                        source[position] != '\n') ++position;
+                continue;
+            }
+            if (source[position] == '*') {
+                const auto end = source.find("*/", position + 1);
+                Require(end != std::string_view::npos, "Unterminated shader comment");
+                position = end + 2;
+                continue;
+            }
+        }
+        if (value == '"' || value == '\'') {
+            bool closed = false;
+            while (position < source.size()) {
+                const char next = source[position++];
+                if (next == '\\' && position < source.size()) ++position;
+                else if (next == value) { closed = true; break; }
+            }
+            Require(closed, "Unterminated shader string");
+        } else if (IdentifierStart(value)) {
+            while (position < source.size() && IdentifierPart(source[position])) ++position;
+        }
+        result.push_back({start, position, source.substr(start, position - start)});
+    }
+    return result;
+}
+
+bool IsProfile(std::string_view token) {
+    if (token == "vs_2_sw" || token == "ps_2_sw")
+        return true;
+    if (token == "arbfp1" || token == "arbvp1" || token == "glslf" || token == "glslv")
+        return true;
+    return token.size() == 6 && (token[0] == 'v' || token[0] == 'p') &&
+            token.substr(1, 2) == "s_" && token[3] >= '1' && token[3] <= '3' &&
+            token[4] == '_' && std::string_view("01234abx").find(token[5]) != std::string_view::npos;
+}
+
+std::string SelectProfile(const AuthoredShaderSource &source, bool allowMissing = false) {
+    Require(!source.entryPoint.empty(), "Missing shader entry point");
+    Require(IsProfile(source.profile) && !source.profile.empty() &&
+                    source.profile[0] == (source.stage == AuthoredShaderStage::Vertex ? 'v' : 'p'),
+            "Unsupported legacy shader profile: " + source.profile);
+    const auto tokens = Tokens(source.text);
+    std::string result = source.text;
+    std::size_t selected = 0, qualified = 0;
+    int nesting = 0;
+    auto at = [&](std::size_t index) -> std::string_view {
+        Require(index < tokens.size(), "Incomplete profile-qualified function");
+        return tokens[index].text;
+    };
+    for (std::size_t index = 0; index < tokens.size();) {
+        const auto token = at(index);
+        if (token == "{") ++nesting;
+        if (token == "}") --nesting;
+        Require(nesting >= 0, "Unbalanced shader braces");
+        if (!IsProfile(token)) { ++index; continue; }
+        Require(nesting == 0 && at(index + 2) == source.entryPoint && at(index + 3) == "(",
+                "Unsupported profile-qualified shader declaration");
+        std::size_t cursor = index + 3;
+        int parentheses = 0;
+        do {
+            if (at(cursor) == "(") ++parentheses;
+            if (at(cursor) == ")") --parentheses;
+            ++cursor;
+        } while (parentheses > 0);
+        if (at(cursor) == ":") cursor += 2;
+        Require(at(cursor) == "{", "Missing qualified shader function body");
+        int braces = 0;
+        do {
+            if (at(cursor) == "{") ++braces;
+            if (at(cursor) == "}") --braces;
+            ++cursor;
+        } while (braces > 0);
+        const bool keep = token == source.profile;
+        ++qualified;
+        selected += keep;
+        const auto end = keep ? tokens[index].end : tokens[cursor - 1].end;
+        for (auto offset = tokens[index].start; offset < end; ++offset)
+            if (result[offset] != '\r' && result[offset] != '\n') result[offset] = ' ';
+        index = cursor;
+    }
+    Require(nesting == 0, "Unbalanced shader braces");
+    Require(!qualified || selected == 1 || (allowMissing && selected == 0),
+            "Requested shader profile has no unique entry point");
+    return result;
+}
+
+struct ShaderCode {
+    vkd3d_shader_code value{};
+    ShaderCode() = default;
+    ShaderCode(const ShaderCode &) = delete;
+    ShaderCode &operator=(const ShaderCode &) = delete;
+    ~ShaderCode() { vkd3d_shader_free_shader_code(&value); }
+};
+
+struct Scan {
+    vkd3d_shader_scan_signature_info signature{};
+    vkd3d_shader_scan_combined_resource_sampler_info combined{};
+    vkd3d_shader_scan_descriptor_info descriptors{};
+    Scan() {
+        signature.type = VKD3D_SHADER_STRUCTURE_TYPE_SCAN_SIGNATURE_INFO;
+        combined.type = VKD3D_SHADER_STRUCTURE_TYPE_SCAN_COMBINED_RESOURCE_SAMPLER_INFO;
+        combined.next = &signature;
+        descriptors.type = VKD3D_SHADER_STRUCTURE_TYPE_SCAN_DESCRIPTOR_INFO;
+        descriptors.next = &combined;
+    }
+    Scan(const Scan &) = delete;
+    Scan &operator=(const Scan &) = delete;
+    ~Scan() {
+        vkd3d_shader_free_scan_signature_info(&signature);
+        vkd3d_shader_free_scan_combined_resource_sampler_info(&combined);
+        vkd3d_shader_free_scan_descriptor_info(&descriptors);
+    }
+};
+
+struct Includes {
+    const AuthoredShaderSource &source;
+    std::map<const void *, std::unique_ptr<std::string>> open;
+    std::string error;
+};
+
+int OpenInclude(const char *name, bool local, const char *parent, void *context,
+        vkd3d_shader_code *output) noexcept {
+    auto &includes = *static_cast<Includes *>(context);
+    try {
+        if (!includes.source.include) {
+            includes.error = "No installed-asset include resolver for " + std::string(name);
+            return VKD3D_ERROR_INVALID_ARGUMENT;
+        }
+        std::string_view parentText;
+        if (parent) {
+            const auto found = includes.open.find(parent);
+            parentText = found == includes.open.end() ? std::string_view(includes.source.text) : *found->second;
+        }
+        auto text = includes.source.include(name, local, parentText);
+        if (!text) {
+            includes.error = "Missing shader include: " + std::string(name);
+            return VKD3D_ERROR_INVALID_ARGUMENT;
+        }
+        auto storage = std::make_unique<std::string>(std::move(*text));
+        *output = {storage->data(), storage->size()};
+        includes.open.emplace(output->code, std::move(storage));
+        return VKD3D_OK;
+    } catch (const std::exception &error) {
+        try { includes.error = error.what(); } catch (...) {}
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+    } catch (...) {
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+    }
+}
+
+void CloseInclude(const vkd3d_shader_code *input, void *context) noexcept {
+    static_cast<Includes *>(context)->open.erase(input->code);
+}
+
+void Compile(vkd3d_shader_compile_info &info, ShaderCode &output,
+        PlugGpuCompileResponse *response = nullptr) {
+    char *diagnostic = nullptr;
+    const int status = vkd3d_shader_compile(&info, &output.value, &diagnostic);
+    const std::unique_ptr<char, decltype(&vkd3d_shader_free_messages)> messages(
+            diagnostic, vkd3d_shader_free_messages);
+    if (response) {
+        response->status = status;
+        response->hasCode = status >= 0 && output.value.code;
+        if (diagnostic) response->diagnostic = diagnostic;
+    }
+    if (status < 0) {
+        // The qualified legacy translator frees partial SPIR-V on failure.
+        // Its output pointer is not cleared; it is not an owned shader blob.
+        output.value = {};
+        throw CompileError(diagnostic ? diagnostic : "Shader compiler failed without a diagnostic");
+    }
+}
+
+class ConstantTable {
+public:
+    explicit ConstantTable(const vkd3d_shader_code &code)
+        : bytes_(static_cast<const unsigned char *>(code.code)), size_(code.size) {}
+
+    std::vector<AuthoredShaderConstant> Read() {
+        Require(size_ >= 8 && size_ % 4 == 0, "Invalid legacy shader length");
+        const auto version = Word(0);
+        Require((version >> 16) == 0xfffeu || (version >> 16) == 0xffffu,
+                "Invalid legacy shader version");
+        std::size_t offset = 4;
+        while (offset < size_) {
+            const auto token = Word(offset);
+            const auto opcode = token & 0xffffu;
+            if (opcode != 0xfffeu) break;
+            if (opcode == 0xfffeu) {
+                const auto count = (token >> 16) & 0x7fffu;
+                Range(offset + 4, std::size_t(count) * 4);
+                if (count && Word(offset + 4) == 0x42415443u) {
+                    bytes_ += offset + 8;
+                    size_ = (count - 1u) * 4u;
+                    Require(Word(8) == version, "Constant table shader version mismatch");
+                    return ReadConstants();
+                }
+                offset += (std::size_t(count) + 1) * 4;
+            }
+        }
+        throw CompileError("Compiled shader has no constant table");
+    }
+
+private:
+    void Range(std::size_t offset, std::size_t length) const {
+        Require(offset <= size_ && length <= size_ - offset, "Truncated shader constant table");
+    }
+    std::uint32_t Word(std::size_t offset) const {
+        Range(offset, 4);
+        return std::uint32_t(bytes_[offset]) | (std::uint32_t(bytes_[offset + 1]) << 8) |
+                (std::uint32_t(bytes_[offset + 2]) << 16) | (std::uint32_t(bytes_[offset + 3]) << 24);
+    }
+    std::uint32_t Half(std::size_t offset) const {
+        Range(offset, 2);
+        return std::uint32_t(bytes_[offset]) | (std::uint32_t(bytes_[offset + 1]) << 8);
+    }
+    std::string String(std::size_t offset) const {
+        Range(offset, 1);
+        const auto *end = static_cast<const unsigned char *>(std::memchr(bytes_ + offset, 0, size_ - offset));
+        Require(end != nullptr, "Unterminated shader constant name");
+        return {reinterpret_cast<const char *>(bytes_ + offset), std::size_t(end - bytes_ - offset)};
+    }
+    std::vector<AuthoredShaderConstant> ReadConstants() const {
+        Range(0, 28);
+        Require(Word(0) == 28, "Unsupported shader constant table header");
+        const auto count = Word(12), entries = Word(16);
+        Require(count <= size_ / 20, "Invalid shader constant count");
+        Range(entries, std::size_t(count) * 20);
+        std::vector<AuthoredShaderConstant> constants;
+        constants.reserve(count);
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto offset = entries + 20 * index;
+            const auto bank = Half(offset + 4);
+            Require(bank <= 3, "Unknown shader constant bank");
+            const auto type = Word(offset + 12), defaults = Word(offset + 16);
+            Range(type, 16);
+            AuthoredShaderConstant constant;
+            constant.name = String(Word(offset));
+            constant.bank = static_cast<AuthoredConstantBank>(bank);
+            constant.firstRegister = Half(offset + 6);
+            constant.registerCount = Half(offset + 8);
+            constant.parameterClass = Half(type);
+            constant.parameterType = Half(type + 2);
+            constant.rows = Half(type + 4);
+            constant.columns = Half(type + 6);
+            constant.elements = Half(type + 8);
+            constant.structureMembers = Half(type + 10);
+            Require(constant.structureMembers == 0 && constant.parameterClass <= 5,
+                    "Unsupported structured shader constant");
+            if (defaults) {
+                const auto words = constant.registerCount * (bank == 0 ? 1u : bank == 3 ? 0u : 4u);
+                Range(defaults, std::size_t(words) * 4);
+                constant.defaultWords.reserve(words);
+                for (std::size_t word = 0; word < words; ++word)
+                    constant.defaultWords.push_back(Word(defaults + word * 4));
+            }
+            constants.push_back(std::move(constant));
+        }
+        return constants;
+    }
+    const unsigned char *bytes_;
+    std::size_t size_;
+};
+
+std::vector<AuthoredShaderSemantic> Semantics(const vkd3d_shader_signature &signature) {
+    std::vector<AuthoredShaderSemantic> result;
+    result.reserve(signature.element_count);
+    for (unsigned index = 0; index < signature.element_count; ++index) {
+        const auto &element = signature.elements[index];
+        Require(element.stream_index == 0, "Unexpected legacy shader stream");
+        result.push_back({element.semantic_name, element.semantic_index, element.register_index,
+                element.mask, element.used_mask, static_cast<std::uint32_t>(element.sysval_semantic)});
+    }
+    return result;
+}
+
+struct StageCompilation {
+    ShaderCode bytecode;
+    ShaderCode spirv;
+    Scan scan;
+    CompiledAuthoredShader output;
+    PlugGpuCompileMacros macros;
+};
+
+std::uint32_t BytecodeVersion(const ShaderCode &bytecode) {
+    Require(bytecode.value.size >= sizeof(std::uint32_t), "Missing compiled bytecode version");
+    const auto *bytes = static_cast<const std::uint8_t *>(bytecode.value.code);
+    return std::uint32_t(bytes[0]) | (std::uint32_t(bytes[1]) << 8u) |
+            (std::uint32_t(bytes[2]) << 16u) | (std::uint32_t(bytes[3]) << 24u);
+}
+
+int MOJOSHADERCALL RejectAssemblyInclude(MOJOSHADER_includeType, const char *, const char *,
+        const char **, unsigned *, MOJOSHADER_malloc, MOJOSHADER_free, void *) { return 0; }
+void MOJOSHADERCALL CloseAssemblyInclude(const char *, MOJOSHADER_malloc, MOJOSHADER_free, void *) {}
+
+void AssembleStageBytecode(const AuthoredShaderSource &source, StageCompilation &compiled) {
+    compiled.macros = source.definitions;
+    Require(source.entryPoint.empty() && source.profile.empty(),
+            "Assembly source owns its version and has no entry point");
+    Require(source.text.size() <= std::numeric_limits<unsigned>::max() &&
+                    source.definitions.size() <= std::numeric_limits<unsigned>::max(),
+            "Assembly source or definitions exceed compiler limits");
+    std::vector<MOJOSHADER_preprocessorDefine> macros;
+    for (const auto &definition : source.definitions)
+        macros.push_back({definition.first.c_str(), definition.second.c_str()});
+    // Null handlers would enable MojoShader's host-filesystem resolver.
+    const std::unique_ptr<const MOJOSHADER_parseData, decltype(&MOJOSHADER_freeParseData)> result(
+            MOJOSHADER_assemble(source.name.c_str(), source.text.data(), static_cast<unsigned>(source.text.size()),
+                    nullptr, 0, nullptr, 0, macros.data(), static_cast<unsigned>(macros.size()),
+                    RejectAssemblyInclude, CloseAssemblyInclude, nullptr, nullptr, nullptr),
+            MOJOSHADER_freeParseData);
+    Require(result != nullptr, "Assembly compiler allocation failed");
+    std::string diagnostic;
+    for (int index = 0; index < result->error_count; ++index) {
+        const auto &error = result->errors[index];
+        diagnostic += (error.filename ? std::string(error.filename) : source.name) + ":" +
+                std::to_string(error.error_position) + ": " + error.error + "\n";
+    }
+    Require(result->error_count == 0, diagnostic);
+    Require(result->output_len >= 4 && result->output, "Assembly compiler produced no bytecode");
+    void *memory = std::malloc(static_cast<std::size_t>(result->output_len));
+    Require(memory != nullptr, "Assembly bytecode allocation failed");
+    std::memcpy(memory, result->output, static_cast<std::size_t>(result->output_len));
+    compiled.bytecode.value = {memory, static_cast<std::size_t>(result->output_len)};
+    const auto version = BytecodeVersion(compiled.bytecode);
+    Require((version >> 16u) == (source.stage == AuthoredShaderStage::Vertex ? 0xfffeu : 0xffffu),
+            "Assembly version does not match the requested shader stage");
+    compiled.output.stage = source.stage;
+}
+
+void CompileStageBytecode(const AuthoredShaderSource &source, StageCompilation &compiled,
+        PlugGpuCompileResponse *response = nullptr) {
+    compiled.macros = source.definitions;
+    if (source.language == AuthoredShaderLanguage::Assembly) {
+        Require(response == nullptr, "HLSL compile policy cannot assemble a legacy program");
+        AssembleStageBytecode(source, compiled);
+        return;
+    }
+    // Native policy needs the compiler's actual missing-entrypoint diagnostic.
+    // Includes or preprocessing may still supply an unqualified entrypoint.
+    const auto text = SelectProfile(source, response != nullptr);
+    std::vector<vkd3d_shader_macro> macros;
+    for (const auto &definition : source.definitions)
+        macros.push_back({definition.first.c_str(), definition.second.c_str()});
+    Require(macros.size() <= std::numeric_limits<unsigned>::max(), "Too many shader definitions");
+    Includes includes{source, {}, {}};
+    vkd3d_shader_hlsl_source_info hlsl{};
+    hlsl.type = VKD3D_SHADER_STRUCTURE_TYPE_HLSL_SOURCE_INFO;
+    hlsl.entry_point = source.entryPoint.c_str();
+    hlsl.profile = source.profile.c_str();
+    vkd3d_shader_preprocess_info pre{};
+    pre.type = VKD3D_SHADER_STRUCTURE_TYPE_PREPROCESS_INFO;
+    pre.next = &hlsl;
+    pre.macros = macros.data();
+    pre.macro_count = static_cast<unsigned>(macros.size());
+    pre.pfn_open_include = OpenInclude;
+    pre.pfn_close_include = CloseInclude;
+    pre.include_context = &includes;
+    vkd3d_shader_compile_info info{};
+    info.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;
+    info.next = &pre;
+    info.source = {text.data(), text.size()};
+    info.source_type = VKD3D_SHADER_SOURCE_HLSL;
+    info.target_type = VKD3D_SHADER_TARGET_D3D_BYTECODE;
+    info.log_level = VKD3D_SHADER_LOG_INFO;
+    info.source_name = source.name.c_str();
+    try { Compile(info, compiled.bytecode, response); }
+    catch (const CompileError &error) {
+        throw CompileError(includes.error.empty() ? error.what() : includes.error + "\n" + error.what());
+    }
+    Require(includes.open.empty(), "Unclosed shader include");
+    compiled.output.stage = source.stage;
+    compiled.output.constants = ConstantTable(compiled.bytecode.value).Read();
+    if (response) response->hasConstants = true;
+}
+
+void PrepareStage(StageCompilation &compiled, const std::string &sourceName) {
+    vkd3d_shader_compile_info info{};
+    info.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;
+    info.log_level = VKD3D_SHADER_LOG_INFO;
+    info.source_name = sourceName.c_str();
+    info.next = &compiled.scan.descriptors;
+    info.source = compiled.bytecode.value;
+    info.source_type = VKD3D_SHADER_SOURCE_D3D_BYTECODE;
+    info.target_type = VKD3D_SHADER_TARGET_SPIRV_BINARY;
+    char *diagnostic = nullptr;
+    const int status = vkd3d_shader_scan(&info, &diagnostic);
+    const std::unique_ptr<char, decltype(&vkd3d_shader_free_messages)> messages(
+            diagnostic, vkd3d_shader_free_messages);
+    Require(status >= 0, diagnostic ? diagnostic : "Shader reflection failed");
+    compiled.output.inputs = Semantics(compiled.scan.signature.input);
+    compiled.output.outputs = Semantics(compiled.scan.signature.output);
+    std::vector<vkd3d_shader_resource_binding> bindings;
+    for (unsigned index = 0; index < compiled.scan.descriptors.descriptor_count; ++index) {
+        const auto &descriptor = compiled.scan.descriptors.descriptors[index];
+        Require(descriptor.register_space == 0 && descriptor.count == 1, "Unexpected legacy descriptor array");
+        if (descriptor.type != VKD3D_SHADER_DESCRIPTOR_TYPE_CBV) continue;
+        vkd3d_shader_resource_binding binding{};
+        binding.type = descriptor.type;
+        binding.register_index = descriptor.register_index;
+        binding.shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+        binding.flags = VKD3D_SHADER_BINDING_FLAG_BUFFER;
+        binding.binding = {0, descriptor.register_index, 1};
+        bindings.push_back(binding);
+    }
+    std::vector<vkd3d_shader_combined_resource_sampler> combined;
+    for (unsigned index = 0; index < compiled.scan.combined.combined_sampler_count; ++index) {
+        const auto &pair = compiled.scan.combined.combined_samplers[index];
+        Require(pair.resource_space == 0 && pair.sampler_space == 0 &&
+                        pair.resource_index == pair.sampler_index, "Unexpected legacy sampler mapping");
+        vkd3d_shader_combined_resource_sampler binding{};
+        binding.resource_index = pair.resource_index;
+        binding.sampler_index = pair.sampler_index;
+        binding.shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+        binding.flags = VKD3D_SHADER_BINDING_FLAG_IMAGE;
+        binding.binding = {0, pair.resource_index, 1};
+        combined.push_back(binding);
+    }
+    vkd3d_shader_interface_info interface{};
+    interface.type = VKD3D_SHADER_STRUCTURE_TYPE_INTERFACE_INFO;
+    interface.bindings = bindings.data();
+    interface.binding_count = static_cast<unsigned>(bindings.size());
+    interface.combined_samplers = combined.data();
+    interface.combined_sampler_count = static_cast<unsigned>(combined.size());
+    vkd3d_shader_spirv_target_info target{};
+    target.type = VKD3D_SHADER_STRUCTURE_TYPE_SPIRV_TARGET_INFO;
+    target.next = &interface;
+    target.environment = VKD3D_SHADER_SPIRV_ENVIRONMENT_OPENGL_4_5;
+    info.next = &target;
+    Compile(info, compiled.spirv);
+}
+
+void CompileStage(const AuthoredShaderSource &source, StageCompilation &compiled) {
+    CompileStageBytecode(source, compiled);
+    PrepareStage(compiled, source.name);
+}
+
+class DesktopCompiler : public spirv_cross::CompilerGLSL {
+public:
+    using CompilerGLSL::CompilerGLSL;
+    void AlphaTest(std::uint32_t color) {
+        add_header_line("uniform uint fv_alpha_compare;");
+        add_header_line("uniform uint fv_alpha_reference;");
+        add_header_line("uniform uint fv_alpha_precision;");
+        get<spirv_cross::SPIRFunction>(get_entry_point().self).fixup_hooks_out.push_back([this, color] {
+            // DXVK DoFixedFunctionAlphaTest, after the complete pixel body.
+            // Its unbounded RoundEven and byte replication are deliberate.
+            statement("if (fv_alpha_compare != 8u) {");
+            statement("    precise float fv_alpha = ", to_expression(color), ".w;");
+            statement("    float fv_reference = float((fv_alpha_reference << fv_alpha_precision) | (fv_alpha_reference >> (8u - fv_alpha_precision)));");
+            statement("    fv_alpha = roundEven(fv_alpha * float((256u << fv_alpha_precision) - 1u));");
+            // Preserve OpFOrd* versus OpFUnordNotEqual explicitly. GLSL
+            // comparison negation alone is not a portable NaN predicate.
+            statement("    if (isnan(fv_alpha)) {");
+            statement("        if (fv_alpha_compare != 6u) discard;");
+            statement("    } else {");
+            statement("    bool fv_keep = false;");
+            statement("    switch (fv_alpha_compare) {");
+            statement("    case 2u: fv_keep = fv_alpha < fv_reference; break;");
+            statement("    case 3u: fv_keep = fv_alpha == fv_reference; break;");
+            statement("    case 4u: fv_keep = fv_alpha <= fv_reference; break;");
+            statement("    case 5u: fv_keep = fv_alpha > fv_reference; break;");
+            statement("    case 6u: fv_keep = fv_alpha != fv_reference; break;");
+            statement("    case 7u: fv_keep = fv_alpha >= fv_reference; break;");
+            statement("    }");
+            statement("    if (!fv_keep) discard;");
+            statement("    }");
+            statement("}");
+        });
+    }
+private:
+    void emit_instruction(const spirv_cross::Instruction &instruction) override {
+        // Keep the compiled legacy instruction graph intact in the GL driver.
+        // Explicit MAD remains fma; separate arithmetic must not reassociate.
+        if (instruction.op == spv::OpFMul || instruction.op == spv::OpFAdd ||
+                instruction.op == spv::OpFSub || instruction.op == spv::OpFDiv)
+            set_decoration(stream(instruction)[1], spv::DecorationNoContraction);
+        CompilerGLSL::emit_instruction(instruction);
+    }
+    void emit_header() override {
+        require_extension("GL_ARB_gpu_shader5");
+        backend.support_precise_qualifier = true;
+        CompilerGLSL::emit_header();
+    }
+    void emit_glsl_op(std::uint32_t type, std::uint32_t id, std::uint32_t opcode,
+            const std::uint32_t *arguments, std::uint32_t count) override {
+        if (opcode == GLSLstd450Fma) {
+            Require(count == 3, "Invalid fused shader operation");
+            emit_trinary_func_op(type, id, arguments[0], arguments[1], arguments[2], "fma");
+        } else CompilerGLSL::emit_glsl_op(type, id, opcode, arguments, count);
+    }
+};
+
+void Translate(const StageCompilation &stage, CompiledAuthoredShader &output,
+        const std::map<unsigned, unsigned> &inputLocations) {
+    const bool vertex = output.stage == AuthoredShaderStage::Vertex;
+    const auto &spirv = stage.spirv.value;
+    Require(spirv.size != 0 && spirv.size % 4 == 0, "Invalid compiled SPIR-V length");
+    std::vector<std::uint32_t> words(spirv.size / 4);
+    std::memcpy(words.data(), spirv.code, spirv.size);
+    DesktopCompiler compiler(std::move(words));
+    auto options = compiler.get_common_options();
+    options.version = 330;
+    options.enable_420pack_extension = false;
+    options.separate_shader_objects = true;
+    compiler.set_common_options(options);
+    Require(compiler.get_execution_model() == (vertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment),
+            "Unexpected compiled shader stage");
+    const auto resources = compiler.get_shader_resources();
+    Require(resources.storage_buffers.empty() && resources.storage_images.empty() &&
+                    resources.separate_images.empty() && resources.separate_samplers.empty(),
+            "Unsupported legacy shader resource");
+    const std::string prefix = vertex ? "fv_vs_" : "fv_ps_";
+    constexpr AuthoredConstantBank banks[]{AuthoredConstantBank::Float,
+            AuthoredConstantBank::Integer, AuthoredConstantBank::Boolean};
+    for (const auto &resource : resources.uniform_buffers) {
+        const auto slot = compiler.get_decoration(resource.id, spv::DecorationBinding);
+        Require(slot < 3, "Unknown legacy constant buffer");
+        const auto name = prefix + "constants" + std::to_string(slot);
+        compiler.set_name(resource.base_type_id, name);
+        compiler.set_name(resource.id, name + "_instance");
+        compiler.unset_decoration(resource.id, spv::DecorationBinding);
+        compiler.unset_decoration(resource.id, spv::DecorationDescriptorSet);
+        const auto size = compiler.get_declared_struct_size(compiler.get_type(resource.base_type_id));
+        Require(size <= std::numeric_limits<std::uint32_t>::max(), "Oversized shader uniform block");
+        output.uniformBlocks.push_back({name, banks[slot], slot + (vertex ? 0u : 3u),
+                static_cast<std::uint32_t>(size)});
+    }
+    for (const auto &resource : resources.sampled_images) {
+        const auto slot = compiler.get_decoration(resource.id, spv::DecorationBinding);
+        Require(slot < (vertex ? 4u : 16u), "Legacy sampler register limit exceeded");
+        const auto name = prefix + "sampler" + std::to_string(slot);
+        compiler.set_name(resource.id, name);
+        compiler.unset_decoration(resource.id, spv::DecorationBinding);
+        compiler.unset_decoration(resource.id, spv::DecorationDescriptorSet);
+        const auto &type = compiler.get_type(resource.type_id);
+        const auto &image = type.image;
+        Require(type.array.empty() && !image.arrayed && !image.ms && !image.depth,
+                "Unsupported legacy sampler kind");
+        const auto dimension = image.dim == spv::Dim1D ? 1u : image.dim == spv::Dim2D ? 2u : 3u;
+        Require(image.dim == spv::Dim1D || image.dim == spv::Dim2D ||
+                        image.dim == spv::Dim3D || image.dim == spv::DimCube, "Unsupported image dimension");
+        output.samplers.push_back({name, slot, slot + (vertex ? 16u : 0u), dimension, image.dim == spv::DimCube});
+    }
+    for (const auto &resource : resources.stage_inputs) {
+        Require(compiler.has_decoration(resource.id, spv::DecorationLocation), "Missing shader input location");
+        auto location = compiler.get_decoration(resource.id, spv::DecorationLocation);
+        if (!vertex) {
+            const auto found = inputLocations.find(location);
+            Require(found != inputLocations.end(), "Unmatched fragment input location");
+            location = found->second;
+            compiler.set_decoration(resource.id, spv::DecorationLocation, location);
+        }
+        compiler.set_name(resource.id, std::string(vertex ? "fv_attribute_" : "fv_varying_") + std::to_string(location));
+    }
+    for (const auto &resource : resources.stage_outputs) {
+        Require(compiler.has_decoration(resource.id, spv::DecorationLocation), "Missing shader output location");
+        const auto location = compiler.get_decoration(resource.id, spv::DecorationLocation);
+        compiler.set_name(resource.id, std::string(vertex ? "fv_varying_" : "fv_color_") + std::to_string(location));
+        const auto &type = compiler.get_type(resource.type_id);
+        if (!vertex && location == 0 && type.basetype == spirv_cross::SPIRType::Float &&
+                type.width == 32 && type.vecsize == 4 && type.columns == 1 && type.array.empty()) {
+            compiler.AlphaTest(resource.id);
+            output.alphaTest = true;
+        }
+    }
+    output.glsl = compiler.compile();
+}
+
+CompiledAuthoredShaderPair LinkStages(const StageCompilation &vs, const StageCompilation &ps,
+        std::string_view vertexProfile, std::string_view pixelProfile) {
+    std::map<unsigned, unsigned> locations;
+    for (const auto &input : ps.output.inputs) {
+        if (input.systemValue) continue;
+        const auto found = std::find_if(vs.output.outputs.begin(), vs.output.outputs.end(),
+                [&](const auto &output) {
+                    return !output.systemValue && output.index == input.index &&
+                            FoldCase(output.name) == FoldCase(input.name);
+                });
+        Require(found != vs.output.outputs.end(), "Unmatched fragment semantic: " + input.name + std::to_string(input.index));
+        if (vertexProfile[3] == '3' || pixelProfile[3] == '3')
+            Require((input.mask & found->mask) == input.mask, "Unwritten SM3 varying components");
+        const auto inserted = locations.emplace(input.location, found->location);
+        Require(inserted.second || inserted.first->second == found->location, "Incompatible packed varying semantics");
+    }
+    std::map<unsigned, unsigned> reverse;
+    for (const auto &location : locations)
+        Require(reverse.emplace(location.second, location.first).second, "Aliased fragment input locations");
+    CompiledAuthoredShaderPair linked{vs.output, ps.output};
+    Translate(vs, linked.vertex, {});
+    Translate(ps, linked.pixel, locations);
+    for (auto &input : linked.pixel.inputs)
+        if (!input.systemValue) input.location = locations.at(input.location);
+    return linked;
+}
+
+std::unique_ptr<StageCompilation> CompileNativeStage(const AuthoredShaderSource &source,
+        PlugGpuCompileState &state, const PlugGpuCompileCapabilities &caps, std::string &profile) {
+    Require(source.language == AuthoredShaderLanguage::Hlsl, "Native HLSL policy requires HLSL source");
+    Require(source.profile.empty() && source.definitions.empty(),
+            "Native compilation owns profile and definition selection");
+    const bool vertex = source.stage == AuthoredShaderStage::Vertex;
+    Require(source.entryPoint.empty() || source.entryPoint == (vertex ? "vsMain" : "psMain"),
+            "Native compilation requires its stage entry point");
+    std::unique_ptr<StageCompilation> compiled;
+    std::string diagnostic;
+    PlugGpuCompileCallbacks callbacks;
+    callbacks.begin = [&](auto &macros, u32 &) { return BeginPlugGpuCompile(vertex, caps, macros); };
+    callbacks.target = [&](u32 version) { return CanTargetPlugGpuCompile(caps, version); };
+    callbacks.compile = [&](const PlugGpuCompileAttempt &attempt) {
+        Require(attempt.flags == 0u, "Unsupported native compiler flags");
+        if (source.beginAttempt) source.beginAttempt();
+        compiled = std::make_unique<StageCompilation>();
+        auto selected = source;
+        selected.profile = profile = attempt.profile;
+        selected.entryPoint = attempt.entryPoint;
+        selected.definitions = attempt.macros;
+        PlugGpuCompileResponse response;
+        try { CompileStageBytecode(selected, *compiled, &response); }
+        catch (const CompileError &failure) { diagnostic = failure.what(); }
+        return response;
+    };
+    const bool success = CompilePlugGpu(vertex, source.text, state, callbacks);
+    Require(success && compiled, diagnostic.empty() ? "No valid/supported native shader target" : diagnostic);
+    PrepareStage(*compiled, source.name);
+    return compiled;
+}
+} // namespace
+
+struct CompiledAuthoredShaderStage::State {
+    std::unique_ptr<const StageCompilation> compiled;
+    std::string profile;
+};
+
+CompiledAuthoredShaderStage::CompiledAuthoredShaderStage(std::shared_ptr<const State> state)
+    : state_(std::move(state)) {}
+
+const CompiledAuthoredShader &CompiledAuthoredShaderStage::Reflection() const {
+    return state_->compiled->output;
+}
+
+std::string_view CompiledAuthoredShaderStage::Profile() const { return state_->profile; }
+const PlugGpuCompileMacros &CompiledAuthoredShaderStage::Macros() const { return state_->compiled->macros; }
+
+std::uint32_t CompiledAuthoredShaderStage::BytecodeVersion() const {
+    return foreverviewer::BytecodeVersion(state_->compiled->bytecode);
+}
+
+std::optional<CompiledAuthoredShaderStage> CompileAuthoredShaderStage(
+        const AuthoredShaderSource &source, std::string *error) {
+    if (error) error->clear();
+    try {
+        auto compiled = std::make_unique<StageCompilation>();
+        CompileStage(source, *compiled);
+        auto profile = source.profile;
+        if (source.language == AuthoredShaderLanguage::Assembly) {
+            const auto version = BytecodeVersion(compiled->bytecode);
+            profile = std::string(source.stage == AuthoredShaderStage::Vertex ? "vs_" : "ps_") +
+                    std::to_string((version >> 8u) & 0xffu) + "_" + std::to_string(version & 0xffu);
+        }
+        return CompiledAuthoredShaderStage(std::make_shared<CompiledAuthoredShaderStage::State>(
+                CompiledAuthoredShaderStage::State{std::move(compiled), std::move(profile)}));
+    } catch (const std::exception &failure) {
+        if (error) *error = failure.what();
+        return std::nullopt;
+    }
+}
+
+std::optional<CompiledAuthoredShaderStage> CompileNativeAuthoredShaderStage(
+        const AuthoredShaderSource &source, PlugGpuCompileState &state,
+        const PlugGpuCompileCapabilities &capabilities, std::string *error) {
+    if (error) error->clear();
+    try {
+        std::string profile;
+        auto compiled = CompileNativeStage(source, state, capabilities, profile);
+        return CompiledAuthoredShaderStage(std::make_shared<CompiledAuthoredShaderStage::State>(
+                CompiledAuthoredShaderStage::State{std::move(compiled), std::move(profile)}));
+    } catch (const std::exception &failure) {
+        if (error) *error = failure.what();
+        return std::nullopt;
+    }
+}
+
+std::optional<CompiledAuthoredShaderPair> LinkAuthoredShaderStages(
+        const CompiledAuthoredShaderStage &vertex, const CompiledAuthoredShaderStage &pixel,
+        std::string *error) {
+    if (error) error->clear();
+    try {
+        Require(vertex.state_ && pixel.state_, "Missing compiled shader stage");
+        Require(vertex.Reflection().stage == AuthoredShaderStage::Vertex &&
+                pixel.Reflection().stage == AuthoredShaderStage::Pixel,
+                "An authored draw requires a vertex stage and a pixel stage");
+        return LinkStages(*vertex.state_->compiled, *pixel.state_->compiled, vertex.Profile(), pixel.Profile());
+    } catch (const std::exception &failure) {
+        if (error) *error = failure.what();
+        return std::nullopt;
+    }
+}
+
+std::optional<std::string> SelectAuthoredShaderProfile(
+        const AuthoredShaderSource &source, std::string *error) {
+    if (error) error->clear();
+    try {
+        Require(source.language == AuthoredShaderLanguage::Hlsl, "Profile selection requires HLSL source");
+        return SelectProfile(source);
+    }
+    catch (const std::exception &failure) {
+        if (error) *error = failure.what();
+        return std::nullopt;
+    }
+}
+
+std::optional<CompiledAuthoredShaderPair> CompileAuthoredShaderPair(
+        const AuthoredShaderSource &vertex,
+        const AuthoredShaderSource &pixel,
+        std::string *error) {
+    if (error) error->clear();
+    try {
+        Require(vertex.stage == AuthoredShaderStage::Vertex && pixel.stage == AuthoredShaderStage::Pixel,
+                "An authored draw requires a vertex stage and a pixel stage");
+        const auto vs = CompileAuthoredShaderStage(vertex, error);
+        if (!vs) return std::nullopt;
+        const auto ps = CompileAuthoredShaderStage(pixel, error);
+        if (!ps) return std::nullopt;
+        return LinkAuthoredShaderStages(*vs, *ps, error);
+    } catch (const std::exception &failure) {
+        if (error) *error = failure.what();
+        return std::nullopt;
+    }
+}
+
+std::optional<CompiledAuthoredShaderPair> CompileNativeAuthoredShaderPair(
+        const AuthoredShaderSource &vertex, const AuthoredShaderSource &pixel,
+        PlugGpuCompileState &vertexState, PlugGpuCompileState &pixelState,
+        const PlugGpuCompileCapabilities &capabilities, std::string *error) {
+    if (error) error->clear();
+    try {
+        Require(vertex.stage == AuthoredShaderStage::Vertex && pixel.stage == AuthoredShaderStage::Pixel,
+                "An authored draw requires a vertex stage and a pixel stage");
+        const auto vs = CompileNativeAuthoredShaderStage(vertex, vertexState, capabilities, error);
+        if (!vs) return std::nullopt;
+        const auto ps = CompileNativeAuthoredShaderStage(pixel, pixelState, capabilities, error);
+        if (!ps) return std::nullopt;
+        return LinkAuthoredShaderStages(*vs, *ps, error);
+    } catch (const std::exception &failure) {
+        if (error) *error = failure.what();
+        return std::nullopt;
+    }
+}
+
+} // namespace foreverviewer

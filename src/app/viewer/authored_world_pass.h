@@ -1,0 +1,81 @@
+#pragma once
+
+#include "app/viewer/authored_shader_geometry.h"
+#include "app/viewer/authored_shader_pipeline.h"
+#include "app/viewer/authored_shader_gpu.h"
+#include "app/viewer/native_world_resources.h"
+#include "engine/core/func_shader.h"
+
+class CPlugBitmapAddress;
+
+namespace foreverviewer {
+
+// A linked pass keeps its material/FID owner, pass FX values and GPU identities.
+// Raster state and the selected shader context remain the caller's responsibility.
+class AuthoredWorldPass {
+public:
+    struct Contract {
+        struct Stage {
+            PlugGpuCompileState compilation;
+            PlugGpuCompileMacros macros;
+            std::string profile;
+            NativeAuthoredBindings bindings;
+            std::vector<AuthoredShaderSemantic> inputs;
+        };
+        struct Sampler {
+            NativeAuthoredSampler reflected;
+            std::uint32_t declaration = 0;
+            std::uint32_t bitmapIndex = 0;
+        };
+        std::array<Stage, 2> stages;
+        std::vector<Sampler> samplers;
+        std::uint32_t precedingSamplers = 0;
+    };
+    using TextureProvider = std::function<std::optional<AuthoredShaderTextureBinding>(
+            const NativeAuthoredSampler &, CPlugBitmapAddress &)>;
+    static std::unique_ptr<AuthoredWorldPass> Create(vk::Gpu &gpu, NativeWorldResources::Material material,
+            std::uint32_t passIndex, std::string *error);
+    ~AuthoredWorldPass();
+    AuthoredWorldPass(const AuthoredWorldPass &) = delete;
+    AuthoredWorldPass &operator=(const AuthoredWorldPass &) = delete;
+
+    struct Draw {
+        NativeAuthoredValueProvider value;
+        TextureProvider texture;
+        const AuthoredVertexStream *streams = nullptr;
+        std::size_t streamCount = 0;
+        VkBuffer indices = VK_NULL_HANDLE;
+        std::uint32_t count = 0;
+        std::size_t indexByteOffset = 0;
+        AuthoredShaderAlphaTest alphaTest;
+    };
+    bool DrawElements(const Draw &draw, std::string *error);
+    // Only time-driven UV functions are admitted here. Bitmap-copy functions
+    // and external input controllers require their own retained producers.
+    bool UpdateUvFunctions(std::uint32_t selectedAdapterTimeMs, std::string *error);
+    bool LoadUvConstants(const NativeAuthoredValueRequest &request,
+                         NativeAuthoredWords *destination, std::size_t count) const;
+    CPlugShader &Shader() const { return *shader_; }
+    const CompiledAuthoredShaderPair &Shaders() const { return pipeline_->Shaders(); }
+    // Snapshot of the actual selected/compiled pass, not a material-mode preset.
+    const Contract &Inputs() const { return contract_; }
+
+private:
+    AuthoredWorldPass() = default;
+    vk::Gpu *gpu_ = nullptr;
+    bool HasCurrentPass() const;
+    NativeWorldResources::Material material_;
+    CMwNodRef<CPlugShader> shader_;
+    // Archive-owned passes use unique ownership, not Mw reference ownership.
+    // Keep their shader alive and validate the list identity before each use.
+    const CPlugShaderPass *pass_ = nullptr;
+    std::uint32_t passIndex_ = 0;
+    std::unique_ptr<AuthoredShaderPipeline> pipeline_;
+    std::unique_ptr<AuthoredShaderGeometry> geometry_;
+    Contract contract_;
+    std::array<std::shared_ptr<const AuthoredShaderGpu::Program>, 2> publications_;
+    CMwNodRef<CFuncShader> function_;
+    std::unique_ptr<CFuncShader::CCache> functionCache_;
+};
+
+} // namespace foreverviewer

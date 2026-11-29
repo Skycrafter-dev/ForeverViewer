@@ -1,0 +1,19 @@
+/* Symbols of the ForeverViewer shared libraries: the C ABI and the C++
+   API (embed.h, assets.h). Everything else (the renderer, the game's engine and formats,
+   glslang, VMA, SPIRV-Cross, the simulation) stays local. */
+{
+  global:
+    fvr_*;
+    extern "C++" {
+      foreverviewer::embed::*;
+      typeinfo?for?foreverviewer::embed::*;
+      typeinfo?name?for?foreverviewer::embed::*;
+      vtable?for?foreverviewer::embed::*;
+      foreverviewer::assets::*;
+      typeinfo?for?foreverviewer::assets::*;
+      typeinfo?name?for?foreverviewer::assets::*;
+      vtable?for?foreverviewer::assets::*;
+    };
+  local:
+    *;
+};

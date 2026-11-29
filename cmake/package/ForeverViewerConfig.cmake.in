@@ -1,0 +1,25 @@
+@PACKAGE_INIT@
+
+# ForeverViewer: the TMUF renderer as a library.
+#   find_package(ForeverViewer 0.1 REQUIRED [COMPONENTS render race])
+#   target_link_libraries(app PRIVATE ForeverViewer::render)
+# Components: render (always), race (race playback; installed when built).
+
+include("${CMAKE_CURRENT_LIST_DIR}/ForeverViewerTargets.cmake")
+
+# Each library holds the renderer: a target links exactly one of them.
+foreach(fv_flavor render race)
+    if(TARGET ForeverViewer::${fv_flavor})
+        set_target_properties(ForeverViewer::${fv_flavor} PROPERTIES
+            INTERFACE_FOREVERVIEWER_LIBRARY ${fv_flavor}
+            COMPATIBLE_INTERFACE_STRING FOREVERVIEWER_LIBRARY)
+    endif()
+endforeach()
+
+set(ForeverViewer_render_FOUND TRUE)
+if(TARGET ForeverViewer::race)
+    set(ForeverViewer_race_FOUND TRUE)
+else()
+    set(ForeverViewer_race_FOUND FALSE)
+endif()
+check_required_components(ForeverViewer)

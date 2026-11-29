@@ -1,0 +1,2846 @@
+#include "format/replay/replay_file.h"
+#include "format/replay/replay_challenge_archive.h"
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <zlib.h>
+
+#include "format/archive/archive_binary32.h"
+#include "engine/core/fast_string.h"
+#include "engine/resources/system_file_name.h"
+#include "format/compression/lzo1x.h"
+#include "format/archive/archive_class_ids.h"
+#include "format/archive/mw_id_archive_codec.h"
+#include "format/archive/mw_deprecated.h"
+#include "format/archive/tmnf_gbx_body_reader.h"
+#include "format/replay/replay_input_clock.h"
+#include "format/replay/replay_ghost_checkpoints.h"
+#include "format/replay/replay_block_skin_archive.h"
+#include <new>
+
+namespace {
+
+using Byte = std::uint8_t;
+using Nat32 = std::uint32_t;
+
+constexpr Nat32 GbxVersion6 = 6u;
+constexpr Byte GbxBinary = 0x42u;
+constexpr Byte GbxUncompressed = 0x55u;
+constexpr Byte GbxCompressed = 0x43u;
+constexpr Byte GbxReference = 0x52u;
+constexpr Byte GbxExternalReference = 0x45u;
+constexpr Nat32 GbxHeaderLengthMask = 0x7fffffffu;
+constexpr Nat32 GbxMaximumHeaderChunks = 0x1000u;
+constexpr Nat32 ArchiveFacade = 0xfacade01u;
+constexpr Nat32 SkipSentinel = 0x534b4950u;
+
+constexpr Nat32 ReplayClassId = 0x03093000u;
+constexpr Nat32 DeprecatedReplayClassId = 0x2407e000u;
+constexpr Nat32 ReplayEmbeddedChallengeChunk = 0x03093002u;
+constexpr Nat32 ReplayDeprecatedGhostBufferChunk = 0x03093004u;
+constexpr Nat32 ReplayGhostBufferChunk = 0x03093014u;
+constexpr Nat32 ReplayPostGhostChunk = 0x03093015u;
+constexpr Nat32 ReplayMaximumBodyChunks = 64u;
+
+constexpr std::size_t MaximumChallengeBodyBytes = 0x01000000u;
+constexpr std::size_t MaximumMapBlocks = 0x00020000u;
+constexpr std::size_t MaximumChallengeIds = 0x1000u;
+constexpr std::size_t MaximumPuzzleStockEntries = 0x1000u;
+constexpr Nat32 NullArchiveNode = 0xffffffffu;
+constexpr Nat32 BlockVariantMask = 0x3fu;
+constexpr Nat32 BlockMobilSelectionMask = 0x0fc0u;
+constexpr Nat32 BlockMobilSelectionShift = 6u;
+constexpr Nat32 BlockAutomaticMobilSelection = 0x3fu;
+constexpr Nat32 BlockUsesGroundMobilFamily = 0x1000u;
+constexpr Nat32 BlockCreatesMobil = 0x2000u;
+constexpr Nat32 BlockUsesCustomSize = 0x4000u;
+constexpr Nat32 BlockHasSkin = 0x8000u;
+constexpr Nat32 BlockUsesSecondarySource = 0x10000u;
+
+constexpr Nat32 ChallengeClassId = 0x03043000u;
+constexpr Nat32 ChallengeIdentifierChunk = 0x0304300du;
+constexpr Nat32 ChallengeDecorationChunk = 0x03043011u;
+constexpr Nat32 ChallengeBlocksChunk = 0x0304301fu;
+constexpr Nat32 ChallengePostBlocksChunk = 0x03043021u;
+constexpr Nat32 ChallengeBlockStockClassId = 0x0301b000u;
+constexpr Nat32 ChallengeBlockStockChunk = 0x0301b000u;
+constexpr Nat32 ChallengeParametersClassId = 0x0305b000u;
+constexpr Nat32 ChallengeParametersStuntsChunk = 0x0305b007u;
+constexpr Nat32 ChallengeParametersStuntsScoreChunk = 0x0305b008u;
+constexpr Nat32 ChallengeParametersMedalsChunk = 0x0305b004u;
+
+constexpr Nat32 GhostBaseStateChunk = 0x0303f005u;
+constexpr Nat32 GhostGenericWrappedChunk = 0x0304f001u;
+constexpr Nat32 GhostClassId = 0x03092000u;
+constexpr Nat32 GhostDeprecatedValidationInputChunk = 0x03092011u;
+constexpr Nat32 GhostValidationInputChunk = 0x03092019u;
+constexpr Nat32 DeprecatedReplayGhostVersion = 6u;
+constexpr Nat32 DeprecatedGhostArrayVersion = 10u;
+constexpr Nat32 GhostArchiveCountLimit = 0x10000000u;
+constexpr std::size_t GhostInputEventBytes = 9u;
+constexpr std::size_t GhostStateDataOffset = 24u;
+constexpr Nat32 GhostFixedTimeStep = 1u;
+constexpr Nat32 GhostEncodingMode = 0u;
+constexpr Nat32 GhostStateVersion = 9u;
+constexpr Nat32 GhostEncodedSampleBytes = 61u;
+
+struct Bytes {
+    const Byte *data = nullptr;
+    std::size_t size = 0u;
+
+    bool Empty() const {
+        return size == 0u;
+    }
+
+    bool Contains(std::size_t offset, std::size_t length) const {
+        return offset <= size && length <= size - offset;
+    }
+
+    bool ReadU16(std::size_t offset, Nat32 *out) const {
+        if (out == nullptr || !Contains(offset, 2u)) {
+            return false;
+        }
+        *out = static_cast<Nat32>(data[offset]) |
+               (static_cast<Nat32>(data[offset + 1u]) << 8u);
+        return true;
+    }
+
+    bool ReadU32(std::size_t offset, Nat32 *out) const {
+        if (out == nullptr || !Contains(offset, 4u)) {
+            return false;
+        }
+        *out = static_cast<Nat32>(data[offset]) |
+               (static_cast<Nat32>(data[offset + 1u]) << 8u) |
+               (static_cast<Nat32>(data[offset + 2u]) << 16u) |
+               (static_cast<Nat32>(data[offset + 3u]) << 24u);
+        return true;
+    }
+
+    std::optional<Bytes> Slice(
+            std::size_t offset,
+            std::size_t length) const {
+        if (!Contains(offset, length)) {
+            return std::nullopt;
+        }
+        return Bytes{data + offset, length};
+    }
+};
+
+Nat32 WrapChunkId(Nat32 chunkId) {
+    constexpr Nat32 ClassMask = 0xfffff000u;
+    constexpr Nat32 ChunkMask = 0x00000fffu;
+    return CMwDeprecated::WrapClassId(chunkId & ClassMask) |
+           (chunkId & ChunkMask);
+}
+
+bool IsReplayClassId(Nat32 classId) {
+    return classId == DeprecatedReplayClassId ||
+           CMwDeprecated::WrapClassId(classId) == ReplayClassId;
+}
+
+ReplayFileReadError DecompressReplayBody(
+        const std::vector<Byte> &fileStorage,
+        std::vector<Byte> *outBody) {
+    if (outBody == nullptr) {
+        return ReplayFileReadError::InvalidRequest;
+    }
+    const Bytes file{fileStorage.data(), fileStorage.size()};
+    if (file.size < 29u || file.data[0] != 'G' ||
+        file.data[1] != 'B' || file.data[2] != 'X') {
+        return ReplayFileReadError::InvalidContainer;
+    }
+
+    Nat32 version = 0u;
+    Nat32 rootClassId = 0u;
+    Nat32 headerSize = 0u;
+    Nat32 headerChunkCount = 0u;
+    if (!file.ReadU16(3u, &version) ||
+        !file.ReadU32(9u, &rootClassId) ||
+        !file.ReadU32(13u, &headerSize) ||
+        !file.ReadU32(17u, &headerChunkCount)) {
+        return ReplayFileReadError::InvalidContainer;
+    }
+    if (version < 3u || version > GbxVersion6 ||
+        !IsReplayClassId(rootClassId) ||
+        file.data[5] != GbxBinary ||
+        file.data[6] != GbxUncompressed ||
+        file.data[7] != GbxCompressed ||
+        file.data[8] != GbxReference ||
+        headerChunkCount > GbxMaximumHeaderChunks ||
+        headerSize < 4u || headerSize > file.size ||
+        17u > file.size - headerSize) {
+        return ReplayFileReadError::InvalidContainer;
+    }
+
+    const std::size_t headerEnd = 17u + headerSize;
+    constexpr std::size_t tableOffset = 21u;
+    if (headerEnd > file.size || tableOffset > headerEnd ||
+        headerChunkCount > (headerEnd - tableOffset) / 8u) {
+        return ReplayFileReadError::InvalidContainer;
+    }
+    std::size_t headerPayload =
+            tableOffset + static_cast<std::size_t>(headerChunkCount) * 8u;
+    for (Nat32 index = 0u; index < headerChunkCount; ++index) {
+        Nat32 chunkId = 0u;
+        Nat32 encodedSize = 0u;
+        const std::size_t entry = tableOffset + index * 8u;
+        if (!file.ReadU32(entry, &chunkId) ||
+            !file.ReadU32(entry + 4u, &encodedSize)) {
+            return ReplayFileReadError::InvalidContainer;
+        }
+        (void)chunkId;
+        const std::size_t chunkSize = encodedSize & GbxHeaderLengthMask;
+        if (headerPayload > headerEnd ||
+            chunkSize > headerEnd - headerPayload) {
+            return ReplayFileReadError::InvalidContainer;
+        }
+        headerPayload += chunkSize;
+    }
+
+    Nat32 parsedClassId = 0u;
+    GbxBodyReferenceTable referenceTable;
+    if (file.size > std::numeric_limits<Nat32>::max() ||
+        !GbxBodyOffsetReader::TryParseWithReferences(
+                file.data,
+                static_cast<Nat32>(file.size),
+                &parsedClassId,
+                &referenceTable) ||
+        parsedClassId != rootClassId ||
+        referenceTable.bodyOffset < headerEnd + 8u) {
+        return ReplayFileReadError::InvalidContainer;
+    }
+
+    const std::size_t bodyBlock = referenceTable.bodyOffset;
+    Nat32 uncompressedSize = 0u;
+    Nat32 compressedSize = 0u;
+    if (!file.ReadU32(bodyBlock, &uncompressedSize) ||
+        !file.ReadU32(bodyBlock + 4u, &compressedSize)) {
+        return ReplayFileReadError::InvalidContainer;
+    }
+    const std::size_t compressedOffset = bodyBlock + 8u;
+    if (uncompressedSize == 0u || compressedSize == 0u ||
+        !file.Contains(compressedOffset, compressedSize)) {
+        return ReplayFileReadError::InvalidContainer;
+    }
+
+    try {
+        outBody->assign(uncompressedSize, 0u);
+    } catch (const std::bad_alloc &) {
+        return ReplayFileReadError::AllocationFailed;
+    }
+    std::size_t decodedSize = outBody->size();
+    const int lzoResult = lzo1x_decompress_safe(
+            file.data + compressedOffset,
+            compressedSize,
+            outBody->data(),
+            &decodedSize);
+    Nat32 firstChunk = 0u;
+    const Bytes body{outBody->data(), outBody->size()};
+    if (lzoResult != 0 || decodedSize != uncompressedSize ||
+        !body.ReadU32(0u, &firstChunk)) {
+        outBody->clear();
+        return ReplayFileReadError::RootBodyDecompressionFailed;
+    }
+    return ReplayFileReadError::Success;
+}
+
+bool IsReplayWrappedChunk(Nat32 chunkId) {
+    switch (chunkId) {
+    case 0x03093006u:
+    case 0x03093007u:
+    case 0x03093008u:
+    case 0x0309300fu:
+    case 0x03093013u:
+        return true;
+    default:
+        return false;
+    }
+}
+
+struct ReplayRecordSections {
+    std::optional<Bytes> embeddedChallenge;
+    Bytes ghostBuffer;
+    ReplayCompatibilityMetadata compatibilityMetadata;
+};
+
+ReplayCompatibilityMetadata ReplayCompatibilityForVersion(
+        ReplayVersion replayVersion) {
+    ReplayCompatibilityMetadata metadata;
+    metadata.replayVersion = replayVersion;
+    metadata.currentGameVersion = ReplayVersion::TMr7;
+    metadata.compatibility = replayVersion == metadata.currentGameVersion
+            ? ReplayCompatibility::Compatible
+            : ReplayCompatibility::Incompatible;
+    return metadata;
+}
+
+ReplayFileReadError FindReplayRecordSections(
+        Bytes replayBody,
+        ReplayRecordSections *out) {
+    if (out == nullptr) {
+        return ReplayFileReadError::InvalidRequest;
+    }
+    *out = ReplayRecordSections{};
+    std::size_t offset = 0u;
+    for (Nat32 chunkIndex = 0u;
+         chunkIndex < ReplayMaximumBodyChunks;
+         ++chunkIndex) {
+        Nat32 archivedChunkId = 0u;
+        if (!replayBody.ReadU32(offset, &archivedChunkId)) {
+            return ReplayFileReadError::MissingGhostBuffer;
+        }
+        const Nat32 chunkId = WrapChunkId(archivedChunkId);
+        if (chunkId == ArchiveFacade) {
+            return ReplayFileReadError::MissingGhostBuffer;
+        }
+        if (chunkId == ReplayGhostBufferChunk ||
+            chunkId == ReplayDeprecatedGhostBufferChunk) {
+            const std::optional<Bytes> ghost = replayBody.Slice(
+                    offset, replayBody.size - offset);
+            if (!ghost) {
+                return ReplayFileReadError::MissingGhostBuffer;
+            }
+            out->ghostBuffer = *ghost;
+            out->compatibilityMetadata = ReplayCompatibilityForVersion(
+                    chunkId == ReplayDeprecatedGhostBufferChunk
+                            ? ReplayVersion::TMr6
+                            : ReplayVersion::TMr7);
+            return ReplayFileReadError::Success;
+        }
+        if (chunkId == ReplayEmbeddedChallengeChunk) {
+            Nat32 nestedSize = 0u;
+            if (!replayBody.ReadU32(offset + 4u, &nestedSize)) {
+                return ReplayFileReadError::MissingGhostBuffer;
+            }
+            const std::optional<Bytes> nested =
+                    replayBody.Slice(offset + 8u, nestedSize);
+            if (!nested) {
+                return ReplayFileReadError::MissingGhostBuffer;
+            }
+            out->embeddedChallenge = *nested;
+            offset += 8u + nestedSize;
+            continue;
+        }
+        if (IsReplayWrappedChunk(chunkId)) {
+            Nat32 sentinel = 0u;
+            Nat32 payloadSize = 0u;
+            if (!replayBody.ReadU32(offset + 4u, &sentinel) ||
+                !replayBody.ReadU32(offset + 8u, &payloadSize) ||
+                sentinel != SkipSentinel ||
+                !replayBody.Contains(offset + 12u, payloadSize)) {
+                return ReplayFileReadError::MissingGhostBuffer;
+            }
+            offset += 12u + payloadSize;
+            continue;
+        }
+        return ReplayFileReadError::MissingGhostBuffer;
+    }
+    return ReplayFileReadError::MissingGhostBuffer;
+}
+
+class ArchiveCursor {
+public:
+    explicit ArchiveCursor(Bytes bytes) : bytes_(bytes) {}
+
+    std::size_t Offset() const {
+        return offset_;
+    }
+
+    void SetOffset(std::size_t offset) {
+        offset_ = offset;
+    }
+
+    bool ReadU32(Nat32 *out) {
+        if (!bytes_.ReadU32(offset_, out)) {
+            return false;
+        }
+        offset_ += 4u;
+        return true;
+    }
+
+    bool PeekU32(Nat32 *out) const {
+        return bytes_.ReadU32(offset_, out);
+    }
+
+    bool ReadString(std::string *out) {
+        Nat32 length = 0u;
+        if (out == nullptr || !ReadU32(&length) ||
+            length > 0x00200000u ||
+            !bytes_.Contains(offset_, length)) {
+            return false;
+        }
+        try {
+            out->assign(
+                    reinterpret_cast<const char *>(bytes_.data + offset_),
+                    length);
+        } catch (const std::bad_alloc &) {
+            return false;
+        }
+        offset_ += length;
+        return true;
+    }
+
+    bool Advance(std::size_t byteCount) {
+        if (!bytes_.Contains(offset_, byteCount)) {
+            return false;
+        }
+        offset_ += byteCount;
+        return true;
+    }
+
+    Bytes AllBytes() const {
+        return bytes_;
+    }
+
+private:
+    Bytes bytes_;
+    std::size_t offset_ = 0u;
+};
+
+struct ArchiveIdentifier {
+    Nat32 value = 0xffffffffu;
+    std::string name;
+};
+
+class ArchiveIdentifierTable {
+public:
+    bool Read(ArchiveCursor *cursor, ArchiveIdentifier *out) {
+        if (cursor == nullptr || out == nullptr) {
+            return false;
+        }
+        Nat32 modeOrIdentifier = 0u;
+        if (!cursor->PeekU32(&modeOrIdentifier)) {
+            return false;
+        }
+        if (modeOrIdentifier >= 1u && modeOrIdentifier <= 3u) {
+            mode_ = modeOrIdentifier;
+            if (!cursor->Advance(4u)) {
+                return false;
+            }
+        }
+        if (mode_ != 3u) {
+            return false;
+        }
+
+        Nat32 archiveWord = 0u;
+        if (!cursor->ReadU32(&archiveWord)) {
+            return false;
+        }
+        const TmnfFormat::ArchiveIdentifierWord parsed =
+                TmnfFormat::CMwIdArchiveCodec::ParseWord(archiveWord);
+        if (!parsed.IsNamed()) {
+            *out = ArchiveIdentifier{archiveWord, {}};
+            return true;
+        }
+        if (parsed.payload != 0u) {
+            const std::size_t index = parsed.payload - 1u;
+            if (index >= entries_.size()) {
+                return false;
+            }
+            *out = entries_[index];
+            return true;
+        }
+        if (entries_.size() >= MaximumChallengeIds) {
+            return false;
+        }
+
+        ArchiveIdentifier identifier;
+        if (!cursor->ReadString(&identifier.name)) {
+            return false;
+        }
+        if (!TmnfFormat::CMwIdArchiveCodec::EncodeNameReference(
+                    parsed.kind,
+                    static_cast<Nat32>(entries_.size() + 1u),
+                    identifier.value)) {
+            return false;
+        }
+        try {
+            entries_.push_back(identifier);
+        } catch (const std::bad_alloc &) {
+            return false;
+        }
+        *out = std::move(identifier);
+        return true;
+    }
+
+    bool ReadTriple(
+            ArchiveCursor *cursor,
+            ArchiveIdentifier (&parts)[3]) {
+        return Read(cursor, &parts[0]) &&
+               Read(cursor, &parts[1]) &&
+               Read(cursor, &parts[2]);
+    }
+
+private:
+    Nat32 mode_ = 3u;
+    std::vector<ArchiveIdentifier> entries_;
+};
+
+ReplayArchiveIdentifier ToReplayIdentifier(
+        const ArchiveIdentifier (&parts)[3]) {
+    return {parts[0].name, parts[1].name, parts[2].name};
+}
+
+bool FindFacade(Bytes bytes, std::size_t offset, std::size_t *outOffset) {
+    if (outOffset == nullptr) {
+        return false;
+    }
+    while (bytes.Contains(offset, 4u)) {
+        Nat32 value = 0u;
+        if (!bytes.ReadU32(offset, &value)) {
+            return false;
+        }
+        if (value == ArchiveFacade) {
+            *outOffset = offset;
+            return true;
+        }
+        ++offset;
+    }
+    return false;
+}
+
+class ChallengeNodeTable {
+public:
+    explicit ChallengeNodeTable(
+            const GbxBodyReferenceTable &referenceTable)
+        : nodeCount_(referenceTable.nodeCount),
+          externalNodes_(referenceTable.externalNodeIndices) {}
+
+    bool IsExternal(Nat32 nodeIndex) const {
+        return Contains(externalNodes_, nodeIndex);
+    }
+
+    bool IsSeen(Nat32 nodeIndex) const {
+        return Contains(inlineNodes_, nodeIndex);
+    }
+
+    bool MarkInline(Nat32 nodeIndex) {
+        if (nodeIndex == 0u || nodeIndex == NullArchiveNode ||
+            nodeIndex > nodeCount_ || IsExternal(nodeIndex) ||
+            IsSeen(nodeIndex) || inlineNodes_.size() >= nodeCount_) {
+            return false;
+        }
+        try {
+            inlineNodes_.push_back(nodeIndex);
+        } catch (const std::bad_alloc &) {
+            return false;
+        }
+        return true;
+    }
+
+    void SetSkin(Nat32 nodeIndex, CGameCtnReplayBlockSkin skin) {
+        skins_.insert_or_assign(nodeIndex, std::move(skin));
+    }
+
+    const CGameCtnReplayBlockSkin *Skin(Nat32 nodeIndex) const {
+        const auto found = skins_.find(nodeIndex);
+        return found != skins_.end() ? &found->second : nullptr;
+    }
+
+private:
+    static bool Contains(
+            const std::vector<Nat32> &nodes,
+            Nat32 nodeIndex) {
+        for (Nat32 candidate : nodes) {
+            if (candidate == nodeIndex) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    Nat32 nodeCount_ = 0u;
+    std::vector<Nat32> externalNodes_;
+    std::vector<Nat32> inlineNodes_;
+    std::unordered_map<Nat32, CGameCtnReplayBlockSkin> skins_;
+};
+
+enum class ChallengeNodeReferenceKind {
+    Null,
+    Existing,
+    External,
+    Inline,
+};
+
+struct ChallengeNodeReferenceHeader {
+    ChallengeNodeReferenceKind kind = ChallengeNodeReferenceKind::Null;
+    Nat32 nodeIndex = NullArchiveNode;
+    Nat32 classId = 0u;
+};
+
+bool ReadChallengeNodeReferenceHeader(
+        ArchiveCursor *cursor,
+        ChallengeNodeTable *nodes,
+        ChallengeNodeReferenceHeader *out) {
+    if (cursor == nullptr || nodes == nullptr || out == nullptr) {
+        return false;
+    }
+    Nat32 nodeIndex = 0u;
+    if (!cursor->ReadU32(&nodeIndex)) {
+        return false;
+    }
+    if (nodeIndex == NullArchiveNode) {
+        *out = {};
+        return true;
+    }
+    if (nodes->IsExternal(nodeIndex)) {
+        *out = {ChallengeNodeReferenceKind::External, nodeIndex, 0u};
+        return true;
+    }
+    if (nodes->IsSeen(nodeIndex)) {
+        *out = {ChallengeNodeReferenceKind::Existing, nodeIndex, 0u};
+        return true;
+    }
+    if (!nodes->MarkInline(nodeIndex)) {
+        return false;
+    }
+    Nat32 classId = 0u;
+    if (!cursor->ReadU32(&classId)) {
+        return false;
+    }
+    *out = {ChallengeNodeReferenceKind::Inline,
+            nodeIndex,
+            CMwDeprecated::WrapClassId(classId)};
+    return true;
+}
+
+bool SkipInlineArchiveNodeBody(ArchiveCursor *cursor) {
+    if (cursor == nullptr) {
+        return false;
+    }
+    std::size_t facadeOffset = 0u;
+    if (!FindFacade(cursor->AllBytes(), cursor->Offset(), &facadeOffset)) {
+        return false;
+    }
+    cursor->SetOffset(facadeOffset + 4u);
+    return true;
+}
+
+bool ReadChallengeParametersArchiveNode(
+        ArchiveCursor *cursor,
+        ReplayChallengeMetadata *metadata) {
+    if (cursor == nullptr || metadata == nullptr) {
+        return false;
+    }
+    std::size_t facadeOffset = 0u;
+    const Bytes bytes = cursor->AllBytes();
+    if (!FindFacade(bytes, cursor->Offset(), &facadeOffset)) {
+        return false;
+    }
+
+    Nat32 chunkId = 0u;
+    Nat32 timeLimitMs = DefaultChallengeStuntsTimeLimitMs;
+    for (std::size_t offset = cursor->Offset();
+         offset + 24u <= facadeOffset; offset += 4u) {
+        Nat32 candidate = 0u;
+        Nat32 bronze = 0u;
+        Nat32 silver = 0u;
+        Nat32 gold = 0u;
+        Nat32 author = 0u;
+        Nat32 ignored = 0u;
+        if (!bytes.ReadU32(offset, &candidate) ||
+            WrapChunkId(candidate) != ChallengeParametersMedalsChunk ||
+            !bytes.ReadU32(offset + 4u, &bronze) ||
+            !bytes.ReadU32(offset + 8u, &silver) ||
+            !bytes.ReadU32(offset + 12u, &gold) ||
+            !bytes.ReadU32(offset + 16u, &author) ||
+            !bytes.ReadU32(offset + 20u, &ignored)) {
+            continue;
+        }
+        const auto validTime = [](Nat32 value) {
+            return value == std::numeric_limits<Nat32>::max() ||
+                    value <= 24u * 60u * 60u * 1000u;
+        };
+        if (!validTime(bronze) || !validTime(silver) ||
+            !validTime(gold) || !validTime(author)) {
+            continue;
+        }
+        const auto decodeTime = [](Nat32 value) -> std::optional<Nat32> {
+            return value == std::numeric_limits<Nat32>::max()
+                    ? std::nullopt : std::optional<Nat32>(value);
+        };
+        metadata->bronzeTimeMs = decodeTime(bronze);
+        metadata->silverTimeMs = decodeTime(silver);
+        metadata->goldTimeMs = decodeTime(gold);
+        metadata->authorTimeMs = decodeTime(author);
+        break;
+    }
+    if (facadeOffset >= cursor->Offset() + 12u &&
+        bytes.ReadU32(facadeOffset - 12u, &chunkId) &&
+        WrapChunkId(chunkId) == ChallengeParametersStuntsScoreChunk) {
+        if (!bytes.ReadU32(facadeOffset - 8u, &timeLimitMs)) {
+            return false;
+        }
+    } else if (facadeOffset >= cursor->Offset() + 8u &&
+               bytes.ReadU32(facadeOffset - 8u, &chunkId) &&
+               WrapChunkId(chunkId) == ChallengeParametersStuntsChunk) {
+        if (!bytes.ReadU32(facadeOffset - 4u, &timeLimitMs)) {
+            return false;
+        }
+    }
+    metadata->stuntsTimeLimitMs = timeLimitMs;
+    cursor->SetOffset(facadeOffset + 4u);
+    return true;
+}
+
+bool ReadPuzzleBlockStockArchiveNode(
+        ArchiveCursor *cursor,
+        ArchiveIdentifierTable *identifiers,
+        ReplayChallengeMetadata *metadata) {
+    if (cursor == nullptr || identifiers == nullptr || metadata == nullptr) {
+        return false;
+    }
+    Nat32 chunkId = 0u;
+    Nat32 entryCount = 0u;
+    if (!cursor->ReadU32(&chunkId) ||
+        WrapChunkId(chunkId) != ChallengeBlockStockChunk ||
+        !cursor->ReadU32(&entryCount) ||
+        entryCount > MaximumPuzzleStockEntries) {
+        return false;
+    }
+    try {
+        metadata->puzzleBlockStock.reserve(entryCount);
+        for (Nat32 index = 0u; index < entryCount; ++index) {
+            ArchiveIdentifier blockModel[3];
+            Nat32 count = 0u;
+            if (!identifiers->ReadTriple(cursor, blockModel) ||
+                !cursor->ReadU32(&count)) {
+                return false;
+            }
+            metadata->puzzleBlockStock.push_back(
+                    {ToReplayIdentifier(blockModel), count});
+        }
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+    Nat32 facade = 0u;
+    return cursor->ReadU32(&facade) && facade == ArchiveFacade;
+}
+
+bool ReadChallengePreambleNode(
+        ArchiveCursor *cursor,
+        ChallengeNodeTable *nodes,
+        ArchiveIdentifierTable *identifiers,
+        ReplayChallengeMetadata *metadata,
+        bool isBlockStock) {
+    ChallengeNodeReferenceHeader reference;
+    if (!ReadChallengeNodeReferenceHeader(cursor, nodes, &reference)) {
+        return false;
+    }
+    if (reference.kind != ChallengeNodeReferenceKind::Inline) {
+        return true;
+    }
+    if (isBlockStock) {
+        if (reference.classId != ChallengeBlockStockClassId) {
+            return false;
+        }
+        return ReadPuzzleBlockStockArchiveNode(
+                cursor, identifiers, metadata);
+    }
+    if (reference.classId != ChallengeParametersClassId) {
+        return false;
+    }
+    return ReadChallengeParametersArchiveNode(cursor, metadata);
+}
+
+bool ReadSkinArchiveNode(
+        ArchiveCursor *cursor,
+        ChallengeNodeTable *nodes,
+        CGameCtnReplayBlockSkin *out) {
+    ChallengeNodeReferenceHeader reference;
+    if (out == nullptr ||
+        !ReadChallengeNodeReferenceHeader(cursor, nodes, &reference)) {
+        return false;
+    }
+    *out = {};
+    if (reference.kind == ChallengeNodeReferenceKind::Existing) {
+        if (const CGameCtnReplayBlockSkin *skin =
+                    nodes->Skin(reference.nodeIndex)) {
+            *out = *skin;
+        }
+        return true;
+    }
+    if (reference.kind != ChallengeNodeReferenceKind::Inline) {
+        return true;
+    }
+
+    const std::size_t bodyOffset = cursor->Offset();
+    std::optional<ReplayBlockSkinArchivePaths> decoded;
+    if (reference.classId == TMNF_CLASS_CGameCtnBlockSkin) {
+        const Bytes remaining = cursor->AllBytes();
+        decoded = DecodeReplayBlockSkinArchive(
+                remaining.data + cursor->Offset(),
+                remaining.size - cursor->Offset());
+    }
+    if (decoded) {
+        out->path = std::move(decoded->primary);
+        out->url = std::move(decoded->secondary);
+        out->packDescriptors = std::move(decoded->packDescriptors);
+        cursor->Advance(decoded->bytesConsumed);
+    }
+    if (!decoded) {
+        cursor->SetOffset(bodyOffset);
+        *out = {};
+        if (!SkipInlineArchiveNodeBody(cursor)) {
+            return false;
+        }
+    }
+    try {
+        nodes->SetSkin(reference.nodeIndex, *out);
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+    return true;
+}
+
+bool IsChallengeWrappedChunk(Nat32 chunkId) {
+    switch (chunkId) {
+    case 0x03043014u:
+    case 0x03043017u:
+    case 0x03043018u:
+    case 0x03043019u:
+    case 0x0304301cu:
+    case 0x03043029u:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool SkipWrapped(Bytes bytes, std::size_t offset, std::size_t *outNext) {
+    Nat32 sentinel = 0u;
+    Nat32 payloadSize = 0u;
+    if (outNext == nullptr ||
+        !bytes.ReadU32(offset + 4u, &sentinel) ||
+        !bytes.ReadU32(offset + 8u, &payloadSize) ||
+        sentinel != SkipSentinel ||
+        !bytes.Contains(offset + 12u, payloadSize)) {
+        return false;
+    }
+    *outNext = offset + 12u + payloadSize;
+    return true;
+}
+
+CGameCtnReplayMapIdentifier ToMapIdentifier(ArchiveIdentifier identifier) {
+    return CGameCtnReplayMapIdentifier(std::move(identifier.name));
+}
+
+BlockPlacementState DecodeBlockPlacement(Nat32 flags) {
+    const Nat32 archivedMobilSelection =
+            (flags & BlockMobilSelectionMask) >> BlockMobilSelectionShift;
+    const std::optional<u32> mobilSelection =
+            archivedMobilSelection == BlockAutomaticMobilSelection
+            ? std::nullopt
+            : std::optional<u32>(archivedMobilSelection);
+    return BlockPlacementState::Create(
+            flags & BlockVariantMask,
+            mobilSelection,
+            (flags & BlockUsesGroundMobilFamily) != 0u
+                    ? BlockMobilFamily::Ground
+                    : BlockMobilFamily::Air,
+            (flags & BlockCreatesMobil) != 0u,
+            (flags & BlockUsesCustomSize) != 0u,
+            (flags & BlockUsesSecondarySource) != 0u
+                    ? BlockPlacementSource::Secondary
+                    : BlockPlacementSource::Primary);
+}
+
+bool ReadChallengePreamble(
+        Bytes challengeBody,
+        ArchiveCursor &cursor,
+        ArchiveIdentifierTable &identifiers,
+        ChallengeNodeTable &nodes,
+        ReplayChallengeMetadata *metadata) {
+    if (metadata == nullptr) {
+        return false;
+    }
+    Nat32 chunkId = 0u;
+    ArchiveIdentifier challengeIdentifiers[3];
+    Nat32 ignoredDecorationVersion = 0u;
+    if (!cursor.ReadU32(&chunkId) ||
+        WrapChunkId(chunkId) != ChallengeIdentifierChunk ||
+        !identifiers.ReadTriple(&cursor, challengeIdentifiers) ||
+        !cursor.ReadU32(&chunkId) ||
+        WrapChunkId(chunkId) != ChallengeDecorationChunk ||
+        !ReadChallengePreambleNode(
+                &cursor, &nodes, &identifiers, metadata, true) ||
+        !ReadChallengePreambleNode(
+                &cursor, &nodes, &identifiers, metadata, false) ||
+        !cursor.ReadU32(&ignoredDecorationVersion) ||
+        !challengeBody.Contains(cursor.Offset(), 0u)) {
+        return false;
+    }
+    metadata->challengeVehicle = ToReplayIdentifier(challengeIdentifiers);
+    return true;
+}
+
+bool SeekChallengeBlocks(
+        Bytes bytes,
+        ArchiveCursor &cursor,
+        ReplayChallengeMetadata *metadata) {
+    if (metadata == nullptr) {
+        return false;
+    }
+    while (bytes.Contains(cursor.Offset(), 4u)) {
+        const std::size_t chunkOffset = cursor.Offset();
+        Nat32 archivedChunkId = 0u;
+        if (!cursor.ReadU32(&archivedChunkId)) {
+            return false;
+        }
+        const Nat32 chunkId = WrapChunkId(archivedChunkId);
+        if (chunkId == ChallengeBlocksChunk) {
+            return true;
+        }
+        if (!IsChallengeWrappedChunk(chunkId)) {
+            return false;
+        }
+        std::size_t next = 0u;
+        if (!SkipWrapped(bytes, chunkOffset, &next)) {
+            return false;
+        }
+        Nat32 payloadSize = 0u;
+        if (!bytes.ReadU32(chunkOffset + 8u, &payloadSize)) {
+            return false;
+        }
+        if (chunkId == 0x03043018u) {
+            Nat32 isLapRace = 0u;
+            if (payloadSize != 8u ||
+                !bytes.ReadU32(chunkOffset + 12u, &isLapRace) ||
+                !bytes.ReadU32(chunkOffset + 16u, &metadata->lapCount) ||
+                isLapRace > 1u) {
+                return false;
+            }
+            metadata->isLapRace = isLapRace != 0u;
+        } else if (chunkId == 0x03043019u) {
+            // The track's mod (texture pack), a PackDesc: version, from 3
+            // a checksum, the file's game path, then its download address.
+            const std::size_t end = chunkOffset + 12u + payloadSize;
+            std::size_t at = chunkOffset + 12u;
+            const auto readString = [&](std::string *out) {
+                Nat32 length = 0u;
+                if (!bytes.ReadU32(at, &length) || at + 4u > end ||
+                    length > end - at - 4u) {
+                    return false;
+                }
+                out->assign(reinterpret_cast<const char *>(bytes.data + at + 4u), length);
+                at += 4u + length;
+                return true;
+            };
+            if (bytes.Contains(at, 1u) && payloadSize > 0u) {
+                const unsigned version = bytes.data[at++];
+                if (version >= 3u) at += 32u;
+                std::string path;
+                if (at <= end && readString(&path) && !path.empty()) {
+                    if (version < 2u) path.insert(0u, "Skins\\");
+                    metadata->modPackPath = std::move(path);
+                    std::string url;
+                    if (version >= 1u && readString(&url)) {
+                        metadata->modPackUrl = std::move(url);
+                    }
+                }
+            }
+        } else if (chunkId == 0x0304301cu) {
+            Nat32 playMode = 0u;
+            if (payloadSize != 4u ||
+                !bytes.ReadU32(chunkOffset + 12u, &playMode) ||
+                playMode > static_cast<Nat32>(EChallengePlayMode::Stunts)) {
+                return false;
+            }
+            metadata->playMode =
+                    static_cast<EChallengePlayMode>(playMode);
+        }
+        cursor.SetOffset(next);
+    }
+    return false;
+}
+
+struct ChallengeBlockHeader {
+    std::string mapName;
+    ArchiveIdentifier mapIdentifiers[3];
+    ArchiveIdentifier decorationIdentifiers[3];
+    GmNat3 size{};
+    Nat32 blockVersion = 0u;
+    Nat32 blockCount = 0u;
+};
+
+std::optional<ChallengeBlockHeader> ReadChallengeBlockHeader(
+        ArchiveCursor &cursor,
+        ArchiveIdentifierTable &identifiers) {
+    ChallengeBlockHeader header;
+    Nat32 ignoredSerializedLightmap = 0u;
+    if (!identifiers.ReadTriple(&cursor, header.mapIdentifiers) ||
+        !cursor.ReadString(&header.mapName) ||
+        !identifiers.ReadTriple(&cursor, header.decorationIdentifiers) ||
+        !cursor.ReadU32(&header.size.x) ||
+        !cursor.ReadU32(&header.size.y) ||
+        !cursor.ReadU32(&header.size.z) ||
+        !cursor.ReadU32(&ignoredSerializedLightmap) ||
+        !cursor.ReadU32(&header.blockVersion) ||
+        !cursor.ReadU32(&header.blockCount) ||
+        header.blockCount > MaximumMapBlocks) {
+        return std::nullopt;
+    }
+    return header;
+}
+
+std::optional<std::vector<CGameCtnReplayMapInputBlock>> ReadChallengeBlocks(
+        Bytes bytes,
+        ArchiveCursor &cursor,
+        ArchiveIdentifierTable &identifiers,
+        ChallengeNodeTable &nodes,
+        const ChallengeBlockHeader &header) {
+    std::vector<CGameCtnReplayMapInputBlock> blocks;
+    try {
+        blocks.reserve(header.blockCount);
+    } catch (const std::bad_alloc &) {
+        return std::nullopt;
+    }
+
+    for (Nat32 blockIndex = 0u; blockIndex < header.blockCount; ++blockIndex) {
+        ArchiveIdentifier blockIdentifier;
+        if (!identifiers.Read(&cursor, &blockIdentifier) ||
+            !bytes.Contains(cursor.Offset(), 8u)) {
+            return std::nullopt;
+        }
+        const Byte direction = bytes.data[cursor.Offset()];
+        const GmNat3 coordinate{
+            bytes.data[cursor.Offset() + 1u],
+            bytes.data[cursor.Offset() + 2u],
+            bytes.data[cursor.Offset() + 3u],
+        };
+        Nat32 flags = 0u;
+        if (!cursor.Advance(4u) || !cursor.ReadU32(&flags)) {
+            return std::nullopt;
+        }
+        std::optional<CGameCtnReplayBlockSkin> skin;
+        if ((flags & BlockHasSkin) != 0u) {
+            ArchiveIdentifier skinAuthor;
+            CGameCtnReplayBlockSkin decodedSkin;
+            if (!identifiers.Read(&cursor, &skinAuthor)) {
+                return std::nullopt;
+            }
+            if (!ReadSkinArchiveNode(&cursor, &nodes, &decodedSkin)) {
+                return std::nullopt;
+            }
+            decodedSkin.author = std::move(skinAuthor.name);
+            skin = std::move(decodedSkin);
+        }
+        try {
+            blocks.emplace_back(
+                    CGameCtnReplayBlockPlacementId(blockIndex),
+                    ToMapIdentifier(std::move(blockIdentifier)),
+                    ToMapIdentifier(header.mapIdentifiers[1]),
+                    static_cast<ECardinalDir>(direction),
+                    coordinate,
+                    DecodeBlockPlacement(flags),
+                    std::move(skin));
+        } catch (const std::bad_alloc &) {
+            return std::nullopt;
+        }
+    }
+    return blocks;
+}
+
+bool HasChallengePostBlocks(Bytes bytes, std::size_t offset) {
+    while (bytes.Contains(offset, 4u)) {
+        Nat32 archivedChunkId = 0u;
+        if (!bytes.ReadU32(offset, &archivedChunkId)) {
+            return false;
+        }
+        const Nat32 chunkId = WrapChunkId(archivedChunkId);
+        if (chunkId == ChallengePostBlocksChunk) {
+            return true;
+        }
+        if (!SkipWrapped(bytes, offset, &offset)) {
+            return false;
+        }
+    }
+    return false;
+}
+
+ReplayChallengeMedia ReadChallengeMedia(ArchiveCursor &cursor,
+        ArchiveIdentifierTable &identifiers, ChallengeNodeTable &nodes);
+
+ReplayFileReadError ParseChallengeBody(
+        Bytes challengeBody,
+        const GbxBodyReferenceTable &referenceTable,
+        CGameCtnReplayMapInput *outMap,
+        ReplayChallengeMetadata *outMetadata) {
+    if (outMap == nullptr || outMetadata == nullptr) {
+        return ReplayFileReadError::InvalidRequest;
+    }
+    *outMetadata = {};
+    ArchiveCursor cursor(challengeBody);
+    ArchiveIdentifierTable identifiers;
+    ChallengeNodeTable nodes(referenceTable);
+    if (!ReadChallengePreamble(
+                challengeBody,
+                cursor,
+                identifiers,
+                nodes,
+                outMetadata) ||
+        !SeekChallengeBlocks(challengeBody, cursor, outMetadata)) {
+        return ReplayFileReadError::InvalidMap;
+    }
+    auto header = ReadChallengeBlockHeader(cursor, identifiers);
+    if (!header.has_value()) {
+        return ReplayFileReadError::InvalidMap;
+    }
+    auto blocks = ReadChallengeBlocks(
+            challengeBody, cursor, identifiers, nodes, *header);
+    if (!blocks.has_value() ||
+        !HasChallengePostBlocks(challengeBody, cursor.Offset())) {
+        return ReplayFileReadError::InvalidMap;
+    }
+
+    const bool created = CGameCtnReplayMapInput::Create(
+            header->size,
+            ToMapIdentifier(header->mapIdentifiers[1]),
+            ToMapIdentifier(std::move(header->decorationIdentifiers[0])),
+            ToMapIdentifier(std::move(header->decorationIdentifiers[1])),
+            ToMapIdentifier(std::move(header->decorationIdentifiers[2])),
+            std::move(*blocks),
+            outMap);
+    if (!created) {
+        return ReplayFileReadError::InvalidMap;
+    }
+    outMetadata->media = ReadChallengeMedia(cursor, identifiers, nodes);
+    outMetadata->mapIdentifier = ToReplayIdentifier(header->mapIdentifiers);
+    outMetadata->mapName = std::move(header->mapName);
+    outMetadata->mapAuthor = std::move(header->mapIdentifiers[2].name);
+    return ReplayFileReadError::Success;
+}
+
+ReplayFileReadError ReadChallengeContainer(
+        Bytes nested,
+        CGameCtnReplayMapInput *outMap,
+        ReplayChallengeMetadata *outMetadata) {
+    if (outMap == nullptr || outMetadata == nullptr) {
+        return ReplayFileReadError::InvalidRequest;
+    }
+    if (nested.size < 29u || nested.data[0] != 'G' ||
+        nested.data[1] != 'B' || nested.data[2] != 'X') {
+        return ReplayFileReadError::InvalidEmbeddedChallenge;
+    }
+
+    Nat32 version = 0u;
+    Nat32 classId = 0u;
+    Nat32 headerSize = 0u;
+    Nat32 headerChunkCount = 0u;
+    if (!nested.ReadU16(3u, &version) ||
+        !nested.ReadU32(9u, &classId) ||
+        !nested.ReadU32(13u, &headerSize) ||
+        !nested.ReadU32(17u, &headerChunkCount)) {
+        return ReplayFileReadError::InvalidEmbeddedChallenge;
+    }
+    if (version < 3u || version > GbxVersion6 ||
+        CMwDeprecated::WrapClassId(classId) != ChallengeClassId ||
+        nested.data[5] != GbxBinary ||
+        nested.data[6] != GbxUncompressed ||
+        nested.data[7] != GbxCompressed ||
+        (nested.data[8] != GbxReference &&
+         nested.data[8] != GbxExternalReference) ||
+        headerChunkCount > GbxMaximumHeaderChunks ||
+        headerSize < 4u || headerSize > nested.size ||
+        17u > nested.size - headerSize) {
+        return ReplayFileReadError::InvalidEmbeddedChallenge;
+    }
+
+    const std::size_t headerEnd = 17u + headerSize;
+    constexpr std::size_t tableOffset = 21u;
+    if (headerEnd > nested.size || tableOffset > headerEnd ||
+        headerChunkCount > (headerEnd - tableOffset) / 8u) {
+        return ReplayFileReadError::InvalidEmbeddedChallenge;
+    }
+    std::size_t payloadOffset =
+            tableOffset + static_cast<std::size_t>(headerChunkCount) * 8u;
+    for (Nat32 index = 0u; index < headerChunkCount; ++index) {
+        Nat32 chunkId = 0u;
+        Nat32 encodedSize = 0u;
+        const std::size_t entryOffset = tableOffset + index * 8u;
+        if (!nested.ReadU32(entryOffset, &chunkId) ||
+            !nested.ReadU32(entryOffset + 4u, &encodedSize)) {
+            return ReplayFileReadError::InvalidEmbeddedChallenge;
+        }
+        (void)chunkId;
+        const std::size_t chunkSize = encodedSize & GbxHeaderLengthMask;
+        if (payloadOffset > headerEnd ||
+            chunkSize > headerEnd - payloadOffset) {
+            return ReplayFileReadError::InvalidEmbeddedChallenge;
+        }
+        payloadOffset += chunkSize;
+    }
+
+    Nat32 parsedClassId = 0u;
+    GbxBodyReferenceTable referenceTable;
+    Nat32 uncompressedSize = 0u;
+    Nat32 compressedSize = 0u;
+    if (nested.size > std::numeric_limits<Nat32>::max() ||
+        !GbxBodyOffsetReader::TryParseWithReferences(
+                nested.data,
+                static_cast<Nat32>(nested.size),
+                &parsedClassId,
+                &referenceTable) ||
+        parsedClassId != classId ||
+        referenceTable.bodyOffset < headerEnd + 8u ||
+        !nested.ReadU32(referenceTable.bodyOffset, &uncompressedSize) ||
+        !nested.ReadU32(referenceTable.bodyOffset + 4u, &compressedSize)) {
+        return ReplayFileReadError::InvalidEmbeddedChallenge;
+    }
+    const std::size_t compressedOffset = referenceTable.bodyOffset + 8u;
+    if (uncompressedSize == 0u || compressedSize == 0u ||
+        uncompressedSize > MaximumChallengeBodyBytes ||
+        !nested.Contains(compressedOffset, compressedSize) ||
+        compressedOffset + compressedSize != nested.size) {
+        return ReplayFileReadError::InvalidEmbeddedChallenge;
+    }
+
+    std::vector<Byte> challengeStorage;
+    try {
+        challengeStorage.assign(uncompressedSize, 0u);
+    } catch (const std::bad_alloc &) {
+        return ReplayFileReadError::InvalidEmbeddedChallenge;
+    }
+    std::size_t decodedSize = challengeStorage.size();
+    const int lzoResult = lzo1x_decompress_safe(
+            nested.data + compressedOffset,
+            compressedSize,
+            challengeStorage.data(),
+            &decodedSize);
+    const Bytes challengeBody{
+            challengeStorage.data(), challengeStorage.size()};
+    Nat32 firstChunk = 0u;
+    if (lzoResult != 0 || decodedSize != uncompressedSize ||
+        !challengeBody.ReadU32(0u, &firstChunk)) {
+        return ReplayFileReadError::InvalidEmbeddedChallenge;
+    }
+    return ReadReplayChallengeBody(challengeBody.data, challengeBody.size,
+            referenceTable, outMap, outMetadata);
+}
+
+ReplayFileReadError ReadEmbeddedChallenge(
+        const ReplayRecordSections &sections,
+        CGameCtnReplayMapInput *outMap,
+        ReplayChallengeMetadata *outMetadata) {
+    if (!sections.embeddedChallenge.has_value()) {
+        return ReplayFileReadError::MissingEmbeddedChallenge;
+    }
+    return ReadChallengeContainer(
+            *sections.embeddedChallenge, outMap, outMetadata);
+}
+
+bool IsGhostWrappedChunk(Nat32 chunkId) {
+    switch (chunkId) {
+    case 0x03092004u:
+    case 0x03092005u:
+    case 0x03092008u:
+    case 0x03092009u:
+    case 0x0309200au:
+    case 0x0309200bu:
+    case 0x03092013u:
+    case 0x03092014u:
+    case 0x03092016u:
+    case 0x03092017u:
+    case 0x0309201au:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool ReadStringEnd(
+        Bytes bytes,
+        std::size_t offset,
+        std::size_t *outNext,
+        std::string *outText = nullptr) {
+    Nat32 length = 0u;
+    if (outNext == nullptr || !bytes.ReadU32(offset, &length) ||
+        !bytes.Contains(offset + 4u, length)) {
+        return false;
+    }
+    if (outText != nullptr) {
+        try {
+            outText->assign(
+                    reinterpret_cast<const char *>(bytes.data + offset + 4u),
+                    length);
+        } catch (const std::bad_alloc &) {
+            return false;
+        }
+    }
+    *outNext = offset + 4u + length;
+    return true;
+}
+
+bool ReadLooseIdentifier(
+        Bytes bytes,
+        std::size_t offset,
+        ArchiveIdentifierTable *identifiers,
+        std::size_t *outNext,
+        ArchiveIdentifier *outIdentifier = nullptr) {
+    if (identifiers == nullptr || outNext == nullptr || offset > bytes.size) {
+        return false;
+    }
+    ArchiveCursor cursor(bytes);
+    cursor.SetOffset(offset);
+    ArchiveIdentifier identifier;
+    if (!identifiers->Read(&cursor, &identifier)) {
+        return false;
+    }
+    *outNext = cursor.Offset();
+    if (outIdentifier != nullptr) {
+        *outIdentifier = std::move(identifier);
+    }
+    return true;
+}
+
+bool ReadWrappedNatural(
+        Bytes bytes,
+        std::size_t offset,
+        Nat32 *outValue,
+        std::size_t *outNext) {
+    Nat32 sentinel = 0u;
+    Nat32 payloadSize = 0u;
+    if (outValue == nullptr || outNext == nullptr ||
+        !bytes.ReadU32(offset + 4u, &sentinel) ||
+        !bytes.ReadU32(offset + 8u, &payloadSize) ||
+        sentinel != SkipSentinel || payloadSize != 4u ||
+        !bytes.ReadU32(offset + 12u, outValue)) {
+        return false;
+    }
+    *outNext = offset + 16u;
+    return true;
+}
+
+struct InputArchiveLayout {
+    std::size_t inputStoreOffset = 0u;
+    std::size_t actionsOffset = 0u;
+    std::size_t eventHeaderOffset = 0u;
+    std::size_t eventsOffset = 0u;
+    std::size_t endOffset = 0u;
+    Nat32 durationMs = 0u;
+    Nat32 version = 0u;
+    Nat32 actionCount = 0u;
+    Nat32 eventCount = 0u;
+    Nat32 capacityOrLimit = 0u;
+    Nat32 validationSeed = 0u;
+    std::vector<std::string> actionNames;
+};
+
+bool ParseInputArchiveLayout(
+        Bytes ghostBytes,
+        std::size_t chunkOffset,
+        bool hasValidationSeed,
+        ArchiveIdentifierTable *identifiers,
+        InputArchiveLayout *out) {
+    if (identifiers == nullptr || out == nullptr) {
+        return false;
+    }
+    *out = InputArchiveLayout{};
+    if (!ghostBytes.ReadU32(chunkOffset + 4u, &out->durationMs)) {
+        return false;
+    }
+    out->inputStoreOffset = chunkOffset + 8u;
+    if (out->durationMs == 0u) {
+        out->actionsOffset = out->inputStoreOffset;
+        out->eventHeaderOffset = out->actionsOffset;
+        out->eventsOffset = out->eventHeaderOffset;
+        out->endOffset = out->eventsOffset;
+        return true;
+    }
+
+    if (!ghostBytes.ReadU32(out->inputStoreOffset, &out->version) ||
+        !ghostBytes.ReadU32(out->inputStoreOffset + 4u, &out->actionCount) ||
+        out->actionCount > GhostArchiveCountLimit) {
+        return false;
+    }
+    std::size_t offset = out->inputStoreOffset + 8u;
+    out->actionsOffset = offset;
+    try {
+        out->actionNames.reserve(out->actionCount);
+        for (Nat32 actionIndex = 0u;
+             actionIndex < out->actionCount;
+             ++actionIndex) {
+            ArchiveIdentifier action;
+            if (!ReadLooseIdentifier(
+                        ghostBytes,
+                        offset,
+                        identifiers,
+                        &offset,
+                        &action)) {
+                return false;
+            }
+            out->actionNames.push_back(std::move(action.name));
+        }
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+    if (out->actionNames.size() != out->actionCount) {
+        return false;
+    }
+    out->eventHeaderOffset = offset;
+    if (!ghostBytes.ReadU32(offset, &out->eventCount) ||
+        !ghostBytes.ReadU32(offset + 4u, &out->capacityOrLimit) ||
+        out->eventCount > GhostArchiveCountLimit) {
+        return false;
+    }
+    offset += 8u;
+    out->eventsOffset = offset;
+    if (out->eventCount >
+        (ghostBytes.size - (offset <= ghostBytes.size ? offset
+                                                      : ghostBytes.size)) /
+                GhostInputEventBytes ||
+        !ghostBytes.Contains(
+                offset,
+                static_cast<std::size_t>(out->eventCount) *
+                        GhostInputEventBytes)) {
+        return false;
+    }
+    offset += static_cast<std::size_t>(out->eventCount) *
+            GhostInputEventBytes;
+
+    if (!ReadStringEnd(ghostBytes, offset, &offset) ||
+        !ghostBytes.Contains(offset, 12u)) {
+        return false;
+    }
+    offset += 12u;
+    if (!ReadStringEnd(ghostBytes, offset, &offset)) {
+        return false;
+    }
+    if (hasValidationSeed &&
+        !ghostBytes.ReadU32(offset, &out->validationSeed)) {
+        return false;
+    }
+    if (hasValidationSeed) {
+        offset += 4u;
+    }
+    out->endOffset = offset;
+    return true;
+}
+
+struct GhostMetadata {
+    bool valid = true;
+    std::optional<Nat32> raceTime;
+    std::optional<Nat32> respawnCount;
+    std::optional<Nat32> stuntScore;
+};
+
+struct GhostSections {
+    InputArchiveLayout input;
+    bool hasValidationInputChunk = false;
+    bool hasInput = false;
+    std::optional<Bytes> compressedState;
+    GhostMetadata metadata;
+    ReplayArchiveIdentifier vehicleIdentifier;
+    std::string vehicleSkinPath;
+    std::string vehicleSkinUrl;
+    std::string playerNickname;
+    std::string avatarPath;
+    std::vector<std::uint32_t> checkpointTimesMs;
+};
+
+void CaptureGhostPresentation(
+        Bytes bytes,
+        std::size_t offset,
+        GhostSections &sections) {
+    Nat32 payloadSize = 0u;
+    Nat32 skinCount = 0u;
+    if (!bytes.ReadU32(offset + 8u, &payloadSize) ||
+        !bytes.Contains(offset + 12u, payloadSize) || payloadSize < 4u ||
+        !bytes.ReadU32(offset + 12u, &skinCount) || skinCount > 16u) {
+        return;
+    }
+    const std::size_t end = offset + 12u + payloadSize;
+    std::size_t cursor = offset + 16u;
+    for (Nat32 index = 0u; index < skinCount; ++index) {
+        if (!bytes.Contains(cursor, 1u)) {
+            return;
+        }
+        const Byte version = bytes.data[cursor++];
+        std::string path;
+        std::string url;
+        if (!ReadStringEnd(bytes, cursor, &cursor, &path) || cursor > end ||
+            (version != 0u &&
+             (!ReadStringEnd(bytes, cursor, &cursor, &url) || cursor > end))) {
+            return;
+        }
+        if (index == 0u) {
+            sections.vehicleSkinPath = std::move(path);
+            sections.vehicleSkinUrl = std::move(url);
+        }
+    }
+    std::string nickname;
+    std::string avatar;
+    if (ReadStringEnd(bytes, cursor, &cursor, &nickname) && cursor <= end &&
+        ReadStringEnd(bytes, cursor, &cursor, &avatar) && cursor <= end) {
+        sections.playerNickname = std::move(nickname);
+        sections.avatarPath = std::move(avatar);
+    }
+}
+
+struct GhostArchiveHeader {
+    std::size_t firstChunkOffset = 0u;
+    Nat32 ghostCount = 0u;
+    bool hasModernTrailer = false;
+};
+
+bool ReadGhostArchiveHeader(Bytes bytes, GhostArchiveHeader *out) {
+    if (out == nullptr) {
+        return false;
+    }
+    *out = GhostArchiveHeader{};
+    Nat32 archivedChunkId = 0u;
+    Nat32 version = 0u;
+    Nat32 ghostCount = 0u;
+    Nat32 firstGhostNode = 0u;
+    Nat32 firstGhostClass = 0u;
+    if (!bytes.ReadU32(0u, &archivedChunkId) ||
+        !bytes.ReadU32(4u, &version)) {
+        return false;
+    }
+    const Nat32 chunkId = WrapChunkId(archivedChunkId);
+    if (chunkId == ReplayGhostBufferChunk) {
+        if (!bytes.ReadU32(8u, &ghostCount) || ghostCount == 0u ||
+            ghostCount > GhostArchiveCountLimit ||
+            !bytes.ReadU32(12u, &firstGhostNode) ||
+            !bytes.ReadU32(16u, &firstGhostClass) ||
+            firstGhostNode != 1u ||
+            WrapChunkId(firstGhostClass) != GhostClassId) {
+            return false;
+        }
+        out->firstChunkOffset = 20u;
+        out->ghostCount = ghostCount;
+        out->hasModernTrailer = true;
+        return true;
+    }
+    Nat32 deprecatedArrayVersion = 0u;
+    if (chunkId != ReplayDeprecatedGhostBufferChunk ||
+        version != DeprecatedReplayGhostVersion ||
+        !bytes.ReadU32(8u, &deprecatedArrayVersion) ||
+        deprecatedArrayVersion != DeprecatedGhostArrayVersion ||
+        !bytes.ReadU32(12u, &ghostCount) || ghostCount != 1u ||
+        !bytes.ReadU32(16u, &firstGhostNode) || firstGhostNode != 1u ||
+        !bytes.ReadU32(20u, &firstGhostClass) ||
+        CMwDeprecated::WrapClassId(firstGhostClass) != GhostClassId) {
+        return false;
+    }
+    out->firstChunkOffset = 24u;
+    out->ghostCount = 1u;
+    return true;
+}
+
+void CaptureGhostMetadata(
+        Bytes bytes,
+        std::size_t offset,
+        Nat32 chunkId,
+        GhostMetadata &metadata) {
+    Nat32 value = 0u;
+    std::size_t ignoredNext = 0u;
+    if (!ReadWrappedNatural(bytes, offset, &value, &ignoredNext)) {
+        metadata.valid = false;
+    } else if (chunkId == 0x03092005u) {
+        metadata.raceTime = value;
+    } else if (chunkId == 0x03092008u) {
+        metadata.respawnCount = value;
+    } else if (chunkId == 0x0309200au) {
+        metadata.stuntScore = value;
+    }
+}
+
+std::optional<std::size_t> AdvanceGhostChunk(
+        Bytes bytes,
+        std::size_t offset,
+        Nat32 chunkId,
+        Nat32 scanIndex,
+        ArchiveIdentifierTable *identifiers,
+        GhostSections &sections) {
+    if (identifiers == nullptr) {
+        return std::nullopt;
+    }
+    std::size_t next = offset;
+    if (chunkId == GhostBaseStateChunk) {
+        Nat32 compressedSize = 0u;
+        if (!bytes.ReadU32(offset + 8u, &compressedSize)) {
+            return std::nullopt;
+        }
+        auto compressed = bytes.Slice(offset + 12u, compressedSize);
+        if (!compressed.has_value()) {
+            return std::nullopt;
+        }
+        if (!sections.compressedState.has_value()) {
+            sections.compressedState = *compressed;
+        }
+        next = offset + 12u + compressedSize;
+    } else if (chunkId == GhostGenericWrappedChunk || IsGhostWrappedChunk(chunkId)) {
+        if (chunkId == 0x03092017u) {
+            CaptureGhostPresentation(bytes, offset, sections);
+        }
+        if (!SkipWrapped(bytes, offset, &next)) {
+            return std::nullopt;
+        }
+        if (chunkId == 0x03092004u || chunkId == 0x0309200bu) {
+            if (!DecodeReplayGhostCheckpointTimes(
+                        bytes.data + offset + 12u, next - offset - 12u,
+                        &sections.checkpointTimesMs)) {
+                return std::nullopt;
+            }
+        }
+        if (scanIndex < 64u &&
+            (chunkId == 0x03092005u ||
+             chunkId == 0x03092008u ||
+             chunkId == 0x0309200au)) {
+            CaptureGhostMetadata(bytes, offset, chunkId, sections.metadata);
+        }
+    } else if (chunkId == 0x0309200cu) {
+        next = offset + 8u;
+    } else if (chunkId == 0x0309200du) {
+        next = offset + 4u;
+        ArchiveIdentifier vehicleIdentifiers[3];
+        for (Nat32 part = 0u; part < 3u; ++part) {
+            if (!ReadLooseIdentifier(
+                        bytes,
+                        next,
+                        identifiers,
+                        &next,
+                        &vehicleIdentifiers[part])) {
+                return std::nullopt;
+            }
+        }
+        if (!ReadStringEnd(bytes, next, &next) ||
+            !bytes.Contains(next, 16u)) {
+            return std::nullopt;
+        }
+        next += 16u;
+        if (!ReadStringEnd(bytes, next, &next)) {
+            return std::nullopt;
+        }
+        sections.vehicleIdentifier =
+                ToReplayIdentifier(vehicleIdentifiers);
+    } else if (chunkId == 0x0309200eu ||
+               chunkId == 0x03092010u ||
+               chunkId == 0x03092015u) {
+        if (!ReadLooseIdentifier(
+                    bytes, offset + 4u, identifiers, &next)) {
+            return std::nullopt;
+        }
+    } else if (chunkId == 0x0309200fu) {
+        if (!ReadStringEnd(bytes, offset + 4u, &next)) {
+            return std::nullopt;
+        }
+    } else if (chunkId == 0x03092012u) {
+        next = offset + 24u;
+    } else if (chunkId == 0x03092018u) {
+        next = offset + 4u;
+        ArchiveIdentifier vehicleIdentifiers[3];
+        for (Nat32 part = 0u; part < 3u; ++part) {
+            if (!ReadLooseIdentifier(
+                        bytes,
+                        next,
+                        identifiers,
+                        &next,
+                        &vehicleIdentifiers[part])) {
+                return std::nullopt;
+            }
+        }
+        sections.vehicleIdentifier =
+                ToReplayIdentifier(vehicleIdentifiers);
+    } else {
+        return std::nullopt;
+    }
+    if (next <= offset || next > bytes.size) {
+        return std::nullopt;
+    }
+    return next;
+}
+
+class ChallengeMediaReader {
+public:
+    ChallengeMediaReader(ArchiveCursor &cursor, ArchiveIdentifierTable &identifiers,
+                         ChallengeNodeTable &nodes)
+        : cursor_(cursor), identifiers_(identifiers), nodes_(nodes) {}
+
+    ReplayChallengeMedia Read() {
+        try {
+            for (;;) {
+                MarkChunk();
+                const auto chunk = Word();
+                if (WrapChunkId(chunk) == ChallengePostBlocksChunk) break;
+                // The game's Challenge/CMwNod handlers do not recognize this
+                // editor-extension chunk. Its SKIP payload is opaque to them.
+                if (chunk != 0x3f001000u) Unsupported();
+                Need(Word() == SkipSentinel);
+                Skip(Word());
+            }
+            result_.introClip = Ref(0x03079000u);
+            result_.inGameGroup = Ref(0x0307a000u);
+            result_.endRaceGroup = Ref(0x0307a000u);
+            result_.status = ReplayMediaArchiveStatus::Decoded;
+        } catch (ReplayMediaArchiveStatus status) {
+            // No partially decoded graph can be mistaken for an empty or
+            // complete scene. Unsupported visual content does not reject a
+            // replay whose map/input data was already readable.
+            result_ = {};
+            result_.status = status;
+            result_.issueOffset = chunkOffset_;
+            result_.issueChunk = chunk_;
+        }
+        return std::move(result_);
+    }
+
+private:
+    void Need(bool value) const {
+        if (!value) throw ReplayMediaArchiveStatus::Malformed;
+    }
+    [[noreturn]] void Unsupported() const { throw ReplayMediaArchiveStatus::Unsupported; }
+    void MarkChunk() {
+        chunkOffset_ = cursor_.Offset();
+        chunk_ = 0u;
+        cursor_.PeekU32(&chunk_);
+    }
+    Nat32 Word() {
+        Nat32 word = 0u;
+        Need(cursor_.ReadU32(&word));
+        return word;
+    }
+    float Real() { return TmnfArchiveBinary32::Decode(Word()); }
+    void Skip(std::size_t count) { Need(cursor_.Advance(count)); }
+    std::string String() {
+        std::string value;
+        Need(cursor_.ReadString(&value));
+        return value;
+    }
+    Nat32 Count(std::size_t stride) {
+        const auto count = Word();
+        Need(count <= 0x10000000u && count <=
+                (cursor_.AllBytes().size - cursor_.Offset()) / stride);
+        return count;
+    }
+    void KeyTimes(ReplayMediaNode &node, std::size_t stride) {
+        const auto count = Count(stride);
+        node.timeRange.reset();
+        if (count != 0u) {
+            const auto first = Real();
+            Skip(stride - 4u);
+            auto last = first;
+            if (count > 1u) {
+                Skip(std::size_t(count - 2u) * stride);
+                last = Real();
+                Skip(stride - 4u);
+            }
+            node.timeRange = ReplayMediaTimeRange{first, last};
+        }
+    }
+    void Identifier() {
+        ArchiveIdentifier id;
+        Need(identifiers_.Read(&cursor_, &id));
+    }
+    void PackDesc() {
+        const auto bytes = cursor_.AllBytes();
+        Need(bytes.Contains(cursor_.Offset(), 1u));
+        const auto version = bytes.data[cursor_.Offset()];
+        Skip(1u);
+        if (version > 2u) Unsupported();
+        const auto name = String();
+        CFastStringInt normalized;
+        normalized.SetUtf8(SStringParam(name));
+        if (!normalized.Empty()) CSystemFileName::Normalize(normalized, 0);
+        if (!normalized.Empty() && version != 0u) String();
+    }
+    static bool IsBlock(Nat32 classId) {
+        switch (classId) {
+        case 0x03084000u: case 0x030a2000u: case 0x030a5000u:
+        case 0x030a7000u: case 0x030a8000u: case 0x030ab000u:
+        case 0x030e5000u: case 0x0304c000u:
+        case 0x030a4000u: case 0x030a6000u: case 0x03080000u:
+        case 0x030a9000u: case 0x030a1000u: return true;
+        default: return false;
+        }
+    }
+    void CheckType(Nat32 classId, Nat32 expected) const {
+        if (expected == 0u) { if (!IsBlock(classId)) Unsupported(); }
+        else Need(classId == expected);
+    }
+    Nat32 Ref(Nat32 expected, bool nullable = true) {
+        ChallengeNodeReferenceHeader ref;
+        Need(ReadChallengeNodeReferenceHeader(&cursor_, &nodes_, &ref));
+        if (ref.kind == ChallengeNodeReferenceKind::Null) {
+            Need(nullable);
+            return ReplayMediaNullNode;
+        }
+        if (ref.kind == ChallengeNodeReferenceKind::External) Unsupported();
+        if (ref.kind == ChallengeNodeReferenceKind::Existing) {
+            const auto found = result_.nodes.find(ref.nodeIndex);
+            if (found == result_.nodes.end()) Unsupported();
+            Need(std::find(active_.begin(), active_.end(), ref.nodeIndex) == active_.end());
+            CheckType(found->second.classId, expected);
+            return ref.nodeIndex;
+        }
+        CheckType(ref.classId, expected);
+        Need(active_.size() < 64u);
+        active_.push_back(ref.nodeIndex);
+        auto &node = result_.nodes[ref.nodeIndex];
+        node.classId = ref.classId;
+        if (node.classId == 0x03084000u || node.classId == 0x030e5000u)
+            node.timeRange = ReplayMediaTimeRange{};
+        for (unsigned index = 0u;; ++index) {
+            Need(index < 128u);
+            MarkChunk();
+            const auto chunkOffset = chunkOffset_;
+            const Nat32 archived = Word();
+            if (archived == ArchiveFacade) break;
+            const Nat32 chunk = WrapChunkId(archived);
+            if (node.classId == GhostClassId) {
+                GhostSections ghost;
+                if (chunk == GhostValidationInputChunk || chunk == GhostDeprecatedValidationInputChunk) {
+                    InputArchiveLayout input;
+                    Need(ParseInputArchiveLayout(cursor_.AllBytes(), chunkOffset_,
+                            chunk == GhostValidationInputChunk, &identifiers_, &input));
+                    cursor_.SetOffset(input.endOffset);
+                    continue;
+                }
+                const auto next = AdvanceGhostChunk(cursor_.AllBytes(), chunkOffset_, chunk,
+                        index, &identifiers_, ghost);
+                if (!next) Unsupported();
+                cursor_.SetOffset(*next);
+                continue;
+            }
+            std::optional<std::size_t> end;
+            Nat32 next = 0u;
+            if (cursor_.PeekU32(&next) && next == SkipSentinel) {
+                Word();
+                const auto size = Word();
+                Need(cursor_.AllBytes().Contains(cursor_.Offset(), size));
+                end = cursor_.Offset() + size;
+            }
+            // Known SKIP-wrapped chunks are decoded as well: their payload
+            // can introduce shared node references and identifiers.
+            Chunk(node, chunk);
+            chunkOffset_ = chunkOffset;
+            chunk_ = archived;
+            Need(!end || *end == cursor_.Offset());
+        }
+        active_.pop_back();
+        return ref.nodeIndex;
+    }
+    void Refs(ReplayMediaNode &node, Nat32 expected) {
+        Word(); // ArchiveFastBufferNodRef's serialized version precedes count.
+        const auto count = Count(4u);
+        node.children.clear();
+        node.children.reserve(count);
+        for (Nat32 i = 0u; i < count; ++i) node.children.push_back(Ref(expected, false));
+    }
+    void Triangles(ReplayMediaNode &node, Nat32 chunk) {
+        CGameCtnMediaTriangles value;
+        const auto times = Count(4u);
+        value.times.resize(times);
+        for (auto &time : value.times) time = Real();
+        value.keyCount = Word();
+        value.vertexCount = Word();
+        const std::uint64_t count = std::uint64_t(value.keyCount) * value.vertexCount;
+        Need(count <= (cursor_.AllBytes().size - cursor_.Offset()) / 12u);
+        value.positions.resize(static_cast<std::size_t>(count));
+        for (auto &point : value.positions) point = {Real(), Real(), Real()};
+        value.colors.resize(Count(16u));
+        for (auto &color : value.colors) for (auto &channel : color) channel = Real();
+        value.triangles.resize(Count(12u));
+        for (auto &triangle : value.triangles) for (auto &index : triangle) index = Word();
+        if (chunk == 0x03029001u) {
+            value.field60 = Word();
+            for (auto &field : value.fields64) field = Real();
+        }
+        node.triangles = std::move(value);
+    }
+    void Group(ReplayMediaNode &node, Nat32 chunk) {
+        Refs(node, 0x03079000u);
+        node.triggers.clear();
+        const auto minimumBytes = chunk == 0x0307a000u ? 12u :
+                chunk == 0x0307a001u ? 4u : chunk == 0x0307a002u ? 20u : 28u;
+        node.triggers.resize(Count(minimumBytes));
+        for (auto &zone : node.triggers) {
+            if (chunk == 0x0307a003u) {
+                for (auto &field : zone.fields) field = Word();
+                zone.condition = Word();
+                zone.conditionValue = Real();
+            }
+            zone.cells.resize(chunk == 0x0307a000u ? 1u : Count(12u));
+            for (auto &cell : zone.cells) cell = {Word(), Word(), Word()};
+            if (chunk == 0x0307a001u) zone.fields.fill(0u);
+            if (chunk == 0x0307a002u)
+                for (auto &field : zone.fields) field = Word();
+        }
+    }
+    void Chunk(ReplayMediaNode &node, Nat32 chunk) {
+        const auto cls = node.classId;
+        if (cls == 0x03079000u) {
+            switch (chunk) {
+            case 0x03079004u: node.auxiliary = Ref(TMNF_CLASS_CMwRefBuffer); return;
+            case 0x03079005u: Refs(node, 0x03078000u); node.name = String(); return;
+            case 0x03079006u: Identifier(); return;
+            case 0x03079007u: node.localGhost = Word(); return;
+            default: Unsupported(); // Older versions require CompatibilitySortTracks.
+            }
+        }
+        if (cls == 0x03078000u) {
+            switch (chunk) {
+            case 0x03078000u: case 0x03078001u:
+                node.name = String(); Refs(node, 0u);
+                if (chunk == 0x03078001u) Word();
+                return;
+            case 0x03078002u:
+                node.keepPlaying = Word();
+                // The legacy FX-color compatibility case is not admitted by
+                // IsBlock until its own archive/runtime behavior is supported.
+                return;
+            case 0x03078003u: node.trackFlag = Word(); return;
+            case 0x03078004u: node.keepPlaying = Word(); node.trackFlag = Word(); return;
+            default: Unsupported();
+            }
+        }
+        if (cls == 0x0307a000u && chunk >= 0x0307a000u && chunk <= 0x0307a003u) {
+            Group(node, chunk); return;
+        }
+        if (cls == 0x0304c000u && (chunk == 0x03029000u || chunk == 0x03029001u)) {
+            Triangles(node, chunk); return;
+        }
+        if (cls == 0x030a2000u && chunk == 0x030a2005u) { KeyTimes(node, 96u); return; }
+        if (cls == 0x03084000u && chunk == 0x03084003u) {
+            node.timeRange = ReplayMediaTimeRange{Real(), Real()};
+            Identifier(); Word(); return;
+        }
+        if (cls == 0x030a5000u) {
+            if (chunk == 0x030a5000u) { node.auxiliary = Ref(0x07010000u); PackDesc(); return; }
+            if (chunk == 0x030a5001u) { Word(); return; }
+        }
+        if (cls == 0x030a8000u) {
+            if (chunk == 0x030a8001u) { node.name = String(); node.auxiliary = Ref(0x07010000u); return; }
+            if (chunk == 0x030a8002u) { Skip(12u); return; }
+            if (chunk == 0x030a8003u) { Word(); return; }
+        }
+        if (cls == 0x07010000u && chunk >= 0x07010003u && chunk <= 0x07010005u) {
+            KeyTimes(node, 48u); Skip((chunk - 0x07010001u) * 4u); return;
+        }
+        if (cls == 0x030ab000u && chunk == 0x030ab000u) { KeyTimes(node, 8u); Skip(16u); return; }
+        if (cls == 0x030e5000u && (chunk == 0x030e5000u || chunk == 0x030e5001u)) {
+            node.timeRange = ReplayMediaTimeRange{Real(), Real()};
+            node.auxiliary = Ref(GhostClassId);
+            if (chunk == 0x030e5001u) Skip(4u);
+            return;
+        }
+        // Blocks without a presentation here: their keys are read for the
+        // clip timing only (shake 030a4, music effect 030a6, FX colours
+        // 03080, trails 030a9, camera path 030a1).
+        if (cls == 0x030a4000u && chunk == 0x030a4000u) { KeyTimes(node, 12u); return; }
+        if (cls == 0x030a6000u && chunk == 0x030a6000u) { KeyTimes(node, 8u); return; }
+        if (cls == 0x030a6000u && chunk == 0x030a6001u) { KeyTimes(node, 12u); return; }
+        if (cls == 0x03080000u && chunk == 0x03080003u) { KeyTimes(node, 116u); return; }
+        if (cls == 0x030a9000u && chunk == 0x030a9000u) {
+            node.timeRange = ReplayMediaTimeRange{Real(), Real()}; return;
+        }
+        if (cls == 0x030a1000u && chunk == 0x030a1002u) {
+            KeyTimes(node, 80u); return;
+        }
+        if (cls == 0x030a7000u) {
+            switch (chunk) {
+            case 0x030a7000u: Skip(12u); KeyTimes(node, 12u); return;
+            case 0x030a7001u: PackDesc(); KeyTimes(node, 12u); return;
+            case 0x030a7002u: Skip(8u); return;
+            case 0x030a7003u: if (Word() == 0u) Skip(12u); return;
+            case 0x030a7004u: {
+                PackDesc(); const auto version = Word(); KeyTimes(node, version ? 24u : 12u); return;
+            }
+            default: break;
+            }
+        }
+        Unsupported();
+    }
+
+    ArchiveCursor &cursor_;
+    ArchiveIdentifierTable &identifiers_;
+    ChallengeNodeTable &nodes_;
+    ReplayChallengeMedia result_;
+    std::vector<Nat32> active_;
+    std::size_t chunkOffset_ = 0u;
+    Nat32 chunk_ = 0u;
+};
+
+ReplayChallengeMedia ReadChallengeMedia(ArchiveCursor &cursor,
+        ArchiveIdentifierTable &identifiers, ChallengeNodeTable &nodes) {
+    return ChallengeMediaReader(cursor, identifiers, nodes).Read();
+}
+
+bool ReadGhostValidationInput(
+        Bytes bytes,
+        std::size_t offset,
+        bool hasValidationSeed,
+        Nat32 scanIndex,
+        ArchiveIdentifierTable *identifiers,
+        GhostSections &sections) {
+    if (sections.hasValidationInputChunk) {
+        return false;
+    }
+    if (!ParseInputArchiveLayout(
+                bytes,
+                offset,
+                hasValidationSeed,
+                identifiers,
+                &sections.input)) {
+        return false;
+    }
+    sections.hasValidationInputChunk = true;
+    sections.hasInput = sections.input.durationMs != 0u;
+    if (scanIndex >= 64u) {
+        sections.metadata.valid = false;
+    }
+    return true;
+}
+
+bool ScanGhostNode(
+        Bytes ghostBytes,
+        std::size_t firstChunkOffset,
+        ArchiveIdentifierTable *identifiers,
+        GhostSections *out,
+        std::size_t *outNext) {
+    if (identifiers == nullptr || out == nullptr || outNext == nullptr) {
+        return false;
+    }
+    *out = GhostSections{};
+    std::size_t offset = firstChunkOffset;
+    for (Nat32 scanIndex = 0u; scanIndex < 128u; ++scanIndex) {
+        Nat32 archivedChunkId = 0u;
+        if (!ghostBytes.ReadU32(offset, &archivedChunkId)) {
+            return false;
+        }
+        if (archivedChunkId == ArchiveFacade) {
+            if (!out->hasValidationInputChunk) {
+                return false;
+            }
+            *outNext = offset + 4u;
+            return true;
+        }
+        const Nat32 chunkId = WrapChunkId(archivedChunkId);
+        if (chunkId == GhostValidationInputChunk ||
+            chunkId == GhostDeprecatedValidationInputChunk) {
+            if (!ReadGhostValidationInput(
+                        ghostBytes,
+                        offset,
+                        chunkId == GhostValidationInputChunk,
+                        scanIndex,
+                        identifiers,
+                        *out)) {
+                return false;
+            }
+            offset = out->input.endOffset;
+            continue;
+        }
+        auto next = AdvanceGhostChunk(
+                ghostBytes,
+                offset,
+                chunkId,
+                scanIndex,
+                identifiers,
+                *out);
+        if (!next.has_value()) {
+            return false;
+        }
+        offset = *next;
+    }
+    return false;
+}
+
+ReplayFileReadError ScanGhostArchive(
+        Bytes ghostBytes,
+        GhostSections *out) {
+    if (out == nullptr) {
+        return ReplayFileReadError::InvalidRequest;
+    }
+    *out = GhostSections{};
+    GhostArchiveHeader header;
+    if (!ReadGhostArchiveHeader(ghostBytes, &header)) {
+        return ReplayFileReadError::MissingInputStream;
+    }
+
+    ArchiveIdentifierTable identifiers;
+    std::size_t offset = header.firstChunkOffset;
+    for (Nat32 ghostIndex = 0u;
+         ghostIndex < header.ghostCount;
+         ++ghostIndex) {
+        if (ghostIndex != 0u) {
+            Nat32 nodeIndex = 0u;
+            Nat32 classId = 0u;
+            if (!ghostBytes.ReadU32(offset, &nodeIndex) ||
+                !ghostBytes.ReadU32(offset + 4u, &classId) ||
+                nodeIndex != ghostIndex + 1u ||
+                WrapChunkId(classId) != GhostClassId) {
+                return ReplayFileReadError::MissingInputStream;
+            }
+            offset += 8u;
+        }
+        GhostSections candidate;
+        if (!ScanGhostNode(
+                    ghostBytes,
+                    offset,
+                    &identifiers,
+                    &candidate,
+                    &offset)) {
+            return ReplayFileReadError::MissingInputStream;
+        }
+        if (ghostIndex == 0u) {
+            *out = std::move(candidate);
+        }
+    }
+    if (header.hasModernTrailer) {
+        Nat32 trailingNatural = 0u;
+        Nat32 oldShowTimeCount = 0u;
+        Nat32 postGhostChunk = 0u;
+        if (!ghostBytes.ReadU32(offset, &trailingNatural) ||
+            !ghostBytes.ReadU32(offset + 4u, &oldShowTimeCount) ||
+            !ghostBytes.ReadU32(offset + 8u, &postGhostChunk) ||
+            trailingNatural != 0u || oldShowTimeCount != 0u ||
+            WrapChunkId(postGhostChunk) != ReplayPostGhostChunk) {
+            return ReplayFileReadError::MissingInputStream;
+        }
+    }
+    return ReplayFileReadError::Success;
+}
+
+ReplayInputActionKind DecodeInputAction(std::string_view name) {
+    if (name == "Accelerate") return ReplayInputActionKind::Accelerate;
+    if (name == "Gas") return ReplayInputActionKind::Gas;
+    if (name == "Brake") return ReplayInputActionKind::Brake;
+    if (name == "Steer") return ReplayInputActionKind::Steer;
+    if (name == "SteerLeft") return ReplayInputActionKind::SteerLeft;
+    if (name == "SteerRight") return ReplayInputActionKind::SteerRight;
+    if (name == "_FakeIsRaceRunning") return ReplayInputActionKind::RaceRunning;
+    if (name == "_FakeFinishLine") return ReplayInputActionKind::FinishLine;
+    if (name == "Respawn") return ReplayInputActionKind::Respawn;
+    return ReplayInputActionKind::Unmapped;
+}
+
+std::int32_t DecodeSigned24(Nat32 encoded) {
+    encoded &= 0x00ffffffu;
+    if ((encoded & 0x00800000u) != 0u) {
+        return static_cast<std::int32_t>(encoded | 0xff000000u);
+    }
+    return static_cast<std::int32_t>(encoded);
+}
+
+ReplayInputActionValue DecodeInputValue(
+        ReplayInputActionKind action,
+        Nat32 encoded) {
+    if (action == ReplayInputActionKind::Gas ||
+        action == ReplayInputActionKind::Steer) {
+        const std::int64_t scriptInputState =
+                -static_cast<std::int64_t>(DecodeSigned24(encoded));
+        return ReplayInputActionValue::Analog(
+                static_cast<forevervalidator::AnalogInputState>(
+                        scriptInputState));
+    }
+    if (action == ReplayInputActionKind::Unmapped) {
+        return ReplayInputActionValue::None();
+    }
+    ReplayInputSwitchState state = ReplayInputSwitchState::NonCanonicalActive;
+    if (encoded == 0u) {
+        state = ReplayInputSwitchState::Released;
+    } else if (encoded == 1u) {
+        state = ReplayInputSwitchState::Pressed;
+    }
+    return ReplayInputActionValue::Switch(state);
+}
+
+ReplayFileReadError DecodeGhostInputMetadata(
+        const GhostSections &sections,
+        Nat32 durationMs,
+        Nat32 validationSeed,
+        ReplayInputMetadata *out) {
+    if (out == nullptr) {
+        return ReplayFileReadError::InvalidRequest;
+    }
+    *out = ReplayInputMetadata{};
+    out->durationMs = durationMs;
+    out->validationSeed = validationSeed;
+    if (sections.metadata.raceTime.has_value()) {
+        const Nat32 encoded = *sections.metadata.raceTime;
+        if (encoded == std::numeric_limits<Nat32>::max()) {
+            out->raceTimeMs = 0;
+        } else if (encoded > static_cast<Nat32>(
+                                     std::numeric_limits<std::int32_t>::max())) {
+            return ReplayFileReadError::InvalidInputHeader;
+        } else {
+            out->raceTimeMs = static_cast<std::int32_t>(encoded);
+        }
+    }
+    if (sections.metadata.respawnCount.has_value() &&
+        *sections.metadata.respawnCount !=
+                std::numeric_limits<Nat32>::max()) {
+        out->respawnCount = *sections.metadata.respawnCount;
+    }
+    if (sections.metadata.stuntScore.has_value() &&
+        *sections.metadata.stuntScore !=
+                std::numeric_limits<Nat32>::max()) {
+        out->stuntScore = *sections.metadata.stuntScore;
+    }
+    return ReplayFileReadError::Success;
+}
+
+ReplayFileReadError DecodeInputTimeline(
+        Bytes ghostBytes,
+        const GhostSections &sections,
+        bool allowMissingInput,
+        ReplayInputTimeline *outTimeline) {
+    if (!sections.hasInput) {
+        if (!allowMissingInput || !sections.metadata.valid) {
+            return ReplayFileReadError::MissingInputStream;
+        }
+        ReplayInputMetadata metadata;
+        const ReplayFileReadError metadataError = DecodeGhostInputMetadata(
+                sections, 0u, 0u, &metadata);
+        if (metadataError != ReplayFileReadError::Success) {
+            return metadataError;
+        }
+        return ReplayInputTimeline::Create(
+                       std::move(metadata), {}, {}, outTimeline) ==
+                        ReplayInputTimelineCreateResult::Success
+                ? ReplayFileReadError::Success
+                : ReplayFileReadError::InvalidInputTimeline;
+    }
+    const InputArchiveLayout &layout = sections.input;
+    if (layout.actionCount > 256u) {
+        return ReplayFileReadError::TooManyInputActions;
+    }
+    if (!sections.metadata.valid) {
+        return ReplayFileReadError::InvalidGhostMetadata;
+    }
+
+    Nat32 version = 0u;
+    Nat32 actionCount = 0u;
+    if (!ghostBytes.ReadU32(layout.inputStoreOffset, &version) ||
+        !ghostBytes.ReadU32(layout.inputStoreOffset + 4u, &actionCount) ||
+        version != layout.version || actionCount != layout.actionCount) {
+        return ReplayFileReadError::InvalidInputHeader;
+    }
+
+    std::vector<ReplayInputActionKind> actionKinds;
+    try {
+        actionKinds.reserve(layout.actionCount);
+        for (const std::string &name : layout.actionNames) {
+            actionKinds.push_back(DecodeInputAction(name));
+        }
+    } catch (const std::bad_alloc &) {
+        return ReplayFileReadError::InvalidInputActions;
+    }
+    if (actionKinds.size() != layout.actionCount) {
+        return ReplayFileReadError::InvalidInputActions;
+    }
+
+    std::size_t offset = layout.eventHeaderOffset;
+    Nat32 eventCount = 0u;
+    Nat32 capacityOrLimit = 0u;
+    if (!ghostBytes.ReadU32(offset, &eventCount) ||
+        !ghostBytes.ReadU32(offset + 4u, &capacityOrLimit) ||
+        eventCount != layout.eventCount ||
+        capacityOrLimit != layout.capacityOrLimit) {
+        return ReplayFileReadError::InvalidInputEventHeader;
+    }
+    offset += 8u;
+
+    std::vector<ReplayInputEvent> events;
+    try {
+        events.reserve(eventCount);
+        for (Nat32 eventIndex = 0u;
+             eventIndex < eventCount;
+             ++eventIndex) {
+            Nat32 timeMs = 0u;
+            Nat32 encodedValue = 0u;
+            if (!ghostBytes.ReadU32(offset, &timeMs) ||
+                !ghostBytes.ReadU32(offset + 5u, &encodedValue)) {
+                return ReplayFileReadError::InvalidInputEvents;
+            }
+            const Nat32 actionIndex = ghostBytes.data[offset + 4u];
+            if (actionIndex >= actionKinds.size()) {
+                return ReplayFileReadError::InvalidInputActions;
+            }
+            const ReplayInputActionKind action = actionKinds[actionIndex];
+            events.push_back({
+                    timeMs,
+                    action,
+                    DecodeInputValue(action, encodedValue & 0x00ffffffu)});
+            offset += GhostInputEventBytes;
+        }
+    } catch (const std::bad_alloc &) {
+        return ReplayFileReadError::InvalidInputEvents;
+    }
+
+    ReplayInputMetadata metadata;
+    const ReplayFileReadError metadataError = DecodeGhostInputMetadata(
+            sections, layout.durationMs, layout.validationSeed, &metadata);
+    if (metadataError != ReplayFileReadError::Success) {
+        return metadataError;
+    }
+
+    const Nat32 diagnosticFirstEventTime =
+            events.empty() ? 0u : events.front().timeMs;
+    const Nat32 diagnosticLastEventTime =
+            events.empty() ? 0u : events.back().timeMs;
+    ReplayInputProvenance provenance = ReplayInputProvenance::Unmarked;
+    if (!ReplayInputClock::NormalizeStoredEvents(
+                &events, metadata, &provenance)) {
+        if (std::getenv("FOREVERVIEWER_DIAGNOSTICS") != nullptr) {
+            Nat32 raceRunningTime = 0u;
+            Nat32 finishLineTime = 0u;
+            Nat32 minimumTime = std::numeric_limits<Nat32>::max();
+            for (const ReplayInputEvent &event : events) {
+                minimumTime = std::min(minimumTime, event.timeMs);
+                if (event.action == ReplayInputActionKind::RaceRunning &&
+                    event.value.IsCanonicalPress()) {
+                    raceRunningTime = event.timeMs;
+                } else if (event.action == ReplayInputActionKind::FinishLine &&
+                           event.value.IsCanonicalPress()) {
+                    finishLineTime = event.timeMs;
+                }
+            }
+            std::fprintf(stderr,
+                         "replay input clock normalization failed "
+                         "version=%u duration=%u events=%zu first=%u last=%u "
+                         "minimum=%u "
+                         "race=%u finish=%u\n",
+                         layout.version,
+                         metadata.durationMs, events.size(),
+                         events.empty() ? 0u : events.front().timeMs,
+                         events.empty() ? 0u : events.back().timeMs,
+                         events.empty() ? 0u : minimumTime,
+                         raceRunningTime, finishLineTime);
+        }
+        return ReplayFileReadError::InvalidInputTimeline;
+    }
+    if (std::getenv("FOREVERVIEWER_DIAGNOSTICS") != nullptr) {
+        std::fprintf(stderr,
+                     "replay input clock version=%u duration=%u events=%zu "
+                     "storedFirst=%u storedLast=%u normalizedFirst=%u "
+                     "normalizedLast=%u provenance=%u\n",
+                     layout.version, metadata.durationMs, events.size(),
+                     diagnosticFirstEventTime, diagnosticLastEventTime,
+                     events.empty() ? 0u : events.front().timeMs,
+                     events.empty() ? 0u : events.back().timeMs,
+                     static_cast<unsigned>(provenance));
+    }
+
+    const Nat32 diagnosticDurationMs = metadata.durationMs;
+    const std::size_t diagnosticActionCount = actionKinds.size();
+    const std::size_t diagnosticEventCount = events.size();
+    const ReplayInputTimelineCreateResult createResult =
+            ReplayInputTimeline::Create(
+                    std::move(metadata),
+                    std::move(actionKinds),
+                    std::move(events),
+                    outTimeline,
+                    provenance);
+    if (createResult != ReplayInputTimelineCreateResult::Success &&
+        std::getenv("FOREVERVIEWER_DIAGNOSTICS") != nullptr) {
+        std::fprintf(stderr,
+                     "replay input timeline creation failed result=%u "
+                     "duration=%u actions=%zu events=%zu\n",
+                     static_cast<unsigned>(createResult),
+                     diagnosticDurationMs, diagnosticActionCount,
+                     diagnosticEventCount);
+    }
+    return createResult == ReplayInputTimelineCreateResult::Success
+            ? ReplayFileReadError::Success
+            : ReplayFileReadError::InvalidInputTimeline;
+}
+
+bool InflateGhostState(
+        Bytes compressed,
+        std::vector<Byte> *out) {
+    if (out == nullptr) {
+        return false;
+    }
+    out->clear();
+    z_stream stream{};
+    if (inflateInit(&stream) != Z_OK) {
+        return false;
+    }
+
+    constexpr std::size_t expansionFactor = 8u;
+    constexpr std::size_t capacitySlack = 4096u;
+    if (compressed.size >
+        (std::numeric_limits<std::size_t>::max() - capacitySlack) /
+                expansionFactor) {
+        inflateEnd(&stream);
+        return false;
+    }
+    std::size_t capacity = compressed.size * expansionFactor + capacitySlack;
+    if (capacity < 65536u) {
+        capacity = 65536u;
+    }
+    std::vector<Byte> decoded;
+    try {
+        decoded.resize(capacity);
+    } catch (const std::bad_alloc &) {
+        inflateEnd(&stream);
+        return false;
+    }
+
+    stream.next_in = const_cast<Bytef *>(compressed.data);
+    stream.avail_in = static_cast<uInt>(compressed.size);
+    for (;;) {
+        if (stream.total_out == capacity) {
+            const std::size_t nextCapacity = capacity * 2u;
+            if (nextCapacity <= capacity || nextCapacity > 0x7fffffffu) {
+                inflateEnd(&stream);
+                return false;
+            }
+            try {
+                decoded.resize(nextCapacity);
+            } catch (const std::bad_alloc &) {
+                inflateEnd(&stream);
+                return false;
+            }
+            capacity = nextCapacity;
+        }
+        stream.next_out = decoded.data() + stream.total_out;
+        stream.avail_out = static_cast<uInt>(capacity - stream.total_out);
+        const int result = inflate(&stream, Z_NO_FLUSH);
+        if (result == Z_STREAM_END) {
+            if (stream.avail_in != 0u ||
+                stream.total_in != compressed.size) {
+                inflateEnd(&stream);
+                return false;
+            }
+            break;
+        }
+        if (result != Z_OK) {
+            inflateEnd(&stream);
+            return false;
+        }
+    }
+    if (stream.total_out > 0x7fffffffu) {
+        inflateEnd(&stream);
+        return false;
+    }
+    try {
+        decoded.resize(static_cast<std::size_t>(stream.total_out));
+        out->swap(decoded);
+    } catch (const std::bad_alloc &) {
+        inflateEnd(&stream);
+        return false;
+    }
+    inflateEnd(&stream);
+    return true;
+}
+
+struct GhostStateFormat {
+    Nat32 mobileClassId = 0u;
+    Nat32 fixedTimeStep = 0u;
+    Nat32 encodingMode = 0u;
+    Nat32 fixedStepMs = 0u;
+    Nat32 stateVersion = 0u;
+    Nat32 encodedStateBytes = 0u;
+    Nat32 sampleCount = 0u;
+    Nat32 encodedSampleBytes = 0u;
+};
+
+bool ParseGhostStateFormat(Bytes archive, GhostStateFormat *out) {
+    if (out == nullptr || archive.size < 28u) {
+        return false;
+    }
+    *out = GhostStateFormat{};
+    if (!archive.ReadU32(0u, &out->mobileClassId) ||
+        !archive.ReadU32(4u, &out->fixedTimeStep) ||
+        !archive.ReadU32(8u, &out->encodingMode) ||
+        !archive.ReadU32(12u, &out->fixedStepMs) ||
+        !archive.ReadU32(16u, &out->stateVersion) ||
+        !archive.ReadU32(20u, &out->encodedStateBytes)) {
+        return false;
+    }
+    if (out->encodedStateBytes == 0u) {
+        Nat32 stateOffsetCount = 0u;
+        return archive.size == 28u &&
+               archive.ReadU32(GhostStateDataOffset, &stateOffsetCount) &&
+               stateOffsetCount == 0u;
+    }
+    if (!archive.Contains(GhostStateDataOffset, out->encodedStateBytes)) {
+        return false;
+    }
+    const std::size_t tailOffset =
+            GhostStateDataOffset + out->encodedStateBytes;
+    Nat32 firstStateOffset = 0u;
+    if (archive.size - tailOffset != 12u ||
+        !archive.ReadU32(tailOffset, &out->sampleCount) ||
+        !archive.ReadU32(tailOffset + 4u, &firstStateOffset) ||
+        !archive.ReadU32(tailOffset + 8u, &out->encodedSampleBytes) ||
+        firstStateOffset != 0u || out->encodedSampleBytes == 0u ||
+        out->sampleCount !=
+                out->encodedStateBytes / out->encodedSampleBytes ||
+        out->encodedStateBytes % out->encodedSampleBytes != 0u) {
+        return false;
+    }
+    return true;
+}
+
+bool IsCanonicalInputOnlyGhostState(const GhostStateFormat &format) {
+    return format.mobileClassId == 0u &&
+           format.fixedTimeStep == GhostFixedTimeStep &&
+           format.encodingMode == GhostEncodingMode &&
+           format.fixedStepMs == 0u &&
+           format.stateVersion == 0u &&
+           format.encodedStateBytes == 0u &&
+           format.sampleCount == 0u &&
+           format.encodedSampleBytes == 0u;
+}
+
+bool IsVehicleInputOnlyGhostState(const GhostStateFormat &format) {
+    return format.mobileClassId == TMNF_CLASS_CSceneVehicleCar &&
+           format.fixedTimeStep == GhostFixedTimeStep &&
+           format.encodingMode == GhostEncodingMode &&
+           format.fixedStepMs == 100u &&
+           format.stateVersion == GhostStateVersion &&
+           format.encodedStateBytes == 0u &&
+           format.sampleCount == 0u &&
+           format.encodedSampleBytes == 0u;
+}
+
+ReplayFileReadError DecodeGhostTrajectory(
+        const GhostSections &sections,
+        ReplayGhostTrajectory *outTrajectory,
+        ReplayGhostArchiveMetadata *outMetadata) {
+    if (outTrajectory == nullptr || outMetadata == nullptr) {
+        return ReplayFileReadError::GhostTrajectoryAllocationFailed;
+    }
+    if (!sections.compressedState.has_value()) {
+        return ReplayFileReadError::MissingGhostState;
+    }
+    std::vector<Byte> archiveStorage;
+    if (!InflateGhostState(*sections.compressedState, &archiveStorage)) {
+        return ReplayFileReadError::GhostStateDecompressionFailed;
+    }
+    if (archiveStorage.size() > 0x7fffffffu) {
+        return ReplayFileReadError::InvalidGhostState;
+    }
+    const Bytes archive{archiveStorage.data(), archiveStorage.size()};
+    GhostStateFormat format;
+    if (!ParseGhostStateFormat(archive, &format)) {
+        return ReplayFileReadError::InvalidGhostState;
+    }
+    if (format.encodedStateBytes == 0u) {
+        if (!IsCanonicalInputOnlyGhostState(format) &&
+            !IsVehicleInputOnlyGhostState(format)) {
+            return ReplayFileReadError::InvalidGhostState;
+        }
+        const ReplayGhostTrajectoryCreateResult createResult =
+                ReplayGhostTrajectory::CreateFixedStep(
+                        0u, {}, outTrajectory);
+        if (createResult != ReplayGhostTrajectoryCreateResult::Success) {
+            return ReplayFileReadError::GhostTrajectoryAllocationFailed;
+        }
+        *outMetadata = {};
+        return ReplayFileReadError::Success;
+    }
+    if (format.mobileClassId != TMNF_CLASS_CSceneVehicleCar ||
+        format.fixedTimeStep != GhostFixedTimeStep ||
+        format.encodingMode != GhostEncodingMode ||
+        format.stateVersion != GhostStateVersion ||
+        format.encodedSampleBytes != GhostEncodedSampleBytes) {
+        return ReplayFileReadError::InvalidGhostState;
+    }
+
+    std::vector<GmVec3> positions;
+    std::vector<GmQuat> rotations;
+    std::vector<ReplayGhostWheelState> wheelStates;
+    try {
+        positions.reserve(format.sampleCount);
+        rotations.reserve(format.sampleCount);
+        wheelStates.reserve(format.sampleCount);
+        for (Nat32 sampleIndex = 0u;
+             sampleIndex < format.sampleCount;
+             ++sampleIndex) {
+            const std::size_t offset = GhostStateDataOffset +
+                    static_cast<std::size_t>(sampleIndex) *
+                            format.encodedSampleBytes;
+            const Byte *sample = archive.data + offset;
+            positions.push_back({
+                    TmnfArchiveBinary32::ReadLittleEndian(sample),
+                    TmnfArchiveBinary32::ReadLittleEndian(sample + 4u),
+                    TmnfArchiveBinary32::ReadLittleEndian(sample + 8u)});
+            const auto readU16 = [](const Byte *bytes) {
+                return static_cast<uint16_t>(bytes[0]) |
+                        static_cast<uint16_t>(bytes[1]) << 8u;
+            };
+            const auto readS16 = [&readU16](const Byte *bytes) {
+                return static_cast<int16_t>(readU16(bytes));
+            };
+            constexpr float Pi = 3.141592741012573f;
+            const float halfAngle = static_cast<float>(
+                    readU16(sample + 12u)) * Pi / 65535.0f;
+            const float azimuth = static_cast<float>(
+                    readS16(sample + 14u)) * Pi / 32767.0f;
+            const float elevation = static_cast<float>(
+                    readS16(sample + 16u)) * (Pi * 0.5f) / 32767.0f;
+            const float cosElevation = std::cos(elevation);
+            const float sinHalfAngle = std::sin(halfAngle);
+            rotations.push_back({
+                    std::cos(halfAngle),
+                    std::cos(azimuth) * cosElevation * sinHalfAngle,
+                    std::sin(azimuth) * cosElevation * sinHalfAngle,
+                    std::sin(elevation) * sinHalfAngle});
+
+            // CHmsItem's replay state occupies the first 26 bytes. Version 9
+            // follows it with SVehicleSimpleState_ReplayAfter170806, whose
+            // packed wheel fields are restored by CSceneVehicleCar at
+            // 0x007CEDC0 (United Forever reference backend).
+            constexpr std::size_t VehicleStateOffset = 26u;
+            ReplayGhostWheelState wheelState;
+            if (!DecodeReplayGhostWheelStateAfter170806(
+                        sample + VehicleStateOffset,
+                        format.encodedSampleBytes - VehicleStateOffset,
+                        &wheelState)) {
+                return ReplayFileReadError::InvalidGhostState;
+            }
+            wheelStates.push_back(wheelState);
+        }
+    } catch (const std::bad_alloc &) {
+        return ReplayFileReadError::GhostTrajectoryAllocationFailed;
+    }
+
+    const ReplayGhostTrajectoryCreateResult createResult =
+            ReplayGhostTrajectory::CreateFixedStep(
+                    format.fixedStepMs,
+                    std::move(positions),
+                    std::move(rotations),
+                    std::move(wheelStates),
+                    outTrajectory);
+    switch (createResult) {
+    case ReplayGhostTrajectoryCreateResult::Success:
+        *outMetadata = {
+                format.encodedStateBytes,
+                format.sampleCount == 0u
+                        ? 0u
+                        : format.encodedSampleBytes,
+        };
+        return ReplayFileReadError::Success;
+    case ReplayGhostTrajectoryCreateResult::InvalidFixedStep:
+    case ReplayGhostTrajectoryCreateResult::TimestampOutOfRange:
+        return ReplayFileReadError::GhostStateDecompressionFailed;
+    case ReplayGhostTrajectoryCreateResult::NonFinitePosition:
+        return ReplayFileReadError::InvalidGhostState;
+    case ReplayGhostTrajectoryCreateResult::MissingOutput:
+        return ReplayFileReadError::GhostTrajectoryAllocationFailed;
+    }
+    return ReplayFileReadError::GhostTrajectoryAllocationFailed;
+}
+
+} // namespace
+
+ReplayFileReadError ReadReplayChallengeBody(const std::uint8_t *bytes, std::size_t byteCount,
+        const GbxBodyReferenceTable &references, CGameCtnReplayMapInput *map,
+        ReplayChallengeMetadata *metadata) {
+    if (bytes == nullptr || byteCount == 0u || map == nullptr || metadata == nullptr)
+        return ReplayFileReadError::InvalidRequest;
+    if (byteCount > MaximumChallengeBodyBytes) return ReplayFileReadError::InvalidMap;
+    try {
+        return ParseChallengeBody({bytes, byteCount}, references, map, metadata);
+    } catch (const std::bad_alloc &) {
+        return ReplayFileReadError::AllocationFailed;
+    }
+}
+
+ReplayFileReadError ParseReplayStorage(
+        const std::vector<Byte> &fileStorage,
+        ReplayFile *out) {
+    std::vector<Byte> replayBodyStorage;
+    ReplayFileReadError error =
+            DecompressReplayBody(fileStorage, &replayBodyStorage);
+    if (error != ReplayFileReadError::Success) {
+        return error;
+    }
+
+    const Bytes replayBody{
+            replayBodyStorage.data(), replayBodyStorage.size()};
+    ReplayRecordSections sections;
+    error = FindReplayRecordSections(replayBody, &sections);
+    if (error != ReplayFileReadError::Success) {
+        return error;
+    }
+
+    CGameCtnReplayMapInput mapInput;
+    ReplayChallengeMetadata challengeMetadata;
+    error = ReadEmbeddedChallenge(
+            sections, &mapInput, &challengeMetadata);
+    if (error != ReplayFileReadError::Success) {
+        return error;
+    }
+
+    GhostSections ghostSections;
+    error = ScanGhostArchive(sections.ghostBuffer, &ghostSections);
+    if (error != ReplayFileReadError::Success) {
+        return error;
+    }
+    ReplayInputTimeline inputTimeline;
+    error = DecodeInputTimeline(
+            sections.ghostBuffer,
+            ghostSections,
+            challengeMetadata.playMode == EChallengePlayMode::Puzzle,
+            &inputTimeline);
+    if (error != ReplayFileReadError::Success) {
+        return error;
+    }
+    ReplayGhostTrajectory ghostTrajectory;
+    ReplayGhostArchiveMetadata ghostArchiveMetadata;
+    error = DecodeGhostTrajectory(ghostSections,
+                                  &ghostTrajectory,
+                                  &ghostArchiveMetadata);
+    if (error != ReplayFileReadError::Success) {
+        return error;
+    }
+    ghostArchiveMetadata.vehicleSkinPath =
+            std::move(ghostSections.vehicleSkinPath);
+    ghostArchiveMetadata.vehicleSkinUrl =
+            std::move(ghostSections.vehicleSkinUrl);
+    ghostArchiveMetadata.playerNickname =
+            std::move(ghostSections.playerNickname);
+    ghostArchiveMetadata.avatarPath =
+            std::move(ghostSections.avatarPath);
+    ghostArchiveMetadata.checkpointTimesMs =
+            std::move(ghostSections.checkpointTimesMs);
+
+    *out = ReplayFile(
+            std::move(inputTimeline),
+            std::move(ghostTrajectory),
+            ghostArchiveMetadata,
+            sections.compatibilityMetadata,
+            std::move(mapInput),
+            std::move(challengeMetadata),
+            std::move(ghostSections.vehicleIdentifier),
+            ghostSections.hasInput);
+    return ReplayFileReadError::Success;
+}
+
+ReplayFileReadError ReadReplayBytes(
+        const std::uint8_t *bytes,
+        std::size_t byteCount,
+        ReplayFile *out) {
+    if (out == nullptr || bytes == nullptr || byteCount == 0u) {
+        return ReplayFileReadError::InvalidRequest;
+    }
+    try {
+        const std::vector<Byte> fileStorage(bytes, bytes + byteCount);
+        return ParseReplayStorage(fileStorage, out);
+    } catch (const std::bad_alloc &) {
+        return ReplayFileReadError::AllocationFailed;
+    }
+}
+
+ReplayFileReadError ReadChallengeBytes(
+        const std::uint8_t *bytes,
+        std::size_t byteCount,
+        ReplayFile *out) {
+    if (out == nullptr || bytes == nullptr || byteCount == 0u) {
+        return ReplayFileReadError::InvalidRequest;
+    }
+    try {
+        CGameCtnReplayMapInput mapInput;
+        ReplayChallengeMetadata challengeMetadata;
+        const ReplayFileReadError error = ReadChallengeContainer(
+                {bytes, byteCount}, &mapInput, &challengeMetadata);
+        if (error != ReplayFileReadError::Success) {
+            return error;
+        }
+        ReplayArchiveIdentifier vehicleIdentifier =
+                challengeMetadata.challengeVehicle;
+        if (DecodeReplayVehicleModel(vehicleIdentifier.id) ==
+            ReplayVehicleModel::Unknown) {
+            const ReplayVehicleModel vehicle =
+                    DefaultReplayVehicleModel(DecodeReplayMapEnvironment(
+                            mapInput.DefaultCollectionName()));
+            if (vehicle != ReplayVehicleModel::Unknown) {
+                vehicleIdentifier.id = ReplayVehicleModelName(vehicle);
+            }
+        }
+        *out = ReplayFile(
+                {},
+                {},
+                {},
+                {},
+                std::move(mapInput),
+                std::move(challengeMetadata),
+                std::move(vehicleIdentifier),
+                false);
+        return ReplayFileReadError::Success;
+    } catch (const std::bad_alloc &) {
+        return ReplayFileReadError::AllocationFailed;
+    }
+}
+
+ReplayFileReadError ReadReplayEmbeddedChallengeBytes(
+        const std::uint8_t *bytes,
+        std::size_t byteCount,
+        std::vector<std::uint8_t> *challenge) {
+    if (challenge == nullptr || bytes == nullptr || byteCount == 0u) {
+        return ReplayFileReadError::InvalidRequest;
+    }
+    try {
+        const std::vector<Byte> fileStorage(bytes, bytes + byteCount);
+        std::vector<Byte> replayBodyStorage;
+        ReplayFileReadError error =
+                DecompressReplayBody(fileStorage, &replayBodyStorage);
+        if (error != ReplayFileReadError::Success) {
+            return error;
+        }
+        ReplayRecordSections sections;
+        error = FindReplayRecordSections(
+                {replayBodyStorage.data(), replayBodyStorage.size()},
+                &sections);
+        if (error != ReplayFileReadError::Success) {
+            return error;
+        }
+        if (!sections.embeddedChallenge.has_value()) {
+            return ReplayFileReadError::MissingEmbeddedChallenge;
+        }
+        challenge->assign(sections.embeddedChallenge->data,
+                          sections.embeddedChallenge->data +
+                                  sections.embeddedChallenge->size);
+        return ReplayFileReadError::Success;
+    } catch (const std::bad_alloc &) {
+        return ReplayFileReadError::AllocationFailed;
+    }
+}
+
+const char *ReplayFileReadErrorName(ReplayFileReadError error) {
+    switch (error) {
+    case ReplayFileReadError::Success: return "success";
+    case ReplayFileReadError::InvalidRequest: return "invalid request";
+    case ReplayFileReadError::FileReadFailed: return "file read failed";
+    case ReplayFileReadError::InvalidContainer: return "invalid replay container";
+    case ReplayFileReadError::AllocationFailed: return "allocation failed";
+    case ReplayFileReadError::RootBodyDecompressionFailed:
+        return "replay body decompression failed";
+    case ReplayFileReadError::MissingGhostBuffer: return "missing ghost buffer";
+    case ReplayFileReadError::MissingInputStream: return "missing input stream";
+    case ReplayFileReadError::TooManyInputActions: return "too many input actions";
+    case ReplayFileReadError::InvalidGhostMetadata: return "invalid ghost metadata";
+    case ReplayFileReadError::InvalidInputHeader: return "invalid input header";
+    case ReplayFileReadError::InvalidInputActions: return "invalid input actions";
+    case ReplayFileReadError::InvalidInputEventHeader:
+        return "invalid input event header";
+    case ReplayFileReadError::InvalidInputEvents: return "invalid input events";
+    case ReplayFileReadError::InvalidInputTimeline: return "invalid input timeline";
+    case ReplayFileReadError::MissingGhostState: return "missing ghost state";
+    case ReplayFileReadError::GhostStateDecompressionFailed:
+        return "ghost state decompression failed";
+    case ReplayFileReadError::InvalidGhostState: return "invalid ghost state";
+    case ReplayFileReadError::GhostTrajectoryAllocationFailed:
+        return "ghost trajectory allocation failed";
+    case ReplayFileReadError::MissingEmbeddedChallenge:
+        return "missing embedded challenge";
+    case ReplayFileReadError::InvalidEmbeddedChallenge:
+        return "invalid embedded challenge";
+    case ReplayFileReadError::InvalidMap: return "invalid replay map";
+    }
+    return "unknown replay error";
+}

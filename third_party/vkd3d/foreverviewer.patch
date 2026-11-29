@@ -1,0 +1,1986 @@
+--- a/libs/vkd3d-shader/hlsl.y
++++ b/libs/vkd3d-shader/hlsl.y
+@@ -4429,6 +4429,8 @@
+     struct hlsl_deref var_deref;
+     struct hlsl_ir_node *load;
+     struct hlsl_ir_var *var;
++    unsigned int width;
++    bool dot_product = false, mad_product = false;
+ 
+     if (arg1->data_type->class == HLSL_CLASS_SCALAR || arg2->data_type->class == HLSL_CLASS_SCALAR)
+         return !!add_binary_arithmetic_expr(ctx, params->instrs, HLSL_OP2_MUL, arg1, arg2, loc);
+@@ -4464,6 +4466,18 @@
+     cast1 = add_implicit_conversion(ctx, params->instrs, arg1, cast_type1, loc);
+     cast2 = add_implicit_conversion(ctx, params->instrs, arg2, cast_type2, loc);
+ 
++    width = min(cast_type1->e.numeric.dimx, cast_type2->e.numeric.dimy);
++    if (ctx->profile->major_version < 4 && (base == HLSL_TYPE_FLOAT || base == HLSL_TYPE_HALF) && vect_count == 1
++            && width >= 2 && width <= 4)
++    {
++        /* D3DX chooses dot products only when the matrix's packed vectors
++         * coincide with the contracted dimension. Otherwise it accumulates
++         * a vector product in the order Y, X, Z, W. */
++        dot_product = arg1->data_type->class == HLSL_CLASS_VECTOR
++                ? !hlsl_type_is_row_major(arg2->data_type) : hlsl_type_is_row_major(arg1->data_type);
++        mad_product = !dot_product;
++    }
++
+     if (!(var = hlsl_new_synthetic_var(ctx, "mul", matrix_type, loc)))
+         return false;
+     hlsl_init_simple_deref_from_var(&var_deref, var);
+@@ -4474,14 +4488,50 @@
+         {
+             struct hlsl_ir_node *instr = NULL;
+ 
++            if (dot_product)
++            {
++                struct hlsl_type *vector_type = hlsl_get_vector_type(ctx, base, width);
++                struct hlsl_ir_var *vectors[2];
++                struct hlsl_deref vector_derefs[2];
++                struct hlsl_ir_node *values[2];
++
++                for (k = 0; k < 2; ++k)
++                {
++                    if (!(vectors[k] = hlsl_new_synthetic_var(ctx, "mul_vector", vector_type, loc)))
++                        return false;
++                    hlsl_init_simple_deref_from_var(&vector_derefs[k], vectors[k]);
++                }
++                for (k = 0; k < width; ++k)
++                {
++                    values[0] = hlsl_add_load_component(ctx, params->instrs, cast1, j * cast_type1->e.numeric.dimx + k, loc);
++                    values[1] = hlsl_add_load_component(ctx, params->instrs, cast2, k * cast_type2->e.numeric.dimx + i, loc);
++                    hlsl_block_add_store_component(ctx, params->instrs, &vector_derefs[0], k, values[0]);
++                    hlsl_block_add_store_component(ctx, params->instrs, &vector_derefs[1], k, values[1]);
++                }
++                values[0] = hlsl_block_add_simple_load(ctx, params->instrs, vectors[0], loc);
++                values[1] = hlsl_block_add_simple_load(ctx, params->instrs, vectors[1], loc);
++                instr = add_binary_dot_expr(ctx, params->instrs, values[0], values[1], loc);
++                hlsl_block_add_store_component(ctx, params->instrs, &var_deref, j * matrix_type->e.numeric.dimx + i, instr);
++                continue;
++            }
++
+             for (k = 0; k < cast_type1->e.numeric.dimx && k < cast_type2->e.numeric.dimy; ++k)
+             {
+                 struct hlsl_ir_node *value1, *value2, *mul;
++                unsigned int component = mad_product && k < 2 ? 1 - k : k;
+ 
+                 value1 = hlsl_add_load_component(ctx, params->instrs,
+-                        cast1, j * cast1->data_type->e.numeric.dimx + k, loc);
++                        cast1, j * cast1->data_type->e.numeric.dimx + component, loc);
+                 value2 = hlsl_add_load_component(ctx, params->instrs,
+-                        cast2, k * cast2->data_type->e.numeric.dimx + i, loc);
++                        cast2, component * cast2->data_type->e.numeric.dimx + i, loc);
++
++                if (mad_product && instr)
++                {
++                    struct hlsl_ir_node *args[HLSL_MAX_OPERANDS] = {value1, value2, instr};
++                    if (!(instr = add_expr(ctx, params->instrs, HLSL_OP3_MAD, args, value1->data_type, loc)))
++                        return false;
++                    continue;
++                }
+ 
+                 if (!(mul = add_binary_arithmetic_expr(ctx, params->instrs, HLSL_OP2_MUL, value1, value2, loc)))
+                     return false;
+@@ -4547,6 +4597,21 @@
+ 
+     arg = intrinsic_float_convert_arg(ctx, params, params->args[0], loc);
+ 
++    if (ctx->profile->major_version < 4 && arg->data_type->e.numeric.dimx == 1)
++    {
++        struct hlsl_ir_node *zero, *positive, *negative;
++
++        zero = hlsl_block_add_float_constant(ctx, params->instrs, 0.0f, loc);
++        positive = add_binary_arithmetic_expr(ctx, params->instrs, HLSL_OP2_SLT, zero, arg, loc);
++        negative = add_binary_arithmetic_expr(ctx, params->instrs, HLSL_OP2_SLT, arg, zero, loc);
++        negative = add_unary_arithmetic_expr(ctx, params->instrs, HLSL_OP1_NEG, negative, loc);
++        return !!add_binary_arithmetic_expr(ctx, params->instrs, HLSL_OP2_ADD, positive, negative, loc);
++    }
++
++    /* The game's D3DX 9.12 compiler uses NRM only for SM2 float3. */
++    if (ctx->profile->major_version == 2 && arg->data_type->e.numeric.dimx == 3)
++        return !!add_unary_arithmetic_expr(ctx, params->instrs, HLSL_OP1_NRM, arg, loc);
++
+     if (!(dot = add_binary_dot_expr(ctx, params->instrs, arg, arg, loc)))
+         return false;
+ 
+@@ -4563,6 +4628,9 @@
+ 
+     if (!elementwise_intrinsic_float_convert_args(ctx, params, loc))
+         return false;
++
++    if (ctx->profile->major_version < 4)
++        return !!add_binary_arithmetic_expr(ctx, params->instrs, HLSL_OP2_POW, params->args[0], params->args[1], loc);
+ 
+     if (!(log = add_unary_arithmetic_expr(ctx, params->instrs, HLSL_OP1_LOG2, params->args[0], loc)))
+         return NULL;
+@@ -4959,15 +5027,19 @@
+         struct hlsl_ir_var *var;
+         unsigned int idx = 0;
+ 
+-        if (!(var = hlsl_new_synthetic_var(ctx, "coords", hlsl_get_vector_type(ctx, HLSL_TYPE_FLOAT, 2), loc)))
+-            return false;
+-
+-        initialize_var_components(ctx, params->instrs, var, &idx, coords, false);
+-        if (hlsl_version_ge(ctx, 4, 0))
+-            coords = hlsl_block_add_float_constant(ctx, params->instrs, 0.5f, loc);
+-        initialize_var_components(ctx, params->instrs, var, &idx, coords, false);
+-
+-        coords = hlsl_block_add_simple_load(ctx, params->instrs, var, loc);
++        /* Legacy projected sampling keeps all four coordinates for texldp. */
++        if (type != HLSL_RESOURCE_SAMPLE_PROJ || hlsl_version_ge(ctx, 4, 0))
++        {
++            if (!(var = hlsl_new_synthetic_var(ctx, "coords", hlsl_get_vector_type(ctx, HLSL_TYPE_FLOAT, 2), loc)))
++                return false;
++
++            initialize_var_components(ctx, params->instrs, var, &idx, coords, false);
++            if (hlsl_version_ge(ctx, 4, 0))
++                coords = hlsl_block_add_float_constant(ctx, params->instrs, 0.5f, loc);
++            initialize_var_components(ctx, params->instrs, var, &idx, coords, false);
++
++            coords = hlsl_block_add_simple_load(ctx, params->instrs, var, loc);
++        }
+         dim = HLSL_SAMPLER_DIM_2D;
+     }
+ 
+@@ -4991,6 +5063,12 @@
+         const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
+ {
+     return intrinsic_tex(ctx, params, loc, "tex1Dgrad", HLSL_SAMPLER_DIM_1D, HLSL_RESOURCE_SAMPLE_GRAD);
++}
++
++static bool intrinsic_tex1Dproj(struct hlsl_ctx *ctx,
++        const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
++{
++    return intrinsic_tex(ctx, params, loc, "tex1Dproj", HLSL_SAMPLER_DIM_1D, HLSL_RESOURCE_SAMPLE_PROJ);
+ }
+ 
+ static bool intrinsic_tex2D(struct hlsl_ctx *ctx,
+@@ -5648,6 +5726,7 @@
+     {"tanh",                                1, true,  intrinsic_tanh},
+     {"tex1D",                              -1, false, intrinsic_tex1D},
+     {"tex1Dgrad",                           4, false, intrinsic_tex1Dgrad},
++    {"tex1Dproj",                           2, false, intrinsic_tex1Dproj},
+     {"tex2D",                              -1, false, intrinsic_tex2D},
+     {"tex2Dbias",                           2, false, intrinsic_tex2Dbias},
+     {"tex2Dgrad",                           4, false, intrinsic_tex2Dgrad},
+@@ -7039,7 +7118,7 @@
+ {
+     struct hlsl_type *type;
+     INT intval;
+-    FLOAT floatval;
++    struct { float rounded; double literal; } floatval;
+     bool boolval;
+     char *name;
+     uint32_t modifiers;
+@@ -9522,9 +9601,16 @@
+ primary_expr:
+       C_FLOAT
+         {
++            struct hlsl_ir_node *node;
++
+             if (!($$ = make_empty_block(ctx)))
+                 YYABORT;
+-            hlsl_block_add_float_constant(ctx, $$, $1, &@1);
++            node = hlsl_block_add_float_constant(ctx, $$, $1.rounded, &@1);
++            if (node && ctx->profile->major_version < 4)
++            {
++                hlsl_ir_constant(node)->literal_value[0] = $1.literal;
++                hlsl_ir_constant(node)->literal_mask = 1;
++            }
+         }
+     | C_INTEGER
+         {
+--- a/libs/vkd3d-shader/hlsl.l
++++ b/libs/vkd3d-shader/hlsl.l
+@@ -243,17 +243,20 @@
+ 
+ [0-9]*\.[0-9]+([eE][+-]?[0-9]+)?[h|H|f|F]? {
+                             struct hlsl_ctx *ctx = yyget_extra(yyscanner);
+-                            yylval->floatval = vkd3d_parse_float(yytext, ctx->c_locale);
++                            yylval->floatval.rounded = vkd3d_parse_float(yytext, ctx->c_locale);
++                            yylval->floatval.literal = vkd3d_parse_double(yytext, ctx->c_locale);
+                             return C_FLOAT;
+                         }
+ [0-9]+\.([eE][+-]?[0-9]+)?[h|H|f|F]? {
+                             struct hlsl_ctx *ctx = yyget_extra(yyscanner);
+-                            yylval->floatval = vkd3d_parse_float(yytext, ctx->c_locale);
++                            yylval->floatval.rounded = vkd3d_parse_float(yytext, ctx->c_locale);
++                            yylval->floatval.literal = vkd3d_parse_double(yytext, ctx->c_locale);
+                             return C_FLOAT;
+                         }
+ [0-9]+[eE][+-]?[0-9]+[h|H|f|F]? {
+                             struct hlsl_ctx *ctx = yyget_extra(yyscanner);
+-                            yylval->floatval = vkd3d_parse_float(yytext, ctx->c_locale);
++                            yylval->floatval.rounded = vkd3d_parse_float(yytext, ctx->c_locale);
++                            yylval->floatval.literal = vkd3d_parse_double(yytext, ctx->c_locale);
+                             return C_FLOAT;
+                         }
+ 0x[0-9a-fA-F]+[lL]?     {
+--- a/libs/vkd3d-shader/ir.c
++++ b/libs/vkd3d-shader/ir.c
+@@ -1415,22 +1415,23 @@
+     return VKD3D_ERROR_OUT_OF_MEMORY;
+ }
+
+-static enum vkd3d_result vsir_program_lower_ifc(struct vsir_program *program,
++static enum vkd3d_result vsir_program_lower_conditional_comparison(struct vsir_program *program,
+         struct vsir_program_iterator *it, unsigned int *tmp_idx,
+         struct vkd3d_shader_message_context *message_context)
+ {
+     struct vkd3d_shader_instruction *ifc, *ins;
+-    enum vkd3d_shader_opcode opcode;
++    enum vkd3d_shader_opcode opcode, branch_opcode;
+     bool swap;
+
+     if (!vsir_program_iterator_insert_after(it, 2))
+         return VKD3D_ERROR_OUT_OF_MEMORY;
+     ifc = vsir_program_iterator_current(it);
++    branch_opcode = ifc->opcode == VSIR_OP_BREAKC ? VSIR_OP_BREAKP : VSIR_OP_IF;
+
+     if (*tmp_idx == ~0u)
+         *tmp_idx = program->temp_count++;
+
+-    /* Replace ifc comparison with actual comparison, saving the result in the tmp register. */
++    /* Preserve the comparison before selecting the corresponding conditional branch. */
+     if (!(get_opcode_from_rel_op(ifc->flags, ifc->src[0].reg.data_type, &opcode, &swap)))
+     {
+         vkd3d_shader_error(message_context, &ifc->location, VKD3D_SHADER_ERROR_VSIR_NOT_IMPLEMENTED,
+@@ -1451,9 +1452,9 @@
+     ins->src[0] = ifc->src[swap];
+     ins->src[1] = ifc->src[!swap];
+
+-    /* Create new if instruction using the previous result. */
++    /* Create the conditional branch using the previous result. */
+     ins = vsir_program_iterator_next(it);
+-    if (!vsir_instruction_init_with_params(program, ins, &ifc->location, VSIR_OP_IF, 0, 1))
++    if (!vsir_instruction_init_with_params(program, ins, &ifc->location, branch_opcode, 0, 1))
+         return VKD3D_ERROR_OUT_OF_MEMORY;
+     ins->flags = VKD3D_SHADER_CONDITIONAL_OP_NZ;
+
+@@ -3054,6 +3055,110 @@
+     return VKD3D_OK;
+ }
+
++static enum vkd3d_result vsir_program_lower_texm3x2(struct vsir_program *program,
++        struct vsir_program_iterator *it, uint32_t written_mask,
++        struct vkd3d_shader_message_context *message_context)
++{
++    struct vkd3d_shader_instruction *pad = vsir_program_iterator_current(it), *tex, *ins;
++    struct vsir_program_iterator next = *it;
++    const struct vkd3d_shader_descriptor_info1 *descriptor;
++    struct vkd3d_shader_location location;
++    struct vsir_dst_operand dst;
++    struct vsir_src_operand src;
++    unsigned int idx, coords, modifier;
++    bool bias, sign;
++
++    for (tex = vsir_program_iterator_next(&next); tex && tex->opcode == VSIR_OP_NOP;
++            tex = vsir_program_iterator_next(&next)) {}
++
++    /* Qualify the documented pair, not driver-specific interpretations of
++     * malformed pairs, previously overwritten rows or reads of a PAD result.
++     * PAD has no t# result. Both rows use the original TEXCOORD inputs. */
++    if (pad->dst_count != 1 || pad->src_count != 1 || !tex || tex->opcode != VSIR_OP_TEXM3x2TEX
++            || tex->dst_count != 1 || tex->src_count != 1)
++        goto unsupported;
++    idx = pad->dst[0].reg.idx[0].offset;
++    if (idx < 1 || idx > 2 || pad->dst[0].reg.type != VKD3DSPR_TEXTURE
++            || tex->dst[0].reg.type != VKD3DSPR_TEXTURE || tex->dst[0].reg.idx[0].offset != idx + 1
++            || pad->src[0].reg.type != VKD3DSPR_TEXTURE || tex->src[0].reg.type != VKD3DSPR_TEXTURE
++            || pad->src[0].reg.idx[0].offset >= idx
++            || pad->src[0].reg.idx[0].offset != tex->src[0].reg.idx[0].offset
++            || pad->src[0].modifiers != tex->src[0].modifiers
++            || pad->src[0].swizzle != VKD3D_SHADER_NO_SWIZZLE
++            || tex->src[0].swizzle != VKD3D_SHADER_NO_SWIZZLE
++            || pad->dst[0].write_mask != VKD3DSP_WRITEMASK_ALL
++            || tex->dst[0].write_mask != VKD3DSP_WRITEMASK_ALL
++            || pad->dst[0].modifiers || tex->dst[0].modifiers
++            || pad->dst[0].shift || tex->dst[0].shift || pad->flags || tex->flags
++            || written_mask & ((1u << idx) | (1u << (idx + 1))))
++        goto unsupported;
++    descriptor = vkd3d_shader_find_descriptor(&program->descriptors, VKD3D_SHADER_DESCRIPTOR_TYPE_SAMPLER, idx + 1);
++    if (!descriptor || descriptor->flags & VKD3D_SHADER_DESCRIPTOR_INFO_FLAG_SAMPLER_COMPARISON_MODE)
++        goto unsupported;
++    descriptor = vkd3d_shader_find_descriptor(&program->descriptors, VKD3D_SHADER_DESCRIPTOR_TYPE_SRV, idx + 1);
++    if (!descriptor || descriptor->resource_type != VKD3D_SHADER_RESOURCE_TEXTURE_2D)
++        goto unsupported;
++
++    location = tex->location;
++    dst = tex->dst[0];
++    src = tex->src[0];
++    modifier = src.modifiers;
++    bias = modifier == VKD3DSPSM_BIAS || modifier == VKD3DSPSM_BIASNEG;
++    sign = modifier == VKD3DSPSM_SIGN || modifier == VKD3DSPSM_SIGNNEG;
++    vkd3d_shader_instruction_make_nop(tex);
++    if (!vsir_program_iterator_insert_after(it, 2 + (bias || sign)))
++        return VKD3D_ERROR_OUT_OF_MEMORY;
++    if (bias || sign)
++    {
++        unsigned int value = program->ssa_count++;
++
++        ins = vsir_program_iterator_current(it);
++        if (!vsir_instruction_init_with_params(program, ins, &location,
++                sign ? VSIR_OP_MAD : VSIR_OP_ADD, 1, sign ? 3 : 2))
++            return VKD3D_ERROR_OUT_OF_MEMORY;
++        vsir_dst_operand_init_ssa_f32v4(&ins->dst[0], value);
++        ins->src[0] = src;
++        ins->src[0].modifiers = VKD3DSPSM_NONE;
++        vsir_src_operand_init_const_f32(&ins->src[1], sign ? 2.0f : -0.5f);
++        if (sign)
++            vsir_src_operand_init_const_f32(&ins->src[2], -1.0f);
++        vsir_src_operand_init_ssa_f32v4(&src, value);
++        if (modifier == VKD3DSPSM_BIASNEG || modifier == VKD3DSPSM_SIGNNEG)
++            src.modifiers = VKD3DSPSM_NEG;
++        vsir_program_iterator_next(it);
++    }
++    coords = program->temp_count++;
++    for (unsigned int row = 0; row < 2; ++row)
++    {
++        ins = row ? vsir_program_iterator_next(it) : vsir_program_iterator_current(it);
++        if (!vsir_instruction_init_with_params(program, ins, &location, VSIR_OP_DP3, 1, 2))
++            return VKD3D_ERROR_OUT_OF_MEMORY;
++        vsir_dst_operand_init_temp_f32v4(&ins->dst[0], coords);
++        ins->dst[0].write_mask = 1u << row;
++        vsir_src_operand_init(&ins->src[0], VKD3DSPR_TEXTURE, VSIR_DATA_F32, 1);
++        ins->src[0].reg.idx[0].offset = idx + row;
++        ins->src[0].reg.dimension = VSIR_DIMENSION_VEC4;
++        ins->src[0].swizzle = VKD3D_SHADER_NO_SWIZZLE;
++        ins->src[1] = src;
++        if (!vsir_operand_clone_indirect_indices(&ins->src[1].reg, program))
++            return VKD3D_ERROR_OUT_OF_MEMORY;
++    }
++    ins = vsir_program_iterator_next(it);
++    if (!vsir_instruction_init_with_params(program, ins, &location, VSIR_OP_SAMPLE, 1, 3))
++        return VKD3D_ERROR_OUT_OF_MEMORY;
++    ins->dst[0] = dst;
++    vsir_src_operand_init_temp_f32v4(&ins->src[0], coords);
++    ins->src[0].swizzle = VKD3D_SHADER_SWIZZLE(X, Y, Y, Y);
++    vsir_src_operand_init_resource(&ins->src[1], idx + 1, idx + 1);
++    vsir_src_operand_init_sampler(&ins->src[2], idx + 1, idx + 1);
++    return VKD3D_OK;
++
++unsupported:
++    vkd3d_shader_error(message_context, &pad->location, VKD3D_SHADER_ERROR_VSIR_NOT_IMPLEMENTED,
++            "Unsupported TEXM3x2 pair or sampler state.");
++    return VKD3D_ERROR_NOT_IMPLEMENTED;
++}
++
+ static enum vkd3d_result vsir_program_lower_dcl_input(struct vsir_program *program,
+         struct vkd3d_shader_instruction *ins, struct vsir_transformation_context *ctx)
+ {
+@@ -3131,10 +3236,29 @@
+     struct vkd3d_shader_message_context *message_context = ctx->message_context;
+     struct vkd3d_shader_instruction *ins;
+     unsigned int tmp_idx = ~0u;
++    uint32_t texture_written_mask = 0, texture_pad_mask = 0;
+
+     for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+     {
+         enum vkd3d_result ret;
++
++        for (unsigned int i = 0; i < ins->src_count; ++i)
++        {
++            const struct vsir_operand *reg = &ins->src[i].reg;
++            if (reg->type == VKD3DSPR_TEXTURE && reg->idx[0].offset < 4
++                    && texture_pad_mask & (1u << reg->idx[0].offset))
++            {
++                vkd3d_shader_error(message_context, &ins->location, VKD3D_SHADER_ERROR_VSIR_NOT_IMPLEMENTED,
++                        "Unsupported read of a TEXM3x2PAD result.");
++                return VKD3D_ERROR_NOT_IMPLEMENTED;
++            }
++        }
++        for (unsigned int i = 0; i < ins->dst_count; ++i)
++        {
++            const struct vsir_operand *reg = &ins->dst[i].reg;
++            if (reg->type == VKD3DSPR_TEXTURE && reg->idx[0].offset < 4 && ins->opcode != VSIR_OP_TEXM3x2PAD)
++                texture_written_mask |= 1u << reg->idx[0].offset;
++        }
+
+         switch (ins->opcode)
+         {
+@@ -3155,8 +3279,9 @@
+                 ret = vsir_program_lower_rep(program, &it);
+                 break;
+
++            case VSIR_OP_BREAKC:
+             case VSIR_OP_IFC:
+-                ret = vsir_program_lower_ifc(program, &it, &tmp_idx, message_context);
++                ret = vsir_program_lower_conditional_comparison(program, &it, &tmp_idx, message_context);
+                 break;
+
+             case VSIR_OP_LRP:
+@@ -3234,9 +3359,20 @@
+                 ret = vsir_program_lower_texldl(program, ins);
+                 break;
+
++            case VSIR_OP_TEXM3x2PAD:
++            {
++                unsigned int idx = ins->dst[0].reg.idx[0].offset;
++                ret = vsir_program_lower_texm3x2(program, &it, texture_written_mask, message_context);
++                if (ret >= 0)
++                {
++                    texture_pad_mask |= 1u << idx;
++                    texture_written_mask |= 1u << (idx + 1);
++                }
++                break;
++            }
++
+             case VSIR_OP_TEXDP3:
+             case VSIR_OP_TEXDP3TEX:
+-            case VSIR_OP_TEXM3x2PAD:
+             case VSIR_OP_TEXM3x2TEX:
+             case VSIR_OP_TEXM3x3DIFF:
+             case VSIR_OP_TEXM3x3PAD:
+@@ -5324,6 +5460,7 @@
+ {
+     struct flat_constant_def *defs;
+     size_t def_count, defs_capacity;
++    unsigned int indexed_float_bank;
+ };
+
+ static bool get_flat_constant_register_type(const struct vsir_operand *reg,
+@@ -5369,6 +5506,18 @@
+
+     if (!get_flat_constant_register_type(&src->reg, &set, &index, &rel_addr))
+         return;
++
++    if (set == VKD3D_SHADER_D3DBC_FLOAT_CONSTANT_REGISTER && rel_addr
++            && normaliser->indexed_float_bank != ~0u)
++    {
++        src->reg.type = VKD3DSPR_IDXTEMP;
++        src->reg.idx[0].offset = normaliser->indexed_float_bank;
++        src->reg.idx[0].rel_addr = NULL;
++        src->reg.idx[1].offset = index;
++        src->reg.idx[1].rel_addr = rel_addr;
++        src->reg.idx_count = 2;
++        return;
++    }
+
+     for (i = 0; i < normaliser->def_count; ++i)
+     {
+@@ -5397,13 +5546,73 @@
+     src->reg.idx_count = 3;
+ }
+
++static enum vkd3d_result vsir_program_materialise_flat_float_constants(struct vsir_program *program,
++        struct vsir_transformation_context *ctx, struct flat_constants_normaliser *normaliser)
++{
++    const struct vkd3d_shader_descriptor_info1 *descriptor;
++    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions), init;
++    struct vkd3d_shader_instruction *ins;
++    struct vkd3d_shader_location loc;
++    unsigned int count = 0, i;
++
++    for (i = 0; i < normaliser->def_count; ++i)
++    {
++        if (normaliser->defs[i].set == VKD3D_SHADER_D3DBC_FLOAT_CONSTANT_REGISTER)
++            count = max(count, normaliser->defs[i].index + 1);
++    }
++    if (!count)
++        return VKD3D_OK;
++
++    descriptor = vkd3d_shader_find_descriptor(&program->descriptors, VKD3D_SHADER_DESCRIPTOR_TYPE_CBV,
++            VKD3D_SHADER_D3DBC_FLOAT_CONSTANT_REGISTER);
++    if (descriptor)
++        count = max(count, descriptor->buffer_size / 16);
++
++    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
++    {
++        if (!vsir_instruction_is_dcl(ins) && ins->opcode != VSIR_OP_NOP)
++            break;
++    }
++    if (!ins)
++        return VKD3D_OK;
++    loc = ins->location;
++    normaliser->indexed_float_bank = vsir_program_get_idxtemp_count(program);
++    if (!vsir_program_iterator_dcl_indexable_temp_before(ctx, &it, normaliser->indexed_float_bank, count))
++        return VKD3D_ERROR_OUT_OF_MEMORY;
++    if (!(ins = vsir_program_iterator_insert_before(&it, &init, count)))
++        return VKD3D_ERROR_OUT_OF_MEMORY;
++
++    /* Relative reads need the selected register, not the DEF at their base.
++     * Reuse the indexable-register representation with DEF values overriding
++     * external constants in the same bank. Static reads remain unchanged. */
++    for (i = 0; i < count; ++i)
++    {
++        if (!vsir_instruction_init_with_params(program, ins, &loc, VSIR_OP_MOV, 1, 1))
++            return VKD3D_ERROR_OUT_OF_MEMORY;
++        vsir_dst_operand_init(&ins->dst[0], VKD3DSPR_IDXTEMP, VSIR_DATA_F32, 2);
++        ins->dst[0].reg.dimension = VSIR_DIMENSION_VEC4;
++        ins->dst[0].reg.idx[0].offset = normaliser->indexed_float_bank;
++        ins->dst[0].reg.idx[1].offset = i;
++        ins->dst[0].write_mask = VKD3DSP_WRITEMASK_ALL;
++        vsir_src_operand_init(&ins->src[0], VKD3DSPR_CONST, VSIR_DATA_F32, 1);
++        ins->src[0].reg.dimension = VSIR_DIMENSION_VEC4;
++        ins->src[0].reg.idx[0].offset = i;
++        ins->src[0].swizzle = VKD3D_SHADER_NO_SWIZZLE;
++        shader_register_normalise_flat_constants(&ins->src[0], normaliser);
++        ins = vsir_program_iterator_next(&init);
++    }
++    return VKD3D_OK;
++}
++
+ static enum vkd3d_result vsir_program_normalise_flat_constants(struct vsir_program *program,
+         struct vsir_transformation_context *ctx)
+ {
+     struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+-    struct flat_constants_normaliser normaliser = {0};
++    struct flat_constants_normaliser normaliser = {.indexed_float_bank = ~0u};
+     struct vkd3d_shader_instruction *ins;
++    bool relative_float_constants = false;
+     unsigned int i;
++    int ret;
+
+     for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+     {
+@@ -5432,9 +5641,23 @@
+         {
+             for (i = 0; i < ins->src_count; ++i)
+             {
+-                shader_register_normalise_flat_constants(&ins->src[i], &normaliser);
++                if (ins->src[i].reg.type == VKD3DSPR_CONST && ins->src[i].reg.idx[0].rel_addr)
++                    relative_float_constants = true;
+             }
+         }
++    }
++
++    if (relative_float_constants
++            && (ret = vsir_program_materialise_flat_float_constants(program, ctx, &normaliser)) < 0)
++    {
++        vkd3d_free(normaliser.defs);
++        return ret;
++    }
++
++    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
++    {
++        for (i = 0; i < ins->src_count; ++i)
++            shader_register_normalise_flat_constants(&ins->src[i], &normaliser);
+     }
+
+     vkd3d_free(normaliser.defs);
+--- a/libs/vkd3d-shader/hlsl_codegen.c
++++ b/libs/vkd3d-shader/hlsl_codegen.c
+@@ -2490,6 +2490,9 @@
+     }
+ }
+ 
++static struct hlsl_ir_node *skip_legacy_float_casts(struct hlsl_ir_node *node);
++static bool same_legacy_float_value(struct hlsl_ir_node *a, struct hlsl_ir_node *b);
++
+ static bool copy_propagation_replace_with_single_instr(struct hlsl_ctx *ctx,
+         const struct copy_propagation_state *state, const struct hlsl_ir_load *load,
+         uint32_t swizzle, struct hlsl_ir_node *instr)
+@@ -2501,6 +2504,8 @@
+     unsigned int time = load->node.index;
+     unsigned int start, count, i;
+     uint32_t ret_swizzle = 0;
++    bool legacy_float = ctx->profile->major_version < 4 && instr->data_type->class <= HLSL_CLASS_VECTOR
++            && (instr->data_type->e.numeric.type == HLSL_TYPE_FLOAT || instr->data_type->e.numeric.type == HLSL_TYPE_HALF);
+ 
+     if (!hlsl_component_index_range_from_deref(ctx, deref, &start, &count))
+         return false;
+@@ -2508,22 +2513,37 @@
+     for (i = 0; i < instr_component_count; ++i)
+     {
+         struct copy_propagation_value *value;
++        struct hlsl_ir_node *source;
++        unsigned int component;
+ 
+         if (!(value = copy_propagation_get_value(state, var, start + hlsl_swizzle_get_component(swizzle, i),
+                 time)))
+             return false;
+ 
++        source = value->node;
++        component = value->component;
++        if (legacy_float)
++        {
++            /* Legacy half constructors retain float storage. Recover their
++             * common source before testing whether a vector is one copy. */
++            source = skip_legacy_float_casts(source);
++            while (source->type == HLSL_IR_SWIZZLE)
++            {
++                component = hlsl_swizzle_get_component(hlsl_ir_swizzle(source)->u.vector, component);
++                source = skip_legacy_float_casts(hlsl_ir_swizzle(source)->val.node);
++            }
++        }
+         if (!new_instr)
+         {
+-            new_instr = value->node;
+-        }
+-        else if (new_instr != value->node)
++            new_instr = source;
++        }
++        else if (new_instr != source && !(legacy_float && same_legacy_float_value(new_instr, source)))
+         {
+             TRACE_(copyprop)("No single source for propagating load from %s[%u-%u]%s\n",
+                     var->name, start, start + count, debug_hlsl_swizzle(swizzle, instr_component_count));
+             return false;
+         }
+-        hlsl_swizzle_set_component(&ret_swizzle, i, value->component);
++        hlsl_swizzle_set_component(&ret_swizzle, i, component);
+     }
+ 
+     TRACE_(copyprop)("Load from %s[%u-%u]%s propagated as instruction %p%s.\n",
+@@ -2540,6 +2560,16 @@
+         new_instr = swizzle_node;
+     }
+ 
++    if (legacy_float && new_instr->data_type->e.numeric.type != instr->data_type->e.numeric.type)
++    {
++        struct hlsl_ir_node *cast;
++
++        if (!(cast = hlsl_new_cast(ctx, new_instr, instr->data_type, &instr->loc)))
++            return false;
++        list_add_before(&instr->entry, &cast->entry);
++        new_instr = cast;
++    }
++
+     hlsl_replace_node(instr, new_instr);
+     return true;
+ }
+@@ -2552,6 +2582,8 @@
+     const struct hlsl_deref *deref = &load->src;
+     const struct hlsl_ir_var *var = deref->var;
+     struct hlsl_constant_value values = {0};
++    double literal_value[4] = {0};
++    unsigned int literal_mask = 0;
+     unsigned int time = load->node.index;
+     unsigned int start, count, i;
+     struct hlsl_ir_node *cons;
+@@ -2568,10 +2600,17 @@
+             return false;
+ 
+         values.u[i] = hlsl_ir_constant(value->node)->value.u[value->component];
++        if (hlsl_ir_constant(value->node)->literal_mask & (1u << value->component))
++        {
++            literal_value[i] = hlsl_ir_constant(value->node)->literal_value[value->component];
++            literal_mask |= 1u << i;
++        }
+     }
+ 
+     if (!(cons = hlsl_new_constant(ctx, instr->data_type, &values, &instr->loc)))
+         return false;
++    memcpy(hlsl_ir_constant(cons)->literal_value, literal_value, sizeof(literal_value));
++    hlsl_ir_constant(cons)->literal_mask = literal_mask;
+     list_add_before(&instr->entry, &cons->entry);
+ 
+     TRACE_(copyprop)("Load from %s[%u-%u]%s turned into a constant %p.\n",
+@@ -3355,8 +3394,10 @@
+     if (expr->node.data_type->class > HLSL_CLASS_VECTOR)
+         return;
+ 
+-    /* These are the only current ops that are not per-component. */
+-    if (expr->op == HLSL_OP1_COS_REDUCED || expr->op == HLSL_OP1_SIN_REDUCED
++    /* Do not vectorize cross-component operations or change scalar POW's
++     * profile-dependent lowering into the distinct vector-power operation. */
++    if (expr->op == HLSL_OP1_COS_REDUCED || expr->op == HLSL_OP1_SIN_REDUCED || expr->op == HLSL_OP1_NRM
++            || expr->op == HLSL_OP2_POW
+             || expr->op == HLSL_OP2_DOT || expr->op == HLSL_OP3_DP2ADD)
+         return;
+ 
+@@ -4724,6 +4765,23 @@
+             || lower_conditional_block_discard_neg(ctx, instr, flatten_ctx->cond, flatten_ctx->is_then);
+ }
+ 
++static bool sm1_is_reserved_boolean(struct hlsl_ctx *ctx, const struct hlsl_ir_var *var)
++{
++    return ctx->profile->type == VKD3D_SHADER_TYPE_VERTEX && hlsl_version_ge(ctx, 2, 0)
++            && hlsl_version_lt(ctx, 4, 0) && var->is_uniform && var->reg_reservation.reg_type == 'b'
++            && var->data_type->class == HLSL_CLASS_SCALAR && var->data_type->e.numeric.type == HLSL_TYPE_BOOL;
++}
++
++static struct hlsl_ir_var *sm1_reserved_boolean_load(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr)
++{
++    struct hlsl_ir_load *load;
++
++    if (instr->type != HLSL_IR_LOAD)
++        return NULL;
++    load = hlsl_ir_load(instr);
++    return sm1_is_reserved_boolean(ctx, load->src.var) ? load->src.var : NULL;
++}
++
+ static bool flatten_conditional_branches(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
+ {
+     struct flatten_conditional_block_ctx flatten_ctx;
+@@ -4735,6 +4793,10 @@
+     iff = hlsl_ir_if(instr);
+ 
+     if (iff->flatten_type == HLSL_IF_FORCE_BRANCH)
++        return false;
++
++    /* VS 2.0 supports static Boolean branches, despite not supporting IFC. */
++    if (iff->flatten_type != HLSL_IF_FORCE_FLATTEN && sm1_reserved_boolean_load(ctx, iff->condition.node))
+         return false;
+ 
+     force_flatten = iff->flatten_type == HLSL_IF_FORCE_FLATTEN
+@@ -5515,6 +5577,387 @@
+     if (!is_float)
+         ret = hlsl_block_add_cast(ctx, block, ret, instr->data_type, &instr->loc);
+     return ret;
++}
++
++/* Preserve the multiplication trees emitted by the game's D3DX 9.12 compiler.
++ * Only independently qualified constant exponents are strength-reduced here. */
++static struct hlsl_ir_node *lower_legacy_pow(struct hlsl_ctx *ctx,
++        struct hlsl_ir_node *instr, struct hlsl_block *block)
++{
++    struct hlsl_ir_node *base, *exponent, *result = NULL, *square, *fourth;
++    struct hlsl_ir_expr *expr;
++    float value = 0.0f;
++    unsigned int i;
++
++    if (instr->type != HLSL_IR_EXPR || (expr = hlsl_ir_expr(instr))->op != HLSL_OP2_POW)
++        return NULL;
++    base = expr->operands[0].node;
++    exponent = expr->operands[1].node;
++    if (exponent->type == HLSL_IR_CONSTANT && instr->data_type->e.numeric.type == HLSL_TYPE_FLOAT
++            && instr->data_type->e.numeric.dimx == 1)
++    {
++        const struct hlsl_ir_constant *constant = hlsl_ir_constant(exponent);
++        value = constant->value.u[0].f;
++        if (value == 0.0f)
++        {
++            struct hlsl_constant_value one = {0};
++            for (i = 0; i < instr->data_type->e.numeric.dimx; ++i)
++                one.u[i].f = 1.0f;
++            return hlsl_block_add_constant(ctx, block, instr->data_type, &one, &instr->loc);
++        }
++        if (value == 1.0f || value == -1.0f)
++            result = base;
++        else if (value == 0.5f || value == -0.5f)
++        {
++            result = hlsl_block_add_unary_expr(ctx, block, HLSL_OP1_RSQ, base, &instr->loc);
++            return value < 0.0f ? result : hlsl_block_add_unary_expr(ctx, block, HLSL_OP1_RCP, result, &instr->loc);
++        }
++        else if (value == 2.0f || value == -2.0f || value == 3.0f || value == -3.0f
++                || value == 4.0f || value == -4.0f || value == 5.0f || value == 6.0f || value == 8.0f
++                || (ctx->profile->major_version == 1 && (value == 16.0f || value == 128.0f)))
++        {
++            square = hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_MUL, base, base);
++            if (value == 2.0f || value == -2.0f)
++                result = square;
++            else if (value == 3.0f || value == -3.0f)
++                result = hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_MUL, square, base);
++            else
++            {
++                fourth = hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_MUL, square, square);
++                if (value == 4.0f || value == -4.0f)
++                    result = fourth;
++                else if (value == 5.0f)
++                    result = hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_MUL, fourth, base);
++                else if (value == 6.0f)
++                    result = hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_MUL, square, fourth);
++                else
++                {
++                    result = fourth;
++                    for (i = 4; i < (unsigned int)value; i *= 2)
++                        result = hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_MUL, result, result);
++                }
++            }
++        }
++        if (result)
++            return value < 0.0f ? hlsl_block_add_unary_expr(ctx, block, HLSL_OP1_RCP, result, &instr->loc) : result;
++    }
++
++    if (ctx->profile->major_version >= 2 && instr->data_type->e.numeric.dimx == 1 && base->type != HLSL_IR_CONSTANT)
++        return NULL;
++    result = hlsl_block_add_unary_expr(ctx, block, HLSL_OP1_LOG2, base, &instr->loc);
++    result = hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_MUL, exponent, result);
++    return hlsl_block_add_unary_expr(ctx, block, HLSL_OP1_EXP2, result, &instr->loc);
++}
++
++static struct hlsl_ir_node *skip_legacy_float_casts(struct hlsl_ir_node *node)
++{
++    while (node->type == HLSL_IR_EXPR && hlsl_ir_expr(node)->op == HLSL_OP1_CAST)
++    {
++        struct hlsl_ir_node *source = hlsl_ir_expr(node)->operands[0].node;
++        enum hlsl_base_type from = source->data_type->e.numeric.type, to = node->data_type->e.numeric.type;
++        if ((from != HLSL_TYPE_FLOAT && from != HLSL_TYPE_HALF) || (to != HLSL_TYPE_FLOAT && to != HLSL_TYPE_HALF)
++                || source->data_type->e.numeric.dimx != node->data_type->e.numeric.dimx
++                || ((source->data_type->modifiers | node->data_type->modifiers) & HLSL_MODIFIER_PRECISE))
++            break;
++        node = source;
++    }
++    return node;
++}
++
++static bool same_legacy_float_value(struct hlsl_ir_node *a, struct hlsl_ir_node *b)
++{
++    struct hlsl_ir_load *load_a, *load_b;
++
++    a = skip_legacy_float_casts(a);
++    b = skip_legacy_float_casts(b);
++    if (a == b)
++        return true;
++    if (a->type != b->type || a->data_type->e.numeric.dimx != b->data_type->e.numeric.dimx)
++        return false;
++    if (a->type == HLSL_IR_SWIZZLE)
++        return hlsl_ir_swizzle(a)->u.vector == hlsl_ir_swizzle(b)->u.vector
++                && same_legacy_float_value(hlsl_ir_swizzle(a)->val.node, hlsl_ir_swizzle(b)->val.node);
++    if (a->type != HLSL_IR_LOAD)
++        return false;
++    load_a = hlsl_ir_load(a);
++    load_b = hlsl_ir_load(b);
++    return load_a->src.var == load_b->src.var
++            && (load_a->src.var->is_uniform || load_a->src.var->is_input_semantic)
++            && !load_a->src.path_len && !load_b->src.path_len
++            && !load_a->src.rel_offset.node && !load_b->src.rel_offset.node
++            && load_a->src.const_offset == load_b->src.const_offset;
++}
++
++static bool legacy_float_constant_source(struct hlsl_ir_node *node)
++{
++    node = skip_legacy_float_casts(node);
++    while (node->type == HLSL_IR_SWIZZLE)
++        node = skip_legacy_float_casts(hlsl_ir_swizzle(node)->val.node);
++    return node->type == HLSL_IR_CONSTANT || (node->type == HLSL_IR_LOAD && hlsl_ir_load(node)->src.var->is_uniform);
++}
++
++static struct hlsl_ir_var *legacy_float_input_source(struct hlsl_ir_node *node)
++{
++    node = skip_legacy_float_casts(node);
++    while (node->type == HLSL_IR_SWIZZLE)
++        node = skip_legacy_float_casts(hlsl_ir_swizzle(node)->val.node);
++    return node->type == HLSL_IR_LOAD && hlsl_ir_load(node)->src.var->is_input_semantic
++            ? hlsl_ir_load(node)->src.var : NULL;
++}
++
++static bool legacy_single_use_chain(struct hlsl_ir_node *outer, struct hlsl_ir_node *inner)
++{
++    struct hlsl_src *use;
++    unsigned int count;
++
++    for (;; outer = hlsl_ir_expr(outer)->operands[0].node)
++    {
++        count = 0;
++        LIST_FOR_EACH_ENTRY(use, &outer->uses, struct hlsl_src, entry)
++            ++count;
++        if (count != 1)
++            return false;
++        if (outer == inner)
++            return true;
++        VKD3D_ASSERT(outer->type == HLSL_IR_EXPR && hlsl_ir_expr(outer)->op == HLSL_OP1_CAST);
++    }
++}
++
++static struct hlsl_ir_node *fold_legacy_scale(struct hlsl_ctx *ctx,
++        struct hlsl_ir_node *instr, struct hlsl_block *block)
++{
++    struct hlsl_ir_expr *outer, *inner;
++    struct hlsl_ir_node *factor, *value, *other;
++    unsigned int i, j;
++
++    if (instr->type != HLSL_IR_EXPR || (outer = hlsl_ir_expr(instr))->op != HLSL_OP2_MUL
++            || !hlsl_type_is_floating_point(instr->data_type)
++            || (instr->data_type->modifiers & HLSL_MODIFIER_PRECISE))
++        return NULL;
++    for (i = 0; i < 2; ++i)
++    {
++        factor = skip_legacy_float_casts(outer->operands[i].node);
++        value = skip_legacy_float_casts(outer->operands[1-i].node);
++        if (value->type != HLSL_IR_EXPR
++                || (value->data_type->modifiers & HLSL_MODIFIER_PRECISE))
++            continue;
++        inner = hlsl_ir_expr(value);
++        if (factor->type == HLSL_IR_CONSTANT && inner->op == HLSL_OP2_ADD
++                && same_legacy_float_value(inner->operands[0].node, inner->operands[1].node))
++        {
++            other = hlsl_block_add_float_constant(ctx, block, 2.0f, &instr->loc);
++            other = hlsl_block_add_cast(ctx, block, other, instr->data_type, &instr->loc);
++            factor = hlsl_block_add_cast(ctx, block, factor, instr->data_type, &instr->loc);
++            factor = hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_MUL, other, factor);
++            value = hlsl_block_add_cast(ctx, block, inner->operands[0].node, instr->data_type, &instr->loc);
++            return hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_MUL, value, factor);
++        }
++        if (inner->op != HLSL_OP2_MUL)
++            continue;
++        for (j = 0; j < 2; ++j)
++        {
++            other = skip_legacy_float_casts(inner->operands[j].node);
++            if (other->type != HLSL_IR_CONSTANT)
++                continue;
++            if (factor->type != HLSL_IR_CONSTANT)
++            {
++                if (!legacy_single_use_chain(outer->operands[1-i].node, value))
++                    continue;
++                /* The native compiler leaves a literal scale last unless
++                 * the rounded intermediate is needed by another consumer. */
++                factor = hlsl_block_add_cast(ctx, block, factor, instr->data_type, &instr->loc);
++                value = hlsl_block_add_cast(ctx, block, inner->operands[1-j].node, instr->data_type, &instr->loc);
++                value = hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_MUL, factor, value);
++                other = hlsl_block_add_cast(ctx, block, other, instr->data_type, &instr->loc);
++                return hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_MUL, value, other);
++            }
++            /* Fold the literal coefficient before the dynamic multiply, as
++             * the original compiler does before contracting the final MAD. */
++            factor = hlsl_block_add_cast(ctx, block, factor, instr->data_type, &instr->loc);
++            other = hlsl_block_add_cast(ctx, block, other, instr->data_type, &instr->loc);
++            factor = hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_MUL, other, factor);
++            value = hlsl_block_add_cast(ctx, block, inner->operands[1-j].node, instr->data_type, &instr->loc);
++            return hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_MUL, value, factor);
++        }
++    }
++    return NULL;
++}
++
++static struct hlsl_ir_node *cancel_legacy_addend(struct hlsl_ctx *ctx,
++        struct hlsl_ir_node *instr, struct hlsl_block *block)
++{
++    struct hlsl_ir_expr *outer, *inner;
++    struct hlsl_ir_node *value, *candidate, *term, *result;
++    unsigned int i, j;
++
++    if (instr->type != HLSL_IR_EXPR || (outer = hlsl_ir_expr(instr))->op != HLSL_OP2_ADD
++            || !hlsl_type_is_floating_point(instr->data_type)
++            || (instr->data_type->modifiers & HLSL_MODIFIER_PRECISE))
++        return NULL;
++    for (i = 0; i < 2; ++i)
++    {
++        value = outer->operands[i].node;
++        candidate = skip_legacy_float_casts(outer->operands[1-i].node);
++        if (candidate->type != HLSL_IR_EXPR || (inner = hlsl_ir_expr(candidate))->op != HLSL_OP2_ADD
++                || (candidate->data_type->modifiers & HLSL_MODIFIER_PRECISE))
++            continue;
++        for (j = 0; j < 2; ++j)
++        {
++            term = skip_legacy_float_casts(inner->operands[j].node);
++            if (term->type != HLSL_IR_EXPR || hlsl_ir_expr(term)->op != HLSL_OP1_NEG)
++                continue;
++            term = hlsl_ir_expr(term)->operands[0].node;
++            if (!same_legacy_float_value(value, term))
++                continue;
++            result = inner->operands[1-j].node;
++            return hlsl_block_add_cast(ctx, block, result, instr->data_type, &instr->loc);
++        }
++    }
++    return NULL;
++}
++
++static struct hlsl_ir_node *combine_legacy_lrp(struct hlsl_ctx *ctx,
++        struct hlsl_ir_node *instr, struct hlsl_block *block)
++{
++    struct hlsl_ir_expr *mad, *add;
++    struct hlsl_ir_node *difference, *negative, *a, *b, *weight, *args[HLSL_MAX_OPERANDS];
++    struct hlsl_ir_var *input_a, *input_b, *input_weight;
++    struct hlsl_src *use;
++    unsigned int uses = 0, i, j;
++
++    if (ctx->profile->type != VKD3D_SHADER_TYPE_PIXEL || ctx->profile->major_version != 2
++            || instr->type != HLSL_IR_EXPR || (mad = hlsl_ir_expr(instr))->op != HLSL_OP3_MAD
++            || !hlsl_type_is_floating_point(instr->data_type)
++            || (instr->data_type->modifiers & HLSL_MODIFIER_PRECISE))
++        return NULL;
++    a = mad->operands[2].node;
++    for (i = 0; i < 2; ++i)
++    {
++        difference = skip_legacy_float_casts(mad->operands[i].node);
++        if (difference->type != HLSL_IR_EXPR || (add = hlsl_ir_expr(difference))->op != HLSL_OP2_ADD
++                || (difference->data_type->modifiers & HLSL_MODIFIER_PRECISE))
++            continue;
++        uses = 0;
++        LIST_FOR_EACH_ENTRY(use, &difference->uses, struct hlsl_src, entry)
++            ++uses;
++        if (uses != 1)
++            continue;
++        weight = mad->operands[1-i].node;
++        for (j = 0; j < 2; ++j)
++        {
++            negative = skip_legacy_float_casts(add->operands[j].node);
++            if (negative->type != HLSL_IR_EXPR || hlsl_ir_expr(negative)->op != HLSL_OP1_NEG
++                    || !same_legacy_float_value(hlsl_ir_expr(negative)->operands[0].node, a))
++                continue;
++            b = add->operands[1-j].node;
++            if (legacy_float_constant_source(a) + legacy_float_constant_source(b)
++                    + legacy_float_constant_source(weight) > 1)
++                continue;
++            input_a = legacy_float_input_source(a);
++            input_b = legacy_float_input_source(b);
++            input_weight = legacy_float_input_source(weight);
++            if ((input_a && input_b && input_a != input_b)
++                    || (input_a && input_weight && input_a != input_weight)
++                    || (input_b && input_weight && input_b != input_weight))
++                continue;
++            /* D3DX's SM2 pixel LRP keeps two rounded multiply-adds, unlike
++             * MAD(t, b-a, a). Endpoint products already absorbed into the
++             * subtraction and shared differences must retain their MAD form. */
++            args[0] = hlsl_block_add_unary_expr(ctx, block, HLSL_OP1_NEG, weight, &instr->loc);
++            args[1] = hlsl_block_add_cast(ctx, block, a, instr->data_type, &instr->loc);
++            args[2] = args[1];
++            args[2] = hlsl_block_add_expr(ctx, block, HLSL_OP3_MAD, args, instr->data_type, &instr->loc);
++            args[0] = weight;
++            args[1] = hlsl_block_add_cast(ctx, block, b, instr->data_type, &instr->loc);
++            return hlsl_block_add_expr(ctx, block, HLSL_OP3_MAD, args, instr->data_type, &instr->loc);
++        }
++    }
++    return NULL;
++}
++
++struct legacy_product_uses
++{
++    struct hlsl_ir_node *product;
++    unsigned int count;
++};
++
++static bool discount_dead_legacy_uses(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
++{
++    struct legacy_product_uses *uses = context;
++    unsigned int i;
++
++    if (!list_empty(&instr->uses))
++        return false;
++    if (instr->type == HLSL_IR_EXPR)
++    {
++        for (i = 0; i < HLSL_MAX_OPERANDS; ++i)
++            if (hlsl_ir_expr(instr)->operands[i].node == uses->product)
++                --uses->count;
++    }
++    else if (instr->type == HLSL_IR_SWIZZLE && hlsl_ir_swizzle(instr)->val.node == uses->product)
++        --uses->count;
++    return false;
++}
++
++static bool combine_legacy_mad(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
++{
++    struct hlsl_ir_expr *add, *product = NULL;
++    struct hlsl_ir_node *args[HLSL_MAX_OPERANDS], *candidate;
++    struct hlsl_block block;
++    struct legacy_product_uses uses;
++    struct hlsl_src *use;
++    unsigned int i, best_uses = UINT_MAX, best_index = 0;
++    bool negate, best_negate = false;
++
++    if (instr->type != HLSL_IR_EXPR || (add = hlsl_ir_expr(instr))->op != HLSL_OP2_ADD
++            || !hlsl_type_is_floating_point(instr->data_type)
++            || (instr->data_type->modifiers & HLSL_MODIFIER_PRECISE))
++        return false;
++    if (same_legacy_float_value(add->operands[0].node, add->operands[1].node))
++        return false;
++    for (i = 0; i < 2; ++i)
++    {
++        candidate = skip_legacy_float_casts(add->operands[i].node);
++        negate = candidate->type == HLSL_IR_EXPR && hlsl_ir_expr(candidate)->op == HLSL_OP1_NEG;
++        if (negate)
++            candidate = skip_legacy_float_casts(hlsl_ir_expr(candidate)->operands[0].node);
++        if (candidate->type != HLSL_IR_EXPR || hlsl_ir_expr(candidate)->op != HLSL_OP2_MUL
++                || (candidate->data_type->modifiers & HLSL_MODIFIER_PRECISE))
++            continue;
++        uses.product = candidate;
++        uses.count = 0;
++        LIST_FOR_EACH_ENTRY(use, &candidate->uses, struct hlsl_src, entry)
++            ++uses.count;
++        hlsl_transform_ir(ctx, discount_dead_legacy_uses, context, &uses);
++        if (uses.count < best_uses)
++        {
++            product = hlsl_ir_expr(candidate);
++            best_uses = uses.count;
++            best_index = i;
++            best_negate = negate;
++        }
++    }
++    if (!product)
++        return false;
++    hlsl_block_init(&block);
++    /* Prefer contracting the unshared product. The other product keeps its
++     * rounded value for its independent consumer; equal uses keep order. */
++    args[0] = product->operands[0].node;
++    if (best_negate)
++        args[0] = hlsl_block_add_unary_expr(ctx, &block, HLSL_OP1_NEG, args[0], &instr->loc);
++    args[1] = product->operands[1].node;
++    args[2] = add->operands[1 - best_index].node;
++    args[0] = hlsl_block_add_cast(ctx, &block, args[0], instr->data_type, &instr->loc);
++    args[1] = hlsl_block_add_cast(ctx, &block, args[1], instr->data_type, &instr->loc);
++    candidate = hlsl_block_add_expr(ctx, &block, HLSL_OP3_MAD, args, instr->data_type, &instr->loc);
++    if (!candidate)
++    {
++        hlsl_block_cleanup(&block);
++        return false;
++    }
++    list_move_before(&instr->entry, &block.instrs);
++    hlsl_replace_node(instr, candidate);
++    return true;
+ }
+ 
+ /* Lower SQRT to RSQ + RCP. */
+@@ -6636,6 +7079,260 @@
+     compute_liveness_recurse(body, 0, 0);
+ }
+ 
++struct component_liveness_var
++{
++    struct rb_entry entry;
++    struct hlsl_ir_var *var;
++    unsigned int last_read[];
++};
++
++struct component_liveness
++{
++    struct rb_tree vars;
++    struct hlsl_block *body;
++    struct component_load_usage
++    {
++        unsigned int known_uses, mask;
++    } *loads;
++};
++
++static int component_liveness_compare(const void *key, const struct rb_entry *entry)
++{
++    const struct component_liveness_var *var = RB_ENTRY_VALUE(entry, struct component_liveness_var, entry);
++    uintptr_t a = (uintptr_t)key, b = (uintptr_t)var->var;
++
++    return (a > b) - (a < b);
++}
++
++static void component_liveness_destroy(struct rb_entry *entry, void *context)
++{
++    vkd3d_free(RB_ENTRY_VALUE(entry, struct component_liveness_var, entry));
++}
++
++static struct component_liveness_var *component_liveness_get_var(struct hlsl_ctx *ctx,
++        struct component_liveness *state, struct hlsl_ir_var *var)
++{
++    unsigned int count = hlsl_type_component_count(var->data_type);
++    struct component_liveness_var *record;
++    struct rb_entry *entry;
++
++    if ((entry = rb_get(&state->vars, var)))
++        return RB_ENTRY_VALUE(entry, struct component_liveness_var, entry);
++    if (!(record = hlsl_alloc(ctx, offsetof(struct component_liveness_var, last_read) + count * sizeof(unsigned int))))
++        return NULL;
++    record->var = var;
++    rb_put(&state->vars, var, &record->entry);
++    return record;
++}
++
++static bool component_liveness_record_uses(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
++{
++    struct component_liveness *state = context;
++    struct hlsl_ir_node *source = NULL;
++    unsigned int mask = 0, i;
++
++    if (instr->type == HLSL_IR_SWIZZLE && instr->data_type->class <= HLSL_CLASS_VECTOR)
++    {
++        const struct hlsl_ir_swizzle *swizzle = hlsl_ir_swizzle(instr);
++        source = swizzle->val.node;
++        for (i = 0; i < instr->data_type->e.numeric.dimx; ++i)
++            mask |= 1u << hlsl_swizzle_get_component(swizzle->u.vector, i);
++    }
++    else if (instr->type == HLSL_IR_STORE)
++    {
++        const struct hlsl_ir_store *store = hlsl_ir_store(instr);
++        if (store->rhs.node->data_type->class <= HLSL_CLASS_VECTOR)
++        {
++            source = store->rhs.node;
++            mask = (1u << vkd3d_popcount(store->writemask)) - 1;
++        }
++    }
++    if (source && (source->type == HLSL_IR_LOAD
++            || (source->type == HLSL_IR_EXPR && hlsl_ir_expr(source)->op == HLSL_OP1_NRM)))
++    {
++        ++state->loads[source->index].known_uses;
++        state->loads[source->index].mask |= mask;
++    }
++    return false;
++}
++
++static void component_liveness_read_block(struct hlsl_ctx *ctx, struct component_liveness *state,
++        struct hlsl_block *block, unsigned int loop_last)
++{
++    struct hlsl_ir_node *instr;
++
++    LIST_FOR_EACH_ENTRY(instr, &block->instrs, struct hlsl_ir_node, entry)
++    {
++        if (instr->type == HLSL_IR_LOAD)
++        {
++            struct hlsl_ir_load *load = hlsl_ir_load(instr);
++            struct component_liveness_var *var = component_liveness_get_var(ctx, state, load->src.var);
++            unsigned int start, count, i, uses = 0, mask = ~0u;
++            unsigned int last_read = max(instr->index, loop_last);
++            struct hlsl_src *use;
++
++            if (!var)
++                return;
++            LIST_FOR_EACH_ENTRY(use, &instr->uses, struct hlsl_src, entry)
++                ++uses;
++            if (hlsl_component_index_range_from_deref(ctx, &load->src, &start, &count))
++            {
++                if (instr->data_type->class <= HLSL_CLASS_VECTOR && uses == state->loads[instr->index].known_uses)
++                    mask = state->loads[instr->index].mask;
++            }
++            else
++            {
++                start = 0;
++                count = hlsl_type_component_count(load->src.var->data_type);
++            }
++            for (i = 0; i < count; ++i)
++            {
++                if (mask == ~0u || (mask & (1u << i)))
++                    var->last_read[start + i] = max(var->last_read[start + i], last_read);
++            }
++        }
++        else if (instr->type == HLSL_IR_IF)
++        {
++            struct hlsl_ir_if *iff = hlsl_ir_if(instr);
++            component_liveness_read_block(ctx, state, &iff->then_block, loop_last);
++            component_liveness_read_block(ctx, state, &iff->else_block, loop_last);
++        }
++        else if (instr->type == HLSL_IR_LOOP)
++        {
++            struct hlsl_ir_loop *loop = hlsl_ir_loop(instr);
++            component_liveness_read_block(ctx, state, &loop->body, max(loop_last, loop->next_index));
++        }
++        else if (instr->type == HLSL_IR_SWITCH)
++        {
++            struct hlsl_ir_switch_case *c;
++            LIST_FOR_EACH_ENTRY(c, &hlsl_ir_switch(instr)->cases, struct hlsl_ir_switch_case, entry)
++                component_liveness_read_block(ctx, state, &c->body, loop_last);
++        }
++    }
++}
++
++static bool component_liveness_trim_store(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
++{
++    struct component_liveness *state = context;
++    unsigned int start, count, i, rhs_component = 0, retained = 0, mask = 0, swizzle = 0;
++    struct component_liveness_var *var;
++    struct hlsl_ir_store *store;
++    struct hlsl_ir_node *source;
++
++    if (instr->type != HLSL_IR_STORE || ctx->result)
++        return false;
++    store = hlsl_ir_store(instr);
++    if (store->lhs.var->is_output_semantic || store->lhs.var->is_tgsm
++            || store->rhs.node->data_type->class > HLSL_CLASS_VECTOR
++            || !hlsl_component_index_range_from_deref(ctx, &store->lhs, &start, &count))
++        return false;
++    if (!(var = component_liveness_get_var(ctx, state, store->lhs.var)))
++        return false;
++
++    for (i = 0; i < 4; ++i)
++    {
++        if (!(store->writemask & (1u << i)))
++            continue;
++        VKD3D_ASSERT(i < count);
++        if (var->last_read[start + i] >= instr->index)
++        {
++            mask |= 1u << i;
++            hlsl_swizzle_set_component(&swizzle, retained++, rhs_component);
++        }
++        ++rhs_component;
++    }
++    if (mask == store->writemask)
++        return false;
++    if (!mask)
++    {
++        list_remove(&instr->entry);
++        hlsl_free_instr(instr);
++        return true;
++    }
++    if (!(source = hlsl_new_swizzle(ctx, swizzle, retained, store->rhs.node, &instr->loc)))
++        return false;
++    list_add_before(&instr->entry, &source->entry);
++    hlsl_src_remove(&store->rhs);
++    hlsl_src_from_node(&store->rhs, source);
++    store->writemask = mask;
++    return true;
++}
++
++/* Keep the native choice between NRM and an independently consumed length. */
++static bool legacy_nrm_shares_length(struct hlsl_block *body, struct hlsl_ir_node *nrm)
++{
++    struct hlsl_ir_node *node, *value = hlsl_ir_expr(nrm)->operands[0].node;
++    bool found_nrm = false, found_dot = false;
++
++    LIST_FOR_EACH_ENTRY(node, &body->instrs, struct hlsl_ir_node, entry)
++    {
++        if (node == nrm)
++            found_nrm = true;
++        if (node->type == HLSL_IR_EXPR && hlsl_ir_expr(node)->op == HLSL_OP2_DOT
++                && same_legacy_float_value(hlsl_ir_expr(node)->operands[0].node, value)
++                && same_legacy_float_value(hlsl_ir_expr(node)->operands[1].node, value))
++            found_dot = true;
++    }
++    return found_nrm && found_dot;
++}
++
++static bool lower_partial_nrm(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
++{
++    struct component_liveness *state = context;
++    struct hlsl_ir_node *args[HLSL_MAX_OPERANDS] = {0}, *dot, *rsq, *result;
++    struct hlsl_ir_expr *expr;
++    struct hlsl_block block;
++    struct hlsl_src *use;
++    unsigned int uses = 0;
++
++    if (instr->type != HLSL_IR_EXPR || (expr = hlsl_ir_expr(instr))->op != HLSL_OP1_NRM)
++        return false;
++    LIST_FOR_EACH_ENTRY(use, &instr->uses, struct hlsl_src, entry)
++        ++uses;
++    if ((uses != state->loads[instr->index].known_uses || state->loads[instr->index].mask == 7)
++            && !legacy_nrm_shares_length(state->body, instr))
++        return false;
++
++    /* The original compiler expands normalization when fewer than xyz are
++     * consumed or its squared length is also used. NRM's zero-vector behavior
++     * is different, so retain that choice. */
++    hlsl_block_init(&block);
++    args[0] = args[1] = expr->operands[0].node;
++    dot = hlsl_block_add_expr(ctx, &block, HLSL_OP2_DOT, args,
++            hlsl_get_scalar_type(ctx, instr->data_type->e.numeric.type), &instr->loc);
++    rsq = hlsl_block_add_unary_expr(ctx, &block, HLSL_OP1_RSQ, dot, &instr->loc);
++    rsq = hlsl_block_add_swizzle(ctx, &block, HLSL_SWIZZLE(X, X, X, X), 3, rsq, &instr->loc);
++    result = hlsl_block_add_binary_expr(ctx, &block, HLSL_OP2_MUL, rsq, args[0]);
++    list_move_before(&instr->entry, &block.instrs);
++    hlsl_replace_node(instr, result);
++    return true;
++}
++
++/* Extend whole-variable last-read elimination to individual components.
++ * Unknown load users/indexes keep all components; reads in loops extend to
++ * the outer loop end, so a store can never disappear before a later iteration. */
++static bool trim_dead_store_components(struct hlsl_ctx *ctx, struct hlsl_block *body)
++{
++    struct component_liveness state;
++    unsigned int count;
++    bool progress;
++
++    if (ctx->result)
++        return false;
++    count = index_instructions(body, 1);
++    if (!(state.loads = hlsl_alloc(ctx, count * sizeof(*state.loads))))
++        return false;
++    state.body = body;
++    rb_init(&state.vars, component_liveness_compare);
++    hlsl_transform_ir(ctx, component_liveness_record_uses, body, &state);
++    component_liveness_read_block(ctx, &state, body, 0);
++    progress = hlsl_transform_ir(ctx, component_liveness_trim_store, body, &state);
++    progress |= hlsl_transform_ir(ctx, lower_partial_nrm, body, &state);
++    rb_destroy(&state.vars, component_liveness_destroy, NULL);
++    vkd3d_free(state.loads);
++    return progress;
++}
++
+ static void mark_vars_usage(struct hlsl_ctx *ctx)
+ {
+     struct hlsl_scope *scope;
+@@ -7090,7 +7787,9 @@
+         instr->reg.type = VKD3DSPR_TEMP;
+         instr->reg.id = ctx->temp_count++;
+     }
+-    else if (is_per_component)
++    /* Reserved Boolean loads lower to two branch-local writes of 0/1, not
++     * one SSA definition. Their merged value needs an ordinary temporary. */
++    else if (is_per_component || sm1_reserved_boolean_load(ctx, instr))
+     {
+         instr->reg.writemask = vkd3d_write_mask_from_component_count(instr->data_type->e.numeric.dimx);
+         instr->reg.allocation_size = 1;
+@@ -7495,6 +8194,7 @@
+     struct register_allocator allocator = {.type = VKD3DSPR_CONST}, allocator_used = {.type = VKD3DSPR_CONST};
+     struct register_allocator allocator_constint = {.type = VKD3DSPR_CONSTINT};
+     struct hlsl_ir_var *var;
++    unsigned int boolean_reservations = 0;
+ 
+     sort_uniforms_by_bind_count(ctx, HLSL_REGSET_NUMERIC);
+ 
+@@ -7505,6 +8205,26 @@
+ 
+         if (!var->is_uniform || reg_size == 0)
+             continue;
++
++        if (sm1_is_reserved_boolean(ctx, var) && bind_count)
++        {
++            unsigned int reg_idx = var->reg_reservation.reg_index;
++            struct hlsl_reg *reg = &var->regs[HLSL_REGSET_NUMERIC];
++
++            if (reg_idx >= 16 || (boolean_reservations & (1u << reg_idx)))
++            {
++                hlsl_error(ctx, &var->loc, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
++                        "Invalid or overlapping register() reservation on 'b%u'.", reg_idx);
++                continue;
++            }
++            boolean_reservations |= 1u << reg_idx;
++            reg->type = VKD3DSPR_CONSTBOOL;
++            reg->id = reg_idx;
++            reg->allocation_size = 1;
++            reg->writemask = VKD3DSP_WRITEMASK_0;
++            reg->allocated = true;
++            continue;
++        }
+ 
+         if (var->reg_reservation.reg_type == 'c')
+         {
+@@ -7551,6 +8271,14 @@
+             TRACE("Allocated %s to %s.\n", var->name,
+                     debug_register(var->regs[HLSL_REGSET_NUMERIC], var->data_type));
+         }
++    }
++
++    if (boolean_reservations)
++    {
++        ctx->d3dboolconst = allocate_numeric_registers_for_type(ctx, &allocator,
++                hlsl_get_vector_type(ctx, HLSL_TYPE_FLOAT, 4));
++        record_constant(ctx, ctx->d3dboolconst.id * 4, 0.0f, &ctx->location);
++        record_constant(ctx, ctx->d3dboolconst.id * 4 + 1, 1.0f, &ctx->location);
+     }
+ 
+     allocate_const_registers_recurse(ctx, body, &allocator);
+@@ -9386,6 +10114,9 @@
+         progress = hlsl_run_folding_passes(ctx, body);
+         progress |= hlsl_transform_ir(ctx, flatten_conditional_branches, body, NULL);
+     } while (progress);
++
++    if (ctx->profile->major_version < 4 && replace_ir(ctx, lower_legacy_pow, body))
++        hlsl_run_folding_passes(ctx, body);
+ }
+ 
+ static void generate_vsir_signature_entry(struct hlsl_ctx *ctx, struct vsir_program *program,
+@@ -10559,6 +11290,24 @@
+             sm1_generate_vsir_instr_expr_per_component_instr_op(ctx, program, expr, VSIR_OP_RCP);
+             break;
+ 
++        case HLSL_OP1_NRM:
++        {
++            uint32_t temporary = ctx->ssa_count++;
++
++            /* NRM always consumes/writes xyz; the allocated result may be yzw. */
++            if (!(ins = generate_vsir_add_program_instruction(ctx, program, &instr->loc, VSIR_OP_NRM, 1, 1)))
++                return false;
++            vsir_dst_operand_init_ssa_f32v4(&ins->dst[0], temporary);
++            ins->dst[0].write_mask = VKD3DSP_WRITEMASK_0 | VKD3DSP_WRITEMASK_1 | VKD3DSP_WRITEMASK_2;
++            vsir_src_from_hlsl_node(&ins->src[0], ctx, expr->operands[0].node, ins->dst[0].write_mask);
++            if (!(ins = generate_vsir_add_program_instruction(ctx, program, &instr->loc, VSIR_OP_MOV, 1, 1)))
++                return false;
++            vsir_dst_from_hlsl_node(&ins->dst[0], ctx, instr);
++            vsir_src_operand_init_ssa_f32v4(&ins->src[0], temporary);
++            ins->src[0].swizzle = generate_vsir_get_src_swizzle(7, instr->reg.writemask);
++            break;
++        }
++
+         case HLSL_OP1_REINTERPRET:
+             generate_vsir_instr_expr_single_instr_op(ctx, program, expr, VSIR_OP_MOV, 0, 0, true);
+             break;
+@@ -10617,6 +11366,11 @@
+ 
+         case HLSL_OP2_MUL:
+             generate_vsir_instr_expr_single_instr_op(ctx, program, expr, VSIR_OP_MUL, 0, 0, true);
++            break;
++
++        case HLSL_OP2_POW:
++            VKD3D_ASSERT(type->e.numeric.dimx == 1 && ctx->profile->major_version >= 2);
++            generate_vsir_instr_expr_single_instr_op(ctx, program, expr, VSIR_OP_POW, 0, 0, true);
+             break;
+ 
+         case HLSL_OP1_FRACT:
+@@ -10902,6 +11656,36 @@
+     struct vkd3d_shader_instruction *ins;
+ 
+     VKD3D_ASSERT(instr->reg.allocated);
++
++    if (sm1_is_reserved_boolean(ctx, load->src.var))
++    {
++        struct vsir_src_operand *src;
++        unsigned int value;
++
++        /* Boolean registers cannot be MOVed into float registers. Convert by
++         * control flow; arithmetic selection would change cancellation/NaNs. */
++        if (!(ins = generate_vsir_add_program_instruction(ctx, program, &instr->loc, VSIR_OP_IF, 0, 1)))
++            return;
++        src = &ins->src[0];
++        vsir_src_operand_init(src, VKD3DSPR_CONSTBOOL, VSIR_DATA_BOOL, 1);
++        src->reg.dimension = VSIR_DIMENSION_SCALAR;
++        src->reg.idx[0].offset = load->src.var->regs[HLSL_REGSET_NUMERIC].id;
++        for (value = 0; value < 2; ++value)
++        {
++            if (!(ins = generate_vsir_add_program_instruction(ctx, program, &instr->loc, VSIR_OP_MOV, 1, 1)))
++                return;
++            vsir_dst_from_hlsl_node(&ins->dst[0], ctx, instr);
++            src = &ins->src[0];
++            vsir_src_operand_init(src, VKD3DSPR_CONST, VSIR_DATA_F32, 1);
++            src->reg.dimension = VSIR_DIMENSION_VEC4;
++            src->reg.idx[0].offset = ctx->d3dboolconst.id;
++            src->swizzle = value ? VKD3D_SHADER_SWIZZLE(X, X, X, X) : VKD3D_SHADER_SWIZZLE(Y, Y, Y, Y);
++            if (!generate_vsir_add_program_instruction(ctx, program, &instr->loc,
++                    value ? VSIR_OP_ENDIF : VSIR_OP_ELSE, 0, 0))
++                return;
++        }
++        return;
++    }
+ 
+     if (load->src.rel_offset.node)
+         sm1_generate_vsir_instr_mova(ctx, program, load->src.rel_offset.node);
+@@ -11053,23 +11837,34 @@
+     struct hlsl_ir_node *instr = &iff->node;
+     struct vkd3d_shader_instruction *ins;
+     struct vsir_src_operand *src;
+-
+-    /* Conditional branches should have already been flattened for SM < 2.1. */
+-    VKD3D_ASSERT(hlsl_version_ge(ctx, 2, 1));
++    struct hlsl_ir_var *boolean = sm1_reserved_boolean_load(ctx, condition);
+ 
+     VKD3D_ASSERT(condition->data_type->e.numeric.dimx == 1 && condition->data_type->e.numeric.dimy == 1);
+ 
+-    if (!(ins = generate_vsir_add_program_instruction(ctx, program, &instr->loc, VSIR_OP_IFC, 0, 2)))
+-        return;
+-    ins->flags = VKD3D_SHADER_REL_OP_NE;
+-
+-    src = &ins->src[0];
+-    vsir_src_from_hlsl_node(src, ctx, condition, VKD3DSP_WRITEMASK_ALL);
+-    src->modifiers = 0;
+-
+-    src = &ins->src[1];
+-    vsir_src_from_hlsl_node(src, ctx, condition, VKD3DSP_WRITEMASK_ALL);
+-    src->modifiers = VKD3DSPSM_NEG;
++    if (boolean)
++    {
++        if (!(ins = generate_vsir_add_program_instruction(ctx, program, &instr->loc, VSIR_OP_IF, 0, 1)))
++            return;
++        src = &ins->src[0];
++        vsir_src_operand_init(src, VKD3DSPR_CONSTBOOL, VSIR_DATA_BOOL, 1);
++        src->reg.dimension = VSIR_DIMENSION_SCALAR;
++        src->reg.idx[0].offset = boolean->regs[HLSL_REGSET_NUMERIC].id;
++    }
++    else
++    {
++        VKD3D_ASSERT(hlsl_version_ge(ctx, 2, 1));
++        if (!(ins = generate_vsir_add_program_instruction(ctx, program, &instr->loc, VSIR_OP_IFC, 0, 2)))
++            return;
++        ins->flags = VKD3D_SHADER_REL_OP_NE;
++
++        src = &ins->src[0];
++        vsir_src_from_hlsl_node(src, ctx, condition, VKD3DSP_WRITEMASK_ALL);
++        src->modifiers = 0;
++
++        src = &ins->src[1];
++        vsir_src_from_hlsl_node(src, ctx, condition, VKD3DSP_WRITEMASK_ALL);
++        src->modifiers = VKD3DSPSM_NEG;
++    }
+ 
+     sm1_generate_vsir_block(ctx, &iff->then_block, program);
+ 
+@@ -11525,7 +12320,8 @@
+             put_u32(buffer, 0); /* name */
+             if (r == HLSL_REGSET_NUMERIC)
+             {
+-                put_u32(buffer, vkd3d_make_u32(D3DXRS_FLOAT4, var->regs[r].id));
++                put_u32(buffer, vkd3d_make_u32(var->regs[r].type == VKD3DSPR_CONSTBOOL
++                        ? D3DXRS_BOOL : D3DXRS_FLOAT4, var->regs[r].id));
+                 put_u32(buffer, var->bind_count[r]);
+             }
+             else
+@@ -11581,6 +12377,14 @@
+                 unsigned int comp_count = hlsl_type_component_count(var->data_type);
+                 unsigned int default_value_offset;
+                 unsigned int k;
++
++                if (var->regs[r].type == VKD3DSPR_CONSTBOOL)
++                {
++                    default_value_offset = put_u32(buffer, !!var->default_values[0].number.u);
++                    set_u32(buffer, var_offset + 4 * sizeof(uint32_t), default_value_offset - ctab_start);
++                    ++uniform_count;
++                    continue;
++                }
+ 
+                 default_value_offset = bytecode_reserve_bytes(buffer, reg_size * sizeof(uint32_t));
+                 set_u32(buffer, var_offset + 4 * sizeof(uint32_t), default_value_offset - ctab_start);
+@@ -16234,6 +17038,21 @@
+     loop_unrolling_execute(ctx, body);
+     hlsl_run_const_passes(ctx, body);
+ 
++    if (profile->major_version < 4)
++    {
++        do
++            compute_liveness(ctx, body);
++        while (hlsl_transform_ir(ctx, dce, body, NULL));
++        replace_ir(ctx, fold_legacy_scale, body);
++        replace_ir(ctx, cancel_legacy_addend, body);
++        hlsl_run_folding_passes(ctx, body);
++        do
++            compute_liveness(ctx, body);
++        while (hlsl_transform_ir(ctx, dce, body, NULL));
++        hlsl_transform_ir(ctx, combine_legacy_mad, body, body);
++        replace_ir(ctx, combine_legacy_lrp, body);
++    }
++
+     remove_unreachable_code(ctx, body);
+     hlsl_transform_ir(ctx, normalize_switch_cases, body, NULL);
+ 
+@@ -16264,6 +17083,17 @@
+     do
+         compute_liveness(ctx, body);
+     while (hlsl_transform_ir(ctx, dce, body, NULL));
++
++    if (profile->major_version < 4)
++    {
++        do
++        {
++            compute_liveness(ctx, body);
++            progress = hlsl_transform_ir(ctx, dce, body, NULL);
++            progress |= trim_dead_store_components(ctx, body);
++            progress |= hlsl_run_folding_passes(ctx, body);
++        } while (progress);
++    }
+ 
+     hlsl_transform_ir(ctx, track_components_usage, body, NULL);
+     if (hlsl_version_lt(ctx, 4, 0))
+@@ -16312,6 +17142,20 @@
+     replace_ir(ctx, validate_nonconstant_vector_store_derefs, body);
+ 
+     hlsl_run_folding_passes(ctx, body);
++    if (profile->major_version < 4)
++    {
++        do
++            compute_liveness(ctx, body);
++        while (hlsl_transform_ir(ctx, dce, body, NULL));
++        replace_ir(ctx, fold_legacy_scale, body);
++        replace_ir(ctx, cancel_legacy_addend, body);
++        hlsl_run_folding_passes(ctx, body);
++        do
++            compute_liveness(ctx, body);
++        while (hlsl_transform_ir(ctx, dce, body, NULL));
++        hlsl_transform_ir(ctx, combine_legacy_mad, body, body);
++        replace_ir(ctx, combine_legacy_lrp, body);
++    }
+ 
+     do
+         compute_liveness(ctx, body);
+--- a/libs/vkd3d-shader/hlsl.h
++++ b/libs/vkd3d-shader/hlsl.h
+@@ -770,6 +770,7 @@
+     HLSL_OP1_LOG2,
+     HLSL_OP1_LOGIC_NOT,
+     HLSL_OP1_NOISE,
++    HLSL_OP1_NRM,           /* Legacy SM2 normalize(float3), not component-wise. */
+     HLSL_OP1_NEG,
+     HLSL_OP1_RCP,
+     HLSL_OP1_REINTERPRET,
+@@ -798,6 +799,7 @@
+     HLSL_OP2_MOD,
+     HLSL_OP2_MUL,
+     HLSL_OP2_NEQUAL,
++    HLSL_OP2_POW,           /* Retained until legacy constant-power lowering. */
+     HLSL_OP2_RSHIFT,
+     /* SLT(a, b) retrieves 1.0 if (a < b), else 0.0. Only used for SM1-SM3 target vertex shaders. */
+     HLSL_OP2_SLT,
+@@ -967,6 +969,9 @@
+     {
+         union hlsl_constant_value_component u[4];
+     } value;
++    /* SM1-3 literal products are rounded only when emitted to float registers. */
++    double literal_value[4];
++    unsigned int literal_mask;
+     /* Constant register of type 'c' where the constant value is stored for SM1. */
+     struct hlsl_reg reg;
+ };
+@@ -1218,6 +1223,7 @@
+     struct hlsl_reg d3dsincosconst1, d3dsincosconst2;
+     /* 'i' register allocated by SM3 to keep the maximum number of iterations. */
+     struct hlsl_reg d3d255intconst;
++    struct hlsl_reg d3dboolconst;
+ 
+     /* Number of allocated registers, used in translation to vsir. */
+     unsigned int ssa_count, temp_count, indexable_temp_count;
+--- a/libs/vkd3d-shader/d3dbc.c
++++ b/libs/vkd3d-shader/d3dbc.c
+@@ -26,6 +26,7 @@
+  */
+ 
+ #include "vkd3d_shader_private.h"
++#include "vkd3d_d3dx9shader.h"
+ 
+ #define VKD3D_SM1_VS  0xfffeu
+ #define VKD3D_SM1_PS  0xffffu
+@@ -257,6 +258,8 @@
+ #define MAX_CONSTANT_COUNT 8192
+         uint32_t def_mask[VKD3D_BITMAP_SIZE(MAX_CONSTANT_COUNT)];
+         uint32_t count;
++        uint32_t declared_count;
++        bool relative_addressing;
+     } constants[3];
+ };
+ 
+@@ -965,6 +968,8 @@
+ 
+             case VKD3DSPR_CONST:
+                 record_constant_register(d3dbc, VKD3D_SHADER_D3DBC_FLOAT_CONSTANT_REGISTER, register_index, from_def);
++                if (reg.idx[0].rel_addr)
++                    d3dbc->constants[VKD3D_SHADER_D3DBC_FLOAT_CONSTANT_REGISTER].relative_addressing = true;
+                 break;
+ 
+             case VKD3DSPR_CONSTINT:
+@@ -1185,3 +1190,4 @@
+-    if (semantic->usage == VKD3D_DECL_USAGE_PSIZE)
++    if (semantic->usage == VKD3D_DECL_USAGE_PSIZE
++            && semantic->resource.reg.reg.type == VKD3DSPR_OUTPUT)
+         sm1->program->has_point_size = true;
+ }
+@@ -1209,6 +1215,50 @@
+     *ptr += count;
+ }
+ 
++static void d3dbc_record_declared_constant_spans(struct vkd3d_shader_sm1_parser *sm1,
++        const char *data, size_t size)
++{
++    uint32_t declared_count[3] = {0};
++    uint32_t header_size, count, offset, set_index, count_reserved;
++    uint32_t set, index, register_count;
++    unsigned int i;
++
++    if (size < 7 * sizeof(uint32_t))
++        return;
++    memcpy(&header_size, data, sizeof(header_size));
++    memcpy(&count, data + 3 * sizeof(uint32_t), sizeof(count));
++    memcpy(&offset, data + 4 * sizeof(uint32_t), sizeof(offset));
++    if (header_size != 28 || offset < header_size || offset > size || count > (size - offset) / 20)
++        return;
++
++    for (i = 0; i < count; ++i)
++    {
++        memcpy(&set_index, data + offset + i * 20 + 4, sizeof(set_index));
++        memcpy(&count_reserved, data + offset + i * 20 + 8, sizeof(count_reserved));
++        switch (set_index & 0xffff)
++        {
++            case D3DXRS_FLOAT4:
++                set = VKD3D_SHADER_D3DBC_FLOAT_CONSTANT_REGISTER;
++                break;
++            case D3DXRS_INT4:
++                set = VKD3D_SHADER_D3DBC_INT_CONSTANT_REGISTER;
++                break;
++            case D3DXRS_BOOL:
++                set = VKD3D_SHADER_D3DBC_BOOL_CONSTANT_REGISTER;
++                break;
++            default:
++                continue;
++        }
++        index = set_index >> 16;
++        register_count = count_reserved & 0xffff;
++        if (index > MAX_CONSTANT_COUNT || register_count > MAX_CONSTANT_COUNT - index)
++            return;
++        declared_count[set] = max(declared_count[set], index + register_count);
++    }
++    for (i = 0; i < ARRAY_SIZE(declared_count); ++i)
++        sm1->constants[i].declared_count = max(sm1->constants[i].declared_count, declared_count[i]);
++}
++
+ static void shader_sm1_read_comment(struct vkd3d_shader_sm1_parser *sm1)
+ {
+     const uint32_t **ptr = &sm1->ptr;
+@@ -1239,7 +1288,11 @@
+         remaining -= size;
+         *ptr += size;
+ 
+-        if (size > 1 && *(const uint32_t *)comment == TAG_TEXT)
++        if (size > 1 && *(const uint32_t *)comment == TAG_CTAB)
++        {
++            d3dbc_record_declared_constant_spans(sm1, comment + sizeof(token), (size - 1) * sizeof(token));
++        }
++        else if (size > 1 && *(const uint32_t *)comment == TAG_TEXT)
+         {
+             const char *end = comment + size * sizeof(token);
+             const char *p = comment + sizeof(token);
+@@ -1578,12 +1631,18 @@
+ static uint32_t get_external_constant_count(struct vkd3d_shader_sm1_parser *sm1,
+         enum vkd3d_shader_d3dbc_constant_register set)
+ {
++    unsigned int count = sm1->constants[set].count;
+     unsigned int j;
++
++    /* A relative operand records only its base register in the instruction.
++     * Retain the complete declared array span when sizing its constant bank. */
++    if (sm1->constants[set].relative_addressing)
++        count = max(count, sm1->constants[set].declared_count);
+ 
+     /* Find the highest constant index which is not written by a DEF
+      * instruction. We can't (easily) use an FFZ function for this since it
+      * needs to be limited by the highest used register index. */
+-    for (j = sm1->constants[set].count; j > 0; --j)
++    for (j = count; j > 0; --j)
+     {
+         if (!bitmap_is_set(sm1->constants[set].def_mask, j - 1))
+             return j;
+@@ -2211,8 +2270,11 @@
+         case VSIR_OP_ENDIF:
+         case VSIR_OP_ENDREP:
+         case VSIR_OP_FRC:
++        case VSIR_OP_IF:
+         case VSIR_OP_IFC:
+         case VSIR_OP_MAD:
++        case VSIR_OP_NRM:
++        case VSIR_OP_POW:
+         case VSIR_OP_MAX:
+         case VSIR_OP_MIN:
+         case VSIR_OP_MOV:
+--- a/libs/vkd3d-shader/hlsl.c
++++ b/libs/vkd3d-shader/hlsl.c
+@@ -2762,7 +2762,14 @@
+ 
+ static struct hlsl_ir_node *clone_constant(struct hlsl_ctx *ctx, struct hlsl_ir_constant *src)
+ {
+-    return hlsl_new_constant(ctx, src->node.data_type, &src->value, &src->node.loc);
++    struct hlsl_ir_node *node = hlsl_new_constant(ctx, src->node.data_type, &src->value, &src->node.loc);
++
++    if (node)
++    {
++        memcpy(hlsl_ir_constant(node)->literal_value, src->literal_value, sizeof(src->literal_value));
++        hlsl_ir_constant(node)->literal_mask = src->literal_mask;
++    }
++    return node;
+ }
+ 
+ static struct hlsl_ir_node *clone_expr(struct hlsl_ctx *ctx, struct clone_instr_map *map, struct hlsl_ir_expr *src)
+@@ -3853,6 +3860,7 @@
+         [HLSL_OP1_LOGIC_NOT]    = "!",
+         [HLSL_OP1_NEG]          = "-",
+         [HLSL_OP1_NOISE]        = "noise",
++        [HLSL_OP1_NRM]          = "nrm",
+         [HLSL_OP1_RCP]          = "rcp",
+         [HLSL_OP1_REINTERPRET]  = "reinterpret",
+         [HLSL_OP1_ROUND]        = "round",
+@@ -3880,6 +3888,7 @@
+         [HLSL_OP2_MOD]         = "%",
+         [HLSL_OP2_MUL]         = "*",
+         [HLSL_OP2_NEQUAL]      = "!=",
++        [HLSL_OP2_POW]         = "pow",
+         [HLSL_OP2_RSHIFT]      = ">>",
+         [HLSL_OP2_SLT]         = "slt",
+ 
+@@ -5460,5 +5469,7 @@
++        /* The legacy profile policy recognizes this single-word term.
++         * Keep the actual parser result and backend diagnostic code. */
+         hlsl_error(&ctx, &loc, VKD3D_SHADER_ERROR_HLSL_NOT_DEFINED,
+-                "Entry point \"%s\" is not defined.", entry_point);
++                "Entrypoint \"%s\" is not defined.", entry_point);
+         hlsl_ctx_cleanup(&ctx);
+         vsir_program_cleanup(program);
+         return VKD3D_ERROR_INVALID_SHADER;
+--- a/libs/vkd3d-shader/hlsl_constant_ops.c
++++ b/libs/vkd3d-shader/hlsl_constant_ops.c
+@@ -1551,6 +1551,23 @@
+             success = fold_rcp(ctx, &res, instr->data_type, arg1, &instr->loc);
+             break;
+ 
++        case HLSL_OP1_NRM:
++        {
++            float reciprocal;
++
++            success = fold_dot(ctx, &res, instr->data_type, arg1, arg1);
++            reciprocal = 1.0f / sqrtf(res.u[0].f);
++            if (success && !isfinite(reciprocal))
++            {
++                hlsl_error(ctx, &instr->loc, VKD3D_SHADER_ERROR_HLSL_NON_FINITE_RESULT,
++                        "Infinities and NaNs are not allowed by the shader model.");
++                success = false;
++            }
++            for (i = 0; success && i < instr->data_type->e.numeric.dimx; ++i)
++                res.u[i].f = arg1->value.u[i].f * reciprocal;
++            break;
++        }
++
+         case HLSL_OP1_REINTERPRET:
+             success = fold_reinterpret(ctx, &res, instr->data_type, arg1);
+             break;
+@@ -1660,7 +1677,46 @@
+     }
+ 
+     if (success)
+-        return hlsl_block_add_constant(ctx, block, instr->data_type, &res, &instr->loc);
++    {
++        struct hlsl_ir_node *node = hlsl_block_add_constant(ctx, block, instr->data_type, &res, &instr->loc);
++        struct hlsl_ir_constant *constant;
++
++        if (!node || ctx->profile->major_version >= 4
++                || !hlsl_type_is_floating_point(instr->data_type)
++                || !hlsl_type_is_floating_point(arg1->node.data_type)
++                || instr->data_type->e.numeric.type == HLSL_TYPE_DOUBLE
++                || arg1->node.data_type->e.numeric.type == HLSL_TYPE_DOUBLE)
++            return node;
++        constant = hlsl_ir_constant(node);
++        for (i = 0; i < instr->data_type->e.numeric.dimx; ++i)
++        {
++            unsigned int source = arg1->node.data_type->e.numeric.dimx == 1 ? 0 : i;
++
++            if ((expr->op == HLSL_OP1_CAST || expr->op == HLSL_OP1_NEG) && (arg1->literal_mask & (1u << source)))
++            {
++                constant->literal_value[i] = expr->op == HLSL_OP1_NEG ? -arg1->literal_value[source] : arg1->literal_value[source];
++                constant->literal_mask |= 1u << i;
++            }
++            else if (expr->op == HLSL_OP2_MUL || expr->op == HLSL_OP2_ADD
++                    || expr->op == HLSL_OP2_DIV || expr->op == HLSL_OP1_RCP)
++            {
++                double a = arg1->literal_mask & (1u << i) ? arg1->literal_value[i] : arg1->value.u[i].f;
++                double b = arg2 ? (arg2->literal_mask & (1u << i) ? arg2->literal_value[i] : arg2->value.u[i].f) : 0;
++
++                switch (expr->op)
++                {
++                    case HLSL_OP2_MUL: constant->literal_value[i] = a * b; break;
++                    case HLSL_OP2_ADD: constant->literal_value[i] = a + b; break;
++                    case HLSL_OP2_DIV: constant->literal_value[i] = a / b; break;
++                    case HLSL_OP1_RCP: constant->literal_value[i] = 1.0 / a; break;
++                    default: vkd3d_unreachable();
++                }
++                constant->literal_mask |= 1u << i;
++                constant->value.u[i].f = constant->literal_value[i];
++            }
++        }
++        return node;
++    }
+ 
+     return NULL;
+ }
+@@ -1965,6 +2021,7 @@
+     struct hlsl_constant_value value;
+     struct hlsl_ir_swizzle *swizzle;
+     struct hlsl_ir_constant *src;
++    struct hlsl_ir_node *node;
+     unsigned int i;
+ 
+     if (instr->type != HLSL_IR_SWIZZLE)
+@@ -1977,5 +2034,18 @@
+     for (i = 0; i < swizzle->node.data_type->e.numeric.dimx; ++i)
+         value.u[i] = src->value.u[hlsl_swizzle_get_component(swizzle->u.vector, i)];
+ 
+-    return hlsl_block_add_constant(ctx, block, instr->data_type, &value, &instr->loc);
+-}
++    node = hlsl_block_add_constant(ctx, block, instr->data_type, &value, &instr->loc);
++    if (node)
++    {
++        for (i = 0; i < swizzle->node.data_type->e.numeric.dimx; ++i)
++        {
++            unsigned int component = hlsl_swizzle_get_component(swizzle->u.vector, i);
++
++            if (!(src->literal_mask & (1u << component)))
++                continue;
++            hlsl_ir_constant(node)->literal_value[i] = src->literal_value[component];
++            hlsl_ir_constant(node)->literal_mask |= 1u << i;
++        }
++    }
++    return node;
++}
+--- a/libs/vkd3d-shader/vkd3d_shader_main.c
++++ b/libs/vkd3d-shader/vkd3d_shader_main.c
+@@ -34,6 +34,17 @@
+ #else
+ #warning "Neither strtof_l() no strtod_l() is available, using strtof()."
+     return strtof(s, NULL);
++#endif
++}
++
++double vkd3d_parse_double(const char *s, vkd3d_locale l)
++{
++#ifdef HAVE_STRTOF_L
++    return strtod_l(s, NULL, l);
++#elif defined(HAVE__STRTOF_L) || defined(HAVE__STRTOD_L)
++    return _strtod_l(s, NULL, l);
++#else
++    return strtod(s, NULL);
+ #endif
+ }
+ 
+--- a/libs/vkd3d-shader/vkd3d_shader_private.h
++++ b/libs/vkd3d-shader/vkd3d_shader_private.h
+@@ -1910,6 +1910,7 @@
+ #endif
+ 
+ float vkd3d_parse_float(const char *s, vkd3d_locale l);
++double vkd3d_parse_double(const char *s, vkd3d_locale l);
+ uint32_t vkd3d_parse_integer(const char *s);
+ 
+ struct vkd3d_shader_message_context

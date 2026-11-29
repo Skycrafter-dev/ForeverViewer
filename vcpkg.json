@@ -1,0 +1,8 @@
+{
+  "name": "forevervalidator",
+  "version-string": "0.2.1",
+  "dependencies": [
+    "openssl",
+    "zlib"
+  ]
+}

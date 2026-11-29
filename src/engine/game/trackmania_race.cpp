@@ -1,0 +1,399 @@
+#include "engine/game/trackmania_race.h"
+#include <algorithm>
+#include <limits>
+#include <new>
+
+#include "engine/game/game_ctn_block_info.h"
+#include "engine/core/mw_cmd_buffer_core.h"
+#include "engine/scene/replay_static_scene_corpuses.h"
+void CTrackManiaRace::ResetValidationSession() {
+    player = {};
+    checkpointSlotsPassed_.clear();
+    playerSpawnLocation_.reset();
+    lastAcceptedSpawnLocation_.reset();
+    currentSpawnLocationInitialized_ = false;
+    preparedEventTimeMs_ = 0u;
+    progress_ = {};
+    progress_.requiredLapCount = replayNbLaps_;
+    vehicle = nullptr;
+    checkpointCourse = nullptr;
+    ConfigureReplayStuntsSimulation(false, 0u);
+}
+
+void CTrackManiaRace::SetReplayChallengePlayMode(
+        EChallengePlayMode playMode) {
+    replayPlayMode_ = playMode;
+}
+
+void CTrackManiaRace::InitNbLapsAndCheckpoints(unsigned long nbLaps) {
+    replayNbLaps_ = nbLaps <= std::numeric_limits<u32>::max()
+            ? static_cast<u32>(nbLaps)
+            : std::numeric_limits<u32>::max();
+    progress_.requiredLapCount = replayNbLaps_;
+}
+
+void CTrackManiaRace::BindVehicle(CSceneVehicleCar *vehicleForRaceEvents) {
+    vehicle = vehicleForRaceEvents;
+}
+
+void CTrackManiaRace::BindCheckpointCourse(
+        ReplayStaticCorpusCollection *course) {
+    checkpointCourse = course;
+}
+
+void CTrackManiaRace::SetCurrentTransformCheckpointFreewheelClearEnabled(
+        bool enabled) {
+    currentTransformCheckpointFreewheelClearEnabled_ = enabled;
+}
+
+void CTrackManiaRace::SetInitialSpawnLocation(const GmIso4 &spawnIso) {
+    player.Info().SetSpawnLoc(spawnIso, 1);
+    playerSpawnLocation_ = spawnIso;
+    currentSpawnLocationInitialized_ = true;
+}
+
+bool CTrackManiaRace::HasRespawnLocation() const {
+    return playerSpawnLocation_.has_value();
+}
+
+const GmIso4 &CTrackManiaRace::RespawnLocation() const {
+    return player.Info().CurrentSpawnLocation();
+}
+
+CTrackManiaPlayer *CTrackManiaRace::GetPlayerFromMobil(CSceneMobil *mobil) {
+    return vehicle != nullptr && mobil == static_cast<CSceneMobil *>(vehicle)
+                   ? &player
+                   : nullptr;
+}
+
+CTrackManiaPlayer *CTrackManiaRace::GetPlayingPlayer(void) {
+    return &player;
+}
+
+CGameCtnBlock *CTrackManiaRace::GetBlockFromCheckpointMobil(CSceneMobil *mobil) {
+    return mobil != nullptr ? mobil->OwningBlock() : nullptr;
+}
+
+void CTrackManiaRace::InternalPrepareEvent(CTrackManiaPlayer *eventPlayer) {
+    if (eventPlayer == nullptr) {
+        return;
+    }
+
+    const CMwCmdBufferCore *commandBuffer = CMwCmdBufferCore::Current();
+    preparedEventTimeMs_ =
+            commandBuffer != nullptr ? commandBuffer->Timer().GetTickTime() : 0ul;
+    eventPlayer->Info().MarkEventPrepared();
+    progress_.lastPrepareTimeMs = preparedEventTimeMs_;
+    ++progress_.preparedEventCount;
+}
+
+void CTrackManiaRace::StoreSpawnLocation(const GmIso4 &spawnIso) {
+    lastAcceptedSpawnLocation_ = spawnIso;
+    playerSpawnLocation_ = spawnIso;
+    player.Info().SetSpawnLoc(spawnIso, 0);
+}
+
+void CTrackManiaRace::EnsurePreviousSpawnLocationInitialized(
+        const GmIso4 &spawnIso) {
+    if (currentSpawnLocationInitialized_) {
+        return;
+    }
+    player.Info().SetPreviousSpawnLocation(spawnIso);
+    currentSpawnLocationInitialized_ = true;
+}
+
+void CTrackManiaRace::ResetCheckpointSlots() {
+    std::fill(checkpointSlotsPassed_.begin(),
+              checkpointSlotsPassed_.end(), 0u);
+    progress_.currentLapCheckpointCount = 0u;
+}
+
+void CTrackManiaRace::OnCheckpoint(CTrackManiaPlayer *checkpointPlayer,
+                                   CGameCtnBlock *checkpointBlock) {
+    (void)checkpointPlayer;
+    const CGameCtnBlockInfo *blockInfo =
+            checkpointBlock != nullptr ? checkpointBlock->BlockInfoRef() : nullptr;
+    progress_.lastBlockRole = blockInfo != nullptr
+            ? static_cast<u32>(blockInfo->RaceRole())
+            : 0u;
+    progress_.lastContactBlockId =
+            checkpointCourse != nullptr
+                    ? checkpointCourse->RaceBlockIdForCheckpointBlock(checkpointBlock)
+                    : 0u;
+    if (currentTransformCheckpointFreewheelClearEnabled_ &&
+        blockInfo != nullptr && blockInfo->RespawnUsesCurrentTransform()) {
+        ClearVehicleFreewheelState();
+    }
+    const std::optional<u32> checkpointSlot =
+            checkpointCourse != nullptr
+                    ? checkpointCourse->CheckpointSlotForBlock(checkpointBlock)
+                    : std::nullopt;
+    if (!checkpointSlot.has_value()) {
+        return;
+    }
+
+    const GmIso4 *spawnIso = checkpointCourse != nullptr
+                                     ? checkpointCourse->SpawnIsoForCheckpointBlock(checkpointBlock)
+                                     : nullptr;
+    if (blockInfo != nullptr && blockInfo->RespawnUsesCurrentTransform()) {
+        spawnIso = &player.Info().CurrentSpawnLocation();
+    }
+    if (InternalOnCheckpoint(
+                preparedEventTimeMs_, 0u,
+                progress_.currentLapCheckpointCount,
+                *checkpointSlot, &player.Info(), spawnIso,
+                checkpointBlock != nullptr
+                        ? checkpointBlock->TriggerMobil()
+                        : nullptr,
+                1) == 0) {
+        return;
+    }
+    progress_.lastAcceptedBlockId = progress_.lastContactBlockId;
+}
+
+void CTrackManiaRace::OnFinishLine(CTrackManiaPlayer *finishPlayer,
+                                   CGameCtnBlock *finishBlock) {
+    (void)finishPlayer;
+    const CGameCtnBlockInfo *blockInfo =
+            finishBlock != nullptr ? finishBlock->BlockInfoRef() : nullptr;
+    progress_.lastBlockRole = blockInfo != nullptr
+            ? static_cast<u32>(blockInfo->RaceRole())
+            : 0u;
+    if (progress_.raceCompleted ||
+        progress_.currentLapCheckpointCount <
+                progress_.requiredCheckpointCount) {
+        return;
+    }
+
+    if (replayPlayMode_ == EChallengePlayMode::Shortcut) {
+        ++progress_.finishCount;
+        progress_.completedLapCount = 1u;
+        progress_.raceCompleted = true;
+        progress_.finishTimeMs = preparedEventTimeMs_;
+        return;
+    }
+
+    const u32 finishSlot = progress_.requiredCheckpointCount;
+    if (InternalOnCheckpoint(
+                preparedEventTimeMs_, 0u, finishSlot, finishSlot,
+                &player.Info(), nullptr,
+                finishBlock != nullptr ? finishBlock->TriggerMobil() : nullptr,
+                0) == 0) {
+        return;
+    }
+
+    ++progress_.finishCount;
+    ++progress_.completedLapCount;
+    if (progress_.requiredLapCount != 0u &&
+        progress_.completedLapCount >= progress_.requiredLapCount) {
+        progress_.raceCompleted = true;
+        progress_.finishTimeMs = preparedEventTimeMs_;
+        return;
+    }
+    ResetCheckpointSlots();
+}
+
+int CTrackManiaRace::InternalOnCheckpoint(
+        unsigned long raceTime,
+        unsigned long score,
+        unsigned long checkpointIndex,
+        unsigned long checkpointSlot,
+        CTrackManiaPlayerInfo *playerInfo,
+        const GmIso4 *spawnIso,
+        const CSceneMobil *triggerMobil,
+        int playSound) {
+    (void)score;
+    (void)triggerMobil;
+    (void)playSound;
+    if (playerInfo == nullptr ||
+        checkpointIndex >= checkpointSlotsPassed_.size() ||
+        checkpointSlot >= checkpointSlotsPassed_.size()) {
+        return 0;
+    }
+    const std::size_t slot = static_cast<std::size_t>(checkpointSlot);
+    if (checkpointSlotsPassed_[slot] != 0u) {
+        return 0;
+    }
+    checkpointSlotsPassed_[slot] = 1u;
+    progress_.lastCheckpointTimeMs = raceTime;
+    if (checkpointIndex != progress_.requiredCheckpointCount) {
+        ++progress_.currentLapCheckpointCount;
+        ++progress_.checkpointCount;
+    }
+    ++progress_.totalCheckpointEventCount;
+    if (spawnIso != nullptr) {
+        EnsurePreviousSpawnLocationInitialized(*spawnIso);
+        StoreSpawnLocation(*spawnIso);
+    } else {
+        const GmIso4 &previousSpawn = playerInfo->previousSpawnIso_;
+        playerInfo->SetSpawnLoc(previousSpawn, 0);
+        if (currentSpawnLocationInitialized_) {
+            playerSpawnLocation_ = previousSpawn;
+        }
+    }
+    ClearVehicleFreewheelState();
+    return 1;
+}
+
+void CTrackManiaRace::ClearVehicleFreewheelState() {
+    if (vehicle != nullptr) {
+        vehicle->VehicleFreeWheelingSet(0);
+    }
+    ++progress_.freewheelClearCount;
+}
+
+void CTrackManiaRace::PrepareCheckpoints() {
+    progress_.installedTriggerCount = checkpointCourse != nullptr
+                                              ? checkpointCourse->InstallRaceTriggerHooks(*this)
+                                              : 0u;
+    progress_.requiredCheckpointCount = checkpointCourse != nullptr
+            ? checkpointCourse->CheckpointCount()
+            : 0u;
+    try {
+        checkpointSlotsPassed_.assign(
+                static_cast<std::size_t>(
+                        progress_.requiredCheckpointCount) + 1u,
+                0u);
+    } catch (const std::bad_alloc &) {
+        checkpointSlotsPassed_.clear();
+    }
+}
+
+void CTrackManiaRace::OnCheckpointContact(
+        CHmsItem &item,
+        CHmsPhysicalContact &contact) {
+    if (contact.peer == nullptr || contact.peer->Item() == nullptr) {
+        return;
+    }
+
+    CSceneMobil *itemMobil = item.SceneMobilOwner();
+    if (itemMobil == nullptr) {
+        return;
+    }
+
+    CGameCtnBlock *block = GetBlockFromCheckpointMobil(itemMobil);
+    if (block == nullptr || block->BlockInfoRef() == nullptr ||
+        block->BlockInfoRef()->RaceRole() == BlockRaceRole::None) {
+        return;
+    }
+
+    CTrackManiaPlayer *contactPlayer =
+            GetPlayerFromMobil(contact.peer->Item()->SceneMobilOwner());
+    if (contactPlayer == nullptr || contactPlayer != GetPlayingPlayer()) {
+        return;
+    }
+
+    InternalPrepareEvent(contactPlayer);
+    switch (block->BlockInfoRef()->RaceRole()) {
+    case BlockRaceRole::FinishLine:
+    case BlockRaceRole::StartFinishLine:
+        OnFinishLine(contactPlayer, block);
+        return;
+    case BlockRaceRole::Checkpoint:
+        OnCheckpoint(contactPlayer, block);
+        return;
+    default:
+        return;
+    }
+}
+
+CTrackManiaRace::RuntimeClone
+CTrackManiaRace::CaptureRuntimeClone() const {
+    RuntimeClone clone;
+    CaptureRuntimeClone(clone);
+    return clone;
+}
+
+void CTrackManiaRace::CaptureRuntimeClone(RuntimeClone &clone) const {
+    clone.player = player;
+    clone.checkpointSlotsPassed = checkpointSlotsPassed_;
+    clone.playerSpawnLocation = playerSpawnLocation_;
+    clone.lastAcceptedSpawnLocation = lastAcceptedSpawnLocation_;
+    clone.currentSpawnLocationInitialized = currentSpawnLocationInitialized_;
+    clone.preparedEventTimeMs = preparedEventTimeMs_;
+    clone.replayPlayMode = replayPlayMode_;
+    clone.replayNbLaps = replayNbLaps_;
+    clone.progress = progress_;
+    clone.replayStuntsEnabled = replayStuntsEnabled_;
+    clone.replayStuntStateAvailable = replayStuntStateAvailable_;
+    clone.replayStuntsTimeLimitMs = replayStuntsTimeLimitMs_;
+    clone.replayStuntsRaceStartTimeMs = replayStuntsRaceStartTimeMs_;
+    clone.replayStuntState = replayStuntState_;
+    clone.replayStuntInputHistory = replayStuntInputHistory_;
+    clone.replayStuntInputHistorySize = replayStuntInputHistorySize_;
+    clone.replayStuntLocationHistory = replayStuntLocationHistory_;
+    clone.replayStuntLocationHistorySize = replayStuntLocationHistorySize_;
+    clone.replayStuntPreviousLocation = replayStuntPreviousLocation_;
+    clone.replayStuntTakeoffLocation = replayStuntTakeoffLocation_;
+    clone.replayStuntRotation = replayStuntRotation_;
+    clone.replayStuntLandingDirection = replayStuntLandingDirection_;
+    clone.replayStuntTakeoffTick = replayStuntTakeoffTick_;
+    clone.replayStuntLandingTick = replayStuntLandingTick_;
+    clone.replayStuntPreviousLandingTick = replayStuntPreviousLandingTick_;
+    clone.replayStuntChain = replayStuntChain_;
+    clone.replayStuntComboWindowMs = replayStuntComboWindowMs_;
+    clone.replayStuntInProgress = replayStuntInProgress_;
+    clone.replayStuntMasterJump = replayStuntMasterJump_;
+    clone.replayStuntBadLanding = replayStuntBadLanding_;
+    clone.replayStuntScoreAtTimeLimit = replayStuntScoreAtTimeLimit_;
+    clone.replayStuntFigureScores = replayStuntFigureScores_;
+    clone.stuntsScore = stuntsScore_;
+    clone.stuntEvents = stuntEvents_;
+    clone.retainStuntEvents = retainStuntEvents_;
+}
+
+bool CTrackManiaRace::PrepareRuntimeCloneRestore(
+        const RuntimeClone &clone) {
+    if (clone.checkpointSlotsPassed.size() !=
+            checkpointSlotsPassed_.size()) {
+        return false;
+    }
+    try {
+        checkpointSlotsPassed_.reserve(clone.checkpointSlotsPassed.size());
+        stuntEvents_.reserve(clone.stuntEvents.size());
+        return clone.replayStuntInputHistorySize <=
+                       replayStuntInputHistory_.size() &&
+               clone.replayStuntLocationHistorySize <=
+                       replayStuntLocationHistory_.size();
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+}
+
+void CTrackManiaRace::RestoreRuntimeClone(RuntimeClone clone) noexcept {
+    player = clone.player;
+    checkpointSlotsPassed_.swap(clone.checkpointSlotsPassed);
+    playerSpawnLocation_ = clone.playerSpawnLocation;
+    lastAcceptedSpawnLocation_ = clone.lastAcceptedSpawnLocation;
+    currentSpawnLocationInitialized_ = clone.currentSpawnLocationInitialized;
+    preparedEventTimeMs_ = clone.preparedEventTimeMs;
+    replayPlayMode_ = clone.replayPlayMode;
+    replayNbLaps_ = clone.replayNbLaps;
+    progress_ = clone.progress;
+    replayStuntsEnabled_ = clone.replayStuntsEnabled;
+    replayStuntStateAvailable_ = clone.replayStuntStateAvailable;
+    replayStuntsTimeLimitMs_ = clone.replayStuntsTimeLimitMs;
+    replayStuntsRaceStartTimeMs_ = clone.replayStuntsRaceStartTimeMs;
+    replayStuntState_ = clone.replayStuntState;
+    replayStuntInputHistory_ = clone.replayStuntInputHistory;
+    replayStuntInputHistorySize_ = clone.replayStuntInputHistorySize;
+    replayStuntLocationHistory_ = clone.replayStuntLocationHistory;
+    replayStuntLocationHistorySize_ = clone.replayStuntLocationHistorySize;
+    replayStuntPreviousLocation_ = clone.replayStuntPreviousLocation;
+    replayStuntTakeoffLocation_ = clone.replayStuntTakeoffLocation;
+    replayStuntRotation_ = clone.replayStuntRotation;
+    replayStuntLandingDirection_ = clone.replayStuntLandingDirection;
+    replayStuntTakeoffTick_ = clone.replayStuntTakeoffTick;
+    replayStuntLandingTick_ = clone.replayStuntLandingTick;
+    replayStuntPreviousLandingTick_ = clone.replayStuntPreviousLandingTick;
+    replayStuntChain_ = clone.replayStuntChain;
+    replayStuntComboWindowMs_ = clone.replayStuntComboWindowMs;
+    replayStuntInProgress_ = clone.replayStuntInProgress;
+    replayStuntMasterJump_ = clone.replayStuntMasterJump;
+    replayStuntBadLanding_ = clone.replayStuntBadLanding;
+    replayStuntScoreAtTimeLimit_ = clone.replayStuntScoreAtTimeLimit;
+    replayStuntFigureScores_ = clone.replayStuntFigureScores;
+    stuntsScore_ = clone.stuntsScore;
+    stuntEvents_.swap(clone.stuntEvents);
+    retainStuntEvents_ = clone.retainStuntEvents;
+}

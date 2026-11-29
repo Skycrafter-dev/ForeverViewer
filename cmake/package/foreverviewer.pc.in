@@ -1,0 +1,11 @@
+prefix=${pcfiledir}/@FOREVERVIEWER_PC_UP@
+libdir=@FOREVERVIEWER_PC_LIBDIR@
+includedir=@FOREVERVIEWER_PC_INCLUDEDIR@
+
+Name: @FOREVERVIEWER_PC_NAME@
+Description: @FOREVERVIEWER_PC_DESCRIPTION@
+Version: @PROJECT_VERSION@
+# Each library holds the renderer: link exactly one of them.
+Conflicts: @FOREVERVIEWER_PC_CONFLICTS@
+Libs: -L${libdir} -l@FOREVERVIEWER_PC_LIB@
+Cflags: -I${includedir} -DFOREVERVIEWER_RENDER_SHARED

@@ -1,0 +1,208 @@
+#include "app/viewer/authored_world_pass.h"
+#include "app/vk/load_profile.h"
+#include "app/viewer/native_shader_pass_samplers.h"
+#include "app/viewer/native_world_shader_constants.h"
+#include "engine/resources/plug_file_gpu.h"
+
+#include <stdexcept>
+#include <cstdio>
+#include <cstdlib>
+
+namespace foreverviewer {
+namespace {
+bool TimeDrivenUv(const CFuncShader *function) {
+    if (!function) return true;
+    if (!function->InputId().IsInvalid()) return false;
+    if (const auto *group = dynamic_cast<const CFuncShaders *>(function)) {
+        for (u32 i = 0; i < group->Count(); ++i)
+            if (!group->At(i) || !TimeDrivenUv(group->At(i))) return false;
+        return true;
+    }
+    const auto *uv = dynamic_cast<const CFuncShaderLayerUV *>(function);
+    return uv && (uv->SignalFlags() & 255u) <= 4u;
+}
+} // namespace
+
+std::unique_ptr<AuthoredWorldPass> AuthoredWorldPass::Create(vk::Gpu &gpu,
+        NativeWorldResources::Material material, std::uint32_t passIndex, std::string *error) {
+    const LoadPhase loadPhase("materials/authored world pass");
+    if (error) error->clear();
+    try {
+        if (!material) throw std::runtime_error("Missing retained world material");
+        auto scope = material.Enter();
+        auto *shader = material.Shader();
+        if (!shader || passIndex >= shader->GetPassToRenderCount())
+            throw std::runtime_error("Missing retained world shader pass");
+        auto result = std::unique_ptr<AuthoredWorldPass>(new AuthoredWorldPass);
+        result->material_ = std::move(material);
+        result->shader_ = shader;
+        result->pass_ = shader->GetPassToRender(passIndex);
+        result->passIndex_ = passIndex;
+        result->gpu_ = &gpu;
+        result->pipeline_ = AuthoredShaderPipeline::Create(gpu, *result->pass_, error);
+        if (!result->pipeline_) return {};
+        const auto offset = NativeShaderPassSamplerOffset(*shader, result->pass_, {}, error);
+        if (!offset) return {};
+        result->contract_.precedingSamplers = *offset;
+        for (unsigned stage = 0; stage < 2; ++stage) {
+            const auto *gpu = dynamic_cast<const AuthoredShaderGpu *>(result->pass_->FileGpu(stage));
+            if (!gpu || !gpu->CompiledProgram())
+                throw std::runtime_error("World contract requires a compiled native stage");
+            result->publications_[stage] = gpu->CompiledProgram();
+            auto &contract = result->contract_.stages[stage];
+            contract.compilation = gpu->Compilation();
+            contract.macros = gpu->CompiledProgram()->stage.Macros();
+            contract.profile = gpu->CompiledProgram()->stage.Profile();
+            contract.bindings = gpu->CompiledProgram()->bindings;
+            contract.inputs = gpu->CompiledProgram()->stage.Reflection().inputs;
+            if (stage == 0 && !contract.bindings.samplers.empty())
+                throw std::runtime_error("World vertex texture producer is unavailable");
+            if (stage == 1) for (const auto &sampler : contract.bindings.samplers) {
+                const auto declaration = gpu->FindSamplerIndex(CMwId::CreateFromLocalName(sampler.name.c_str()));
+                if (declaration == UINT32_MAX || !NativeShaderBitmapAtPass(*shader, result->pass_, declaration))
+                    throw std::runtime_error("World sampler has no declaration-ordered bitmap");
+                result->contract_.samplers.push_back({sampler, declaration, *offset + declaration});
+            }
+        }
+        result->geometry_ = AuthoredShaderGeometry::Create(gpu, result->pipeline_->Shaders().vertex, error);
+        if (!result->geometry_) return {};
+        if (std::getenv("FOREVERVIEWER_TRACE_AUTHORED_SHADERS")) {
+            for (unsigned stage = 0; stage < 2; ++stage) {
+                const auto &contract = result->contract_.stages[stage];
+                std::fprintf(stderr, "authored-contract shader=%p pass=%u stage=%u profile=%s\n",
+                        static_cast<void *>(shader), passIndex, stage, contract.profile.c_str());
+                for (const auto &macro : contract.macros)
+                    std::fprintf(stderr, "authored-contract-macro stage=%u name=%s bytes=%zu value={%s}\n",
+                            stage, macro.first.c_str(), macro.second.size(), macro.second.c_str());
+                for (const auto &input : contract.inputs)
+                    std::fprintf(stderr, "authored-contract-input stage=%u name=%s index=%u location=%u used=%x\n",
+                            stage, input.name.c_str(), input.index, input.location, input.usedMask);
+                for (const auto &bank : contract.bindings.loads) for (const auto &load : bank)
+                    std::fprintf(stderr, "authored-contract-load stage=%u builtin=%u definition=%u usage=%u slot=%u late=%u\n",
+                            stage, load.builtin, load.definition, load.usage, load.slot, load.lateSampler);
+            }
+            for (const auto &sampler : result->contract_.samplers) {
+                const auto *address = shader->GetBitmapAdrToRenderFromId(sampler.bitmapIndex);
+                const auto flags = address->Bitmap() ? address->Bitmap()->NativeFlags() : std::array<u32, 3>{};
+                std::fprintf(stderr, "authored-contract-sampler name=%s slot=%u declaration=%u bitmap=%u flags=%08x uv=%08x bitmapFlags=%08x,%08x,%08x\n",
+                        sampler.reflected.name.c_str(), sampler.reflected.slot, sampler.declaration,
+                        sampler.bitmapIndex, address->SamplerFlags(), address->UvState(), flags[0], flags[1], flags[2]);
+            }
+        }
+        return result;
+    } catch (const std::exception &failure) {
+        if (error) *error = failure.what();
+        return {};
+    }
+}
+
+AuthoredWorldPass::~AuthoredWorldPass() = default;
+bool AuthoredWorldPass::HasCurrentPass() const {
+    if (passIndex_ >= shader_->GetPassToRenderCount() || shader_->GetPassToRender(passIndex_) != pass_)
+        return false;
+    for (unsigned stage = 0; stage < 2; ++stage) {
+        const auto *gpu = dynamic_cast<const AuthoredShaderGpu *>(pass_->FileGpu(stage));
+        if (!gpu || gpu->CompiledProgram() != publications_[stage]) return false;
+    }
+    const auto offset = NativeShaderPassSamplerOffset(*shader_, pass_);
+    return offset && *offset == contract_.precedingSamplers;
+}
+
+bool AuthoredWorldPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *error) {
+    if (error) error->clear();
+    if (!HasCurrentPass()) {
+        if (error) *error = "Retained world pass has been removed or replaced";
+        return false;
+    }
+    auto owner = material_.Enter();
+    auto *function = shader_->GetFuncShader();
+    if (!TimeDrivenUv(function)) {
+        if (error) *error = "World pass requires an unavailable shader-function producer";
+        return false;
+    }
+    if (function != function_) {
+        functionCache_.reset();
+        function_ = function;
+    }
+    if (!function) return true;
+    auto *cache = functionCache_.release();
+    try {
+        function->ComputeFromTime(timeMs, *shader_, cache);
+        functionCache_.reset(cache);
+        return true;
+    } catch (const std::exception &failure) {
+        functionCache_.reset(cache);
+        if (error) *error = failure.what();
+        return false;
+    }
+}
+
+bool AuthoredWorldPass::LoadUvConstants(const NativeAuthoredValueRequest &request,
+        NativeAuthoredWords *destination, std::size_t count) const {
+    if (!HasCurrentPass() || request.parameter || (request.definition != 149u && request.definition != 150u &&
+            request.definition != 154u && request.definition != 155u)) return false;
+    const auto offset = NativeShaderPassSamplerOffset(*shader_, pass_);
+    if (!offset) return false;
+    NativeWorldShaderInputs inputs;
+    inputs.world = inputs.modelView = {1,0,0,0,1,0,0,0,1,0,0,0};
+    inputs.precedingSamplers = *offset;
+    for (u32 index = 0; index < shader_->GetBitmapAdrToRenderCount(); ++index) {
+        const auto *address = shader_->GetBitmapAdrToRenderFromId(index);
+        if (!address) return false;
+        NativeWorldShaderSampler sampler;
+        sampler.uvState = address->UvState(); sampler.flags = address->SamplerFlags();
+        sampler.xy = address->TexCoordTransfo(); sampler.matrix = address->TexCoordMatrix();
+        if (const auto *bitmap = address->Bitmap()) {
+            const auto flags = bitmap->NativeFlags();
+            sampler.bitmapFlags = flags[0]; sampler.bitmapFlags54 = flags[2];
+            if (const auto *image = bitmap->Image()) {
+                const auto &layout = image->NativeLayout();
+                sampler.image = NativeWorldShaderSampler::Image{layout.Type(), layout.width, layout.height};
+            }
+        }
+        inputs.samplers.push_back(std::move(sampler));
+    }
+    return NativeWorldShaderConstants(inputs)(request, destination, count);
+}
+
+bool AuthoredWorldPass::DrawElements(const Draw &draw, std::string *error) {
+    if (error) error->clear();
+    if (!HasCurrentPass() || !draw.indices || draw.count == 0 || draw.indexByteOffset % sizeof(std::uint32_t)) {
+        if (error) *error = "Invalid retained world index range";
+        return false;
+    }
+    auto owner = material_.Enter();
+    if (std::getenv("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") && draw.streams)
+        for (std::size_t index = 0; index < draw.streamCount; ++index) {
+            const auto &stream = draw.streams[index];
+            std::fprintf(stderr, "authored-contract-stream shader=%p pass=%u declaration=%u type=%u buffer=%p stride=%u offset=%zu\n",
+                    static_cast<void *>(shader_.Get()), passIndex_, stream.declaration, stream.type,
+                    static_cast<void *>(stream.buffer), stream.stride, stream.offset);
+        }
+    NativeAuthoredStageResources vertex, pixel;
+    vertex.value = pixel.value = draw.value;
+    pixel.alphaTest = draw.alphaTest;
+    pixel.texture = [&](const NativeAuthoredSampler &sampler)
+            -> std::optional<AuthoredShaderTextureBinding> {
+        // GetShaderBitmapAdrAtPass (009b89d0) adds the preceding passes'
+        // declaration counts, not reflected hardware slots. Identical names
+        // in two passes must not resolve to the first pass's bitmap.
+        for (const auto &binding : contract_.samplers) {
+            if (binding.reflected.name != sampler.name || binding.reflected.slot != sampler.slot ||
+                    binding.reflected.dimension != sampler.dimension) continue;
+            if (binding.bitmapIndex >= shader_->GetBitmapAdrToRenderCount()) return {};
+            auto *address = shader_->GetBitmapAdrToRenderFromId(binding.bitmapIndex);
+            return address && draw.texture ? draw.texture(sampler, *address) : std::nullopt;
+        }
+        return {};
+    };
+    auto program = pipeline_->BindNative(*pass_, vertex, pixel, error);
+    if (!program) return false;
+    auto geometry = geometry_->Bind(draw.streams, draw.streamCount, draw.indices, error);
+    if (!geometry) return false;
+    gpu_->Main().Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    gpu_->Main().DrawIndexed(draw.count, static_cast<std::uint32_t>(draw.indexByteOffset / sizeof(std::uint32_t)));
+    return true;
+}
+
+} // namespace foreverviewer
