@@ -550,13 +550,15 @@ constexpr bool NativeWorldUsesSoftEnvironment(int materialMode) {
     // Tween CSpecSoft shares the viewport EnvCubicSoft binding with the
     // static PC3 soft-specular permutations, not their archived placeholder.
     return materialMode == 5 || materialMode == 36 || materialMode == 37 ||
+            materialMode == 52 || materialMode == 53 ||
             materialMode == 61 || materialMode == 62;
 }
 
 constexpr bool NativeWorldUsesClampedFresnel(int materialMode) {
     // PC3 world specular and Bay FCOut bind FresnelSpec with ClampEdge on
     // both axes, including negative normal/view dot products at grazing angles.
-    return materialMode == 5 || materialMode == 36 || materialMode == 61 || materialMode == 62 ||
+    return materialMode == 5 || materialMode == 36 || materialMode == 52 || materialMode == 53 ||
+            materialMode == 61 || materialMode == 62 ||
             materialMode == 20 || materialMode == 30 || materialMode == 31 || materialMode == 32 ||
             materialMode == 41 || materialMode == 42;
 }

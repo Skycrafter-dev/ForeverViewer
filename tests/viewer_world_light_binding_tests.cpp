@@ -732,8 +732,8 @@ bool TestMoodImageBindings() {
 bool TestReflectionBindings() {
     for (int mode = 0; mode <= 63; ++mode) {
         if (foreverviewer::NativeWorldUsesClampedFresnel(mode) !=
-                (mode == 5 || mode == 36 || mode == 61 || mode == 62 || mode == 20 || mode == 30 ||
-                 mode == 31 || mode == 32)) {
+                (mode == 5 || mode == 36 || mode == 52 || mode == 53 || mode == 61 || mode == 62 ||
+                 mode == 20 || mode == 30 || mode == 31 || mode == 32 || mode == 41 || mode == 42)) {
             std::cerr << "world Fresnel addressing escaped its shader family\n";
             return false;
         }
@@ -748,7 +748,8 @@ bool TestReflectionBindings() {
                             ? environment
                             : remapped && authored ? authored
                             : warp && material ? material
-                            : (mode == 5 || mode == 36 || mode == 37 || mode == 61 || mode == 62) && soft
+                            : (mode == 5 || mode == 36 || mode == 37 || mode == 52 || mode == 53 ||
+                               mode == 61 || mode == 62) && soft
                             ? soft : authored ? authored : environment;
                     if (foreverviewer::NativeWorldReflectionTexture(
                                 mode, environment, authored, remapped,
@@ -967,7 +968,8 @@ int main() {
         return 1;
     }
     for (int mode = 0; mode <= 63; ++mode) {
-        const bool expected = mode == 5 || mode == 36 || mode == 37 || mode == 61 || mode == 62;
+        const bool expected = mode == 5 || mode == 36 || mode == 37 || mode == 52 || mode == 53 ||
+                mode == 61 || mode == 62;
         if (foreverviewer::NativeWorldUsesSoftEnvironment(mode) != expected) {
             std::cerr << "native soft-environment shader binding changed\n";
             return 1;
@@ -1028,7 +1030,7 @@ int main() {
     }
     for (int mode = 0; mode <= 63; ++mode) {
         const auto bindings = foreverviewer::NativeWorldClassicSamplerBindings(mode);
-        if (mode == 16 || mode == 17 || mode == 38) {
+        if ((mode >= 13 && mode <= 17) || mode == 38) {
             if (bindings[0].textureUnit != 0u || bindings[0].samplerName != "Diffuse" ||
                 bindings[1].textureUnit != 8u || bindings[1].samplerName != "Clouds") {
                 std::cerr << "classic PX2 diffuse/cloud keepers were conflated\n";
