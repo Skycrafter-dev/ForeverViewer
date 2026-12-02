@@ -42,7 +42,8 @@ typedef struct fvr_control_event {
 /* Loads a Challenge.Gbx to drive: the scene is built and uploaded (and its
  * light map baked unless cached) on the context, and the race stands at
  * race time 0 with no control held. Of the map desc's flags only
- * FVR_SCENE_LIGHTING_IN_BACKGROUND applies. */
+ * FVR_SCENE_LIGHTING_IN_BACKGROUND applies; its vehicle_skin dresses the
+ * race's car (ghost_skin is unused). */
 FVR_API fvr_result fvr_race_create(fvr_context context, const fvr_map_desc *map,
                                    fvr_race *race);
 FVR_API void fvr_race_destroy(fvr_race race);

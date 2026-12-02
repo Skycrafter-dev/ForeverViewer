@@ -143,7 +143,7 @@ void TestWaterHeightNormals(const std::string &source) {
             for (bool reflections : {false, true}) {
                 display.waterGeometry = geometry;
                 display.stadiumWaterGeometry = stadiumGeometry;
-                display.waterReflection = reflections;
+                display.treeAlwaysHighQuality = reflections;
                 if (display.WaterGeometryEnabled(false) != geometry ||
                     display.WaterGeometryEnabled(true) !=
                             (geometry && stadiumGeometry))

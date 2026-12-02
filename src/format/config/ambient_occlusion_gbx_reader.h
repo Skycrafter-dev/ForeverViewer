@@ -21,6 +21,13 @@ struct DecorationMoodAmbientSettings {
     std::string lightMapPackPath;
     // DecorationMood +0x44 -> SHmsVPackerCreate +0x10 -> packer bit 6.
     bool lightOutsideVpacker = false;
+    // DecorationMood +0x34 ShadowCountCarHuman (chunk 0x0303a002): the
+    // player car's shadow count. Day moods keep 1 (the sun's); Sunset and
+    // Night moods 4 (the sun and three positional lights).
+    std::uint32_t vehicleShadowCount = 1u;
+    // DecorationMood +0x3c ShadowCarIntensity: the car's CHmsItemShadow
+    // strength (+0x14), which scales its projected shadows.
+    float vehicleShadowStrength = 1.0f;
 };
 
 bool DecodeAmbientOcclusionGbx(

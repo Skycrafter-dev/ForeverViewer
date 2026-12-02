@@ -190,7 +190,7 @@ bool TestDirectionalLayersUseDistinctNativeCasterBoxes() {
            &foreverviewer::NativeDirectionalVehicleShadowLayerCaster(
                    liveTree, collisionCorpus, 2u, 1u) == &collisionCorpus &&
            &foreverviewer::NativeDirectionalVehicleShadowLayerCaster(
-                   liveTree, collisionCorpus, 1u, 0u) == &liveTree;
+                   liveTree, collisionCorpus, 1u, 0u) == &collisionCorpus;
 }
 
 bool TestDirectionalCorpusRetainsAuthoredBox() {
@@ -521,42 +521,35 @@ int main() {
         std::fprintf(stderr, "native receiver distance-ramp bytes changed\n");
         return 1;
     }
-    if (!Near(foreverviewer::NativeDirectionalVehicleShadowFadeExtent,
-              1.9051753f, 1.0e-7f,
-              "captured directional shadow fade extent changed")) {
-        return 1;
-    }
-    const foreverviewer::NativeShadowBox capturedCaster{
-            {639.793f, 48.7295f, 689.01f},
-            {2.306f, 1.9051753f, 1.3125f}};
-    const glm::vec4 fadePlane =
-            foreverviewer::NativeDirectionalVehicleShadowDistanceFadePlane(
-                    {0.99144489f, 0.08390055f, -0.09998878f},
-                    capturedCaster);
-    if (!Near(fadePlane.x, -0.04366148f, 2.0e-5f, "fade plane X") ||
-        !Near(fadePlane.y, -0.00369483f, 2.0e-5f, "fade plane Y") ||
-        !Near(fadePlane.z, 0.00440333f, 2.0e-5f, "fade plane Z") ||
-        !Near(glm::dot(glm::vec3(fadePlane), capturedCaster.center) +
-                      fadePlane.w,
-              0.25f, 2.0e-5f, "fade plane center anchor")) {
-        std::fprintf(stderr, "native distance-fade plane changed\n");
-        return 1;
-    }
-    const foreverviewer::NativeShadowBox recenteredCaster =
-            foreverviewer::NativeVehicleShadowBoxFromLiveTree(
-                    capturedCaster, glm::mat4(1.0f),
-                    capturedCaster.center + glm::vec3(3.0f) -
-                            capturedCaster.half,
-                    capturedCaster.center + glm::vec3(3.0f) +
-                            capturedCaster.half);
-    const glm::vec4 recenteredPlane =
-            foreverviewer::NativeDirectionalVehicleShadowDistanceFadePlane(
-                    {0.99144489f, 0.08390055f, -0.09998878f},
-                    recenteredCaster);
-    if (std::fabs(recenteredPlane.w - fadePlane.w) <= 1.0e-3f) {
-        std::fprintf(stderr,
-                     "live projector recenter did not move its own plane\n");
-        return 1;
+    // Native receivers' planes (vertex constant GbxVisualToShadow1I) and
+    // projector rows (GbxVisualPrShadow1) on world-space receivers: Stadium
+    // and Snow, with the caster's authored centers.
+    struct FadeCase {
+        glm::vec3 light, center;
+        glm::vec2 uRow;
+        glm::vec4 plane;
+    };
+    const FadeCase cases[] = {
+            {{0.991445f, 0.0839005f, -0.0999888f}, {720.0f, 74.8112f, 404.706f},
+             {-0.0230247f, -0.228303f}, {-0.0483073f, -0.00408798f, 0.00487187f, 33.183f}},
+            {{0.992115f, 0.0838641f, -0.0931405f}, {1359.99f, 113.704f, 628.822f},
+             {-0.016965f, -0.180708f}, {-0.038171f, -0.00322662f, 0.00358353f, 50.0953f}}};
+    for (const FadeCase &fade : cases) {
+        // The projector's half width from its u row (u spans 0..1).
+        const float halfWidth = 0.5f / glm::length(fade.uRow);
+        const glm::vec4 plane = foreverviewer::NativeDirectionalVehicleShadowDistanceFadePlane(
+                fade.light, foreverviewer::NativeShadowBox{fade.center, glm::vec3(1.0f)}, halfWidth);
+        // The fade at the center, and its scale, against the native plane's.
+        const float nativeAtCenter = glm::dot(glm::vec3(fade.plane), fade.center) + fade.plane.w;
+        const float atCenter = glm::dot(glm::vec3(plane), fade.center) + plane.w;
+        if (!Near(glm::length(glm::vec3(plane)) / glm::length(glm::vec3(fade.plane)), 1.0f, 2.0e-3f,
+                  "fade plane scale") ||
+            !Near(atCenter, nativeAtCenter, 2.0e-3f, "fade at the caster center") ||
+            !Near(glm::dot(glm::normalize(glm::vec3(plane)), glm::normalize(glm::vec3(fade.plane))), 1.0f,
+                  1.0e-5f, "fade plane direction")) {
+            std::fprintf(stderr, "native distance-fade plane changed\n");
+            return 1;
+        }
     }
     return TestVehicleProjectorQualityBoundary() &&
                    TestDirectionalCorpusRetainsAuthoredBox() &&

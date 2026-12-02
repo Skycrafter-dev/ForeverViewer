@@ -6,7 +6,7 @@ struct FixedAdvertisingDefinition;
 
 struct StaticSceneBuildOptions {
     // CPlugSolid::ApplyFidParameters samples this independent display gate.
-    bool waterReflection = false;
+    bool treeAlwaysHighQuality = false;
     std::shared_ptr<const FixedAdvertisingDefinition> fixedAdvertising;
     bool advertisingOcclusionQueriesSupported = false;
     bool materialMoodIsNight = false;

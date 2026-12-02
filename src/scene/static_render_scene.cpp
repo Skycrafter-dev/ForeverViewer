@@ -452,7 +452,8 @@ public:
         if (models.DirectionalLight().has_value()) {
             const auto &source = *models.DirectionalLight();
             scene_->directionalLight = sandbox::PhysicsSandboxRenderDirectionalLight{
-                    source.shadowFarPointEnabled, source.shadowFarPoint};
+                    source.shadowFarPointEnabled, source.shadowFarPoint,
+                    source.intensity, source.shadowIntensity, source.shadowColor};
         }
         if (models.Water().has_value()) {
             const auto &source = *models.Water();
@@ -2094,6 +2095,35 @@ private:
         // visibility test on that selected config's children.
         const bool visible = inheritedVisibility &&
                 (vehicleVisualSelector || tree.IsVisible());
+        // The decoration's top "High" and "Low" trees: the archive shows
+        // High; the background quality may show Low instead (renderer).
+        const std::uint8_t parentBackgroundBranch = backgroundBranch_;
+        const bool parentBackgroundBranchVisible = backgroundBranchVisible_;
+        struct RestoreBackgroundBranch {
+            std::uint8_t &branch;
+            bool &branchVisible;
+            std::uint8_t savedBranch;
+            bool savedVisible;
+            ~RestoreBackgroundBranch() {
+                branch = savedBranch;
+                branchVisible = savedVisible;
+            }
+        } restoreBackgroundBranch{backgroundBranch_, backgroundBranchVisible_,
+                                  parentBackgroundBranch, parentBackgroundBranchVisible};
+        if (const char *branchId = tree.PlugId().GetString();
+            parentBackgroundBranch == 0u && branchId != nullptr &&
+            model.Provenance().sceneObjectId == "Warp" &&
+            (std::strcmp(branchId, "High") == 0 || std::strcmp(branchId, "Low") == 0)) {
+            backgroundBranch_ = branchId[0] == 'H' ? 1u : 2u;
+            backgroundBranchVisible_ = inheritedVisibility;
+        } else if (parentBackgroundBranch != 0u) {
+            // The archive hides the Low tree node by node; showing it shows
+            // the whole branch but its light-generation helpers.
+            const char *nodeId = tree.PlugId().GetString();
+            const bool helper = nodeId != nullptr && std::strncmp(nodeId, "PreLightGen", 11) == 0;
+            backgroundBranchVisible_ = parentBackgroundBranchVisible &&
+                    (parentBackgroundBranch == 2u ? !helper : tree.IsVisible());
+        }
         const CPlugMaterial *material =
                 tree.Material() != nullptr
                 ? tree.Material()
@@ -2276,6 +2306,10 @@ private:
                         light->innerAngleDegrees * Pi / 360.0f);
                 output.outerCosine = std::cos(
                         light->outerAngleDegrees * Pi / 360.0f);
+                output.shadowInnerCosine = std::cos(
+                        light->shadowInnerAngleDegrees * Pi / 360.0f);
+                output.shadowOuterCosine = std::cos(
+                        light->shadowOuterAngleDegrees * Pi / 360.0f);
                 output.falloff = light->falloff;
                 output.intensity = light->intensity;
                 output.diffuseMultiplier = light->diffuseMultiplier;
@@ -2484,6 +2518,8 @@ private:
                 instance.lodFarDistance = lodFarDistance;
                 instance.mipBindings = activeMipBindings_;
                 instance.visible = visible;
+                instance.backgroundBranch = backgroundBranch_;
+                instance.backgroundBranchVisible = backgroundBranch_ != 0u ? backgroundBranchVisible_ : visible;
                 instance.castsShadows = tree.IsShadowCaster();
                 if (activeVehicleTarget_.has_value()) {
                     instance.vehicleVisualTarget =
@@ -3201,6 +3237,8 @@ private:
     std::optional<sandbox::PhysicsSandboxRenderInstance::FuncTreeAnimation> activeFuncTree_;
     std::optional<float> activePlaneReflectY_;
     int appendTreeDepth_ = 0;
+    std::uint8_t backgroundBranch_ = 0u;
+    bool backgroundBranchVisible_ = false;
     std::optional<std::uint32_t> activeVehicleArm_;
     std::unordered_map<const CPlugVisual *, std::uint32_t> meshIndices_;
     std::unordered_map<const CPlugMaterial *, std::uint32_t> materialIndices_;

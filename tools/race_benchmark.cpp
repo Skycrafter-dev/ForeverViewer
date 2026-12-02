@@ -340,7 +340,7 @@ void PrintDisplayProfile(const fe::Options &options) {
     foreverviewer::ApplyParityDisplayTarget(display);
     std::printf("parity display (source profile \"%s\"): antialias %u texture %u shader %u "
                 "anisotropy %u shadow %u lightmap %u/%u lightfrommap %u "
-                "vehicle %u particles %u postprocess %u, water reflection %d "
+                "vehicle %u particles %u postprocess %u, tree hq %d "
                 "geometry %d/%d, effects %d colors %d motion blur %d bloom %d\n",
                 display.activeProfileName.c_str(), display.antiAliasQuality,
                 display.textureQuality, display.shaderQuality,
@@ -348,7 +348,7 @@ void PrintDisplayProfile(const fe::Options &options) {
                 display.lightMapQuality, display.lightMapCompute,
                 display.lightFromMap, display.vehicleQuality,
                 display.vehicleParticleQuality, display.postProcessQuality,
-                display.waterReflection, display.waterGeometry,
+                display.treeAlwaysHighQuality, display.waterGeometry,
                 display.stadiumWaterGeometry, display.postProcessEffects,
                 display.colorEffects, display.motionBlur, display.bloom);
 }

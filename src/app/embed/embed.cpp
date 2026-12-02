@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <foreverviewer/embed.h>
 
 #include <forevervalidator/camera.h>
@@ -209,6 +210,10 @@ bool OpenInstallation(const Options &options, Installation *installation,
         display.emplace();
     }
     ApplyParityDisplayTarget(*display);
+    // FOREVERVIEWER_TREE_ALWAYS_HQ=0|1 (measurements): the TreeAlwaysHq a
+    // reference game ran with.
+    if (const char *treeHq = std::getenv("FOREVERVIEWER_TREE_ALWAYS_HQ"))
+        display->treeAlwaysHighQuality = std::atoi(treeHq) != 0;
     tmnf::platform::InstallNativeSystemFileOperations();
     installation->assets.emplace(std::move(packs).Value());
     installation->files = files;
@@ -221,7 +226,7 @@ bool OpenInstallation(const Options &options, Installation *installation,
     sandboxOptions.backend = fv::SimulationBackend::Reference;
     sandboxOptions.gameDataDirectory = gameData;
     sandboxOptions.readGameData = assets::GameDataReaderOf(files);
-    sandboxOptions.waterReflection = display->waterReflection;
+    sandboxOptions.treeAlwaysHighQuality = display->treeAlwaysHighQuality;
     sandboxOptions.fixedAdvertisingEnabled = display->AdvertisingEnabled();
     // Vulkan devices support the occlusion queries this gates.
     sandboxOptions.advertisingOcclusionQueriesSupported = true;

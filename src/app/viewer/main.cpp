@@ -940,7 +940,9 @@ int Run(int argc, char **argv) {
         std::cerr << "active TMUF system display config could not be decoded\n";
         return 10;
     }
-    options.waterReflection = systemDisplay->waterReflection;
+    options.treeAlwaysHighQuality = systemDisplay->treeAlwaysHighQuality;
+    if (const char *treeHq = std::getenv("FOREVERVIEWER_TREE_ALWAYS_HQ"))
+        options.treeAlwaysHighQuality = std::atoi(treeHq) != 0;
     options.fixedAdvertisingEnabled = systemDisplay->AdvertisingEnabled();
     // The required OpenGL core context supports occlusion queries. Native
     // CheckSupportedFormats (0095d6a0) maps this capability to viewport +784.
@@ -1474,6 +1476,7 @@ int Run(int argc, char **argv) {
                   << rendererError << '\n';
         return 10;
     }
+    renderer.SetTrackMusic(files, replayMetadata.ChallengeMetadata().customMusicPath);
     renderer.Gpu().Vulkan().SaveCaches();
     if (arguments.overlay &&
         renderer.DebugOverlayMode() == foreverviewer::DebugOverlay::Mode::Off) {

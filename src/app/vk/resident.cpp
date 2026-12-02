@@ -45,6 +45,8 @@ DrawState &ResidentWindow::Begin(std::uint32_t index, const DrawState &start, Vk
     slot.state = std::make_unique<DrawState>(gpu_);
     DrawState &state = *slot.state;
     state.CopyStateFrom(start);
+    // A depth-only window (occluders, deferred pre-pass) records under its rule.
+    state.DepthOnly(start.DepthOnlyMode());
     start_ = &start;
     BeginPart(slot);
     return state;

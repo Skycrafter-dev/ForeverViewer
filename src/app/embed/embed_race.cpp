@@ -1500,6 +1500,10 @@ bool MakeRaceCamera(const fv::camera::RaceCameraEnvironment &environment,
 }  // namespace
 
 bool Renderer::LoadRace(Race &race, std::string *error) {
+    return LoadRace(race, std::string(), error);
+}
+
+bool Renderer::LoadRace(Race &race, const std::string &vehicleSkin, std::string *error) {
     const CPlugMaterial::DeviceScope deviceScope(impl_->renderDevice);
     Race::Impl &raceImpl = *race.impl_;
     if (!raceImpl.renderScene) {
@@ -1540,7 +1544,7 @@ bool Renderer::LoadRace(Race &race, std::string *error) {
                                EnvironmentPackName(info.environment),
                                vehiclePack, raceImpl.start.mapMood,
                                raceImpl.start.mapName,
-                               raceImpl.start.mapAuthor, info.uid, std::string(),
+                               raceImpl.start.mapAuthor, info.uid, vehicleSkin,
                                std::string(), std::string(),
                                &rendererError)) {
         raceImpl.renderScene.reset();
@@ -1548,6 +1552,13 @@ bool Renderer::LoadRace(Race &race, std::string *error) {
         return false;
     }
     raceImpl.renderScene.reset();
+    // The track's custom music (its information panel).
+    for (const TrackInfo::Download &download : info.downloads) {
+        if (download.path.rfind("ChallengeMusics\\", 0) == 0) {
+            renderer->SetTrackMusic(*raceImpl.files, download.path);
+            break;
+        }
+    }
     marks.Next("open+upload");
     if (impl_->options.gpu != nullptr) impl_->options.gpu->Vulkan().SaveCaches();
     marks.Next("save-caches");

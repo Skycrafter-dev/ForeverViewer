@@ -343,7 +343,7 @@ bool TestDeviceMoodSelection() {
                 display.lightFromMap == 2u && display.vehicleQuality == 3u &&
                 display.vehicleParticleQuality == 3u && display.postProcessQuality == 1u &&
                 display.geometryDetailScale == 1.0f && display.zClipMode == 0u &&
-                display.waterGeometry && display.stadiumWaterGeometry && display.waterReflection &&
+                display.waterGeometry && display.stadiumWaterGeometry && display.treeAlwaysHighQuality &&
                 display.postProcessEffects && display.bloom && !display.colorEffects &&
                 display.antiAliasQuality == 0u && !display.motionBlur &&
                 display.activeProfileName == "user" && display.screenWidth == 1920u,

@@ -579,6 +579,8 @@ struct SceneUpload {
     float shadowScale = 1.0f;
     bool lightingInBackground = false;
     sandbox::PhysicsSandboxRenderSceneHandle renderScene;
+    // The track's custom music (its information panel).
+    std::string customMusicPath;
 };
 
 // Opens a renderer on the context's device and uploads the scene to it.
@@ -605,6 +607,7 @@ fvr_result Upload(fvr_context context, fvr_scene_t &scene, const fd::Installatio
                                std::string(), &error)) {
         return Fail(FVR_ERROR_LOAD, error);
     }
+    renderer->SetTrackMusic(*installation.files, upload.customMusicPath);
     context->options.gpu->Vulkan().SaveCaches();
     scene.renderer = std::move(renderer);
     return Ok();
@@ -715,6 +718,7 @@ FVR_API fvr_result fvr_scene_load_map(fvr_context context, const fvr_map_desc *i
         installation.files = fa::WithTrackMod(std::move(installation.files),
                                               fd::EnvironmentPackName(scene->environment), metadata.modPackPath);
         upload.renderScene = std::move(view.renderScene);
+        upload.customMusicPath = metadata.customMusicPath;
         if (const fvr_result result = Upload(context, *scene, installation, std::move(upload));
             result != FVR_OK) {
             return result;

@@ -272,9 +272,17 @@ int main() {
     okay &= Check(Decode(invalid).status == ReplayMediaArchiveStatus::Malformed, "out-of-table node accepted");
     okay &= Check(Decode(input, {1u}).status == ReplayMediaArchiveStatus::Unsupported,
                   "external media reference fabricated inline data");
+    // Clip chunk 003 holds 005's tracks and name; the game re-adds the
+    // tracks in order after reading them.
     invalid = input; invalid.Set(input.root + 20u, 0x03079003u);
-    okay &= Check(Decode(invalid).status == ReplayMediaArchiveStatus::Unsupported,
-                  "unimplemented compatibility sorting silently omitted");
+    {
+        const auto older = Decode(invalid);
+        const auto current = Decode(input);
+        okay &= Check(older.status == ReplayMediaArchiveStatus::Decoded &&
+                              older.nodes.at(older.introClip).children ==
+                                      current.nodes.at(current.introClip).children,
+                      "clip chunk 003 not read as 005's tracks and name");
+    }
 
     auto triangle = *Decode(input).nodes.at(4u).triangles;
     triangle.times.clear();

@@ -67,6 +67,8 @@ struct ReplayChallengeMetadata {
     // without one.
     std::string modPackPath;
     std::string modPackUrl;
+    // The track's custom music (ChallengeMusics\\X.ogg); empty without one.
+    std::string customMusicPath;
 };
 
 ReplayMapEnvironment DecodeReplayMapEnvironment(std::string_view collection);

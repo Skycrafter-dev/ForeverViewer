@@ -9,7 +9,7 @@ std::optional<ReplayMediaTimeRange> ReplayChallengeMedia::BlockTimeRange(
     if (found == nodes.end()) return std::nullopt;
     const auto &node = found->second;
     switch (node.classId) {
-    case 0x0304c000u:
+    case 0x0304c000u: case 0x0304b000u:
         if (!node.triangles || node.triangles->times.empty()) return std::nullopt;
         return ReplayMediaTimeRange{node.triangles->times.front(), node.triangles->times.back()};
     case 0x030a5000u: case 0x030a8000u: {
@@ -20,7 +20,7 @@ std::optional<ReplayMediaTimeRange> ReplayChallengeMedia::BlockTimeRange(
     case 0x03084000u: case 0x030a2000u: case 0x030a7000u:
     case 0x030ab000u: case 0x030e5000u:
     case 0x030a4000u: case 0x030a6000u: case 0x03080000u:
-    case 0x030a9000u: case 0x030a1000u:
+    case 0x030a9000u: case 0x030a1000u: case 0x03081000u: case 0x03082000u: case 0x03083000u:
         return node.timeRange;
     default:
         return std::nullopt;

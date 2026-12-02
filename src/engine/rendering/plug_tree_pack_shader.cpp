@@ -48,7 +48,7 @@ void RewriteNearestMipParent(CPlugTree *tree) {
 }
 
 bool ProbeCanBePacked(CPlugTree *tree,
-                      bool waterReflection,
+                      bool treeAlwaysHighQuality,
                       bool visualClearedByMerge,
                       PackCandidate *outCandidate) {
     if (tree == nullptr || visualClearedByMerge) {
@@ -81,7 +81,7 @@ bool ProbeCanBePacked(CPlugTree *tree,
         return true;
     }
 
-    if (waterReflection && isSprite) {
+    if (treeAlwaysHighQuality && isSprite) {
         RewriteNearestMipParent(tree);
     }
     return false;
@@ -102,7 +102,7 @@ bool CanMerge(const PackCandidate &current,
            !currentState.usesLocation && !previousState.usesLocation;
 }
 
-void PackShaderRecur(CPlugTree *tree, bool waterReflection) {
+void PackShaderRecur(CPlugTree *tree, bool treeAlwaysHighQuality) {
     if (tree == nullptr) {
         return;
     }
@@ -119,7 +119,7 @@ void PackShaderRecur(CPlugTree *tree, bool waterReflection) {
             TraversalChild &currentChild = children[currentIndex];
             PackCandidate current;
             const bool currentPackable = ProbeCanBePacked(
-                    currentChild.tree, waterReflection,
+                    currentChild.tree, treeAlwaysHighQuality,
                     currentChild.visualClearedByMerge, &current);
             bool merged = false;
             if (currentPackable) {
@@ -128,7 +128,7 @@ void PackShaderRecur(CPlugTree *tree, bool waterReflection) {
                     TraversalChild &previousChild = children[previousIndex];
                     PackCandidate previous;
                     if (ProbeCanBePacked(
-                                previousChild.tree, waterReflection,
+                                previousChild.tree, treeAlwaysHighQuality,
                                 previousChild.visualClearedByMerge,
                                 &previous) &&
                         CanMerge(current, previous,
@@ -149,7 +149,7 @@ void PackShaderRecur(CPlugTree *tree, bool waterReflection) {
     }
 
     for (const TraversalChild &child : children) {
-        PackShaderRecur(child.tree, waterReflection);
+        PackShaderRecur(child.tree, treeAlwaysHighQuality);
     }
 }
 
@@ -216,7 +216,7 @@ void ReplacePrototypeVisual(CPlugTree *tree,
     }
 }
 
-unsigned MergeShaderRecur(CPlugTree *root, CPlugTree *tree, bool waterReflection) {
+unsigned MergeShaderRecur(CPlugTree *root, CPlugTree *tree, bool treeAlwaysHighQuality) {
     unsigned mergedCount = 0u;
     if (dynamic_cast<CPlugTreeVisualMip *>(tree) == nullptr) {
         unsigned long currentIndex = 0u;
@@ -224,12 +224,12 @@ unsigned MergeShaderRecur(CPlugTree *root, CPlugTree *tree, bool waterReflection
             CPlugTree *currentTree = tree->GetChild(currentIndex);
             PackCandidate current;
             bool merged = false;
-            if (ProbeCanBePacked(currentTree, waterReflection, false, &current)) {
+            if (ProbeCanBePacked(currentTree, treeAlwaysHighQuality, false, &current)) {
                 for (unsigned long previousIndex = 0u;
                      previousIndex < currentIndex; ++previousIndex) {
                     CPlugTree *previousTree = tree->GetChild(previousIndex);
                     PackCandidate previous;
-                    if (!ProbeCanBePacked(previousTree, waterReflection, false, &previous) ||
+                    if (!ProbeCanBePacked(previousTree, treeAlwaysHighQuality, false, &previous) ||
                         !CanMerge(current, previous, SameLoadedShader(*currentTree, *previousTree))) {
                         continue;
                     }
@@ -276,7 +276,7 @@ unsigned MergeShaderRecur(CPlugTree *root, CPlugTree *tree, bool waterReflection
         }
     }
     for (unsigned long index = 0u; index < tree->GetChildCount(); ++index) {
-        mergedCount += MergeShaderRecur(root, tree->GetChild(index), waterReflection);
+        mergedCount += MergeShaderRecur(root, tree->GetChild(index), treeAlwaysHighQuality);
     }
     return mergedCount;
 }
@@ -285,18 +285,18 @@ unsigned MergeShaderRecur(CPlugTree *root, CPlugTree *tree, bool waterReflection
 
 void ApplyNativePackBrotherShaderMipDistances(
         CPlugTree *tree,
-        bool waterReflection) {
-    if (!waterReflection) {
+        bool treeAlwaysHighQuality) {
+    if (!treeAlwaysHighQuality) {
         return;
     }
-    PackShaderRecur(tree, waterReflection);
+    PackShaderRecur(tree, treeAlwaysHighQuality);
 }
 
-unsigned ApplyNativePackBrotherShaders(CPlugTree *tree, bool waterReflection) {
+unsigned ApplyNativePackBrotherShaders(CPlugTree *tree, bool treeAlwaysHighQuality) {
     if (tree == nullptr) {
         return 0u;
     }
-    const unsigned mergedCount = MergeShaderRecur(tree, tree, waterReflection);
+    const unsigned mergedCount = MergeShaderRecur(tree, tree, treeAlwaysHighQuality);
     if (mergedCount != 0u) {
         tree->UpdateBoundingBox(0);
     }

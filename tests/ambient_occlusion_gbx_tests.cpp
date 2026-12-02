@@ -186,13 +186,16 @@ bool TestOverflowLighting() {
     for (const bool compressed : {false, true}) {
         for (const auto flag : {0u, 1u, 2u, UINT32_MAX}) {
             Bytes body;
-            for (auto word : {Mood + 2u, 1u, 2u, 0x3f800000u, flag ^ 1u, flag, End})
+            // Night moods archive a 0.404 shadow strength.
+            for (auto word : {Mood + 2u, 1u, 2u, 0x3eced917u, flag ^ 1u, flag, End})
                 Word(body, word);
             const auto bytes = Gbx(Mood, body, compressed);
             DecorationMoodAmbientSettings settings;
             okay &= Check(DecodeMood(bytes, &settings) &&
                                   settings.lightOutsideVpacker == (flag != 0u),
                           "overflow lighting did not use the mood's second archived Boolean");
+            okay &= Check(settings.vehicleShadowStrength == 0.404f && settings.vehicleShadowCount == 1u,
+                          "mood car shadow count and strength were not read from their archived words");
             for (std::size_t size = 0; size < bytes.size(); ++size) {
                 settings.lightOutsideVpacker = flag == 0u;
                 okay &= Check(!DecodeDecorationMoodAmbientSettingsGbx(
@@ -206,8 +209,9 @@ bool TestOverflowLighting() {
     Word(body, End);
     DecorationMoodAmbientSettings settings;
     settings.lightOutsideVpacker = true;
-    okay &= Check(DecodeMood(Gbx(Mood, body), &settings) && !settings.lightOutsideVpacker,
-                  "missing mood lighting chunk did not retain the native false default");
+    okay &= Check(DecodeMood(Gbx(Mood, body), &settings) && !settings.lightOutsideVpacker &&
+                          settings.vehicleShadowStrength == 1.0f,
+                  "missing mood lighting chunk did not retain the native defaults");
     return okay;
 }
 } // namespace

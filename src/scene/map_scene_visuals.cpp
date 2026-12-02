@@ -32,7 +32,7 @@ std::optional<PhysicsSandboxError> PrepareSandboxSceneOptions(
         const PhysicsSandboxOptions &options,
         const ReplayIdentity &identity,
         StaticSceneBuildOptions &sceneOptions) {
-    sceneOptions.waterReflection = options.waterReflection;
+    sceneOptions.treeAlwaysHighQuality = options.treeAlwaysHighQuality;
     sceneOptions.advertisingOcclusionQueriesSupported =
             options.advertisingOcclusionQueriesSupported;
     if (options.fixedAdvertisingEnabled) {

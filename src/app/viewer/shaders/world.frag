@@ -97,6 +97,10 @@ uniform int uDeferredPrepass;
 // reads it (GbxAmbientOccMidGray) and the mask holds this view.
 uniform sampler2D uDeferredMask;
 uniform bool uDeferredOcclusion;
+// The draw is left out of the deferred pre-pass while that pass runs: its
+// program projects the world base shadow map alone (GbxVisualPw01Shadow0),
+// not the split blend the pre-pass receivers resolve.
+uniform bool uShadowBaseOnly;
 uniform vec3 uAmbientOccMidGray;
 uniform mat4 uHeadlightProjection;
 uniform vec4 uHeadlightPosition;
@@ -270,6 +274,7 @@ float shadowSpecularFor(vec3 normal) {
     float cameraZ = dot(vWorldPosition - uCameraPosition,
                         uCameraForward);
     float visibility = shadowCascadeVisibility(0, normal);
+    if (uShadowBaseOnly) return visibility;
     for (int cascade = 1 + uShadowFirstSplit; cascade < 6; ++cascade) {
         vec2 weights = uShadowSplitWeights[cascade - 1];
         // Native guards the operands, retaining multiply-add contraction.
@@ -1056,9 +1061,15 @@ void materialMain() {
         vec3 ambientPrelight = vColor.rgb * uAmbientColor;
         vec3 directionalPrelight = vColor.rgb * clamp(
                 uAmbientColor + uSunColor * directional, 0.0, 1.0);
+        // PosTexPos PC3: generated COLOR0 times the remapped authored COLOR1.
+        if (uHasGeneratedPrelight) {
+            ambientPrelight = vWorldAmbientPrelight;
+            directionalPrelight = vWorldDirectionalPrelight;
+        }
         vec3 light = ambientPrelight * deferredAmbientOcclusion() +
                 (directionalPrelight - ambientPrelight) * shadowDiffuse;
         for (int lightIndex = 0; lightIndex < 32; ++lightIndex) {
+            if (uHasGeneratedPrelight) break;
             if (lightIndex >= uLocalLightCount) break;
             vec3 toLight;
             float attenuation = localLightAttenuation(
@@ -1458,8 +1469,16 @@ void materialMain() {
                 (directionalPrelight - ambientPrelight) * shadowDiffuse;
         if (uNativeBaseDiffusePrelight || uNativeTwoSidedDiffusePrelight) {
             // Shadowed Diff X2 uses ADD then MAD, not a rounded MUL+ADD.
-            light = uReceivesShadows ? fma(directionalPrelight - ambientPrelight,
-                    vec3(shadowDiffuse), ambientPrelight) : directionalPrelight;
+            // With the deferred occlusion (VDepAmbOcc): the directional
+            // difference times the shadow, then COLOR0 * occlusion added
+            // with MAD.
+            if (uReceivesShadows && uDeferredOcclusion) {
+                precise vec3 directionalShare = (directionalPrelight - ambientPrelight) * shadowDiffuse;
+                light = fma(ambientPrelight, deferredAmbientOcclusion(), directionalShare);
+            } else {
+                light = uReceivesShadows ? fma(directionalPrelight - ambientPrelight,
+                        vec3(shadowDiffuse), ambientPrelight) : directionalPrelight;
+            }
         }
         for (int lightIndex = 0; lightIndex < 32; ++lightIndex) {
             if (uHasGeneratedPrelight) break;

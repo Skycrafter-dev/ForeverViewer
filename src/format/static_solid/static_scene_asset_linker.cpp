@@ -72,7 +72,7 @@ CMwNodRef<CPlugSolid> BuildPrototypeSolid(
     }
     if (includeSiblingShaders) {
         ApplyNativePackBrotherShaders(
-                root.get(), options.waterReflection);
+                root.get(), options.treeAlwaysHighQuality);
     }
     prepare(root.get());
     if (options.fixedAdvertising) {

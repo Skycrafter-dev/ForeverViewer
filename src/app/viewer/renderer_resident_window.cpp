@@ -875,6 +875,14 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                     resident.subVisualBoundary[index] != 0u;
             if (resident.repeated[index] != 0u || drawNeedsFrameThread(*master[index]) || animated ||
                 (packet.captures != 0u && !recordable(packet) && !drawsNothing(index))) {
+                // FOREVERVIEWER_RESIDENT_BY_CODE: why each is.
+                static const bool explain = std::getenv("FOREVERVIEWER_RESIDENT_BY_CODE") != nullptr;
+                if (explain) {
+                    std::fprintf(stderr, "resident by code: window of %zu, material %u:%s%s%s%s\n", master.size(),
+                                 master[index]->materialIndex, resident.repeated[index] != 0u ? " repeated" : "",
+                                 drawNeedsFrameThread(*master[index]) ? " frame-thread" : "", animated ? " animated" : "",
+                                 packet.captures != 0u && !recordable(packet) ? (packet.valid ? " unbatchable" : " uncacheable") : "");
+                }
                 resident.boundaryOf[index] = static_cast<std::uint32_t>(entry.boundaries.size());
                 entry.boundaries.push_back(scene);
                 entry.boundaryMaster.push_back(static_cast<std::uint32_t>(index));
@@ -1647,7 +1655,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                     std::memcpy(floats + requirementBase + 37u * key + 16u, fog.data(), 16u);
                 }
                 for (std::size_t key = 0u; key < resident.animationKeys.size(); ++key) {
-                    auto animation = BaySignAnimationWithPeriod(resident.animationKeys[key].first, uptimeSeconds);
+                    auto animation = BaySignAnimationWithPeriod(resident.animationKeys[key].first, shaderFunctionAdapterTimeMs_);
                     if (resident.animationKeys[key].second != 0) {
                         animation[0] = NativeStadiumStartLightPhase(state.racePresentationTimeMs);
                     }
@@ -1980,6 +1988,9 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         }
     });
     const auto dt5 = std::chrono::steady_clock::now();
+    // The instances between recorded parts drawn by their code.
+    long boundariesDrawn = 0;
+    std::chrono::steady_clock::duration boundaryTime{};
     // With GPU-written commands: the instance whose state is left before
     // range `end` (the last recorded one drawn before it; null when the
     // frame thread drew after it, or none drew), found backwards (an
@@ -2389,6 +2400,8 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 pass.Execute(bundleCommands[group]);
             }
             if (part < entry.boundaries.size() && entry.boundaryDrawn[part] != 0u) {
+                const auto boundaryStart = std::chrono::steady_clock::now();
+                ++boundariesDrawn;
                 // Its code sees the values the instance drawn before it
                 // left, as when drawn in order by one state.
                 const Instance *before = entry.boundaryAfter[part] != fromBefore ? entry.boundaryAfter[part]
@@ -2415,6 +2428,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 drawInstanceWith(scene_->instances[entry.boundaries[part]], main);
                 main.Batch(false);
                 bindStreams(main, false);
+                boundaryTime += std::chrono::steady_clock::now() - boundaryStart;
             }
         }
         if (entry.lastRecorded != fromBefore) lastRecorded = entry.lastRecorded;
@@ -2477,6 +2491,8 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         profile->Count("us dynamics", us(dt3, dt4));
         profile->Count("us ranges", us(dt4, dt5));
         profile->Count("us draw", us(dt5, dt6));
+        profile->Count("by code", boundariesDrawn);
+        profile->Count("us by code", static_cast<long>(std::chrono::duration_cast<std::chrono::microseconds>(boundaryTime).count()));
         profile->Count("us after", us(dt6, dt7));
         profile->Count("gpu runs", gpuCommands ? static_cast<long>(resident.gpuRuns.size()) : 0);
         profile->Count("gpu items", gpuCommands ? static_cast<long>(resident.items) : 0);

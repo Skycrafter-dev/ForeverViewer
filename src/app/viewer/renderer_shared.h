@@ -4,6 +4,7 @@
 
 #include "app/viewer/native_untextured_vertex_material.h"
 #include "app/vk/gpu.h"
+#include "engine/rendering/native_function_shader_uv.h"
 
 #include <forevervalidator/experimental/physics_sandbox_types.h>
 
@@ -63,9 +64,11 @@ inline glm::mat4 ToMatrix(const forevervalidator::experimental::PhysicsSandboxTr
     return result;
 }
 
-inline std::array<float, 2u> BaySignAnimationWithPeriod(float period, float uptimeSeconds) {
+// A CFuncShaderLayerUV's CFuncPlug phase runs on the scene adapter clock
+// (race time plus the prestart), the clock the native material functions use.
+inline std::array<float, 2u> BaySignAnimationWithPeriod(float period, std::uint32_t adapterTimeMs) {
     if (!(period > 0.0f)) return {0.0f, 0.0f};
-    return {std::fmod(uptimeSeconds, period) / period, 0.0f};
+    return {NativeFunctionShaderUv::TimePhase(adapterTimeMs, period), 0.0f};
 }
 
 // Whether the calling thread records draws for later frames (or another

@@ -621,12 +621,19 @@ bool TestNativeVehicleSpotShadowFactor() {
     light.innerCosine = 0.707107f;
     light.outerCosine = 0.34202f;
     light.spot = true;
+    // Bay Sunset's sun: sampled color (1, 0.494, 0.267), the base scene's
+    // ShadowIntensity 0.6 and the mood's 0.5 give the game's 178.5/255.
+    const GmVec3 sun = ComputeNativeDirectionalShadowFactor(
+            {1.0f, 0.494118f, 0.266667f}, 0.6f, {1.0f, 1.0f, 1.0f}, 0.5f);
+    if (!Check(std::fabs(sun.x * 255.0f - 178.5f) < 0.01f && sun.x == sun.y && sun.y == sun.z,
+               "directional vehicle shadow did not reproduce the Bay sun's factor")) {
+        return false;
+    }
+    // Coast Sunset's mood shadow strength.
     const GmVec3 factor = ComputeNativePositionalShadowFactor(
-            light, {488.045563f, 30.2462273f, 392.089783f},
-            NativeVehicleShadowMultiplier);
+            light, {488.045563f, 30.2462273f, 392.089783f}, 0.49f);
     return Check(
-            NearlyEqual(NativeVehicleShadowMultiplier, 0.49000001f) &&
-                    std::fabs(factor.x - 0.556294322f) < 0.00001f &&
+            std::fabs(factor.x - 0.556294322f) < 0.00001f &&
                     std::fabs(factor.y - 0.556294322f) < 0.00001f &&
                     std::fabs(factor.z - 0.556294322f) < 0.00001f,
             "vehicle spot shadow did not reproduce the live native factor");
@@ -2741,7 +2748,7 @@ bool TestWaterDisplayConfigDecoding() {
                                                (advertisingMode == 1u && stadium == 0u)) &&
                                       decoded.waterGeometry == (geometry != 0u) &&
                                       decoded.stadiumWaterGeometry == (stadium != 0u) &&
-                                      decoded.waterReflection == (reflection != 0u) &&
+                                      decoded.treeAlwaysHighQuality == (reflection != 0u) &&
                                       decoded.WaterGeometryEnabled(true) ==
                                               (geometry != 0u && stadium != 0u),
                                   "native water settings decoded from wrong fields")) {

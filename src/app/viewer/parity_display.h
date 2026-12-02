@@ -19,12 +19,13 @@ inline void ApplyParityDisplayTarget(
     display.lightFromMap = 2u;
     display.vehicleQuality = 3u;
     display.vehicleParticleQuality = 3u;
+    display.backgroundQuality = 1u;
     display.postProcessQuality = 1u;
     display.geometryDetailScale = 1.0f;
     display.zClipMode = 0u;
     display.waterGeometry = true;
     display.stadiumWaterGeometry = true;
-    display.waterReflection = true;
+    display.treeAlwaysHighQuality = true;
     display.postProcessEffects = true;
     display.bloom = true;
     display.colorEffects = false;

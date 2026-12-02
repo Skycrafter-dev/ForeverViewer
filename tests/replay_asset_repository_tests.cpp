@@ -93,7 +93,7 @@ public:
             const ReplaySceneBlockPlacements &,
             StaticSceneModelCollection *,
             const StaticSceneBuildOptions &options) override {
-        sceneOptions.push_back(options.waterReflection);
+        sceneOptions.push_back(options.treeAlwaysHighQuality);
         return true;
     }
 
@@ -104,7 +104,7 @@ public:
             StaticSceneModelCollection *,
             const StaticSceneBuildOptions &options) override {
         decorationRepositories.push_back(&decorationAssets);
-        decorationOptions.push_back(options.waterReflection);
+        decorationOptions.push_back(options.treeAlwaysHighQuality);
         return true;
     }
 
@@ -129,7 +129,7 @@ bool TestLegacyOptionDispatch() {
                   "default options dispatched the legacy scene builder more than once");
 
     StaticSceneBuildOptions reflected;
-    reflected.waterReflection = true;
+    reflected.treeAlwaysHighQuality = true;
     okay &= Check(
             !base.BuildStaticScene(mapInput, placements, &scene, reflected),
             "legacy repository silently discarded the water-reflection gate");
@@ -167,7 +167,7 @@ bool TestOptionsAwareDispatch() {
     ReplayAssetRepository &base = repository;
 
     StaticSceneBuildOptions reflected;
-    reflected.waterReflection = true;
+    reflected.treeAlwaysHighQuality = true;
     bool okay = Check(
             base.BuildStaticScene(mapInput, placements, &scene, {}) &&
                     base.BuildStaticScene(

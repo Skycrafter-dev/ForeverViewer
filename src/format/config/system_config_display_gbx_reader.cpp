@@ -231,9 +231,11 @@ bool DecodeDisplayPayload(
             sawLightFromMap = true;
             break;
         case 0x0b01301eu:
+            // TreeAlwaysHq (CSystemConfigDisplay +0x5c): PackShaderRecur keeps
+            // sprite trees on their high-quality mip level when it is set.
             if (chunk.size != 4u ||
-                !ReadBool(chunk, 0u, &decoded.waterReflection)) {
-                SetError(error, "system display config has invalid water settings");
+                !ReadBool(chunk, 0u, &decoded.treeAlwaysHighQuality)) {
+                SetError(error, "system display config has an invalid tree quality setting");
                 return false;
             }
             break;
@@ -399,7 +401,8 @@ bool DecodeSystemConfigDisplayGbx(
         } else if (id == VehicleQualityChunk) {
             if (foundVehicleQuality || payload.size != 28u ||
                 !payload.ReadU32(0u, &decoded.vehicleQuality) ||
-                !payload.ReadU32(4u, &decoded.vehicleParticleQuality)) {
+                !payload.ReadU32(4u, &decoded.vehicleParticleQuality) ||
+                !payload.ReadU32(24u, &decoded.backgroundQuality)) {
                 SetError(error, "system config GBX has invalid vehicle quality settings");
                 return false;
             }

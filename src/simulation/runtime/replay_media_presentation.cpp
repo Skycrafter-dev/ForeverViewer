@@ -104,7 +104,8 @@ bool ReplayMediaTrianglePlayer::Start(std::uint32_t clip) {
     std::map<std::uint32_t, std::size_t> installed;
     for (const auto node : blocks) {
         const auto &block = media_.nodes.at(node);
-        if (!block.triangles) continue;
+        // 3D triangles only; 2D ones (0304b) are screen overlays.
+        if (!block.triangles || block.classId != 0x0304c000u) continue;
         const auto range = media_.BlockTimeRange(node);
         if (!range || !block.triangles->CanEvaluate()) { Stop(); return false; }
         const auto [entry, added] = installed.emplace(node, objects_.size());

@@ -107,10 +107,12 @@ inline constexpr float NativeDirectionalVehicleShadowFactor = 204.0f / 255.0f;
 // Uncovered texels retain zero alpha; the separable apply pass filters that
 // coverage and receiver event 1965 blends with the sampled fractional alpha.
 inline constexpr float NativeDirectionalVehicleShadowClearAlpha = 0.0f;
-// Receiver event 1965 submits this independently of the rotating world box:
-// abs(cF8.y) / length(cF7.xyz) = 1.9051753.
-inline constexpr float NativeDirectionalVehicleShadowFadeExtent =
-        1.9051753f;
+// The receiver's distance-fade plane (vertex constant GbxVisualToShadow1I):
+// its extent, the vertical drop over which the fade runs, is this share of
+// the projector's half width, and the plane reads this value at the caster
+// center. Measured on the Stadium and Snow receivers (both within 0.1%).
+inline constexpr float NativeDirectionalVehicleShadowFadeExtentPerHalfWidth = 0.7909f;
+inline constexpr float NativeDirectionalVehicleShadowFadeAtCenter = 0.069f;
 // At the 9.710 s native presentation, cF7.W resolves to the authored-box
 // center submitted at 9.660 s. The projector itself uses the current live
 // tree, so only the receiver fade-center cache carries this 50 ms delay.
@@ -158,8 +160,9 @@ inline const Box &NativeDirectionalVehicleShadowLayerCaster(
         const Box &liveTreeCaster, const Box &collisionCorpusCaster,
         std::uint32_t layerCount, std::uint32_t layerIndex) {
     // Quality four prepares the live visual tree and its retained collision
-    // corpus. Single-volume qualities keep the legacy visual-tree projector.
-    return layerCount > 1u && layerIndex == 1u
+    // corpus. A single volume projects the corpus (its projector's extents
+    // match the native receivers' texture rows).
+    return (layerCount > 1u && layerIndex == 1u) || layerCount == 1u
             ? collisionCorpusCaster : liveTreeCaster;
 }
 
@@ -332,11 +335,11 @@ private:
 
 inline glm::vec4 NativeDirectionalVehicleShadowDistanceFadePlane(
         const glm::vec3 &lightDirection,
-        const NativeShadowBox &authoredCasterWorld) {
+        const NativeShadowBox &authoredCasterWorld, float projectorHalfWidth) {
     const float scale = std::abs(lightDirection.y) /
-            NativeDirectionalVehicleShadowFadeExtent;
+            (NativeDirectionalVehicleShadowFadeExtentPerHalfWidth * projectorHalfWidth);
     return {-lightDirection * scale,
-            0.25f + glm::dot(
+            NativeDirectionalVehicleShadowFadeAtCenter + glm::dot(
                     lightDirection, authoredCasterWorld.center) * scale};
 }
 

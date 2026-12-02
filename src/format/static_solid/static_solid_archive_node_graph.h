@@ -142,6 +142,8 @@ public:
             const StaticSceneDirectionalLight &definition);
     const StaticSceneDirectionalLight *GxLightDirectionalForSceneLight(
             ArchiveNodeReference sceneLightNode) const;
+    const StaticSceneDirectionalLight *GxLightDirectionalForNode(
+            ArchiveNodeReference nodeRef) const;
 
     void MarkInlineNode(ArchiveNodeReference nodeRef,
                         u32 classId);

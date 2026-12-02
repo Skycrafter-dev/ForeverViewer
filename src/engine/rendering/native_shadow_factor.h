@@ -27,10 +27,16 @@ struct NativeShadowLightSample {
     bool spot = false;
 };
 
-// CSceneVehicle's CPlugTree shadow override, observed in the live race corpus.
-constexpr float NativeVehicleShadowMultiplier = 0.49f;
+// The caster's shadow strength (CHmsItemShadow +0x14): for the car, the
+// decoration mood's +0x3c (Coast Sunset 0.49, Bay Sunset 0.5, Night 0.404).
 
 GmVec3 ComputeNativePositionalShadowFactor(
         const NativeShadowLightSample &light,
         const GmVec3 &casterCenter,
         float casterShadowMultiplier);
+
+// 009ad7e0 for a directional light: no distance or cone term. The color is
+// the light's runtime RGB (the sampled weather image times Intensity).
+GmVec3 ComputeNativeDirectionalShadowFactor(
+        const GmVec3 &lightColor, float shadowIntensity,
+        const GmVec3 &shadowColor, float casterShadowMultiplier);

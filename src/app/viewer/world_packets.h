@@ -28,7 +28,7 @@ struct WorldDynamicValues {
         VDepTreeMipMaxZ = 1u << 8, CloudUvRows = 1u << 9, TerrainUvRows = 1u << 10, BayEye = 1u << 11,
         WaterEye = 1u << 12, TunnelEye = 1u << 13, Specular = 1u << 14, CloudLightOccProjection = 1u << 15,
         WaterReflectionProjection = 1u << 16, WaterRefractionProjection = 1u << 17,
-        WaterScreenProjection = 1u << 18, SubVisual = 1u << 19,
+        WaterScreenProjection = 1u << 18, SubVisual = 1u << 19, TreeMipAlpha = 1u << 20,
     };
     std::uint32_t set = 0u;
     std::array<float, 16> viewProjection{}, visualProjection{}, vdepViewProjection{}, cloudLightOccProjection{};
@@ -46,6 +46,8 @@ struct WorldDynamicValues {
     // change since the capture (frames times vertices per frame).
     float subVisualWeight = 0.0f;
     std::int32_t subVisualOffset = 0;
+    // A tree's alpha from its mip selector's depth this frame.
+    float treeMipAlpha = 1.0f;
 };
 
 // The inputs of those values, noted while an instance's draws are captured.
@@ -55,6 +57,12 @@ struct InstanceDynamics {
     std::uint32_t set = 0u;
     bool uncacheable = false;
     std::uint32_t instanceIndex = 0u;
+    // TreeMipAlpha: the mip selector, whether the alpha came from the
+    // main pass's refreshed depths (else from the packed alphas), and
+    // whether it was fresh (else the draws shade without it).
+    std::uint32_t treeMipSelector = 0u;
+    bool treeMipMain = false;
+    bool treeMipFresh = false;
     glm::mat4 model{1.0f};
     int materialMode = 0;
     int visualCoordinates = 0;

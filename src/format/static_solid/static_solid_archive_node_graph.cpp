@@ -405,6 +405,14 @@ int CGameCtnReplayStaticSolidArchiveNodeGraph::RememberGxLightDirectional(
 }
 
 const StaticSceneDirectionalLight *
+CGameCtnReplayStaticSolidArchiveNodeGraph::GxLightDirectionalForNode(
+        ArchiveNodeReference nodeRef) const {
+    const Node *node = FindNode(nodeRef);
+    return node != nullptr && node->GxLightDirectional().has_value()
+            ? &*node->GxLightDirectional() : nullptr;
+}
+
+const StaticSceneDirectionalLight *
 CGameCtnReplayStaticSolidArchiveNodeGraph::GxLightDirectionalForSceneLight(
         ArchiveNodeReference sceneLightNode) const {
     const Node *sceneLight = FindNode(sceneLightNode);

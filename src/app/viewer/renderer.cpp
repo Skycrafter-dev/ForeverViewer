@@ -1721,8 +1721,8 @@ float BaySignPeriod(const std::string &path) {
 }
 
 std::array<float, 2u> BaySignAnimation(const std::string &path,
-                                       float uptimeSeconds) {
-    return BaySignAnimationWithPeriod(BaySignPeriod(path), uptimeSeconds);
+                                       std::uint32_t adapterTimeMs) {
+    return BaySignAnimationWithPeriod(BaySignPeriod(path), adapterTimeMs);
 }
 
 constexpr bool RaceHudCheckpointSplitRemainsVisible(
@@ -2841,6 +2841,10 @@ void ApplyInstalledMoodLightRemapping(
                 definition.innerAngleDegrees * Pi / 360.0f);
         light.outerCosine = std::cos(
                 definition.outerAngleDegrees * Pi / 360.0f);
+        light.shadowInnerCosine = std::cos(
+                definition.shadowInnerAngleDegrees * Pi / 360.0f);
+        light.shadowOuterCosine = std::cos(
+                definition.shadowOuterAngleDegrees * Pi / 360.0f);
         light.falloff = definition.falloff;
         light.flareSize = definition.flareSize;
         light.flareZBias = definition.flareZBias;
@@ -4332,7 +4336,8 @@ bool Renderer::BuildProgram(std::string *error) {
                                  "uTerrainUvRows", "uBayEyeInVisual",
                                  "uWaterEyeInVisual", "uSpecularEyeVisual", "uSpecularLightDirectionVisual",
                                  "uSpecularVisualToLight", "uCloudUvRows",
-                                 "uCloudLightOccProjection", "uCloudPhase", "uMaterialAnimation", "uSubVisualWeight"}) {
+                                 "uCloudLightOccProjection", "uCloudPhase", "uMaterialAnimation", "uSubVisualWeight",
+                                 "uTransTreeMipAlpha"}) {
             race.residentInstanced.emplace_back(name);
         }
         // Values set once a frame, before the passes, and never per instance
@@ -4561,6 +4566,7 @@ bool Renderer::BuildProgram(std::string *error) {
     deferredPrepassSlot_ = program_->Uniform("uDeferredPrepass");
     deferredMaskSlot_ = program_->Uniform("uDeferredMask");
     deferredOcclusionSlot_ = program_->Uniform("uDeferredOcclusion");
+    shadowBaseOnlySlot_ = program_->Uniform("uShadowBaseOnly");
     ambientOccMidGraySlot_ = program_->Uniform("uAmbientOccMidGray");
     // Only with the specialized race program: the pre-pass selects its
     // outputs by pipeline (FOREVERVIEWER_SPECIALIZE=0 leaves it off).
@@ -4784,32 +4790,6 @@ bool Renderer::BuildLampReflectionProgram(std::string *error) {
     input.Attribute(0u, 0u, VK_FORMAT_R32G32B32_SFLOAT, 0u);
     input.Attribute(1u, 0u, VK_FORMAT_R32G32B32A32_SFLOAT, 3u * sizeof(float));
     input.Attribute(2u, 0u, VK_FORMAT_R32G32B32_SFLOAT, 7u * sizeof(float));
-    // The 64x64 luminance spot the reflections sample: (1 - r^2)^2.
-    if (lampReflectionTexture_ == 0u) {
-        constexpr std::uint32_t Size = 64u;
-        std::vector<std::uint8_t> pixels(Size * Size * 4u);
-        for (std::uint32_t y = 0u; y < Size; ++y) {
-            for (std::uint32_t x = 0u; x < Size; ++x) {
-                const float dx = (static_cast<float>(x) + 0.5f) / 32.0f - 1.0f;
-                const float dy = (static_cast<float>(y) + 0.5f) / 32.0f - 1.0f;
-                const float r2 = std::min(dx * dx + dy * dy, 1.0f);
-                const float value = std::max((1.0f - r2) * (1.0f - r2), 1.0f / 255.0f);
-                std::uint8_t *pixel = &pixels[(y * Size + x) * 4u];
-                pixel[0] = pixel[1] = pixel[2] = static_cast<std::uint8_t>(std::lround(value * 255.0f));
-                pixel[3] = 255u;
-            }
-        }
-        vk::ImageDesc desc;
-        desc.format = VK_FORMAT_R8G8B8A8_UNORM;
-        desc.width = Size;
-        desc.height = Size;
-        lampReflectionTexture_ = gpu_->CreateTexture(desc, "lamp reflection spot");
-        gpu_->Upload(lampReflectionTexture_, 0u, 0u, 0u, 0u, Size, Size, pixels.data(), pixels.size());
-        vk::SamplerDesc &sampling = gpu_->Sampling(lampReflectionTexture_);
-        sampling.minFilter = sampling.magFilter = VK_FILTER_LINEAR;
-        sampling.mipmaps = false;
-        sampling.addressU = sampling.addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    }
     return true;
 }
 
@@ -4820,7 +4800,8 @@ bool Renderer::BuildLampReflectionProgram(std::string *error) {
 // FlareSize, down FlareSize * k, k = 4 |camera up.y| + 1), each moved along
 // its view ray onto the lamp's ground plane (0.25 above the ground under it)
 // when that ray meets it ahead, drawn as two quads with projective
-// coordinates (u, v, 1) * depth on the spot texture, colour base *
+// coordinates (u, v, 1) * depth on the viewport's default flare bitmap
+// (WhiteFlare1, built-in bitmap 0), colour base *
 // intensity * (1 - d^2 / D^2); additive by destination alpha, which only
 // the projector receivers' CSpecL programs write (LightReflect * gloss).
 void Renderer::ClearLampReflectionMask() {
@@ -4838,7 +4819,7 @@ void Renderer::ClearLampReflectionMask() {
     const glm::mat4 identity(1.0f);
     ds.UseProgram(lampReflectionProgram_.get());
     ds.SetMatrix4(lampReflectionViewProjectionSlot_, glm::value_ptr(identity), 1, false);
-    ds.SetTexture(lampReflectionTextureSlot_, lampReflectionTexture_);
+    ds.SetTexture(lampReflectionTextureSlot_, defaultFlareTexture_);
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     ds.ColorMask(false, false, false, true);
     ds.BlendEnable(true);
@@ -4928,7 +4909,7 @@ void Renderer::DrawLampReflections(const glm::mat4 &viewProjection, const glm::v
     const auto saved = ds.Save();
     ds.UseProgram(lampReflectionProgram_.get());
     ds.SetMatrix4(lampReflectionViewProjectionSlot_, glm::value_ptr(viewProjection), 1, false);
-    ds.SetTexture(lampReflectionTextureSlot_, lampReflectionTexture_);
+    ds.SetTexture(lampReflectionTextureSlot_, defaultFlareTexture_);
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     ds.BlendEnable(true);
     ds.BlendFuncSeparate(VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE);
@@ -5053,6 +5034,13 @@ bool Renderer::BuildShadowProgram(std::string *error) {
             : gpu_->GetDevice().VendorId();
     if (adapterVendor != 0u && adapterVendor != 0x10deu) {
         baseWorldShadowMapSize_ = NativeDefaultWorldShadowSize(adapterVendor, 0u, false);
+    }
+    // FOREVERVIEWER_ADAPTER_MEMORY_MIB: the adapter memory the game read
+    // (its 16-bit word at 0x00d55914). NVIDIA adapters reporting 150 MiB or
+    // less get the 2048 base map; under Wine the game reads 0.
+    if (const char *memory = CACHED_GETENV("FOREVERVIEWER_ADAPTER_MEMORY_MIB")) {
+        baseWorldShadowMapSize_ = NativeDefaultWorldShadowSize(
+                adapterVendor, static_cast<std::uint16_t>(std::strtoul(memory, nullptr, 0)), false);
     }
     // The five view-dependent PSSM splits retain the group default 1280 square.
     for (std::size_t cascade = 0u; cascade < ShadowCascadeCount; ++cascade) {
@@ -5472,6 +5460,39 @@ bool Renderer::UploadScene(
     for (auto &material : configuredScene->materials) {
         if (NativeBayInteriorHasOpaqueState(material)) material.transparent = false;
     }
+    const char *systemConfigOverride = parityDisplayTarget_ ? nullptr :
+            CACHED_GETENV("FOREVERVIEWER_SYSTEM_CONFIG");
+    std::vector<unsigned char> systemConfigBytes;
+    const bool systemConfigRead = systemConfigOverride != nullptr
+            ? ReadFileBytes(std::filesystem::path(systemConfigOverride), &systemConfigBytes)
+            : ReadFileBytes(ResolveUserContent(files, "Config\\Default.SystemConfig.Gbx"),
+                            &systemConfigBytes);
+    forevervalidator::config::SystemConfigDisplay systemDisplay;
+    std::string systemConfigError;
+    // The parity target pins every rendering setting, so an install whose
+    // player never ran the game (no profile yet) renders the same.
+    const bool defaultSystemConfig = !systemConfigRead && systemConfigOverride == nullptr;
+    if (!defaultSystemConfig &&
+        (!systemConfigRead ||
+         !forevervalidator::config::DecodeSystemConfigDisplayGbx(
+                 systemConfigBytes.data(), systemConfigBytes.size(),
+                 &systemDisplay, &systemConfigError))) {
+        if (error != nullptr) {
+            *error = "active TMUF system display config could not be decoded";
+            if (!systemConfigError.empty()) {
+                *error += ": " + systemConfigError;
+            }
+        }
+        return false;
+    }
+    if (systemConfigOverride == nullptr) ApplyParityDisplayTarget(systemDisplay);
+    // The decoration shows its "Low" tree below the High background quality.
+    if (systemDisplay.backgroundQuality < 2u) {
+        for (auto &instance : configuredScene->instances) {
+            if (instance.backgroundBranch == 1u) instance.visible = false;
+            if (instance.backgroundBranch == 2u) instance.visible = instance.backgroundBranchVisible;
+        }
+    }
     scene_ = configuredScene;
     ++sceneGeneration_;
     {
@@ -5715,37 +5736,11 @@ bool Renderer::UploadScene(
                          instance.provenance.descriptorPath.c_str());
         }
     }
-    const char *systemConfigOverride = parityDisplayTarget_ ? nullptr :
-            CACHED_GETENV("FOREVERVIEWER_SYSTEM_CONFIG");
-    std::vector<unsigned char> systemConfigBytes;
-    const bool systemConfigRead = systemConfigOverride != nullptr
-            ? ReadFileBytes(std::filesystem::path(systemConfigOverride), &systemConfigBytes)
-            : ReadFileBytes(ResolveUserContent(files, "Config\\Default.SystemConfig.Gbx"),
-                            &systemConfigBytes);
-    forevervalidator::config::SystemConfigDisplay systemDisplay;
-    std::string systemConfigError;
-    // The parity target pins every rendering setting, so an install whose
-    // player never ran the game (no profile yet) renders the same.
-    const bool defaultSystemConfig = !systemConfigRead && systemConfigOverride == nullptr;
-    if (!defaultSystemConfig &&
-        (!systemConfigRead ||
-         !forevervalidator::config::DecodeSystemConfigDisplayGbx(
-                 systemConfigBytes.data(), systemConfigBytes.size(),
-                 &systemDisplay, &systemConfigError))) {
-        if (error != nullptr) {
-            *error = "active TMUF system display config could not be decoded";
-            if (!systemConfigError.empty()) {
-                *error += ": " + systemConfigError;
-            }
-        }
-        return false;
-    }
-    if (systemConfigOverride == nullptr) ApplyParityDisplayTarget(systemDisplay);
     if (CACHED_GETENV("FOREVERVIEWER_DIAGNOSTICS") != nullptr) {
         std::fprintf(stderr,
                      "display config: shadow=%u lightmap=%u compute=%u lightFromMap=%u texture=%u shader=%u "
                      "aniso=%u vehicle=%u particles=%u post=%u postEffects=%d bloom=%d colors=%d motionBlur=%d "
-                     "aa=%u water=%d/%d reflection=%d zclip=%u detail=%g\n",
+                     "aa=%u water=%d/%d treeHq=%d zclip=%u detail=%g\n",
                      systemDisplay.shadowQuality, systemDisplay.lightMapQuality, systemDisplay.lightMapCompute,
                      systemDisplay.lightFromMap, systemDisplay.textureQuality, systemDisplay.shaderQuality,
                      systemDisplay.anisotropicFilterQuality, systemDisplay.vehicleQuality,
@@ -5753,7 +5748,7 @@ bool Renderer::UploadScene(
                      systemDisplay.postProcessEffects ? 1 : 0, systemDisplay.bloom ? 1 : 0,
                      systemDisplay.colorEffects ? 1 : 0, systemDisplay.motionBlur ? 1 : 0,
                      systemDisplay.antiAliasQuality, systemDisplay.waterGeometry ? 1 : 0,
-                     systemDisplay.stadiumWaterGeometry ? 1 : 0, systemDisplay.waterReflection ? 1 : 0,
+                     systemDisplay.stadiumWaterGeometry ? 1 : 0, systemDisplay.treeAlwaysHighQuality ? 1 : 0,
                      systemDisplay.zClipMode, systemDisplay.geometryDetailScale);
     }
     worldShadowMapsEnabled_ =
@@ -6958,6 +6953,12 @@ bool Renderer::UploadScene(
                            "UiBgCard.dds",
                    true, &hudChallengeTexture_) ||
         !UploadDds(*gpu_, menuForeverDirectory / "Texture" / "Image" /
+                           "Bgs1.dds",
+                   true, &hudBgs1Texture_) ||
+        !UploadDds(*gpu_, menuForeverDirectory / "Texture" / "Image" /
+                           "Icons64x64_1.dds",
+                   true, &hudIconsTexture_) ||
+        !UploadDds(*gpu_, menuForeverDirectory / "Texture" / "Image" /
                            "BgsPlayerCard.dds",
                    true, &hudPlayerCardTexture_) ||
         !UploadDds(*gpu_, menuForeverDirectory / "Texture" / "Image" /
@@ -6984,7 +6985,7 @@ bool Renderer::UploadScene(
     // quads blended the opposite texture edge into each plate boundary.
     const std::uint32_t clampedHudTextures[]{
             ledFontTexture_, hudRaceTimerTexture_, hudCountdownTexture_,
-            hudChallengeTexture_};
+            hudChallengeTexture_, hudBgs1Texture_, hudIconsTexture_};
     for (const std::uint32_t texture : clampedHudTextures) {
         gpu_->Sampling(texture).addressU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         gpu_->Sampling(texture).addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -8906,9 +8907,15 @@ bool Renderer::UploadScene(
                         uploadCubeBitmap(*reflection);
             }
         }
-        if (specularCube != nullptr)
+        if (specularCube != nullptr) {
             materialReflectionTextureIndices_[materialIndex] =
                     uploadGeneratedSpecularCube(*specularCube);
+            // The draw binds the cube for reflective materials only;
+            // TDiffG_SelfI CSpecL names its generated lobe "Specular",
+            // which no strength rule matches.
+            materialReflectionStrengths_[materialIndex] = std::max(
+                    materialReflectionStrengths_[materialIndex], EnvironmentSamplerStrength("SpecularCubeL"));
+        }
         if (rearLightSpecularCube != nullptr)
             materialReflectionTextureIndices_[materialIndex] =
                     uploadGeneratedSpecularCube(*rearLightSpecularCube);
@@ -10779,6 +10786,7 @@ bool Renderer::BuildWorldVertexPrelight(
              materialModes_[instance.materialIndex] != 19 &&
              materialModes_[instance.materialIndex] != 24 &&
              materialModes_[instance.materialIndex] != 25 &&
+             materialModes_[instance.materialIndex] != 29 &&
              materialModes_[instance.materialIndex] != 31 &&
              materialModes_[instance.materialIndex] != 32 &&
              materialModes_[instance.materialIndex] != 38 &&
@@ -11202,10 +11210,10 @@ void Renderer::ApplyInstalledTextureFiltering() {
         }
         if (texture.anisotropic) {
             if (texture.dx9FilterModeAnisotropic) {
-                // Mesa's OpenGL kernel at 2x reproduced the DXVK/D3D9 4x
-                // vehicle sample footprint of the GL renderer; kept for the
-                // same images.
-                gpu_->Sampling(texture.name).anisotropy = std::min(2.0f, maximum);
+                // D3DTEXF_ANISOTROPIC stages: the game sets
+                // D3DSAMP_MAXANISOTROPY to the configured sample count.
+                gpu_->Sampling(texture.name).anisotropy =
+                        std::min(static_cast<float>(anisotropicSampleCount_), maximum);
             } else {
                 apply(texture.name);
             }
@@ -15821,7 +15829,8 @@ void Renderer::Draw(
             ? static_cast<float>(SceneAnimationElapsedSeconds(
                       preciseUptimeSeconds, scenePrestartDurationMs_))
             : uptimeSeconds);
-    ds.Set(alpineSignsPhaseSlot_, std::fmod(uptimeSeconds, 20.0f) / 20.0f);
+    // The Alpine and Island light signs' Anim layers (20-second CFuncPlug).
+    ds.Set(alpineSignsPhaseSlot_, NativeFunctionShaderUv::TimePhase(shaderFunctionAdapterTimeMs_, 20.0f));
     ds.SetFloats(sunDirectionSlot_, sunDirection_, 3u, 1);
     ds.SetFloats(lightGenScaleTransSlot_, lightGenScaleTrans_, 4u, 1);
     ds.Set(packedPreLightSlot_, false);
@@ -15848,8 +15857,14 @@ void Renderer::Draw(
     ds.Set(transTreeMipAlphaSlot_, 1.0f);
     // The roulette's tick delta is unsigned race time: during the countdown
     // it wraps (-1710 ms gives 586, the orange sample).
+    // FOREVERVIEWER_ROULETTE_SPAWN_MS (measurements): the vehicle's spawn time
+    // in race ms, for a reference that respawned (the phase restarts there).
+    static const std::int32_t rouletteSpawnMs = [] {
+        const char *value = std::getenv("FOREVERVIEWER_ROULETTE_SPAWN_MS");
+        return value != nullptr ? static_cast<std::int32_t>(std::atoi(value)) : 0;
+    }();
     const std::uint32_t rouletteTick =
-            static_cast<std::uint32_t>(state.racePresentationTimeMs) % 1000u;
+            static_cast<std::uint32_t>(state.racePresentationTimeMs - rouletteSpawnMs) % 1000u;
     const float roulettePhase =
             static_cast<float>(rouletteTick) / 1000.0f;
     // CSceneVehicleCar::GetRouletteValue01 and CPlugFileImg::
@@ -16483,6 +16498,24 @@ void Renderer::Draw(
                 capabilities.drawIndirectCount && capabilities.multiDrawIndirect;
     }();
     static std::array<std::atomic<long>, 6> worldCullReasons{};
+    // A non-packed tree's mip alpha: from the main pass's refreshed depth
+    // of its selector (in the scene's color pass, for a registered
+    // selector), else from the packed alphas; none while not fresh.
+    const auto treeMipFromMain = [&](std::uint32_t selector) {
+        return mainSceneColorPass && mainMipFrame && selector < worldMipRuntime_->registered.size() &&
+                worldMipRuntime_->registered[selector];
+    };
+    const auto treeMipAlpha = [&](std::uint32_t selector, bool main) -> std::optional<float> {
+        if (main) {
+            const auto &depth = mainMipFrame->refreshedDepths[selector];
+            if (!depth) return std::nullopt;
+            return PlugTreeVisualMipAlpha(*depth, scene_->mipSelectors[selector].levelFarDistances.front());
+        }
+        if (selector < hasFreshPackedMipAlpha.size() && hasFreshPackedMipAlpha[selector]) {
+            return freshPackedMipAlphas[selector];
+        }
+        return std::nullopt;
+    };
     const auto drawInstanceWith = [&](
             const sandbox::PhysicsSandboxRenderInstance &instance, vk::DrawState &ds) {
         const auto setUniform1i = [&](const vk::Constant &slot, std::int32_t value) { ds.Set(slot, value); };
@@ -18026,6 +18059,18 @@ void Renderer::Draw(
         setUniform1i(deferredOcclusionSlot_, deferredMaskReady_ && mainSceneColorPass && !headlightPassActive_ &&
                 instance.materialIndex < materialAmbientOcclusion_.size() &&
                 materialAmbientOcclusion_[instance.materialIndex]);
+        {
+            // RenderVisual's pre-pass queues leave out a static visual whose
+            // shader requires 0x100 (or a late phase), and the general queues
+            // the transparent shaders (archive flag 0x200000).
+            bool baseOnly = false;
+            if (deferredMaskReady_ && mainSceneColorPass && !headlightPassActive_ && !instance.dynamicVehicle) {
+                const auto queue = NativeDeferredPrepassQueue(1u, instanceMaterial.effectiveShaderRequirementFlags.value_or(
+                        instanceMaterial.shaderRequirementFlags));
+                baseOnly = !queue || (*queue != 0u && *queue != 3u && (instanceMaterial.shaderFlags & 0x200000u) != 0u);
+            }
+            setUniform1i(shadowBaseOnlySlot_, baseOnly);
+        }
         setUniform1i(nativePixelSpecularSlot_, nativeSpecular && materialMode == 14);
         const bool nativeNormYDiffusePrelight = materialMode == 38 &&
                 NativeWorldNormYDiffusePrelightShader(instanceMaterial) &&
@@ -18087,7 +18132,8 @@ void Renderer::Draw(
         const bool debugInstance = instanceIdsEnabled;
         const std::uint32_t debugId = static_cast<std::uint32_t>(
                 &instance - scene_->instances.data()) + 1u;
-        const glm::vec3 debugColor(
+        // Vehicles are white: their silhouette, apart from the scene's ids.
+        const glm::vec3 debugColor = instance.dynamicVehicle ? glm::vec3(1.0f) : glm::vec3(
                 static_cast<float>(debugId & 0xffu) / 255.0f,
                 static_cast<float>((debugId >> 8u) & 0xffu) / 255.0f,
                 static_cast<float>((debugId >> 16u) & 0xffu) / 255.0f);
@@ -18180,7 +18226,7 @@ void Renderer::Draw(
                     nativeWarpMaterial ? true : false);
         auto materialAnimation = BaySignAnimation(
                 scene_->materials[instance.materialIndex].sourcePath,
-                uptimeSeconds);
+                shaderFunctionAdapterTimeMs_);
         if (materialMode == 59) {
             materialAnimation[0] = NativeStadiumStartLightPhase(
                     state.racePresentationTimeMs);
@@ -18679,7 +18725,7 @@ void Renderer::Draw(
         SortedSpriteIndices::Apply(&mesh, input, spriteFrame);
         const bool hasGeneratedPrelight =
                 ((materialMode >= 13 && materialMode <= 19) ||
-                 materialMode == 24 || materialMode == 25 ||
+                 materialMode == 24 || materialMode == 25 || materialMode == 29 ||
                  materialMode == 31 || materialMode == 32 ||
                  materialMode == 38 || materialMode == 42 || materialMode == 46 || materialMode == 48) &&
                 instanceIndex < worldVertexPrelightOffsets_.size() &&
@@ -18699,22 +18745,21 @@ void Renderer::Draw(
                 // GenColorAlpha constant keeps its default one.
                 useTransTreeMip = true;
             } else {
-                // The alpha follows the mip selection each frame.
-                if (dynamics != nullptr) dynamics->uncacheable = true;
+                // The alpha follows the mip selection each frame: a value
+                // of the frame; the shading differs without a fresh one
+                // (frames where that changes draw it by its code).
                 const auto &nearest = instance.mipBindings.back();
-                if (mainSceneColorPass && mainMipFrame &&
-                    nearest.selectorIndex < worldMipRuntime_->registered.size() &&
-                    worldMipRuntime_->registered[nearest.selectorIndex]) {
-                    const auto &depth = mainMipFrame->refreshedDepths[nearest.selectorIndex];
-                    if (depth) {
-                        useTransTreeMip = true;
-                        transTreeMipAlpha = PlugTreeVisualMipAlpha(*depth,
-                                scene_->mipSelectors[nearest.selectorIndex].levelFarDistances.front());
-                    }
-                } else if (nearest.selectorIndex < hasFreshPackedMipAlpha.size() &&
-                    hasFreshPackedMipAlpha[nearest.selectorIndex]) {
+                const bool main = treeMipFromMain(nearest.selectorIndex);
+                const std::optional<float> alpha = treeMipAlpha(nearest.selectorIndex, main);
+                if (alpha) {
                     useTransTreeMip = true;
-                    transTreeMipAlpha = freshPackedMipAlphas[nearest.selectorIndex];
+                    transTreeMipAlpha = *alpha;
+                }
+                if (dynamics != nullptr) {
+                    dynamics->set |= WorldDynamicValues::TreeMipAlpha;
+                    dynamics->treeMipSelector = nearest.selectorIndex;
+                    dynamics->treeMipMain = main;
+                    dynamics->treeMipFresh = alpha.has_value();
                 }
             }
         }
@@ -19165,7 +19210,7 @@ void Renderer::Draw(
             if (captures[1] != nullptr) std::memcpy(out.waterRefractionProjection.data(), captures[1]->coordinates.data(), sizeof(float) * 12u);
         }
         if ((set & V::MaterialAnimation) != 0u) {
-            auto materialAnimation = BaySignAnimationWithPeriod(hot.signPeriod, uptimeSeconds);
+            auto materialAnimation = BaySignAnimationWithPeriod(hot.signPeriod, shaderFunctionAdapterTimeMs_);
             if (hot.materialMode == 59) materialAnimation[0] = NativeStadiumStartLightPhase(state.racePresentationTimeMs);
             out.materialAnimation = {materialAnimation[0], materialAnimation[1]};
         }
@@ -19179,6 +19224,13 @@ void Renderer::Draw(
         if ((set & V::SlotEye) != 0u) storeVector(glm::vec3(in.inverseModel * glm::vec4(position, 1.0f)), out.slotEye);
         if ((set & V::VDepTreeMipMaxZ) != 0u) {
             out.vdepTreeMipMaxZ = foreverviewer::NativeVDepMipMaximum(instance.lodFarDistance, mipProjectionFactor);
+        }
+        if ((set & V::TreeMipAlpha) != 0u) {
+            // (The captured source and freshness only.)
+            if (treeMipFromMain(in.treeMipSelector) != in.treeMipMain) return false;
+            const std::optional<float> alpha = treeMipAlpha(in.treeMipSelector, in.treeMipMain);
+            if (alpha.has_value() != in.treeMipFresh) return false;
+            out.treeMipAlpha = alpha ? *alpha : 1.0f;
         }
         return true;
     };
@@ -19218,6 +19270,7 @@ void Renderer::Draw(
         if ((set & V::SubVisual) != 0u) ds.Set(subVisualWeightSlot_, values.subVisualWeight);
         if ((set & V::SlotEye) != 0u) ds.SetFloats(vdepEyeVisualSlot_, values.slotEye.data(), 3u, 1);
         if ((set & V::VDepTreeMipMaxZ) != 0u) ds.Set(vdepTreeMipMaxZSlot_, values.vdepTreeMipMaxZ);
+        if ((set & V::TreeMipAlpha) != 0u) ds.Set(transTreeMipAlphaSlot_, values.treeMipAlpha);
     };
     // Draws that stay on the frame thread: materials drawn through authored
     // shaders (which vehicles never are), and vehicles with
@@ -19229,6 +19282,10 @@ void Renderer::Draw(
             std::getenv("FOREVERVIEWER_VEHICLE_DRAWS_ON_FRAME_THREAD") != nullptr;
     const auto drawNeedsFrameThread = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
         if (instance.dynamicVehicle && vehicleDrawsOnFrameThread) return true;
+        // Authored shaders draw only in the scene's color pass (not in
+        // captures, fog, headlight or deferred pre-passes): elsewhere their
+        // materials take the world program, drawn anywhere.
+        if (!mainSceneColorPass || waterFogPass || headlightPassActive_ || deferredPrepassActive_) return false;
         const std::uint8_t needs = instance.materialIndex < materialDrawsOnFrameThread_.size()
                 ? materialDrawsOnFrameThread_[instance.materialIndex] : 0u;
         return (instance.dynamicVehicle ? needs & 1u : needs) != 0u;
@@ -21034,8 +21091,14 @@ void Renderer::Draw(
         // dynamic collections (the vehicles) take +409.
         const auto prepassEligible = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
             const auto &material = scene_->materials[instance.materialIndex];
-            return NativeDeferredPrepassQueue(1u, material.effectiveShaderRequirementFlags.value_or(
-                    material.shaderRequirementFlags)).has_value();
+            const auto queue = NativeDeferredPrepassQueue(1u, material.effectiveShaderRequirementFlags.value_or(
+                    material.shaderRequirementFlags));
+            if (!queue) return false;
+            // The general queues' consumer (0099f0e0, as the image-space
+            // pass calls it) skips a record whose shader has archive flag
+            // 0x200000 (the transparent shaders'); the basic queues do not.
+            const bool basic = *queue == 0u || *queue == 3u;
+            return basic || (material.shaderFlags & 0x200000u) == 0u;
         };
         std::vector<const sandbox::PhysicsSandboxRenderInstance *> nativeOpaque;
         for (const auto *instance : worldOpaque) {
@@ -21049,14 +21112,24 @@ void Renderer::Draw(
         for (const auto *instance : vehicleOpaque) {
             if (raceDrawEligible(*instance)) vehiclePrepass.push_back(instance);
         }
+        if (deferredMasterSource_ != mainOpaqueVersion_) {
+            deferredMaster_.clear();
+            for (const auto *instance : mainOpaqueMaster_) {
+                if (prepassEligible(*instance)) deferredMaster_.push_back(instance);
+            }
+            deferredMasterSource_ = mainOpaqueVersion_;
+            ++deferredMasterVersion_;
+        }
         const auto drawPrepass = [&](const vk::DrawState::DepthOnlyRule &rule) {
             // (Authored native draws take the world program here: the rule
             // forces its pre-pass outputs.)
             deferredPrepassActive_ = true;
             gpu_->DepthOnly(&rule);
-            drawVisibleAfter(mainOpaqueMaster_, [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
-                return mainOpaqueVisible(instance) && prepassEligible(instance);
-            }, [](auto &, const auto &) {});
+            // The main window's instances from their own recordings.
+            drawResidentMain(residentDeferred_, MainState(), deferredMasterVersion_, residentDeferredCommands_.get(),
+                             true, deferredMaster_, mainOpaqueVisible, mainOpaqueVisibleButBox, mainOpaqueBoxed,
+                             !disableSceneCulling && !disableFenceCulling, &sceneFrustumPlanes,
+                             &mainWorldPlaneVisibility, lazyBranches ? nullptr : &mainHighMipBranchRejected);
             drawInstances(vehiclePrepass);
             nativeWorldPassActive = true;
             drawInstances(nativeOpaque);
@@ -21070,6 +21143,11 @@ void Renderer::Draw(
         prepassTarget.colors[1] = &gpu_->ImageOf(deferredNormalTexture_);
         prepassTarget.colorCount = 2u;
         gpu_->SetTarget(prepassTarget);
+        // The window's commands written by the GPU, before its pass.
+        if (gpu_->CurrentPass() == nullptr && gpu_->GetDevice().Capabilities().bufferDeviceAddress) {
+            if (!residentDeferredCommands_) residentDeferredCommands_ = std::make_unique<vk::ResidentCommands>(*gpu_);
+            residentDeferredCommands_->Reserve();
+        }
         ds.Viewport(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height));
         ds.ClearColor(1.0f, 1.0f, 1.0f, 1.0f, 0u);
         ds.ClearColor(127.0f / 255.0f, 127.0f / 255.0f, 0.0f, 0.0f, 1u);
@@ -21785,9 +21863,12 @@ void Renderer::Draw(
             pass.worldToLight = glm::inverse(lightWorld);
             pass.half = glm::vec3(light.frustumHalfExtents.x, light.frustumHalfExtents.y, light.frustumHalfExtents.z);
             // u, v (times depth) and depth from the light's local frame.
+            // The game's projector texture holds the image upside down (its
+            // bound CarLights level is the DDS flipped vertically), so v
+            // runs against the light's y.
             glm::mat4 scale(0.0f);
             scale[0][0] = 0.5f / pass.half.x;
-            scale[1][1] = 0.5f / pass.half.y;
+            scale[1][1] = -0.5f / pass.half.y;
             scale[2][0] = 0.5f;
             scale[2][1] = 0.5f;
             scale[2][3] = 1.0f;
@@ -21872,7 +21953,7 @@ void Renderer::Draw(
         };
         VehicleShadowsFrame vehicleShadowsFrame{
                 liveVehicleShadows, profile, width, height, viewProjection, vehicleViewProjection, vehicleCamera,
-                worldOpaque, water, effectVehicleToWorld, vehicleToWorld, activeVehicleLod, captureSlices,
+                worldOpaque, water, worldOutputAlpha, effectVehicleToWorld, vehicleToWorld, activeVehicleLod, captureSlices,
                 shadowMipsActive, shadowModel, shadowMeshInput, shadowMeshFrame, drawWithModel, drawInstances};
         vehicleShadowsPart_ = part;
         DrawVehicleShadows(vehicleShadowsFrame);
@@ -23282,6 +23363,11 @@ void Renderer::DrawLedText(
     }
 }
 
+void Renderer::SetTrackMusic(const assets::Provider &files, const std::string &customMusicPath) {
+    hudMusicInfo_ = !customMusicPath.empty() &&
+            assets::GameFile(files, assets::Area::Downloads, customMusicPath).Exists();
+}
+
 void Renderer::DrawHud(
         const sandbox::PhysicsSandboxStateView &state,
         int width, int height) {
@@ -23837,6 +23923,45 @@ void Renderer::DrawHud(
             mapName, 3.0f * interfaceUnit / 64.0f);
     drawFormattedChallengeText(
             authorName, 3.0f * interfaceUnit / 32.0f);
+
+    // FramePackDescInfo / FrameMusicInfo: the custom music's panel at the
+    // top center, shown for 10 s of the game's clock once the music plays
+    // (here: until 7.4 s of race time, the countdown's 2.6 s before it).
+    // Its entries take the music file's tags; none are shown here.
+    if (hudMusicInfo_ && hudBgs1Texture_ != 0u && hudIconsTexture_ != 0u &&
+        state.racePresentationTimeMs < 7400) {
+        const float white[4]{1.0f, 1.0f, 1.0f, 1.0f};
+        // The interface program's clip: x mirrors the frame's own x, y is
+        // 4/3 of it from the top edge; D3D9 pixel centers.
+        const auto pixelX = [&](float local) { return (1.0f - local) * 0.5f * width - 0.5f; };
+        const auto pixelY = [&](float local) { return (1.0f - (1.0f + 4.0f / 3.0f * local)) * 0.5f * height - 0.5f; };
+        // QuadBg (Bgs1InRace, BgList): a nine-slice of the 128x128 atlas
+        // cell at u .875..1, v .25..5 (D3D's rows; ours run the other
+        // way), corners 0.0225 wide.
+        const float xs[4]{0.328125f, 0.305625f, -0.305625f, -0.328125f};
+        const float us[4]{0.875977f, 0.9375f, 0.9375f, 0.999023f};
+        const float ys[4]{0.0f, -0.0225f, -0.118125f, -0.140625f};
+        const float vs[4]{1.0f - 0.499023f, 1.0f - 0.375f, 1.0f - 0.375f, 1.0f - 0.250977f};
+        for (int row = 0; row < 3; ++row) {
+            for (int column = 0; column < 3; ++column) {
+                const float left = pixelX(xs[column]), right = pixelX(xs[column + 1]);
+                const float top = pixelY(ys[row]), bottom = pixelY(ys[row + 1]);
+                DrawHudQuad(left, top, right - left, bottom - top, us[column], vs[row], us[column + 1],
+                            vs[row + 1], white, hudBgs1Texture_, 0.0f, width, height);
+            }
+        }
+        // Icons64x64_1 cells (16 x 8): Music 61, NotBuddy 109.
+        const auto drawIcon = [&](int cell, float centerX, float centerY, float half) {
+            const float u0 = static_cast<float>(cell % 16) / 16.0f, v0 = static_cast<float>(cell / 16) / 8.0f;
+            const float left = pixelX(centerX + half), right = pixelX(centerX - half);
+            const float top = pixelY(centerY + half), bottom = pixelY(centerY - half);
+            DrawHudQuad(left, top, right - left, bottom - top, u0, v0, u0 + 1.0f / 16.0f, v0 + 1.0f / 8.0f,
+                        white, hudIconsTexture_, 0.0f, width, height);
+        };
+        drawIcon(61, 0.304688f, -0.0390625f, 0.0234375f);
+        drawIcon(109, -0.289062f, -0.0390625f, 0.0234375f);
+        drawIcon(61, -0.296875f, -0.046875f, 0.015625f);
+    }
 
     // Frame321go selects all four children from the race adapter. Their show
     // effects run on the independent interface clock, even while paused.
@@ -26649,6 +26774,8 @@ void Renderer::DestroyGpuResources() {
     gpu_->DestroyTexture(hudRaceTimerTexture_);
     gpu_->DestroyTexture(hudCountdownTexture_);
     gpu_->DestroyTexture(hudChallengeTexture_);
+    gpu_->DestroyTexture(hudBgs1Texture_);
+    gpu_->DestroyTexture(hudIconsTexture_);
     gpu_->DestroyTexture(hudPlayerCardTexture_);
     gpu_->DestroyTexture(hudPlayerCardSecondaryTexture_);
     gpu_->DestroyTexture(silverMedalTexture_);
@@ -26660,6 +26787,8 @@ void Renderer::DestroyGpuResources() {
     hudRaceTimerTexture_ = 0u;
     hudCountdownTexture_ = 0u;
     hudChallengeTexture_ = 0u;
+    hudBgs1Texture_ = 0u;
+    hudIconsTexture_ = 0u;
     hudPlayerCardTexture_ = 0u;
     hudPlayerCardSecondaryTexture_ = 0u;
     silverMedalTexture_ = 0u;

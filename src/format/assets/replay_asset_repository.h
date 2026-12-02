@@ -29,7 +29,7 @@ public:
             const ReplaySceneBlockPlacements &placements,
             StaticSceneModelCollection *out,
             const StaticSceneBuildOptions &options) {
-        return !options.waterReflection && !options.fixedAdvertising &&
+        return !options.treeAlwaysHighQuality && !options.fixedAdvertising &&
                BuildStaticScene(mapInput, placements, out);
     }
 
@@ -48,7 +48,7 @@ public:
             const ReplaySceneBlockPlacements &placements,
             StaticSceneModelCollection *out,
             const StaticSceneBuildOptions &options) {
-        return !options.waterReflection && !options.fixedAdvertising && BuildStaticSceneWithDecorationAssets(
+        return !options.treeAlwaysHighQuality && !options.fixedAdvertising && BuildStaticSceneWithDecorationAssets(
                 decorationAssets, mapInput, placements, out);
     }
 

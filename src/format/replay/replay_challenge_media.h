@@ -31,6 +31,15 @@ struct ReplayMediaClipTiming {
     float playerEnd = 0.0f;
 };
 
+// A CControlEffectSimi key (0078c3c0 with version 3): its time, position,
+// rotation, scale, depth, opacity and four further values.
+struct ReplayMediaEffectKey {
+    float time = 0.0f;
+    float x = 0.0f, y = 0.0f, rotation = 0.0f, scaleX = 1.0f, scaleY = 1.0f;
+    float depth = 0.0f, opacity = 1.0f;
+    std::array<float, 4u> extra{};
+};
+
 struct ReplayMediaNode {
     std::uint32_t classId = 0u;
     std::string name;
@@ -46,6 +55,9 @@ struct ReplayMediaNode {
     // Direct Start/End fields or the first/last authored keys, not extrema.
     // Image and text blocks instead delegate to their auxiliary effect node.
     std::optional<ReplayMediaTimeRange> timeRange;
+    // Effect nodes (07010000): their keys; text blocks (030a8000): their colour.
+    std::vector<ReplayMediaEffectKey> effectKeys;
+    std::optional<std::array<float, 3u>> textColor;
 };
 
 enum class ReplayMediaArchiveStatus {

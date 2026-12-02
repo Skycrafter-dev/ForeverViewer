@@ -379,14 +379,36 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
                             frustum.maximum.x, frustum.maximum.y,
                             frustum.maximum.z);
                 }
+                // With more than one car shadow (Sunset and Night moods) the
+                // sun's is a 009ad7e0 record: the base scene's directional
+                // light (its archived ShadowIntensity and ShadowColor, the
+                // sampled sun color) scaled by the mood's car shadow strength.
+                // A single shadow keeps the directional pass's fixed factor.
+                glm::vec3 sunShadowFactor(NativeDirectionalVehicleShadowFactor);
+                if (scene_->directionalLight && moodAmbientSettings_.vehicleShadowCount > 1u) {
+                    const auto &sun = *scene_->directionalLight;
+                    const GmVec3 factor = ComputeNativeDirectionalShadowFactor(
+                            {sunColor_[0] * sun.intensity, sunColor_[1] * sun.intensity,
+                             sunColor_[2] * sun.intensity},
+                            sun.shadowIntensity,
+                            {sun.shadowColor[0], sun.shadowColor[1], sun.shadowColor[2]},
+                            moodAmbientSettings_.vehicleShadowStrength);
+                    sunShadowFactor = glm::vec3(factor.x, factor.y, factor.z);
+                }
+                if (CACHED_GETENV("FOREVERVIEWER_DIAGNOSTICS") != nullptr) {
+                    std::fprintf(stderr, "live vehicle sun shadow factor=%g,%g,%g color=%g,%g,%g strength=%g\n",
+                                 sunShadowFactor.x, sunShadowFactor.y, sunShadowFactor.z,
+                                 sunColor_[0], sunColor_[1], sunColor_[2],
+                                 moodAmbientSettings_.vehicleShadowStrength);
+                }
                 liveVehicleShadows.push_back(LiveVehicleShadow{
                         projection * lightView,
-                        glm::vec3(NativeDirectionalVehicleShadowFactor),
+                        sunShadowFactor,
                         layerCaster.center - layerCaster.half,
                         layerCaster.center + layerCaster.half,
                         direction,
                         NativeDirectionalVehicleShadowDistanceFadePlane(
-                                direction, cachedAuthoredWorldCaster),
+                                direction, cachedAuthoredWorldCaster, frustum.half.x),
                         -1.0f,
                         false,
                         NativeDirectionalVehicleShadowSurfaceAttenuation});
@@ -403,6 +425,17 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
                 }
             }
         }
+        // The projected shadows' records keep the authored caster center
+        // (009b1ee0 copies it to +0xf4): the projector aims at it and the
+        // fade starts from its box.
+        const glm::vec3 spotCasterCenter = cachedAuthoredWorldCaster.center;
+        std::array<glm::vec3, 8u> spotCasterCorners{};
+        for (std::size_t corner = 0u; corner < spotCasterCorners.size(); ++corner) {
+            const glm::vec3 half = cachedAuthoredWorldCaster.half;
+            spotCasterCorners[corner] = cachedAuthoredWorldCaster.center + glm::vec3(
+                    (corner & 1u) != 0u ? half.x : -half.x, (corner & 2u) != 0u ? half.y : -half.y,
+                    (corner & 4u) != 0u ? half.z : -half.z);
+        }
         for (const auto &light : scene_->lights) {
             if (!positionalVehicleShadowProjectorsEnabled_) break;
             if (!light.visible || light.dynamicVehicle ||
@@ -410,12 +443,12 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
                 light.type != sandbox::PhysicsSandboxRenderLightType::Spot ||
                 !NativeLightIsShadowGenerator(light.flags) ||
                 !(light.shadowRadius > 0.0f) ||
-                !(light.innerCosine > light.outerCosine)) {
+                !(light.shadowInnerCosine > light.shadowOuterCosine)) {
                 continue;
             }
             const glm::vec3 lightPosition{
                     light.position.x, light.position.y, light.position.z};
-            const glm::vec3 delta = casterCenter - lightPosition;
+            const glm::vec3 delta = spotCasterCenter - lightPosition;
             const float distanceSquared = glm::dot(delta, delta);
             if (!(distanceSquared > 0.0f) ||
                 distanceSquared >= light.shadowRadius * light.shadowRadius) {
@@ -423,23 +456,25 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
             }
             const glm::vec3 lightDirection = glm::normalize(glm::vec3{
                     light.direction.x, light.direction.y, light.direction.z});
+            // 009b1ee0 takes a spot whose unit direction to the caster is
+            // within its shadow cone (not its lighting cone).
             const float coneCosine = glm::dot(
                     delta / std::sqrt(distanceSquared), lightDirection);
-            if (coneCosine <= light.outerCosine) continue;
+            if (coneCosine < light.shadowOuterCosine) continue;
             glm::vec3 up(0.0f, 1.0f, 0.0f);
             const glm::vec3 forward = glm::normalize(delta);
             if (std::fabs(glm::dot(forward, up)) > 0.98f) {
                 up = glm::vec3(1.0f, 0.0f, 0.0f);
             }
             const glm::mat4 lightView = glm::lookAt(
-                    lightPosition, casterCenter, up);
+                    lightPosition, spotCasterCenter, up);
             float minimumDepth = std::numeric_limits<float>::max();
             float maximumDepth = 0.0f;
             float minimumX = std::numeric_limits<float>::max();
             float maximumX = std::numeric_limits<float>::lowest();
             float minimumY = std::numeric_limits<float>::max();
             float maximumY = std::numeric_limits<float>::lowest();
-            for (const glm::vec3 &corner : casterCorners) {
+            for (const glm::vec3 &corner : spotCasterCorners) {
                 const glm::vec3 viewCorner = glm::vec3(
                         lightView * glm::vec4(corner, 1.0f));
                 const float depth = -viewCorner.z;
@@ -458,20 +493,18 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
             // The caster viewport is inset by one texel. Fit the corpus to
             // that 62-pixel region and leave the cleared one-pixel guard.
             // The native volume adds its corpus projection guard before the
-            // one-texel viewport contraction. The combined captured scale is
-            // 1.076: it reproduces the 46x47-pixel Coast spot silhouette.
-            constexpr float InsetExpansion = 1.076f;
+            // one-texel viewport contraction: with the 512-square target the
+            // combined scale is 1.01422 (fitted to the game's projector rows
+            // of two Bay spots, exact to a texel).
+            constexpr float InsetExpansion = 1.01422f;
             const float centerX = 0.5f * (minimumX + maximumX);
             const float centerY = 0.5f * (minimumY + maximumY);
             const float halfX = 0.5f * (maximumX - minimumX) *
                     InsetExpansion;
             const float halfY = 0.5f * (maximumY - minimumY) *
                     InsetExpansion;
-            // The native 62-pixel viewport places the blurred Coast caster
-            // one texel below the symmetric fit. Express that raster offset
-            // in projector space rather than shifting the sampled texture.
-            const float projectorCenterY = centerY +
-                    (0.065f + 2.0f / 62.0f) * halfY;
+            // The game's projector is centred on the caster's fit.
+            const float projectorCenterY = centerY;
             const float nearPlane = std::max(minimumDepth * 0.99f, 0.01f);
             const float farPlane = maximumDepth * 1.01f;
             const glm::mat4 projection = glm::frustum(
@@ -489,15 +522,15 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
             sample.shadowColor = {light.shadowColor.x, light.shadowColor.y,
                                   light.shadowColor.z};
             sample.radius = light.shadowRadius;
-            sample.innerCosine = light.innerCosine;
-            sample.outerCosine = light.outerCosine;
+            sample.innerCosine = light.shadowInnerCosine;
+            sample.outerCosine = light.shadowOuterCosine;
             sample.intensity = light.intensity;
             sample.shadowIntensity = light.shadowIntensity;
             sample.spot = true;
             const GmVec3 factor = ComputeNativePositionalShadowFactor(
                     sample,
-                    {casterCenter.x, casterCenter.y, casterCenter.z},
-                    NativeVehicleShadowMultiplier);
+                    {spotCasterCenter.x, spotCasterCenter.y, spotCasterCenter.z},
+                    moodAmbientSettings_.vehicleShadowStrength);
             liveVehicleShadows.push_back({
                     projection * lightView,
                     glm::vec3(factor.x, factor.y, factor.z),
@@ -505,7 +538,9 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
                     casterBoundsMaximum,
                     lightDirection,
                     glm::vec4(0.0f),
-                    distanceSquared});
+                    // 009b1ee0 takes the lights in order of distance over
+                    // shadow radius (squared here: the sort's key).
+                    distanceSquared / (light.shadowRadius * light.shadowRadius)});
             if (positionalVehicleShadowFaded_) {
                 // Unclipped; fades along the projector axis from the
                 // caster's nearest depth over 23.5 m.
@@ -521,7 +556,23 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
                   [](const auto &left, const auto &right) {
                       return left.distanceSquared < right.distanceSquared;
                   });
-        const std::size_t shadowCap = positionalVehicleShadowFaded_ ? 3u : 2u;
+        // 009b1ee0 records at most the mood's ShadowCountCarHuman shadows
+        // for the car, the sun's first: Day moods keep the sun's alone, Sunset
+        // and Night moods add up to three positional lights.
+        const bool hasSun = !liveVehicleShadows.empty() && liveVehicleShadows.front().distanceSquared < 0.0f;
+        const std::uint32_t moodCount = moodAmbientSettings_.vehicleShadowCount;
+        std::size_t positionalAllowed = moodCount > (hasSun ? 1u : 0u)
+                ? moodCount - (hasSun ? 1u : 0u) : 0u;
+        liveVehicleShadows.erase(
+                std::remove_if(liveVehicleShadows.begin(), liveVehicleShadows.end(),
+                               [&](const LiveVehicleShadow &shadow) {
+                                   if (shadow.distanceSquared < 0.0f) return false;
+                                   if (positionalAllowed == 0u) return true;
+                                   --positionalAllowed;
+                                   return false;
+                               }),
+                liveVehicleShadows.end());
+        const std::size_t shadowCap = positionalVehicleShadowFaded_ ? 4u : 2u;
         if (liveVehicleShadows.size() > shadowCap) {
             liveVehicleShadows.resize(shadowCap);
         }
@@ -727,7 +778,10 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
         const std::size_t shadowCount = liveVehicleShadows.size();
         std::vector<std::vector<std::pair<std::uint32_t, glm::mat4>>> &receiverHits = receiverHits_;
         const std::size_t receiverChunks = (worldOpaque.size() + ChunkReceivers - 1u) / ChunkReceivers;
-        receiverHits.resize(receiverChunks * shadowCount);
+        // One more list per shadow after the opaque chunks: the +415
+        // output-alpha receivers, drawn after the opaque ones.
+        const std::size_t hitChunks = receiverChunks + 1u;
+        receiverHits.resize(hitChunks * shadowCount);
         const auto reaches = [&](const NativeShadowBox &box, std::size_t shadowIndex) {
             const glm::mat4 &projector = liveVehicleShadows[shadowIndex].projector;
             return !NativeVehicleShadowReceiverClearlyOutsideFootprint(box, projector) &&
@@ -735,8 +789,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
         };
         // One opaque instance's receiver tests: each hit goes to
         // hit(shadow, receiver, model), in shadow order.
-        const auto testReceiver = [&](std::size_t opaque, const auto &hit) {
-            const auto *instance = worldOpaque[opaque];
+        const auto testInstance = [&](const sandbox::PhysicsSandboxRenderInstance *instance, const auto &hit) {
             const std::size_t receiverIndex = static_cast<std::size_t>(
                     instance - scene_->instances.data());
             if (receiverEligible_[receiverIndex] == 0u) return;
@@ -795,6 +848,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                 if ((reached & (1u << shadowIndex)) != 0u) hit(shadowIndex, static_cast<std::uint32_t>(receiverIndex), model);
             }
         };
+        const auto testReceiver = [&](std::size_t opaque, const auto &hit) { testInstance(worldOpaque[opaque], hit); };
         const auto clearHits = [&](std::size_t chunk) {
             for (std::size_t shadowIndex = 0u; shadowIndex < shadowCount; ++shadowIndex) {
                 receiverHits[chunk * shadowCount + shadowIndex].clear();
@@ -826,7 +880,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                 return 1;
             });
         }
-        for (std::size_t chunk = 0u; chunk < receiverChunks; ++chunk) clearHits(chunk);
+        for (std::size_t chunk = 0u; chunk < hitChunks; ++chunk) clearHits(chunk);
         std::vector<std::uint32_t> &candidates = opaqueCandidates_;
         OpaqueCandidates(receiverCells_, &candidates, [&](const NativeShadowBox &cellBox) {
             for (std::size_t shadowIndex = 0u; shadowIndex < shadowCount; ++shadowIndex) {
@@ -859,6 +913,11 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
         for (std::size_t range = 0u; range < ranges; ++range) {
             for (const auto &hit : rangeHits[range]) receiverHits[hit.list].emplace_back(hit.receiver, hit.model);
         }
+        for (const auto *instance : frame.outputAlphaReceivers) {
+            testInstance(instance, [&](std::size_t shadowIndex, std::uint32_t receiver, const glm::mat4 &model) {
+                receiverHits[receiverChunks * shadowCount + shadowIndex].emplace_back(receiver, model);
+            });
+        }
         if (profile != nullptr) profile->Count("receiver candidates", static_cast<long>(candidates.size()));
         for (std::size_t shadowIndex = 0u;
              shadowIndex < liveVehicleShadows.size(); ++shadowIndex) {
@@ -883,7 +942,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
             // their order (the blend multiplies).
             constexpr std::size_t SlotWords = 20u;
             std::size_t count = 0u;
-            for (std::size_t chunk = 0u; chunk < receiverChunks; ++chunk) {
+            for (std::size_t chunk = 0u; chunk < hitChunks; ++chunk) {
                 count += receiverHits[chunk * shadowCount + shadowIndex].size();
             }
             if (count == 0u) continue;
@@ -894,7 +953,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
             commands.resize(count);
             meshOf.resize(count);
             std::size_t next = 0u;
-            for (std::size_t chunk = 0u; chunk < receiverChunks; ++chunk) {
+            for (std::size_t chunk = 0u; chunk < hitChunks; ++chunk) {
                 for (const auto &[receiver, model] : receiverHits[chunk * shadowCount + shadowIndex]) {
                     const auto *instance = &scene_->instances[receiver];
                     const Mesh &mesh = meshes_[instance->meshIndex];

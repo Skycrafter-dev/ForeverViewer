@@ -72,6 +72,9 @@ struct Renderer::VehicleShadowsFrame {
     const glm::mat4 &viewProjection, &vehicleViewProjection;
     const forevervalidator::camera::RaceCameraOutput *vehicleCamera;
     const Instances &worldOpaque, &water;
+    // The +415 output-alpha draws: they precede ShadowRender and receive
+    // the projected shadows (not the contact projector).
+    const Instances &outputAlphaReceivers;
     const glm::mat4 &effectVehicleToWorld, &vehicleToWorld;
     std::uint32_t activeVehicleLod;
 

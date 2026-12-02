@@ -75,7 +75,7 @@ struct PhysicsSandboxOptions {
     std::function<bool(std::string_view gamePath,
                        std::vector<std::uint8_t> *bytes)> readGameData;
     // Native display gate sampled while deriving static-solid prototypes.
-    bool waterReflection = false;
+    bool treeAlwaysHighQuality = false;
     // Optional offline United fixed-ad registry from Game.pak. No service calls.
     bool fixedAdvertisingEnabled = false;
     bool advertisingOcclusionQueriesSupported = false;
@@ -622,6 +622,12 @@ struct PhysicsSandboxRenderInstance {
     // Original tree shader, before viewport wrappers and material fallback.
     std::optional<std::uint32_t> sourceShaderFlags;
     bool visible = true;
+    // The decoration's "High" and "Low" trees hold the same surroundings at
+    // two levels of detail; the background quality shows one of them.
+    // 0: neither, 1: High, 2: Low. backgroundBranchVisible is the visibility
+    // with that branch shown.
+    std::uint8_t backgroundBranch = 0u;
+    bool backgroundBranchVisible = false;
     bool castsShadows = true;
     bool hasVpackerTreeBounds = false;
     // True only for the visual object emitted by CHmsZoneVPacker::AddTree.
@@ -798,6 +804,10 @@ struct PhysicsSandboxRenderLight {
     float interactionBoundsRadius = 0.0f;
     float innerCosine = 1.0f;
     float outerCosine = 0.0f;
+    // The spot's shadow cone (half-angle cosines): projected shadows select
+    // their lights and fade with it.
+    float shadowInnerCosine = 1.0f;
+    float shadowOuterCosine = 0.0f;
     float falloff = 1.0f;
     float intensity = 1.0f;
     float diffuseMultiplier = 1.0f;
@@ -925,6 +935,9 @@ struct PhysicsSandboxRenderAmbient {
 struct PhysicsSandboxRenderDirectionalLight {
     bool shadowFarPointEnabled = false;
     std::array<float, 3> shadowFarPoint{};
+    float intensity = 1.0f;
+    float shadowIntensity = 1.0f;
+    std::array<float, 3> shadowColor{1.0f, 1.0f, 1.0f};
 };
 
 struct PhysicsSandboxVehicleParticleEmitter {

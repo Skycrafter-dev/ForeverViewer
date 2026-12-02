@@ -153,8 +153,13 @@ bool DecodeDecorationMoodAmbientSettingsGbx(
             if (!reader.Skip(20u)) return false;
             break;
         case 0x0303a002u: {
-            std::uint32_t lightOutside = 0u;
-            if (!reader.Skip(16u) || !reader.Natural(&lightOutside)) return false;
+            // ShadowCountCarHuman, ShadowCountCarOpponent, ShadowCarIntensity,
+            // ShadowScene, BackgroundIsLocallyLighted.
+            std::uint32_t count = 0u, strengthBits = 0u, lightOutside = 0u;
+            if (!reader.Natural(&count) || !reader.Skip(4u) || !reader.Natural(&strengthBits) ||
+                    !reader.Skip(4u) || !reader.Natural(&lightOutside)) return false;
+            result.vehicleShadowCount = count;
+            std::memcpy(&result.vehicleShadowStrength, &strengthBits, sizeof(float));
             result.lightOutsideVpacker = lightOutside != 0u;
             break;
         }

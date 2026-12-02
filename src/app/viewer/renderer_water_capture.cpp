@@ -1010,6 +1010,10 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
     target.capturedInputs = std::move(captureInputs);
     if (!captureKey.empty()) drawnWaterCaptures.emplace_back(std::move(captureKey), &capture);
     waterCaptureTopOrigin = false;
+    // (The passes after it must not look like a capture: the packet
+    // windows' keys read these.)
+    waterCaptureReflection = false;
+    waterCaptureMirrored = false;
     waterCaptureViewProjection = nullptr;
     waterCaptureView = nullptr;
     waterCaptureStencilMask = false;

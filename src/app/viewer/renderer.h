@@ -403,6 +403,11 @@ private:
     void DrawHud(
             const forevervalidator::experimental::PhysicsSandboxStateView &state,
             int width, int height);
+public:
+    // The track's custom music (ChallengeMusics\\X): the race interface
+    // shows its information panel when the file is among the downloads.
+    void SetTrackMusic(const assets::Provider &files, const std::string &customMusicPath);
+private:
     void DrawHudQuad(float x, float y, float width, float height,
                      float u0, float v0, float u1, float v1,
                      const float *color, std::uint32_t texture,
@@ -562,6 +567,11 @@ private:
     std::uint32_t hudRaceTimerTexture_ = 0u;
     std::uint32_t hudCountdownTexture_ = 0u;
     std::uint32_t hudChallengeTexture_ = 0u;
+    // FrameMusicInfo's background (Bgs1) and icon (Icons64x64_1) atlases,
+    // and whether the track's custom music is among the downloads.
+    std::uint32_t hudBgs1Texture_ = 0u;
+    std::uint32_t hudIconsTexture_ = 0u;
+    bool hudMusicInfo_ = false;
     std::uint32_t hudPlayerCardTexture_ = 0u;
     std::uint32_t hudPlayerCardSecondaryTexture_ = 0u;
     std::uint32_t silverMedalTexture_ = 0u;
@@ -1016,7 +1026,8 @@ private:
     const void *vehicleShadowCastersScene_ = nullptr;
     std::size_t vehicleShadowCastersCount_ = 0u;
     vk::VertexInputState vehicleShadowVertexInput_;
-    std::array<std::uint32_t, 3u> vehicleShadowTextures_{};
+    // The sun and up to three positional lights per caster.
+    std::array<std::uint32_t, 4u> vehicleShadowTextures_{};
     NativeVehicleShadowCenterHistory directionalVehicleShadowCenterHistory_;
     std::uint32_t vehicleShadowScratchTexture_ = 0u;
     std::uint32_t vehicleShadowDistanceRampTexture_ = 0u;
@@ -1037,7 +1048,6 @@ private:
     vk::Constant lampReflectionViewProjectionSlot_;
     vk::Constant lampReflectionTextureSlot_;
     vk::VertexInputState lampReflectionVertexInput_;
-    vk::TextureId lampReflectionTexture_ = 0u;
     std::unique_ptr<vk::Program> lightFromMapMipProgram_;
     vk::VertexInputState lightFromMapMipVertexInput_;
     std::uint32_t lightFromMapMipTexture_ = 0u;
@@ -1732,7 +1742,7 @@ private:
     // The material's pixel program reads the deferred occlusion
     // (GbxAmbientOccMidGray).
     std::vector<bool> materialAmbientOcclusion_;
-    vk::Constant deferredMaskSlot_, deferredOcclusionSlot_, ambientOccMidGraySlot_;
+    vk::Constant deferredMaskSlot_, deferredOcclusionSlot_, ambientOccMidGraySlot_, shadowBaseOnlySlot_;
     // The light mask holds the main view's image-space chain this frame.
     bool deferredMaskReady_ = false;
     // The deferred pre-pass draws (authored native paths stand aside).
@@ -1996,10 +2006,16 @@ private:
     // filters keep, in order), for the classification and filters it was
     // made for, and its version.
     ResidentMain residentVdep_;
+    // The deferred pre-pass's window: the main opaque instances its queues
+    // take, recorded under the pre-pass rule only.
+    ResidentMain residentDeferred_;
+    std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> deferredMaster_;
+    std::uint64_t deferredMasterVersion_ = 0u;
+    std::uint64_t deferredMasterSource_ = ~std::uint64_t{0};
     std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> vdepMaster_;
     std::array<std::uint64_t, 5> vdepMasterKey_{};
     std::uint64_t vdepMasterVersion_ = 0u;
-    std::unique_ptr<vk::ResidentCommands> residentCommands_, residentVdepCommands_;
+    std::unique_ptr<vk::ResidentCommands> residentCommands_, residentVdepCommands_, residentDeferredCommands_;
     // The water captures' resident opaque windows, by capture target and
     // pass: the window, its GPU writer, its target, and its master list (the
     // instances the pass's fixed tests keep) with the key and version it was

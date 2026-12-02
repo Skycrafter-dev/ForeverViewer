@@ -1222,8 +1222,21 @@ ReplayFileReadError ReadChallengeContainer(
         !challengeBody.ReadU32(0u, &firstChunk)) {
         return ReplayFileReadError::InvalidEmbeddedChallenge;
     }
-    return ReadReplayChallengeBody(challengeBody.data, challengeBody.size,
+    const ReplayFileReadError result = ReadReplayChallengeBody(challengeBody.data, challengeBody.size,
             referenceTable, outMap, outMetadata);
+    if (result == ReplayFileReadError::Success) {
+        // The custom music's game path, from the header's dependencies
+        // (<dep file="ChallengeMusics\...">).
+        const std::string_view header(reinterpret_cast<const char *>(nested.data), compressedOffset);
+        constexpr std::string_view key = "<dep file=\"ChallengeMusics\\";
+        const std::size_t at = header.find(key);
+        if (at != std::string_view::npos) {
+            const std::size_t begin = at + 11u;
+            const std::size_t end = header.find('"', begin);
+            if (end != std::string_view::npos) outMetadata->customMusicPath.assign(header.substr(begin, end - begin));
+        }
+    }
+    return result;
 }
 
 ReplayFileReadError ReadEmbeddedChallenge(
@@ -1759,7 +1772,8 @@ private:
         case 0x030a7000u: case 0x030a8000u: case 0x030ab000u:
         case 0x030e5000u: case 0x0304c000u:
         case 0x030a4000u: case 0x030a6000u: case 0x03080000u:
-        case 0x030a9000u: case 0x030a1000u: return true;
+        case 0x030a9000u: case 0x030a1000u:
+        case 0x0304b000u: case 0x03081000u: case 0x03082000u: case 0x03083000u: return true;
         default: return false;
         }
     }
@@ -1829,12 +1843,15 @@ private:
         active_.pop_back();
         return ref.nodeIndex;
     }
-    void Refs(ReplayMediaNode &node, Nat32 expected) {
+    void Refs(ReplayMediaNode &node, Nat32 expected, bool dropNull = false) {
         Word(); // ArchiveFastBufferNodRef's serialized version precedes count.
         const auto count = Count(4u);
         node.children.clear();
         node.children.reserve(count);
-        for (Nat32 i = 0u; i < count; ++i) node.children.push_back(Ref(expected, false));
+        for (Nat32 i = 0u; i < count; ++i) {
+            const Nat32 child = Ref(expected, dropNull);
+            if (child != ReplayMediaNullNode) node.children.push_back(child);
+        }
     }
     void Triangles(ReplayMediaNode &node, Nat32 chunk) {
         CGameCtnMediaTriangles value;
@@ -1880,11 +1897,19 @@ private:
         const auto cls = node.classId;
         if (cls == 0x03079000u) {
             switch (chunk) {
+            // Chunks 000..003 re-add their tracks one by one after reading
+            // (CompatibilitySortTracks, 00674b30): order kept, null ones
+            // dropped. 002 ends with a discarded word.
+            case 0x03079000u: Refs(node, 0x03078000u, true); return;
+            case 0x03079001u: case 0x03079003u:
+                Refs(node, 0x03078000u, true); node.name = String(); return;
+            case 0x03079002u:
+                Refs(node, 0x03078000u, true); node.name = String(); Word(); return;
             case 0x03079004u: node.auxiliary = Ref(TMNF_CLASS_CMwRefBuffer); return;
             case 0x03079005u: Refs(node, 0x03078000u); node.name = String(); return;
             case 0x03079006u: Identifier(); return;
             case 0x03079007u: node.localGhost = Word(); return;
-            default: Unsupported(); // Older versions require CompatibilitySortTracks.
+            default: Unsupported();
             }
         }
         if (cls == 0x03078000u) {
@@ -1906,10 +1931,38 @@ private:
         if (cls == 0x0307a000u && chunk >= 0x0307a000u && chunk <= 0x0307a003u) {
             Group(node, chunk); return;
         }
-        if (cls == 0x0304c000u && (chunk == 0x03029000u || chunk == 0x03029001u)) {
+        // Triangles 2D (0304b) archive as the 3D ones (CGameCtnMediaBlockTriangles).
+        if ((cls == 0x0304c000u || cls == 0x0304b000u) && (chunk == 0x03029000u || chunk == 0x03029001u)) {
             Triangles(node, chunk); return;
         }
-        if (cls == 0x030a2000u && chunk == 0x030a2005u) { KeyTimes(node, 96u); return; }
+        // Camera custom keys (00730ca0): a time, then 68 bytes, plus 8 in
+        // version 1 and 24 from version 2 (tangents).
+        if (cls == 0x030a2000u && chunk == 0x030a2000u) { KeyTimes(node, 72u); return; }
+        if (cls == 0x030a2000u && chunk == 0x030a2001u) { KeyTimes(node, 80u); return; }
+        if (cls == 0x030a2000u && (chunk == 0x030a2002u || chunk == 0x030a2005u)) { KeyTimes(node, 96u); return; }
+        // Bloom (00739820): 000 a start and an end, 001 keys of a time and
+        // two values. Motion blur (0074ef90): a start and an end.
+        if (cls == 0x03083000u && chunk == 0x03083000u) {
+            node.timeRange = ReplayMediaTimeRange{Real(), Real()}; return;
+        }
+        if (cls == 0x03083000u && chunk == 0x03083001u) { KeyTimes(node, 12u); return; }
+        // Depth blur (00738fc0): 000 a start and an end, 001 keys of a
+        // time, a value, a switch and a value.
+        if (cls == 0x03081000u && chunk == 0x03081000u) {
+            node.timeRange = ReplayMediaTimeRange{Real(), Real()}; return;
+        }
+        if (cls == 0x03081000u && chunk == 0x03081001u) { KeyTimes(node, 16u); return; }
+        if (cls == 0x03082000u && chunk == 0x03082000u) {
+            node.timeRange = ReplayMediaTimeRange{Real(), Real()}; return;
+        }
+        // Camera game (007306e0): a start, an end, then the camera type,
+        // and from version 1 a second word.
+        if (cls == 0x03084000u && chunk == 0x03084000u) {
+            node.timeRange = ReplayMediaTimeRange{Real(), Real()}; Word(); return;
+        }
+        if (cls == 0x03084000u && chunk == 0x03084001u) {
+            node.timeRange = ReplayMediaTimeRange{Real(), Real()}; Word(); Word(); return;
+        }
         if (cls == 0x03084000u && chunk == 0x03084003u) {
             node.timeRange = ReplayMediaTimeRange{Real(), Real()};
             Identifier(); Word(); return;
@@ -1920,11 +1973,23 @@ private:
         }
         if (cls == 0x030a8000u) {
             if (chunk == 0x030a8001u) { node.name = String(); node.auxiliary = Ref(0x07010000u); return; }
-            if (chunk == 0x030a8002u) { Skip(12u); return; }
+            if (chunk == 0x030a8002u) { node.textColor = std::array<float, 3u>{Real(), Real(), Real()}; return; }
             if (chunk == 0x030a8003u) { Word(); return; }
         }
         if (cls == 0x07010000u && chunk >= 0x07010003u && chunk <= 0x07010005u) {
-            KeyTimes(node, 48u); Skip((chunk - 0x07010001u) * 4u); return;
+            const auto count = Count(48u);
+            node.effectKeys.resize(count);
+            for (auto &key : node.effectKeys) {
+                key.time = Real();
+                key.x = Real(); key.y = Real(); key.rotation = Real();
+                key.scaleX = Real(); key.scaleY = Real();
+                key.opacity = Real(); key.depth = Real();
+                for (auto &value : key.extra) value = Real();
+            }
+            node.timeRange.reset();
+            if (!node.effectKeys.empty())
+                node.timeRange = ReplayMediaTimeRange{node.effectKeys.front().time, node.effectKeys.back().time};
+            Skip((chunk - 0x07010001u) * 4u); return;
         }
         if (cls == 0x030ab000u && chunk == 0x030ab000u) { KeyTimes(node, 8u); Skip(16u); return; }
         if (cls == 0x030e5000u && (chunk == 0x030e5000u || chunk == 0x030e5001u)) {
@@ -1943,7 +2008,9 @@ private:
         if (cls == 0x030a9000u && chunk == 0x030a9000u) {
             node.timeRange = ReplayMediaTimeRange{Real(), Real()}; return;
         }
-        if (cls == 0x030a1000u && chunk == 0x030a1002u) {
+        // Camera path keys (00732a10): version 1 names its anchor and
+        // target by identifier; 0 and 2 take 80 bytes.
+        if (cls == 0x030a1000u && (chunk == 0x030a1000u || chunk == 0x030a1002u)) {
             KeyTimes(node, 80u); return;
         }
         if (cls == 0x030a7000u) {

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <cstdlib>
 #include <iostream>
 #include <iomanip>
 #include <limits>
@@ -529,6 +530,23 @@ bool InspectReplayShadowItems(const std::filesystem::path &packsDirectory,
 int main(int argc, char **argv) {
     if (argc == 5 && std::string(argv[1]) == "--surface-vertices")
         return InspectRenderShadowBounds(argv[2], argv[3], argv[4]) ? 0 : 1;
+    if (argc == 3 && std::string(argv[1]) == "--skins") {
+        // Blocks with a skin: name, coordinate, skin path and packs.
+        ReplayFile challenge;
+        std::vector<std::uint8_t> bytes;
+        if (!ReadFile(argv[2], &bytes) ||
+            ReadChallengeBytes(bytes.data(), bytes.size(), &challenge) != ReplayFileReadError::Success)
+            return 1;
+        for (const auto &block : challenge.MapInput().Blocks()) {
+            if (!block.Skin()) continue;
+            std::cout << block.Identifier().Name() << '\t' << block.Coordinate().x << ',' << block.Coordinate().y
+                      << ',' << block.Coordinate().z << "\tauthor=" << block.Skin()->author << "\tpath=" << block.Skin()->path
+                      << "\turl=" << block.Skin()->url;
+            for (const auto &pack : block.Skin()->packDescriptors) std::cout << "\tpack=" << pack.name << ' ' << pack.url;
+            std::cout << '\n';
+        }
+        return 0;
+    }
     if (argc == 4 && std::string(argv[1]) == "--compare-challenge") {
         ReplayFile replay, challenge;
         std::vector<std::uint8_t> bytes;
@@ -640,13 +658,15 @@ int main(int argc, char **argv) {
     const bool challenge = std::string(argv[1]) == "--challenge";
     const bool inputs = std::string(argv[1]) == "--inputs";
     const bool ghosts = std::string(argv[1]) == "--ghost-samples";
+    // --media CHALLENGE...: the challenge's MediaTracker graph.
+    const bool mediaGraph = std::string(argv[1]) == "--media";
     bool failed = false;
-    for (int index = challenge || inputs || ghosts ? 2 : 1; index < argc; ++index) {
+    for (int index = challenge || inputs || ghosts || mediaGraph ? 2 : 1; index < argc; ++index) {
         std::vector<std::uint8_t> bytes;
         ReplayFile replay;
         ReplayFileReadError error = ReplayFileReadError::FileReadFailed;
         if (ReadFile(argv[index], &bytes)) {
-            error = challenge ? ReadChallengeBytes(bytes.data(), bytes.size(), &replay)
+            error = challenge || mediaGraph ? ReadChallengeBytes(bytes.data(), bytes.size(), &replay)
                               : ReadReplayBytes(bytes.data(), bytes.size(), &replay);
         }
         std::cout << argv[index] << '\t';
@@ -668,6 +688,32 @@ int main(int argc, char **argv) {
                   << '\t' << "duration="
                   << replay.InputTimeline().Metadata().durationMs
                   << '\n';
+        if (mediaGraph) {
+            const auto &media = replay.ChallengeMetadata().media;
+            std::cout << "media status=" << static_cast<int>(media.status) << " intro=" << media.introClip
+                      << " ingame=" << media.inGameGroup << " endrace=" << media.endRaceGroup << " issue=" << std::hex << media.issueChunk << "@" << std::dec << media.issueOffset << '\n';
+            for (const auto &[id, node] : media.nodes) {
+                std::cout << "node " << id << " class=" << std::hex << node.classId << std::dec << " name=" << node.name;
+                if (node.timeRange) std::cout << " range=" << node.timeRange->start << ".." << node.timeRange->end;
+                std::cout << " children=";
+                for (const auto child : node.children) std::cout << child << ',';
+                std::cout << " triggers=" << node.triggers.size();
+                if (node.textColor) std::cout << " color=" << (*node.textColor)[0] << ',' << (*node.textColor)[1] << ',' << (*node.textColor)[2];
+                std::cout << '\n';
+                for (const auto &key : node.effectKeys)
+                    std::cout << "  key t=" << key.time << " pos=" << key.x << ',' << key.y << " rot=" << key.rotation
+                              << " scale=" << key.scaleX << ',' << key.scaleY << " opacity=" << key.opacity
+                              << " depth=" << key.depth << " extra=" << key.extra[0] << ',' << key.extra[1] << ','
+                              << key.extra[2] << ',' << key.extra[3] << '\n';
+                for (std::size_t zone = 0u; zone < node.triggers.size(); ++zone) {
+                    const auto &trigger = node.triggers[zone];
+                    std::cout << "  trigger " << zone << " condition=" << trigger.condition << ':'
+                              << trigger.conditionValue << " cells=";
+                    for (const auto &cell : trigger.cells) std::cout << cell.x << ',' << cell.y << ',' << cell.z << ' ';
+                    std::cout << '\n';
+                }
+            }
+        }
         if (inputs) for (const auto &event : replay.InputTimeline().Events()) {
             std::cout << "input time=" << event.timeMs << " action=" << static_cast<unsigned>(event.action)
                       << " kind=" << static_cast<unsigned>(event.value.Kind())

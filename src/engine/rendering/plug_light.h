@@ -28,6 +28,10 @@ struct CPlugLightDefinition {
     float interactionBoundsRadius = 0.0f;
     float innerAngleDegrees = 0.0f;
     float outerAngleDegrees = 0.0f;
+    // The spot's shadow cone (GxLightSpot after the flare angle): the
+    // projected shadows' selection and fade read it, not the light's.
+    float shadowInnerAngleDegrees = 0.0f;
+    float shadowOuterAngleDegrees = 0.0f;
     float falloff = 1.0f;
     float intensity = 1.0f;
     float diffuseMultiplier = 1.0f;

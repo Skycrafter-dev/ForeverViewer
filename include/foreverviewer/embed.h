@@ -682,6 +682,9 @@ public:
     // uncovered seeks use the ordinary reset/evaluate camera fallback.
     // See docs/presentation-history.md for storage and rewind semantics.
     bool LoadRace(Race &race, std::string *error);
+    // As LoadRace, with the car's skin: a game path of a skin zip in the
+    // player's folder or the downloads ("Skins\\Vehicles\\StadiumCar\\Red.zip").
+    bool LoadRace(Race &race, const std::string &vehicleSkin, std::string *error);
     // Whether LoadRace bakes nothing for this race: the cache directory holds
     // its light map, or TMUF's installed cache for the track serves it.
     bool HasCachedLighting(const Race &race) const;

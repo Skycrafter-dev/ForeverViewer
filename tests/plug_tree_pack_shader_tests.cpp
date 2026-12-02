@@ -119,7 +119,7 @@ bool TestWaterReflectionAndCanBePackedGates() {
     bool okay = Check(Bits(waterOff.mip->LevelFarZ(0u)) == 0x43000000u &&
                               Bits(waterOff.mip->LevelFarZ(1u)) == 0x45800000u &&
                               waterOff.sprite->probeCount == 0u,
-                      "waterReflection=false rewrote sprite MIP distances");
+                      "treeAlwaysHighQuality=false rewrote sprite MIP distances");
 
     CPlugTree::SFlags renderBefore;
     renderBefore.renderBeforeFidParametrization = true;
@@ -407,7 +407,7 @@ bool TestNativeMergeTreeOwnership() {
     std::unique_ptr<CPlugTree> first(authored->InternalCreateSolidModelInstance());
     std::unique_ptr<CPlugTree> second(authored->InternalCreateSolidModelInstance());
     bool okay = Check(ApplyNativePackBrotherShaders(first.get(), false) == 1u,
-                      "waterReflection=false incorrectly suppressed geometry merging");
+                      "treeAlwaysHighQuality=false incorrectly suppressed geometry merging");
     okay &= Check(first->GetChildCount() == 2u && first->GetChild(0)->Visual() == first->GetChild(1)->Visual() &&
                   first->GetChild(0)->Visual() != destination.Get(),
                   "prototype-local shared provider aliases were not retained");

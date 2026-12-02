@@ -254,12 +254,29 @@ private:
         if (!program) throw std::runtime_error("Native effect shader: " + error);
         return program;
     }
+    // The blur's color channels are the shadow resolve's, which the world
+    // never reads (the vertical pass writes alpha only): every channel
+    // reads the mask's alpha, so the per-channel arithmetic folds into one
+    // and alpha stays the same bits.
+    static std::string AlphaOnlyBlur(std::string source) {
+        const std::string call = "texture(colorMap,";
+        std::size_t at = 0u, count = 0u;
+        while ((at = source.find(call, at)) != std::string::npos) {
+            const std::size_t end = source.find(';', at);
+            if (end == std::string::npos) throw std::runtime_error("Native blur shader: unterminated colorMap read");
+            source.insert(end, ".aaaa");
+            at = end;
+            ++count;
+        }
+        if (count == 0u) throw std::runtime_error("Native blur shader: no colorMap read");
+        return source;
+    }
     Program &ProgramFor(unsigned index) {
         auto &program = programs_[index];
         if (program.program) return program;
         program.program = Build(index == 0 ? NativeDeferredOcclusionVertexShader() : NativeDeferredBlurVertexShader(),
                 index == 0 ? NativeDeferredOcclusionFragmentShaderForDevice(occlusion_)
-                           : NativeDeferredBlurFragmentShaderForDevice(index == 1 ? 15 : 21, blur_));
+                           : AlphaOnlyBlur(NativeDeferredBlurFragmentShaderForDevice(index == 1 ? 15 : 21, blur_)));
         program.vertex = program.program->Uniform("nativeVertex");
         program.pixel = program.program->Uniform("nativePixel");
         program.textures[0] = program.program->Sampler("depthMap");

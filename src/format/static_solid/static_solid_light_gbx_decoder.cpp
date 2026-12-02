@@ -357,6 +357,8 @@ bool DecodeStaticSolidLightGbx(
         decoded.outerAngleDegrees = view.F32(spot + 8u);
         decoded.falloff = view.F32(spot + 24u);
         decoded.flareAngleDegrees = view.F32(spot + 12u);
+        decoded.shadowInnerAngleDegrees = view.F32(spot + 16u);
+        decoded.shadowOuterAngleDegrees = view.F32(spot + 20u);
         decoded.flareFacingCosine = std::cos(
                 decoded.flareAngleDegrees * Pi / 360.0f);
         if (!FinitePositive(decoded.innerAngleDegrees) ||

@@ -86,7 +86,8 @@ FVR_API fvr_result fvr_race_create(fvr_context context, const fvr_map_desc *in, 
         if (!race->race) return Fail(FVR_ERROR_LOAD, error);
         race->renderer = fe::Renderer::Create(options, &error);
         if (!race->renderer) return Fail(FVR_ERROR_INSTALLATION, error);
-        if (!race->renderer->LoadRace(*race->race, &error)) return Fail(FVR_ERROR_LOAD, error);
+        const std::string vehicleSkin = desc.vehicle_skin != nullptr ? desc.vehicle_skin : "";
+        if (!race->renderer->LoadRace(*race->race, vehicleSkin, &error)) return Fail(FVR_ERROR_LOAD, error);
         fvr_race made = race.release();
         context->extras.emplace(made, [made]() { Destroy(made); });
         *out = made;

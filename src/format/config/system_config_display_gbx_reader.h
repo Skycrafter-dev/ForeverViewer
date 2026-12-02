@@ -26,6 +26,8 @@ struct SystemConfigDisplay {
     std::uint32_t lightFromMap = 0u;
     std::uint32_t vehicleQuality = 0u;
     std::uint32_t vehicleParticleQuality = 0u;
+    // TmBackgroundQuality (CSystemConfig +0x170): 0 Low, 1 Medium, 2 High.
+    std::uint32_t backgroundQuality = 2u;
     std::uint32_t postProcessQuality = 0u;
     std::uint32_t zClipMode = 0u;
     std::uint32_t zClipAutoMode = 1u;
@@ -34,7 +36,7 @@ struct SystemConfigDisplay {
     float fullScreenGamma = 0.0f;
     bool waterGeometry = false;
     bool stadiumWaterGeometry = false;
-    bool waterReflection = false;
+    bool treeAlwaysHighQuality = false;
     bool fullScreenGammaEnabled = false;
     bool postProcessEffects = false;
     bool colorEffects = false;

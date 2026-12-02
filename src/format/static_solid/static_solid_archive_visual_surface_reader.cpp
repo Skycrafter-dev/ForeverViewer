@@ -107,12 +107,35 @@ int GxLightArchiveParser::Read(
       std::array<float, 3> baseRgb{};
       u32 flags = 0u;
       float intensity = 0.0f;
+      float shadowIntensity = 1.0f;
+      std::array<float, 3> shadowColor{};
+      // Color, flags, Intensity, three multipliers, ShadowIntensity,
+      // FlareIntensity, ShadowColor.
       if (!byteStream->ReadF32(&baseRgb[0]) ||
           !byteStream->ReadF32(&baseRgb[1]) ||
           !byteStream->ReadF32(&baseRgb[2]) ||
           !byteStream->ReadU32(&flags) ||
-          !byteStream->ReadF32(&intensity) || !byteStream->Skip(32u)) {
+          !byteStream->ReadF32(&intensity) || !byteStream->Skip(12u) ||
+          !byteStream->ReadF32(&shadowIntensity) || !byteStream->Skip(4u) ||
+          !byteStream->ReadF32(&shadowColor[0]) ||
+          !byteStream->ReadF32(&shadowColor[1]) ||
+          !byteStream->ReadF32(&shadowColor[2])) {
         return 0;
+      }
+      if (classId == TMNF_CLASS_GxLightDirectional &&
+          context.archiveNodeGraph != nullptr) {
+        StaticSceneDirectionalLight definition;
+        if (const auto *known = context.archiveNodeGraph->GxLightDirectionalForNode(
+                    context.currentArchiveNode)) {
+          definition = *known;
+        }
+        definition.intensity = intensity;
+        definition.shadowIntensity = shadowIntensity;
+        definition.shadowColor = shadowColor;
+        if (!context.archiveNodeGraph->RememberGxLightDirectional(
+                context.currentArchiveNode, definition)) {
+          return 0;
+        }
       }
       return context.archiveNodeGraph == nullptr ||
              context.archiveNodeGraph->RememberGxLightIntensityRgb(
@@ -159,6 +182,12 @@ int GxLightArchiveParser::Read(
       GxLightDirectionalArchiveChunkId::EnabledVectorAndAngles):
     {
       StaticSceneDirectionalLight definition;
+      if (context.archiveNodeGraph != nullptr) {
+        if (const auto *known = context.archiveNodeGraph->GxLightDirectionalForNode(
+                    context.currentArchiveNode)) {
+          definition = *known;
+        }
+      }
       u32 enabled = 0u;
       if (classId != TMNF_CLASS_GxLightDirectional ||
           !byteStream->ReadU32(&enabled) ||

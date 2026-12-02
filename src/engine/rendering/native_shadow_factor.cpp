@@ -57,6 +57,15 @@ GmVec3 HlsToRgb(float hue, float lightness, float saturation) {
 
 }  // namespace
 
+GmVec3 ComputeNativeDirectionalShadowFactor(
+        const GmVec3 &lightColor, float shadowIntensity,
+        const GmVec3 &shadowColor, float casterShadowMultiplier) {
+    const float lightMaximum = std::max({lightColor.x, lightColor.y, lightColor.z});
+    const float lightness = 1.0f - lightMaximum * shadowIntensity * casterShadowMultiplier;
+    const GmVec3 shadowHls = RgbToHls(shadowColor);
+    return HlsToRgb(shadowHls.x, lightness, shadowHls.z);
+}
+
 GmVec3 ComputeNativePositionalShadowFactor(
         const NativeShadowLightSample &light,
         const GmVec3 &casterCenter,

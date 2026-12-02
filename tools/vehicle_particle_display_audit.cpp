@@ -22,7 +22,7 @@ int main(int argc, char **argv) {
     FIELD(shadowQuality); FIELD(lightMapQuality); FIELD(lightMapCompute);
     FIELD(lightFromMap); FIELD(vehicleQuality); FIELD(vehicleParticleQuality);
     FIELD(postProcessQuality); FIELD(waterGeometry); FIELD(stadiumWaterGeometry);
-    FIELD(waterReflection); FIELD(postProcessEffects); FIELD(colorEffects);
-    FIELD(motionBlur); FIELD(bloom);
+    FIELD(treeAlwaysHighQuality); FIELD(postProcessEffects); FIELD(colorEffects);
+    FIELD(motionBlur); FIELD(bloom); FIELD(backgroundQuality);
 #undef FIELD
 }
