@@ -5400,6 +5400,15 @@ bool Renderer::HasInstalledLightMap(
                     .empty();
 }
 
+namespace {
+// A sampler the projected-cloud generator (mode 12) feeds.
+template <typename Bitmap>
+bool NativeCloudUvSampler(const Bitmap &bitmap, const char *name) {
+    return bitmap.samplerName == name && bitmap.generatedUv &&
+            NativeShaderUvGenerateMode(*bitmap.generatedUv) == 12u;
+}
+}  // namespace
+
 bool Renderer::UploadScene(
         sandbox::PhysicsSandboxRenderSceneHandle scene,
         const assets::Provider &files,
@@ -7522,14 +7531,15 @@ bool Renderer::UploadScene(
                     scene_->materials[instance.materialIndex].shaderPath)) {
             nativeCloudUvMaterials[instance.materialIndex] = true;
         }
+        const auto &instanceMaterial = scene_->materials[instance.materialIndex];
         if (!mesh.sprite && !instance.dynamicVehicle && !instance.dynamicCloud &&
-                NativeMaterialUsesVisualProjection(
-                    scene_->materials[instance.materialIndex], systemDisplay.shaderQuality) &&
-                std::any_of(scene_->materials[instance.materialIndex].bitmaps.begin(),
-                    scene_->materials[instance.materialIndex].bitmaps.end(), [](const auto &bitmap) {
-                        return bitmap.samplerName == "Clouds" && bitmap.generatedUv &&
-                                NativeShaderUvGenerateMode(*bitmap.generatedUv) == 12u;
-                    }))
+            ((NativeMaterialUsesVisualProjection(instanceMaterial, systemDisplay.shaderQuality) &&
+              std::any_of(instanceMaterial.bitmaps.begin(), instanceMaterial.bitmaps.end(),
+                      [](const auto &bitmap) { return NativeCloudUvSampler(bitmap, "Clouds"); })) ||
+             // SpeedAnimatedTrafficLight's fixed-function stage 1 reads its
+             // Envmap through the same generator (VPositionToTexCoord1).
+             std::any_of(instanceMaterial.bitmaps.begin(), instanceMaterial.bitmaps.end(),
+                      [](const auto &bitmap) { return NativeCloudUvSampler(bitmap, "Envmap"); })))
             nativeCloudUvMaterials[instance.materialIndex] = true;
     }
     std::unordered_map<std::string,
@@ -7591,8 +7601,17 @@ bool Renderer::UploadScene(
                 const auto &material = scene_->materials[index];
                 for (const auto &function : material.shaderUvFunctions) {
                     if (remappedUvFunctions.count(function.sourcePath)) continue;
-                    const auto path = ResolveGameSkinRemapPath(
+                    auto path = ResolveGameSkinRemapPath(
                             *moodPack, function.sourcePath, rules);
+                    // A function the mood does not remap, left undecoded with
+                    // its shader (SpeedAnimatedTrafficLight's SpeedCloudsUV):
+                    // read from the environment pack by its own path.
+                    if (!path && !function.decoded && !function.sourcePath.empty()) {
+                        std::array<char, 2048u> selectedPath{};
+                        if (moodPack->SelectedPathForPlainRef(
+                                    function.sourcePath.c_str(), selectedPath.data(), selectedPath.size()))
+                            path = std::string(selectedPath.data());
+                    }
                     if (!path) continue;
                     ByteBuffer bytes;
                     std::vector<MaterialRenderShaderUvFunctionDefinition> decoded;
@@ -8398,11 +8417,11 @@ bool Renderer::UploadScene(
         materialUsesVisualProjection_[materialIndex] =
                 NativeMaterialUsesVisualProjection(material, systemDisplay.shaderQuality);
         outputAlphaEligibility.reset();
-        const auto cloudBitmap = std::find_if(material.bitmaps.begin(), material.bitmaps.end(),
-                [](const auto &bitmap) {
-                    return bitmap.samplerName == "Clouds" && bitmap.generatedUv &&
-                            NativeShaderUvGenerateMode(*bitmap.generatedUv) == 12u;
-                });
+        auto cloudBitmap = std::find_if(material.bitmaps.begin(), material.bitmaps.end(),
+                [](const auto &bitmap) { return NativeCloudUvSampler(bitmap, "Clouds"); });
+        if (cloudBitmap == material.bitmaps.end())
+            cloudBitmap = std::find_if(material.bitmaps.begin(), material.bitmaps.end(),
+                    [](const auto &bitmap) { return NativeCloudUvSampler(bitmap, "Envmap"); });
         if (nativeCloudUvMaterials[materialIndex] &&
             cloudBitmap != material.bitmaps.end()) {
             const auto selectFunction = [&](const auto &function) {
@@ -17719,7 +17738,7 @@ void Renderer::Draw(
                 hasPackedWorldPosition, preparedSprite, hasPackedFramePosition);
         setUniform1i(visualProjectionCoordinatesSlot_, visualCoordinates);
         const bool nativeCloudUv = cloudUv.has_value() &&
-                (materialMode == 63 || materialMode == 64 || (programmable && !sourceMesh.sprite &&
+                (materialMode == 45 || materialMode == 63 || materialMode == 64 || (programmable && !sourceMesh.sprite &&
                  !instance.dynamicVehicle && !instance.dynamicCloud));
         setUniform1i(useNativeCloudUvSlot_, nativeCloudUv);
         // Generator 12 composes the submitted position stream's world pose,

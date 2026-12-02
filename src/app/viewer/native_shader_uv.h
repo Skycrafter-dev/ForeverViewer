@@ -35,7 +35,12 @@ inline constexpr NativeShaderUvSelectionAction NativeShaderUvSelectType4(
     // LayerUV (00598f40) overwrites its layer, rather than composing it.
     // An unresolved source cannot establish which layer it overwrites.
     if (!hasLayerBinding) return NativeShaderUvSelectionAction::Invalidate;
-    if (layer != targetLayer) return NativeShaderUvSelectionAction::Ignore;
+    // Layer ids compare without case: SpeedCloudsUV's "EnvMap" drives the
+    // traffic light shader's "Envmap" sampler.
+    const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+    if (layer.size() != targetLayer.size()) return NativeShaderUvSelectionAction::Ignore;
+    for (std::size_t i = 0; i < layer.size(); ++i)
+        if (lower(layer[i]) != lower(targetLayer[i])) return NativeShaderUvSelectionAction::Ignore;
     if (!decoded || !NativeShaderUvType4SupportedFlags(signalFlags) ||
         inputId != UINT32_MAX) return NativeShaderUvSelectionAction::Invalidate;
     return NativeShaderUvSelectionAction::Select;

@@ -467,6 +467,14 @@ int ProbePixels(Library library, const char *packs, const char *map, const char 
         const float y = known ? car.position[1] : 0.0f;
         const float z = known ? car.position[2] : 0.0f;
         view.camera = {{x - 12.0f, y + 6.0f, z - 12.0f}, {x, y, z}, {0.0f, 1.0f, 0.0f}, 60.0f, 0.2f, 50000.0f};
+        // FTRM_PROBE_CAMERA=ex,ey,ez,tx,ty,tz,fov[,ux,uy,uz]: a fixed camera
+        // (vertical field of view in degrees).
+        if (const char *fixed = std::getenv("FTRM_PROBE_CAMERA")) {
+            float v[10] = {0, 0, 0, 0, 0, 1, 60, 0, 1, 0};
+            std::sscanf(fixed, "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6],
+                        &v[7], &v[8], &v[9]);
+            view.camera = {{v[0], v[1], v[2]}, {v[3], v[4], v[5]}, {v[7], v[8], v[9]}, v[6], 0.2f, 50000.0f};
+        }
         // Forward to the requested time: from the start, or from the
         // countdown's beginning for a countdown moment.
         view.raceTimeMs = (raceTimeMs < 0.0 ? -2600.0 : 0.0) +

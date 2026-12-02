@@ -2520,7 +2520,12 @@ private:
                 instance.visible = visible;
                 instance.backgroundBranch = backgroundBranch_;
                 instance.backgroundBranchVisible = backgroundBranch_ != 0u ? backgroundBranchVisible_ : visible;
-                instance.castsShadows = tree.IsShadowCaster();
+                // A visual the vpacker registers is drawn from its packed
+                // tree, whose state keeps the default caster flag: Bay's
+                // BayWindowsTrans leaves clear bit 0x4000, yet their packed
+                // visual is drawn into every directional cascade. Unpacked
+                // leaves (Rally vegetation) follow their own bit.
+                instance.castsShadows = tree.IsShadowCaster() || registeredVpackerVisual;
                 if (activeVehicleTarget_.has_value()) {
                     instance.vehicleVisualTarget =
                             activeVehicleTarget_->kind;
