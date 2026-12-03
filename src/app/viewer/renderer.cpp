@@ -3674,6 +3674,14 @@ struct Renderer::VehicleParticle {
 
 namespace {
 
+// Whether an instance takes part in the shadow pass as far as visibility
+// goes: the decoration's "High" tree casts whatever the background quality
+// shows (the Low tree only replaces it on screen).
+bool CastsWhileShown(const sandbox::PhysicsSandboxRenderInstance &instance) {
+    return instance.visible ||
+            (instance.backgroundBranch == 1u && instance.backgroundBranchVisible);
+}
+
 float ParticleEnvelopeValue(
         const sandbox::PhysicsSandboxVehicleParticleEnvelope &envelope,
         float time) {
@@ -13098,7 +13106,7 @@ void Renderer::Draw(
         }
         hasCasterBounds = casterBox[3] >= 0.0f;
     } else for (const sandbox::PhysicsSandboxRenderInstance &instance : scene_->instances) {
-        if (!instance.visible || !instance.castsShadows ||
+        if (!CastsWhileShown(instance) || !instance.castsShadows ||
             instance.meshIndex >= scene_->meshes.size() ||
             instance.materialIndex >= scene_->materials.size() ||
             !CastsInShadowPass(scene_->materials[instance.materialIndex]) ||
@@ -13915,7 +13923,7 @@ void Renderer::Draw(
         shadowCasterCandidates_.clear();
         for (const sandbox::PhysicsSandboxRenderInstance &instance :
              scene_->instances) {
-            if (!instance.visible || !instance.castsShadows ||
+            if (!CastsWhileShown(instance) || !instance.castsShadows ||
                 instance.meshIndex >= meshes_.size() ||
                 instance.materialIndex >= scene_->materials.size() ||
                 !CastsInShadowPass(
