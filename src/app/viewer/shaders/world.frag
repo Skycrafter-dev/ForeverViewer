@@ -1359,12 +1359,13 @@ void materialMain() {
         }
         if (uSelfIllumCSpecL) {
             // DiffG_SelfI CSpecL: SelfIllum + Diffuse * (vertex light +
-            // projector) + cube * gloss; no clouds or shadow; alpha 0.
+            // projector) + cube * gloss; no clouds; alpha 0. The vertex
+            // light is lerp(Color0, Color1, ShadowDiffus).
             if (uHeadlightPass) {
                 fragColor = vec4(diffuse.rgb * nativeHeadlightLight(), 0.0);
                 return;
             }
-            vec3 selfLit = uHasGeneratedPrelight ? vWorldDirectionalPrelight : directionalPrelight;
+            vec3 selfLit = mix(ambientPrelight, directionalPrelight, shadowDiffuse);
             for (int lightIndex = 0; lightIndex < 32 && !uVertexColorIsPrelight; ++lightIndex) {
                 if (uHasGeneratedPrelight || lightIndex >= uLocalLightCount) break;
                 vec3 toLight;
