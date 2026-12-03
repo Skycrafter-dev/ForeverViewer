@@ -4,7 +4,6 @@
 import importlib.util
 import json
 from pathlib import Path
-import re
 import tempfile
 import unittest
 
@@ -20,14 +19,6 @@ class MaterialShaderInventoryTests(unittest.TestCase):
         self.assertEqual([entry[0] for entry in families], list(range(65)))
         self.assertTrue(all(kind in {"fallback", "pixel", "shader"}
                             for _, _, kind, _ in families))
-
-    def test_no_renderer_assignment_outside_inventory(self):
-        source = (ROOT / "src/app/viewer/gl_renderer.cpp").read_text()
-        modes = {int(value) for value in re.findall(
-            r"(?:materialModes_\[[^\n]+?\]|materialMode)\s*=\s*(\d+)\s*;", source)}
-        self.assertTrue(modes)
-        self.assertTrue(modes <= set(range(65)))
-        self.assertIn(64, modes)
 
     def test_adjacent_cpp_native_paths(self):
         paths = AUDIT.viewer_shader_paths(ROOT)

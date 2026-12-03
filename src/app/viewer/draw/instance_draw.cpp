@@ -1,0 +1,2630 @@
+#include "app/viewer/draw/material_helpers.h"
+#include "app/viewer/draw/sprite_sorting.h"
+#include "app/viewer/draw/world_vertex_layout.h"
+#include "app/viewer/draw_profile.h"
+#include "app/viewer/frame/frame_camera.h"
+#include "app/viewer/frame/frame_clock.h"
+#include "app/viewer/frame/frame_context.h"
+#include "app/viewer/frame/instance_poses.h"
+#include "app/viewer/frame/instance_visibility.h"
+#include "app/viewer/frame/mip_selection.h"
+#include "app/viewer/hud_timer.h"
+#include "app/viewer/instance_derived_values.h"
+#include "app/viewer/lighting/local_lights.h"
+#include "app/viewer/native_bay_interior.h"
+#include "app/viewer/native_camera_projection.h"
+#include "app/viewer/native_capture_lighting.h"
+#include "app/viewer/native_cloud_light_occ.h"
+#include "app/viewer/native_deferred_prepass.h"
+#include "app/viewer/native_fixed_sky.h"
+#include "app/viewer/native_main_raster.h"
+#include "app/viewer/native_packed_geometry.h"
+#include "app/viewer/native_screen_texture.h"
+#include "app/viewer/native_shader_pass_samplers.h"
+#include "app/viewer/native_shader_uv.h"
+#include "app/viewer/native_surface_sampler.h"
+#include "app/viewer/native_vehicle_raster.h"
+#include "app/viewer/native_visual_projection.h"
+#include "app/viewer/native_warp_screen.h"
+#include "app/viewer/native_water_eye.h"
+#include "app/viewer/native_water_parameters.h"
+#include "app/viewer/native_water_stencil.h"
+#include "app/viewer/native_water_targets.h"
+#include "app/viewer/native_world_specular.h"
+#include "app/viewer/native_world_sprite.h"
+#include "app/viewer/render_diagnostics.h"
+#include "app/viewer/renderer.h"
+#include "app/viewer/renderer_mesh.h"
+#include "app/viewer/renderer_shared.h"
+#include "app/viewer/renderer_texture.h"
+#include "app/viewer/renderer_vehicle_shadows.h"
+#include "app/viewer/renderer_water_capture.h"
+#include "app/viewer/scene_animation_clock.h"
+#include "app/viewer/standalone_lightmap_baker.h"
+#include "app/viewer/vdep_fence.h"
+#include "app/viewer/vehicle/vehicle_frame.h"
+#include "app/viewer/vehicle_light_from_map.h"
+#include "app/viewer/water_height_normal.h"
+#include "app/viewer/world_fog.h"
+#include "app/viewer/world_light_binding.h"
+#include "app/viewer/world_packets.h"
+#include "engine/rendering/native_sprite_geometry.h"
+#include "engine/rendering/native_water_fog.h"
+#include "engine/rendering/native_water_geometry.h"
+#include "engine/resources/plug_file_img.h"
+
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+#include "app/viewer/authored_prelight.h"
+#include "app/viewer/authored_tselfi.h"
+#include "app/viewer/authored_world_pass.h"
+#endif
+
+#include <glm/gtc/type_ptr.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <string_view>
+
+namespace foreverviewer {
+
+namespace sandbox = forevervalidator::experimental;
+
+// Draws one scene instance with its material into the current pass, through
+// the draw state of the thread recording it (the frame's pass state says
+// which pass and view).
+void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instance, vk::DrawState &ds,
+                            const FrameContext &frame) {
+    const auto setUniform1i = [&](const vk::Constant &slot, std::int32_t value) { ds.Set(slot, value); };
+    // GL's texture units as the race program's samplers read them (see
+    // worldSamplerUnits_): what the draw binds to each unit for 2D and
+    // cube samplers, with the sampling it gives that texture, and the
+    // unit's sampler object (whose state replaces the texture's).
+    struct UnitBinding {
+        vk::TextureId texture = 0u;
+        std::optional<vk::SamplerDesc> sampling;
+        bool bound = false;
+    };
+    // Every unit starts empty. The arrays are kept per thread and only
+    // the units the previous draw touched are emptied: clearing all of
+    // them (5 KB) on each draw cost more than the draw's own work.
+    struct UnitScratch {
+        std::array<std::array<UnitBinding, 2>, WorldTextureUnitCount> units{};
+        std::array<std::optional<vk::SamplerDesc>, WorldTextureUnitCount> unitSamplers{};
+        std::uint32_t touched = 0u;
+    };
+    static_assert(WorldTextureUnitCount <= 32u);
+    thread_local UnitScratch unitScratch;
+    for (std::uint32_t unit = 0u, mask = unitScratch.touched; mask != 0u; ++unit, mask >>= 1u) {
+        if ((mask & 1u) == 0u) continue;
+        unitScratch.units[unit] = {};
+        unitScratch.unitSamplers[unit].reset();
+    }
+    unitScratch.touched = 0u;
+    auto &units = unitScratch.units;
+    auto &unitSamplers = unitScratch.unitSamplers;
+    std::uint32_t activeUnit = 0u;
+    const auto activateTexture = [&](std::uint32_t unit) { activeUnit = unit; };
+    const auto bindTexture = [&](bool cube, vk::TextureId texture) {
+        unitScratch.touched |= 1u << activeUnit;
+        UnitBinding &binding = units[activeUnit][cube];
+        // Sampling given to a texture stays with it (GL texture state).
+        if (binding.bound && binding.texture == texture) return;
+        binding = {texture, std::nullopt, true};
+    };
+    // The active unit's 2D texture's sampling for this draw.
+    const auto unitSampling = [&]() -> vk::SamplerDesc & {
+        unitScratch.touched |= 1u << activeUnit;
+        UnitBinding &binding = units[activeUnit][0];
+        if (!binding.sampling) {
+            binding.sampling = binding.texture != 0u ? gpu_->Sampling(binding.texture) : vk::SamplerDesc{};
+        }
+        return *binding.sampling;
+    };
+    const auto bindSampler = [&](std::uint32_t unit, const std::optional<vk::SamplerDesc> &sampler) {
+        unitScratch.touched |= 1u << unit;
+        unitSamplers[unit] = sampler;
+    };
+    const auto applyUnits = [&]() {
+        for (const WorldSamplerUnit &entry : worldSamplerUnits_) {
+            const UnitBinding &binding = units[entry.unit][entry.cube];
+            if (!binding.bound) continue;
+            if (const auto &sampler = unitSamplers[entry.unit]) {
+                ds.SetTexture(entry.slot, binding.texture, *sampler);
+            } else if (binding.sampling) {
+                ds.SetTexture(entry.slot, binding.texture, *binding.sampling);
+            } else {
+                ds.SetTexture(entry.slot, binding.texture);
+            }
+        }
+    };
+    // The mesh draws from the shared world geometry (so that draws of
+    // different meshes can go as one multi-draw).
+    bool sharedGeometry = false;
+    // The race program's draws of this instance, for GPU culling: its
+    // clip matrix and box (flags 0: never culled).
+    WorldCullBounds cull;
+    const auto drawMesh = [&](const Mesh &mesh, bool allowAnimation) {
+        auto [baseVertex, weight] = MeshDrawFrame(mesh, instance.materialIndex, allowAnimation,
+                                                  frame.times.subVisualTimeSeconds);
+        // Animated sub-visuals change their frame with time: their draws
+        // are replayed at the frame's (SubVisual), when every draw of the
+        // instance is of one such animation.
+        if (dynamicsCapture != nullptr && allowAnimation && mesh.subVisualCount > 1u &&
+            mesh.subVisualVertexCount > 0u && instance.materialIndex < materialModes_.size() &&
+            materialModes_[instance.materialIndex] == 37) {
+            const auto timing = StadiumWarpFlagAnimationTiming(scene_->materials[instance.materialIndex].sourcePath);
+            auto &sub = dynamicsCapture->subVisual;
+            const std::uint32_t subVisualFrame = static_cast<std::uint32_t>(baseVertex) / mesh.subVisualVertexCount;
+            if ((dynamicsCapture->set & WorldDynamicValues::SubVisual) == 0u) {
+                sub = {timing.initialPhase, timing.period, mesh.subVisualCount, mesh.subVisualVertexCount,
+                       subVisualFrame, 0u};
+                dynamicsCapture->set |= WorldDynamicValues::SubVisual;
+            } else if (sub.initialPhase != timing.initialPhase || sub.period != timing.period ||
+                       sub.frames != mesh.subVisualCount || sub.vertices != mesh.subVisualVertexCount ||
+                       sub.capturedFrame != subVisualFrame) {
+                dynamicsCapture->uncacheable = true;
+            }
+            ++sub.draws;
+        }
+        ds.Set(subVisualWeightSlot_, weight);
+        applyUnits();
+        ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+        ApplyWorldCullBounds(ds, cull, program_.get());
+        if (sharedGeometry) {
+            ds.DrawIndexed(mesh.indexCount, mesh.sharedFirstIndex,
+                           baseVertex + static_cast<std::int32_t>(mesh.sharedFirstVertex));
+        } else {
+            ds.DrawIndexed(mesh.indexCount, 0u, baseVertex);
+        }
+    };
+    thread_local std::vector<LightCandidate> pointLightCandidates;
+    thread_local std::vector<LightCandidate> spotLightCandidates;
+    thread_local std::vector<LightCandidate> lightCandidates;
+    bool waterMaskReplacement = false;
+    if (CaptureOmits(instance, frame.pass.water, &waterMaskReplacement)) return;
+    const std::size_t instanceIndex = static_cast<std::size_t>(
+            &instance - scene_->instances.data());
+    if (const char *included = frame.diagnostics.instanceInclude) {
+        bool matches = false;
+        const char *cursor = included;
+        while (*cursor != '\0') {
+            char *end = nullptr;
+            const std::size_t first = static_cast<std::size_t>(
+                    std::strtoull(cursor, &end, 10));
+            std::size_t last = first;
+            if (end != cursor && *end == '-') {
+                cursor = end + 1;
+                last = static_cast<std::size_t>(
+                        std::strtoull(cursor, &end, 10));
+            }
+            if (end == cursor) {
+                break;
+            }
+            matches = matches ||
+                    (instanceIndex >= first && instanceIndex <= last);
+            cursor = *end == ',' ? end + 1 : end;
+        }
+        if (!matches) {
+            return;
+        }
+    }
+    if (const char *excluded = frame.diagnostics.instanceExclude) {
+        const char *cursor = excluded;
+        while (*cursor != '\0') {
+            char *end = nullptr;
+            const std::size_t first = static_cast<std::size_t>(
+                    std::strtoull(cursor, &end, 10));
+            std::size_t last = first;
+            if (end != cursor && *end == '-') {
+                cursor = end + 1;
+                last = static_cast<std::size_t>(
+                        std::strtoull(cursor, &end, 10));
+            }
+            if (end == cursor) {
+                break;
+            }
+            if (instanceIndex >= first && instanceIndex <= last) {
+                return;
+            }
+            cursor = *end == ',' ? end + 1 : end;
+        }
+    }
+    const char *materialFilter = frame.diagnostics.materialFilter;
+    if (materialFilter != nullptr &&
+        instance.materialIndex != static_cast<std::uint32_t>(
+                std::strtoul(materialFilter, nullptr, 10))) {
+        return;
+    }
+    if (!frame.visibility.DrawEligible(instance) && !(captureAnyLevel && frame.visibility.DrawEligibleAnyLevel(instance))) {
+        return;
+    }
+    const auto &instanceMaterial =
+            scene_->materials[instance.materialIndex];
+    const MaterialDrawFacts &facts = materialDrawFacts_[instance.materialIndex];
+    if (instance.dynamicVehicle) {
+        const auto vehicleSunDirection = NativeVehicleShaderSunDirection(
+                {sunDirection_[0], sunDirection_[1], sunDirection_[2]});
+        ds.SetFloats(sunDirectionSlot_, vehicleSunDirection.data(), 3u, 1);
+    } else {
+        ds.SetFloats(sunDirectionSlot_, sunDirection_, 3u, 1);
+    }
+    const glm::mat4 model = frame.poses.Model(instance);
+    InstanceDynamics *const dynamics = dynamicsCapture;
+    if (dynamics != nullptr) {
+        dynamics->instanceIndex = static_cast<std::uint32_t>(instanceIndex);
+        dynamics->model = model;
+        dynamics->uncacheable = dynamics->uncacheable || instance.dynamicVehicle || instance.dynamicCloud ||
+                instance.funcTreeAnimation.has_value();
+    }
+    if (const char *value = frame.diagnostics.instanceInfo) {
+        if (instanceIndex == static_cast<std::size_t>(
+                                     std::strtoull(value, nullptr, 10))) {
+            const glm::mat4 screen = frame.camera.viewProjection * model;
+            for (int row = 0; row < 4; ++row) {
+                std::fprintf(stderr,
+                             "viewer instance[%zu] screen%d="
+                             "%.9g,%.9g,%.9g,%.9g\n",
+                             instanceIndex, row, screen[0][row],
+                             screen[1][row], screen[2][row],
+                             screen[3][row]);
+            }
+        }
+    }
+    const auto &sourceMesh = scene_->meshes[instance.meshIndex];
+    if (waterMaskReplacement) {
+        const auto &mesh = meshes_[instance.meshIndex];
+        const bool packed = worldPackedPositionBuffer_ != 0u &&
+                instanceIndex < worldPackedPositionOffsets_.size() &&
+                worldPackedPositionOffsets_[instanceIndex] != NativePackedWorldPositions::Missing && !sourceMesh.sprite;
+        const bool framed = packed && instanceIndex < worldPackedPositionFrames_.size() &&
+                worldPackedPositionFrames_[instanceIndex].has_value();
+        const auto camera = NativeVisualViewPose(*frame.pass.water.view);
+        const auto world = framed ? *worldPackedPositionFrames_[instanceIndex]
+                : NativeVisualWorldPose(packed ? glm::mat4(1.0f) : model);
+        auto modelView = packed ? NativeVisualTransform::Compose(world, camera)
+                : frame.poses.ModelView(instance, model, camera);
+        if (!packed && instance.staticVisionCorpus && instance.highMipVisualPose &&
+                instance.renderLayer == sandbox::PhysicsSandboxRenderLayer::World) {
+            const auto &pose = *instance.highMipVisualPose;
+            modelView = NativeVisualTransform::Compose(NativeVisualWorldPose(ToMatrix(pose.parentTransform)), camera);
+            for (const auto &local : pose.localTransforms)
+                modelView = NativeVisualTransform::Compose(NativeVisualWorldPose(ToMatrix(local)), modelView);
+        }
+        const auto matrix = NativeVisualTransform::Project(modelView,
+                frame.pass.water.capture->nativeProjection);
+        const auto reference = NativeWaterGeometry::StencilReference(
+                NativeWaterGeometry::VisualPlane(world), frame.waterZone.geometryPlanes);
+        if (!waterStencil_) waterStencil_ = std::make_unique<NativeWaterStencil>(*gpu_);
+        if (frame.profile != nullptr) frame.profile->Count("mask draws");
+        // DrawMask sets and restores the state it uses (on the frame
+        // thread's draw state: stencil masks are drawn there).
+        waterStencil_->DrawMask(gpu_->Handle(packed ? worldPackedPositionBuffer_ : mesh.vertexBuffer),
+                packed ? 3u * sizeof(float) : sizeof(GpuVertex),
+                packed ? worldPackedPositionOffsets_[instanceIndex] * 3u * sizeof(float) : offsetof(GpuVertex, position),
+                gpu_->Handle(mesh.indexBuffer), mesh.indexCount, matrix, reference,
+                frame.pass.water.width, frame.pass.water.height, frame.pass.water.topOrigin);
+        return;
+    }
+    // The sprite block below rejects sprites this pass never draws, but
+    // only after the lighting work. The same tests run here first; a
+    // rejected sprite then skips that work and the light uniforms it
+    // would set, which every drawn instance sets for itself.
+    if (sourceMesh.sprite && sourceMesh.spriteRecordStride == 28u) {
+        if (!PackedWorldSpriteSupported(instance) || frame.pass.vdepCapture) return;
+        if (facts.lowQualityWorldSprite) {
+            const auto *render = frame.pass.water.bitmap ? frame.pass.water.bitmap->RenderPayload() : nullptr;
+            const auto flags = render ? render->NativeFlags()[0] : 0u;
+            const auto lighting = render
+                    ? NativePlanarCaptureLighting(flags, NativeTextureCaptureLighting(flags, 1u, 1u))
+                    : NativeCaptureLighting{1u, 1u};
+            // The main view draws them shadowed (TDiff PX2 Sprite LowQ:
+            // ambient to sun by N.L times the base cascade's shadow);
+            // captures only unshadowed.
+            if ((frame.pass.water.viewProjection != nullptr &&
+                 (lighting.shadows != 0u || lighting.projectors != 0u)) ||
+                !frame.pass.nativeWorld ||
+                NativeWorldSpriteColorMode(instanceMaterial.shaderFlags) != 1u ||
+                (worldPackedInstances_[instanceIndex] &&
+                 worldPackedSpriteOffsets_[instanceIndex] == NativePackedVisualPositions::Missing) ||
+                NativeWorldBinding(instance) == nullptr) return;
+        } else if (frame.pass.water.viewProjection != nullptr) {
+            return;
+        }
+    }
+    const glm::vec3 localCenter{
+            (sourceMesh.boundsMin.x + sourceMesh.boundsMax.x) * 0.5f,
+            (sourceMesh.boundsMin.y + sourceMesh.boundsMax.y) * 0.5f,
+            (sourceMesh.boundsMin.z + sourceMesh.boundsMax.z) * 0.5f};
+    const glm::vec3 worldCenter = glm::vec3(
+            model * glm::vec4(localCenter, 1.0f));
+    if (instance.dynamicCloud && frame.diagnostics.cloudDiagnostics) {
+        const glm::mat4 eyeModel = frame.camera.view * model;
+        std::fprintf(stderr,
+                     "cloud draw instance=%zu center=%g,%g,%g "
+                     "camera-distance=%g eye-depth=%g indices=%zu "
+                     "solid=%u root=%u "
+                     "model=%g,%g,%g eyeZ=%g,%g,%g,%g\n",
+                     instanceIndex, worldCenter.x, worldCenter.y,
+                     worldCenter.z, glm::length(worldCenter - frame.camera.position),
+                     glm::dot(worldCenter - frame.camera.position, frame.camera.forward),
+                     sourceMesh.indices.size(), instance.cloudSolidIndex,
+                     instance.cloudRootIndex,
+                     model[3].x, model[3].y, model[3].z,
+                     eyeModel[0][2], eyeModel[1][2],
+                     eyeModel[2][2], eyeModel[3][2]);
+    }
+    const glm::vec3 lightReference = instance.dynamicVehicle
+            ? frame.vehicle.lightPosition : worldCenter;
+    const glm::vec3 localHalfExtent{
+            (sourceMesh.boundsMax.x - sourceMesh.boundsMin.x) * 0.5f,
+            (sourceMesh.boundsMax.y - sourceMesh.boundsMin.y) * 0.5f,
+            (sourceMesh.boundsMax.z - sourceMesh.boundsMin.z) * 0.5f};
+    float treeMipFraction = 0.0f;
+    if (!instance.dynamicVehicle && instance.lodFarDistance > 0.0f &&
+        std::isfinite(instance.lodFarDistance)) {
+        float minimumDepth = std::numeric_limits<float>::max();
+        const glm::mat4 viewModel = frame.camera.view * model;
+        for (unsigned corner = 0u; corner < 8u; ++corner) {
+            const glm::vec3 local{
+                    (corner & 1u) != 0u ? sourceMesh.boundsMax.x
+                                        : sourceMesh.boundsMin.x,
+                    (corner & 2u) != 0u ? sourceMesh.boundsMax.y
+                                        : sourceMesh.boundsMin.y,
+                    (corner & 4u) != 0u ? sourceMesh.boundsMax.z
+                                        : sourceMesh.boundsMin.z};
+            const glm::vec4 cameraCorner =
+                    viewModel * glm::vec4(local, 1.0f);
+            minimumDepth = std::min(minimumDepth, -cameraCorner.z);
+        }
+        treeMipFraction = std::clamp(
+                minimumDepth / instance.lodFarDistance, 0.0f, 1.0f);
+    }
+    pointLightCandidates.clear();
+    spotLightCandidates.clear();
+    const CachedStaticLights *cachedLights =
+            instanceIndex < staticLightInteractions_.size() &&
+            staticLightInteractions_[instanceIndex].valid
+            ? &staticLightInteractions_[instanceIndex] : nullptr;
+    // Lights bound to mip levels come and go with the camera.
+    if (dynamics != nullptr && (cachedLights == nullptr || cachedLights->hasMipBindings)) {
+        dynamics->uncacheable = true;
+    }
+    if (cachedLights != nullptr) {
+        const auto appendCached = [&](const auto &cached,
+                                      auto *candidates) {
+            for (const auto &candidate : cached) {
+                const auto &light = scene_->lights[candidate.lightIndex];
+                if (cachedLights->hasMipBindings &&
+                    !frame.mips.BindingsActive(light.mipBindings)) {
+                    continue;
+                }
+                candidates->push_back({candidate.score, candidate.weight,
+                                       candidate.intersects, &light});
+            }
+        };
+        appendCached(cachedLights->point, &pointLightCandidates);
+        appendCached(cachedLights->spot, &spotLightCandidates);
+    } else {
+        const glm::vec3 corpusLocalHalf = instance.dynamicVehicle
+                ? frame.vehicle.lightLocalHalf : localHalfExtent;
+        const glm::mat3 corpusRotation(model);
+        const glm::vec3 corpusWorldHalf =
+                glm::mat3(glm::abs(corpusRotation[0]),
+                          glm::abs(corpusRotation[1]),
+                          glm::abs(corpusRotation[2])) *
+                corpusLocalHalf;
+        const glm::vec3 corpusCenter = instance.dynamicVehicle
+                ? frame.vehicle.lightPosition : worldCenter;
+        const float corpusRadius = glm::length(corpusLocalHalf);
+        // The frame's vehicle lights (see VehicleLight) serve unscaled
+        // parts; other parts test every light.
+        const bool vehicleListed = instance.dynamicVehicle &&
+                glm::all(glm::lessThanEqual(corpusWorldHalf, glm::vec3(frame.vehicleLights.reach)));
+        if (vehicleListed) {
+            for (const VehicleLight &vehicleLight : frame.vehicleLights.lights) {
+                const auto &light = *vehicleLight.candidate.light;
+                if (!frame.mips.BindingsActive(light.mipBindings)) continue;
+                if (glm::any(glm::greaterThan(vehicleLight.centerDelta,
+                                              corpusWorldHalf + glm::vec3(light.radius)))) {
+                    continue;
+                }
+                (light.type == sandbox::PhysicsSandboxRenderLightType::Spot
+                         ? spotLightCandidates : pointLightCandidates).push_back(vehicleLight.candidate);
+            }
+        }
+        const auto considerLight = [&](const sandbox::PhysicsSandboxRenderLight &light) {
+            if (!frame.mips.BindingsActive(light.mipBindings)) {
+                return;
+            }
+            const char *localLightSubset = frame.diagnostics.localLightSubset;
+            if (instance.dynamicVehicle && localLightSubset != nullptr &&
+                ((std::strcmp(localLightSubset, "big") == 0 &&
+                  light.sourcePath.find("StadiumspotBig") ==
+                          std::string::npos) ||
+                 (std::strcmp(localLightSubset, "small") == 0 &&
+                  light.sourcePath.find("StadiumspotCP") ==
+                          std::string::npos))) {
+                return;
+            }
+            const float lightRadius = light.radius;
+            if (light.dynamicVehicle || (light.nightOnly && !moodIsNight_) ||
+                (light.flags & 1u) == 0u ||
+                !(lightRadius > 0.0f) ||
+                !(light.interactionBoundsRadius > 0.0f)) {
+                return;
+            }
+            const glm::vec3 lightPosition{
+                    light.position.x, light.position.y, light.position.z};
+            // AddInteractLights first intersects the corpus' world-aligned
+            // box with an axis-aligned light-radius box. ComputeCorpusLighted
+            // then sorts every broad-phase candidate, including the first
+            // non-intersecting one used to fade the last selected light.
+            const glm::vec3 centerDelta = glm::abs(
+                    lightPosition - corpusCenter);
+            if (glm::any(glm::greaterThan(
+                        centerDelta,
+                        corpusWorldHalf + glm::vec3(lightRadius)))) {
+                return;
+            }
+            const float centerDistance = glm::length(
+                    lightPosition - lightReference);
+            bool intersects = centerDistance < lightRadius + corpusRadius;
+            if (intersects &&
+                light.type ==
+                        sandbox::PhysicsSandboxRenderLightType::Spot) {
+                intersects = NativeSphereIntersectsSpotCapCone(
+                        light, lightReference, corpusRadius);
+            }
+            auto &candidates = light.type ==
+                            sandbox::PhysicsSandboxRenderLightType::Spot
+                    ? spotLightCandidates : pointLightCandidates;
+            const bool spotMiss = light.type ==
+                            sandbox::PhysicsSandboxRenderLightType::Spot &&
+                    !intersects;
+            candidates.push_back(
+                    {spotMiss ? std::numeric_limits<float>::max()
+                              : centerDistance / lightRadius,
+                     1.0f, intersects, &light});
+        };
+        thread_local std::vector<std::uint32_t> nearby;
+        if (!vehicleListed && !instance.dynamicVehicle && !lightGridStarts_.empty() &&
+            lightGridQuery(corpusCenter - corpusWorldHalf, corpusCenter + corpusWorldHalf, nearby)) {
+            // The lights whose box reaches the corpus' cells, in order.
+            for (const std::uint32_t index : nearby) considerLight(scene_->lights[index]);
+        } else if (!vehicleListed) {
+            for (const auto &light : scene_->lights) considerLight(light);
+        }
+    }
+    constexpr std::size_t MaximumLightsPerType = 8u;
+    const auto sortAndFade = [=](
+            std::vector<LightCandidate> *candidates) {
+        std::stable_sort(
+                candidates->begin(), candidates->end(),
+                [](const LightCandidate &lhs,
+                   const LightCandidate &rhs) {
+                    return lhs.score < rhs.score;
+                });
+        const std::size_t intersectingCount = static_cast<std::size_t>(
+                std::count_if(candidates->begin(), candidates->end(),
+                              [](const LightCandidate &candidate) {
+                    return candidate.intersects;
+                }));
+        const std::size_t selectedCount = std::min(
+                MaximumLightsPerType, intersectingCount);
+        // ComputeCorpusLighted writes one transition scalar beside each
+        // hardware light. Slot zero keeps one. Every later selected slot
+        // uses its sorted neighbors when a following broad-phase
+        // candidate exists, including the first unselected candidate.
+        for (std::size_t index = 1u;
+             index < selectedCount && index + 1u < candidates->size();
+             ++index) {
+            const float range = (*candidates)[index + 1u].score -
+                    (*candidates)[index - 1u].score;
+            (*candidates)[index].weight = range <= 1e-5f ? 0.0f :
+                    ((*candidates)[index + 1u].score -
+                     (*candidates)[index].score) / range;
+        }
+        candidates->resize(selectedCount);
+    };
+    const std::size_t pointBroadphaseCandidateCount =
+            cachedLights != nullptr && !cachedLights->hasMipBindings
+            ? cachedLights->pointBroadphaseCount
+            : pointLightCandidates.size();
+    const std::size_t spotBroadphaseCandidateCount =
+            cachedLights != nullptr && !cachedLights->hasMipBindings
+            ? cachedLights->spotBroadphaseCount
+            : spotLightCandidates.size();
+    if (cachedLights == nullptr || cachedLights->hasMipBindings) {
+        sortAndFade(&pointLightCandidates);
+        sortAndFade(&spotLightCandidates);
+    }
+    lightCandidates.clear();
+    lightCandidates.insert(lightCandidates.end(),
+                           pointLightCandidates.begin(),
+                           pointLightCandidates.end());
+    lightCandidates.insert(lightCandidates.end(),
+                           spotLightCandidates.begin(),
+                           spotLightCandidates.end());
+    constexpr std::size_t MaximumLocalLights =
+            MaximumLightsPerType * 2u;
+    const std::size_t lightCount =
+            frame.diagnostics.noLocalLights ? 0u : lightCandidates.size();
+    if (const char *value = frame.diagnostics.instanceInfo) {
+        if (instanceIndex == static_cast<std::size_t>(
+                                     std::strtoull(value, nullptr, 10))) {
+            std::fprintf(stderr,
+                         "viewer draw instance[%zu] local-lights=%zu\n",
+                         instanceIndex, lightCount);
+            for (std::size_t index = 0u; index < lightCount; ++index) {
+                const auto &light = *lightCandidates[index].light;
+                std::fprintf(stderr,
+                             "viewer draw instance[%zu] light[%zu] "
+                             "type=%d position=%g,%g,%g radius=%g "
+                             "color=%g,%g,%g flags=%08x projector=%s "
+                             "source=%s\n",
+                             instanceIndex, index,
+                             static_cast<int>(light.type),
+                             light.position.x, light.position.y,
+                             light.position.z, light.radius,
+                             light.color.x, light.color.y, light.color.z,
+                             light.flags,
+                             light.projectorBitmapPath.c_str(),
+                             light.sourcePath.c_str());
+            }
+        }
+    }
+    if (instance.dynamicVehicle && frame.diagnostics.diagnostics) {
+        static std::atomic<bool> reportedVehicleLights{false};
+        if (!reportedVehicleLights) {
+            std::fprintf(stderr,
+                         "vehicle interacting lights point-broad=%zu "
+                         "spot-broad=%zu total=%zu selected=%zu\n",
+                         pointBroadphaseCandidateCount,
+                         spotBroadphaseCandidateCount,
+                         lightCandidates.size(), lightCount);
+            for (std::size_t index = 0u; index < lightCount; ++index) {
+                const auto &light = *lightCandidates[index].light;
+                std::fprintf(stderr,
+                             "vehicle light[%zu] type=%d position=%g,%g,%g "
+                             "direction=%g,%g,%g radius=%g specRadius=%g "
+                             "shadowRadius=%g color=%g,%g,%g "
+                             "specular=%g,%g,%g flags=%08x inner=%g "
+                             "outer=%g falloff=%g shadowIntensity=%g "
+                             "shadowColor=%g,%g,%g "
+                             "score=%g weight=%g\n",
+                             index, static_cast<int>(light.type),
+                             light.position.x, light.position.y,
+                             light.position.z, light.direction.x,
+                             light.direction.y, light.direction.z,
+                             light.radius, light.specularRadius,
+                             light.shadowRadius, light.color.x, light.color.y,
+                             light.color.z, light.specularColor.x,
+                             light.specularColor.y,
+                             light.specularColor.z, light.flags,
+                             light.innerCosine,
+                             light.outerCosine, light.falloff,
+                             light.shadowIntensity,
+                             light.shadowColor.x, light.shadowColor.y,
+                             light.shadowColor.z,
+                             lightCandidates[index].score,
+                             lightCandidates[index].weight);
+            }
+            std::size_t hemiIndex = 0u;
+            for (const auto &light : scene_->lights) {
+                if ((light.flags & 8u) == 0u || light.dynamicVehicle ||
+                    (light.nightOnly && !moodIsNight_) ||
+                    !(light.specularRadius > 0.0f)) {
+                    continue;
+                }
+                const glm::vec3 lightPosition{
+                        light.position.x, light.position.y,
+                        light.position.z};
+                const glm::vec3 delta = lightPosition -
+                        frame.vehicle.hemiPosition;
+                const float distanceSquared = glm::dot(delta, delta);
+                if (!(distanceSquared >= 0.001f) ||
+                    distanceSquared >= light.specularRadius *
+                            light.specularRadius) {
+                    continue;
+                }
+                const glm::vec3 direction = delta /
+                        std::sqrt(distanceSquared);
+                float attenuation = 1.0f - distanceSquared /
+                        (light.specularRadius * light.specularRadius);
+                if (light.type ==
+                        sandbox::PhysicsSandboxRenderLightType::Spot) {
+                    const float coneDot = glm::dot(
+                            direction,
+                            -glm::vec3(light.direction.x,
+                                       light.direction.y,
+                                       light.direction.z));
+                    if (coneDot < light.outerCosine) continue;
+                    if (coneDot < light.innerCosine) {
+                        const float cone =
+                                (coneDot - light.outerCosine) /
+                                (light.innerCosine -
+                                 light.outerCosine);
+                        attenuation *= std::pow(cone, light.falloff);
+                    }
+                }
+                if (attenuation < 0.001f) continue;
+                std::fprintf(stderr,
+                             "vehicle hemi candidate[%zu] position=%g,%g,%g "
+                             "direction=%g,%g,%g attenuation=%g "
+                             "color=%g,%g,%g path=%s\n",
+                             hemiIndex++, light.position.x,
+                             light.position.y, light.position.z,
+                             direction.x, direction.y, direction.z,
+                             attenuation,
+                             std::clamp(light.specularColor.x * attenuation,
+                                        0.0f, 1.0f),
+                             std::clamp(light.specularColor.y * attenuation,
+                                        0.0f, 1.0f),
+                             std::clamp(light.specularColor.z * attenuation,
+                                        0.0f, 1.0f),
+                             light.sourcePath.c_str());
+            }
+            reportedVehicleLights = true;
+        }
+    }
+    std::array<glm::vec4, MaximumLocalLights> lightColors{};
+    std::array<glm::vec4, MaximumLocalLights> lightPositions{};
+    std::array<glm::vec4, MaximumLocalLights> lightDirections{};
+    std::array<std::int32_t, MaximumLocalLights> lightIsSpot{};
+    std::array<float, MaximumLocalLights> lightFalloffs{};
+    for (std::size_t index = 0u; index < lightCount; ++index) {
+        const auto &light = *lightCandidates[index].light;
+        const glm::vec3 lightColor{
+                light.color.x, light.color.y, light.color.z};
+        const float lightRadius = light.radius;
+        const float inverseRadiusSquared =
+                1.0f / (lightRadius * lightRadius);
+        const float inverseCosineRange = 1.0f / std::max(
+                light.innerCosine - light.outerCosine, 1e-5f);
+        lightColors[index] = {
+                lightColor.x,
+                lightColor.y,
+                lightColor.z,
+                inverseRadiusSquared};
+        lightPositions[index] = {
+                light.position.x, light.position.y, light.position.z,
+                inverseCosineRange};
+        lightDirections[index] = {
+                light.direction.x, light.direction.y,
+                light.direction.z, light.outerCosine};
+        lightIsSpot[index] =
+                light.type == sandbox::PhysicsSandboxRenderLightType::Spot
+                ? 1 : 0;
+        lightFalloffs[index] = light.falloff;
+    }
+    const auto *captureLightingRender = frame.pass.water.bitmap ? frame.pass.water.bitmap->RenderPayload() : nullptr;
+    const auto captureLightingFlags = captureLightingRender ? captureLightingRender->NativeFlags()[0] : 0u;
+    const auto captureLighting = captureLightingRender
+            ? NativePlanarCaptureLighting(captureLightingFlags,
+                    NativeTextureCaptureLighting(captureLightingFlags, 1u, 1u))
+            : NativeCaptureLighting{1u, 1u};
+    setUniform1i(localLightCountSlot_,
+                static_cast<std::int32_t>(captureLighting.projectors && !instance.funcTreeAnimation ? lightCount : 0u));
+    if (lightCount != 0u) {
+        ds.SetFloats(localLightColorInvRadius2Slot_, glm::value_ptr(lightColors[0]), 4u, static_cast<std::int32_t>(lightCount));
+        ds.SetFloats(localLightPositionInvCosRangeSlot_, glm::value_ptr(lightPositions[0]), 4u, static_cast<std::int32_t>(lightCount));
+        ds.SetFloats(localLightDirectionCosOuterSlot_, glm::value_ptr(lightDirections[0]), 4u, static_cast<std::int32_t>(lightCount));
+        ds.SetInts(localLightIsSpotSlot_, lightIsSpot.data(), 1u, static_cast<std::int32_t>(lightCount));
+        ds.SetFloats(localLightFalloffSlot_, lightFalloffs.data(), 1u, static_cast<std::int32_t>(lightCount));
+    }
+    std::int32_t textureIndex = materialTextureIndices_[instance.materialIndex];
+    const std::int32_t normalTextureIndex =
+            materialNormalTextureIndices_[instance.materialIndex];
+    const std::int32_t specularTextureIndex =
+            materialSpecularTextureIndices_[instance.materialIndex];
+    const std::int32_t selfIllumTextureIndex =
+            materialSelfIllumTextureIndices_[instance.materialIndex];
+    const std::int32_t lightingTextureIndex =
+            materialLightingTextureIndices_[instance.materialIndex];
+    const std::int32_t fresnelTextureIndex =
+            materialFresnelTextureIndices_[instance.materialIndex];
+    const std::int32_t reflectionTextureIndex =
+            materialReflectionTextureIndices_[instance.materialIndex];
+    const std::int32_t paraSphereTextureIndex =
+            materialParaSphereTextureIndices_[instance.materialIndex];
+    const std::int32_t cubeInvHemiTextureIndex =
+            materialCubeInvHemiTextureIndices_[instance.materialIndex];
+    const std::int32_t normalizationCubeTextureIndex =
+            materialNormalizationCubeTextureIndices_[instance.materialIndex];
+    const std::int32_t blend2TextureIndex =
+            materialBlend2TextureIndices_[instance.materialIndex];
+    const std::int32_t blendMaskTextureIndex =
+            materialBlendMaskTextureIndices_[instance.materialIndex];
+    const std::int32_t stripeTextureIndex =
+            materialStripeTextureIndices_[instance.materialIndex];
+    const std::int32_t occlusionTextureIndex =
+            materialOcclusionTextureIndices_[instance.materialIndex];
+    const std::int32_t preLightTextureIndex =
+            materialPreLightTextureIndices_[instance.materialIndex];
+    const std::int32_t maskTextureIndex =
+            materialMaskTextureIndices_[instance.materialIndex];
+    const std::int32_t dirtTextureIndex =
+            materialDirtTextureIndices_[instance.materialIndex];
+    const std::int32_t translucentTextureIndex =
+            materialTranslucentTextureIndices_[instance.materialIndex];
+    const std::int32_t skyHorizonTextureIndex =
+            materialSkyHorizonTextureIndices_[instance.materialIndex];
+    const Mesh &mesh = meshes_[instance.meshIndex];
+    int materialMode = materialModes_[instance.materialIndex];
+    if (sourceMesh.sprite && sourceMesh.spriteRecordStride == 28u) {
+        if (!PackedWorldSpriteSupported(instance) || frame.pass.vdepCapture) return;
+        if (facts.lowQualityWorldSprite) {
+            // Captures draw them unshadowed only; the main view with the
+            // base cascade's shadow.
+            if ((frame.pass.water.viewProjection != nullptr &&
+                 (captureLighting.shadows != 0u || captureLighting.projectors != 0u)) ||
+                !frame.pass.nativeWorld ||
+                NativeWorldSpriteColorMode(instanceMaterial.shaderFlags) != 1u ||
+                (worldPackedInstances_[instanceIndex] &&
+                 worldPackedSpriteOffsets_[instanceIndex] == NativePackedVisualPositions::Missing) ||
+                NativeWorldBinding(instance) == nullptr) return;
+            materialMode = 64;
+        } else {
+            if (frame.pass.water.viewProjection != nullptr) return;
+            materialMode = 63;
+        }
+    }
+    const bool packedLowQualitySprite = materialMode == 64 &&
+            worldPackedSpriteOffsets_[instanceIndex] != NativePackedVisualPositions::Missing;
+    const bool nativeMainVehicleBody = instance.dynamicVehicle &&
+            materialMode == 6 && sourceMesh.indices.size() == 25812u;
+    const auto nativeDiffuseIndex = materialNativeDiffuseTextureIndices_[instance.materialIndex];
+    const bool nativeDiffuseRows = frame.pass.mainSceneColor && materialMode == 39 && nativeDiffuseIndex >= 0;
+    if (nativeDiffuseRows) textureIndex = nativeDiffuseIndex;
+    setUniform1i(nativeDiffuseRowsSlot_, nativeDiffuseRows);
+    if (nativeDiffuseRows && CACHED_GETENV("FOREVERVIEWER_TRACE_NATIVE_DDS") != nullptr) {
+        std::fprintf(stderr, "native-dds-draw instance=%zu material=%u texture=%d\n",
+                instanceIndex, instance.materialIndex, textureIndex);
+    }
+    const bool nativeStartRoadBorder = instanceStartRoadBorder_[instanceIndex] != 0u;
+    const auto materialViewportOrigin =
+            NativeMaterialViewportOriginScale(
+                    instance.dynamicVehicle, materialMode == 4);
+    const auto vdepViewportOrigin = foreverviewer::NativeVDepViewportOriginScale();
+    const float viewportOriginXScale = frame.pass.vdepCapture
+            ? vdepViewportOrigin[0]
+            : materialViewportOrigin.x;
+    const float viewportOriginYScale = frame.pass.vdepCapture
+            ? vdepViewportOrigin[1] : nativeStartRoadBorder
+            ? 1.0f
+            : materialViewportOrigin.y;
+    ds.Set(viewportOriginXScaleSlot_, viewportOriginXScale);
+    ds.Set(viewportOriginYScaleSlot_, viewportOriginYScale);
+    const bool usesGeneratedLightMap = lightMapTexture_ != 0u &&
+            materialHasPreLightGen_[instance.materialIndex];
+    const std::array<float, 4> defaultPreLightMapping{
+            1.0f, 1.0f, 0.0f, 0.0f};
+    const std::array<float, 4> &preLightMapping =
+            instanceIndex < preLightMappings_.size()
+            ? preLightMappings_[instanceIndex]
+            : defaultPreLightMapping;
+    int preLightUvIndex =
+            materialPreLightUvIndices_[instance.materialIndex];
+    if (preLightUvIndex < 0 || preLightUvIndex > 2 ||
+        (preLightUvIndex == 1 && !mesh.hasUv1) ||
+        (preLightUvIndex == 2 && !mesh.hasUv2)) {
+        preLightUvIndex = 0;
+    }
+    const bool hasPreLightCoordinates =
+            preLightUvIndex == 0 ? true :
+            (preLightUvIndex == 1 ? mesh.hasUv1 : mesh.hasUv2);
+    const bool hasPreLightMapping = usesGeneratedLightMap &&
+            hasPreLightCoordinates &&
+            preLightMapping[0] > 0.0f && preLightMapping[1] > 0.0f;
+    const bool hasGeneratedLighting = hasPreLightMapping;
+    const bool grassMaterial = facts.grass;
+    const bool exactPrelightSpecularProgram = facts.daySpecular;
+    const auto &worldSpecularSamplerSkips = facts.daySpecularSamplerSkips;
+    const bool exactPrelightTurboProgram = facts.turboRoulette;
+    if (grassMaterial && hasGeneratedLighting &&
+        blend2TextureIndex >= 0 && blendMaskTextureIndex >= 0 &&
+        stripeTextureIndex >= 0) {
+        materialMode = occlusionTextureIndex >= 0 ? 3 : 2;
+    }
+    const auto hasTextureIndex = [&](std::int32_t index) {
+        return index >= 0 && static_cast<std::size_t>(index) <
+                textures_.size() &&
+                textures_[static_cast<std::size_t>(index)].name != 0u;
+    };
+    const bool hasDefaultEnvironmentCube = environmentTexture_ != 0u &&
+            facts.defaultEnvironmentCube;
+    const bool hasReflectionTexture =
+            hasTextureIndex(reflectionTextureIndex) ||
+            hasDefaultEnvironmentCube;
+    if (exactPrelightSpecularProgram &&
+        mesh.hasUv1 &&
+        hasTextureIndex(textureIndex) &&
+        (worldSpecularSamplerSkips[3] || hasTextureIndex(normalTextureIndex)) &&
+        hasTextureIndex(specularTextureIndex) &&
+        (worldSpecularSamplerSkips[1] ||
+         (hasTextureIndex(occlusionTextureIndex) && hasTextureIndex(lightingTextureIndex))) &&
+        hasTextureIndex(fresnelTextureIndex) &&
+        hasTextureIndex(reflectionTextureIndex) &&
+        (worldSpecularSamplerSkips[0] || !hasGeneratedLighting ||
+         hasTextureIndex(preLightTextureIndex))) {
+        materialMode = 5;
+    }
+    if (exactPrelightTurboProgram &&
+        mesh.hasUv1 &&
+        hasTextureIndex(textureIndex) &&
+        hasTextureIndex(normalTextureIndex) &&
+        hasTextureIndex(specularTextureIndex) &&
+        hasTextureIndex(occlusionTextureIndex) &&
+        hasTextureIndex(lightingTextureIndex) &&
+        hasTextureIndex(fresnelTextureIndex) &&
+        hasTextureIndex(reflectionTextureIndex) &&
+        (!hasGeneratedLighting ||
+         hasTextureIndex(preLightTextureIndex))) {
+        materialMode = 36;
+    }
+    if ((materialMode != 9 && materialMode != 12 && materialMode != 20 &&
+         materialMode != 30 && materialMode != 33 &&
+         materialMode != 35 && materialMode != 55 &&
+         materialMode != 56 &&
+         !hasTextureIndex(textureIndex)) ||
+        (materialMode == 9 &&
+         (skyColorTexture_ == 0u ||
+          !hasTextureIndex(skyHorizonTextureIndex))) ||
+        (materialMode >= 1 && materialMode <= 3 &&
+         (!hasTextureIndex(blend2TextureIndex) ||
+          !hasTextureIndex(blendMaskTextureIndex) ||
+          !hasTextureIndex(stripeTextureIndex) ||
+          !hasTextureIndex(fresnelTextureIndex))) ||
+        (materialMode == 1 && !hasTextureIndex(lightingTextureIndex)) ||
+        ((materialMode == 2 || materialMode == 3 ||
+          ((materialMode == 5 || materialMode == 36) &&
+           hasGeneratedLighting && !worldSpecularSamplerSkips[0])) &&
+         !hasTextureIndex(preLightTextureIndex) &&
+         lightMapTexture_ == 0u) ||
+        (materialMode == 3 && !hasTextureIndex(occlusionTextureIndex)) ||
+        (materialMode == 4 && !hasTextureIndex(maskTextureIndex)) ||
+        ((materialMode == 5 || materialMode == 36) &&
+         ((!worldSpecularSamplerSkips[3] && !hasTextureIndex(normalTextureIndex)) ||
+          !hasTextureIndex(specularTextureIndex) ||
+          (!worldSpecularSamplerSkips[1] &&
+           (!hasTextureIndex(occlusionTextureIndex) || !hasTextureIndex(lightingTextureIndex))) ||
+          !hasTextureIndex(fresnelTextureIndex) ||
+          !hasTextureIndex(reflectionTextureIndex) ||
+          (hasGeneratedLighting && !worldSpecularSamplerSkips[0] && lightMapTexture_ == 0u))) ||
+        (materialMode == 7 &&
+         (!hasTextureIndex(fresnelTextureIndex) ||
+          !hasReflectionTexture)) ||
+        (materialMode == 8 &&
+         (!hasTextureIndex(fresnelTextureIndex) ||
+          !hasReflectionTexture ||
+          !hasTextureIndex(translucentTextureIndex))) ||
+        ((materialMode == 10 || materialMode == 11) &&
+         !hasTextureIndex(fresnelTextureIndex)) ||
+        (materialMode == 11 &&
+         !hasTextureIndex(blend2TextureIndex)) ||
+        (materialMode == 13 &&
+         !hasTextureIndex(reflectionTextureIndex)) ||
+        (materialMode == 14 &&
+         !hasTextureIndex(specularTextureIndex)) ||
+        (materialMode == 15 &&
+         !hasTextureIndex(reflectionTextureIndex)) ||
+        ((materialMode == 18 || materialMode == 19) &&
+         (!hasTextureIndex(blend2TextureIndex) ||
+          !hasTextureIndex(blendMaskTextureIndex))) ||
+        (materialMode == 19 &&
+         !hasTextureIndex(stripeTextureIndex)) ||
+        ((materialMode == 20 || materialMode == 30) &&
+         (!hasTextureIndex(normalTextureIndex) ||
+          !hasTextureIndex(fresnelTextureIndex) ||
+          frame.materialWaterCaptures[instance.materialIndex][0] == nullptr ||
+          (frame.materialWaterCaptures[instance.materialIndex][0]->standIn == 0u &&
+           frame.materialWaterCaptures[instance.materialIndex][0]->target->width == 0))) ||
+        (materialMode == 33 &&
+         (frame.materialWaterCaptures[instance.materialIndex][0] == nullptr ||
+          (frame.materialWaterCaptures[instance.materialIndex][0]->standIn == 0u &&
+           frame.materialWaterCaptures[instance.materialIndex][0]->target->width == 0))) ||
+        (materialMode == 22 &&
+         (!hasTextureIndex(blend2TextureIndex) ||
+          vdepTargetWidth_ == 0 || vdepTargetHeight_ == 0)) ||
+        ((materialMode == 24 || materialMode == 25) &&
+         !hasTextureIndex(blend2TextureIndex)) ||
+        (materialMode == 25 &&
+         !hasTextureIndex(blendMaskTextureIndex)) ||
+        (materialMode == 26 &&
+         !hasTextureIndex(reflectionTextureIndex)) ||
+        (materialMode == 27 &&
+         (!hasTextureIndex(lightingTextureIndex) ||
+          !hasTextureIndex(blend2TextureIndex) || !mesh.hasUv1)) ||
+        (materialMode == 28 &&
+         (!hasTextureIndex(lightingTextureIndex) || !mesh.hasUv1)) ||
+        (materialMode == 29 &&
+         !hasTextureIndex(blend2TextureIndex)) ||
+        (materialMode == 31 &&
+         (!hasTextureIndex(selfIllumTextureIndex) ||
+          !hasTextureIndex(fresnelTextureIndex) ||
+          !hasTextureIndex(specularTextureIndex) ||
+          !hasReflectionTexture)) ||
+        (materialMode == 32 &&
+         (!hasTextureIndex(translucentTextureIndex) ||
+          !hasTextureIndex(fresnelTextureIndex) ||
+          !hasTextureIndex(specularTextureIndex) ||
+          !hasReflectionTexture ||
+          !hasTextureIndex(paraSphereTextureIndex))) ||
+        (materialMode == 34 &&
+         (!hasTextureIndex(blend2TextureIndex) ||
+          !hasTextureIndex(specularTextureIndex))) ||
+        ((materialMode == 35 || materialMode == 56) &&
+         (!hasTextureIndex(selfIllumTextureIndex) ||
+          !hasTextureIndex(blend2TextureIndex) || !mesh.hasUv1)) ||
+        (materialMode == 37 &&
+         (!sourceMesh.hasPosition1 || !sourceMesh.hasNormal1 ||
+          !hasTextureIndex(specularTextureIndex) ||
+          !hasTextureIndex(fresnelTextureIndex) ||
+          !hasTextureIndex(reflectionTextureIndex))) ||
+        (materialMode == 40 &&
+         (!hasTextureIndex(blend2TextureIndex) ||
+          !hasTextureIndex(blendMaskTextureIndex) ||
+          !hasTextureIndex(stripeTextureIndex))) ||
+        (materialMode == 41 &&
+         (!hasTextureIndex(fresnelTextureIndex) ||
+          !hasTextureIndex(reflectionTextureIndex) ||
+          !hasTextureIndex(paraSphereTextureIndex))) ||
+        (materialMode == 42 &&
+         (!hasTextureIndex(fresnelTextureIndex) ||
+          (!hasTextureIndex(reflectionTextureIndex) && environmentTexture_ == 0u) ||
+          !hasTextureIndex(specularTextureIndex))) ||
+        (materialMode == 43 &&
+         !hasTextureIndex(blend2TextureIndex)) ||
+        ((materialMode == 44 || materialMode == 45) &&
+         !hasTextureIndex(blendMaskTextureIndex)) ||
+        (materialMode == 45 &&
+         !hasTextureIndex(blend2TextureIndex)) ||
+        ((materialMode == 49 || materialMode == 51) &&
+         (!hasTextureIndex(blend2TextureIndex) ||
+          !hasTextureIndex(blendMaskTextureIndex))) ||
+        (materialMode == 51 &&
+         !hasTextureIndex(stripeTextureIndex)) ||
+        ((materialMode >= 49 && materialMode <= 51) &&
+         ((materialMode != 49 && !hasTextureIndex(occlusionTextureIndex)) ||
+          (!hasTextureIndex(preLightTextureIndex) &&
+           lightMapTexture_ == 0u))) ||
+        ((materialMode == 52 || materialMode == 53 || materialMode == 61 ||
+          materialMode == 62) &&
+         (!hasTextureIndex(normalTextureIndex) ||
+          !hasTextureIndex(specularTextureIndex) ||
+          !hasTextureIndex(fresnelTextureIndex) ||
+          !hasTextureIndex(reflectionTextureIndex) ||
+          (!hasTextureIndex(preLightTextureIndex) &&
+           lightMapTexture_ == 0u))) ||
+        (materialMode == 52 &&
+         !hasTextureIndex(occlusionTextureIndex)) ||
+        (materialMode == 61 && !hasTextureIndex(lightingTextureIndex)) ||
+        (materialMode == 55 &&
+         (!hasTextureIndex(normalizationCubeTextureIndex) ||
+          !hasTextureIndex(specularTextureIndex) ||
+          !hasTextureIndex(fresnelTextureIndex) ||
+          (!hasTextureIndex(reflectionTextureIndex) && environmentTexture_ == 0u))) ||
+        (materialMode == 57 &&
+         !hasTextureIndex(blend2TextureIndex)) ||
+        (materialMode == 58 && !mesh.hasUv1)) {
+        materialMode = 0;
+    }
+    const bool vehicleMaterial =
+            (materialMode >= 6 && materialMode <= 8) ||
+            materialMode == 26;
+    if (const char *value = frame.diagnostics.instanceInfo) {
+        if (instanceIndex == static_cast<std::size_t>(
+                                     std::strtoull(value, nullptr, 10))) {
+            std::fprintf(stderr,
+                         "viewer draw instance[%zu] mode=%d visibleId=%08x generated=%d "
+                         "mapping=%d prelightUv=%d uv1=%d uv2=%d "
+                         "textures=%d,%d,%d,%d,%d,%d\n",
+                         instanceIndex, materialMode, instance.visibleId,
+                         hasGeneratedLighting ? 1 : 0,
+                         hasPreLightMapping ? 1 : 0,
+                         preLightUvIndex,
+                         mesh.hasUv1 ? 1 : 0, mesh.hasUv2 ? 1 : 0,
+                         textureIndex, normalTextureIndex,
+                         specularTextureIndex, lightingTextureIndex,
+                         fresnelTextureIndex, reflectionTextureIndex);
+            for (const auto &bitmap :
+                 scene_->materials[instance.materialIndex].bitmaps) {
+                std::fprintf(stderr,
+                             "viewer draw instance[%zu] bitmap sampler=%s "
+                             "source=%s image=%s tc=%d gen=%d\n",
+                             instanceIndex, bitmap.samplerName.c_str(),
+                             bitmap.sourcePath.c_str(),
+                             bitmap.imageSourcePath.c_str(),
+                             bitmap.textureCoordinateIndex
+                                     ? static_cast<int>(
+                                               *bitmap.textureCoordinateIndex)
+                                     : -1,
+                             bitmap.fileGenKind
+                                     ? static_cast<int>(*bitmap.fileGenKind)
+                                     : -1);
+            }
+            for (const auto &pass :
+                 scene_->materials[instance.materialIndex].shaderPasses) {
+                std::fprintf(stderr,
+                             "viewer draw instance[%zu] render-state=0x%08x "
+                             "programs vertex=%s pixel=%s\n",
+                             instanceIndex, pass.renderState,
+                             pass.vertexProgram.sourcePath.c_str(),
+                             pass.pixelProgram.sourcePath.c_str());
+                if (!pass.vertexProgram.source.empty()) {
+                    std::fprintf(stderr,
+                                 "viewer draw instance[%zu] vertex-source:\n%s\n",
+                                 instanceIndex,
+                                 pass.vertexProgram.source.c_str());
+                }
+                if (!pass.pixelProgram.source.empty()) {
+                    std::fprintf(stderr,
+                                 "viewer draw instance[%zu] pixel-source:\n%s\n",
+                                 instanceIndex,
+                                 pass.pixelProgram.source.c_str());
+                }
+            }
+        }
+    }
+    const bool nativeDaySpecular = materialMode == 5 && exactPrelightSpecularProgram;
+    const float reflectionStrength =
+            materialReflectionStrengths_[instance.materialIndex];
+    // CarGlassMultiSpecPC3p2's EnvCubic sampler is a viewport binding to
+    // the active mood cube. The archived DefaultEnvCubic bitmap is only
+    // its placeholder; uploading that Techno image produces the neutral
+    // gray garage reflection instead of the live race environment.
+    const bool nativeAmbientOcclusion = facts.ambientOcclusion;
+    const bool nativeWarpLighting = !nativeAmbientOcclusion &&
+            facts.authoredLighting;
+    ds.Set(grassLightingScaleSlot_, NativeGrassLightingScale(materialMode, nativeWarpLighting));
+    const bool nativeStartLogo = facts.startLogo;
+    const bool nativeRoadGrid = facts.roadGrid;
+    const bool nativeRoadMain = facts.roadMain;
+    const bool nativeWarpMaterial = facts.warpGlass;
+    const Texture *authoredReflection = reflectionTextureIndex >= 0 &&
+                    static_cast<std::size_t>(reflectionTextureIndex) <
+                            textures_.size()
+            ? &textures_[static_cast<std::size_t>(reflectionTextureIndex)]
+            : nullptr;
+    const std::uint32_t reflectionTexture = NativeWorldReflectionTexture(
+            materialMode, environmentTexture_,
+            authoredReflection != nullptr ? authoredReflection->name : 0u,
+            authoredReflection != nullptr && authoredReflection->moodRemapped,
+            nativeWarpMaterial, materialEnvironmentTexture_,
+            softEnvironmentTexture_);
+    const bool reflective = reflectionStrength > 0.0f &&
+            reflectionTexture != 0u;
+    const NativeWorldRenderState *nativeWorldState = frame.pass.nativeWorld
+            ? NativeWorldBinding(instance) : nullptr;
+    const bool transparent = nativeWorldState != nullptr
+            ? nativeWorldState->blendingEnabled : instanceMaterial.transparent;
+    const std::uint32_t selectedVehicleSkinTexture =
+            instance.dynamicVehicleIndex == 1u
+            ? ghostVehicleSkinTexture_
+            : vehicleSkinTexture_;
+    const bool useVehicleSkin = instance.dynamicVehicle &&
+            selectedVehicleSkinTexture != 0u &&
+            materialUsesVehicleSkin_[instance.materialIndex];
+    if (useVehicleSkin && frame.diagnostics.cameraDiagnostics) {
+        // Vehicle draws are recorded by several threads.
+        static std::mutex reportedVehicleEyesMutex;
+        static std::vector<bool> reportedVehicleEyes;
+        bool report = false;
+        {
+            const std::lock_guard<std::mutex> lock(reportedVehicleEyesMutex);
+            if (reportedVehicleEyes.size() != scene_->instances.size()) {
+                reportedVehicleEyes.assign(scene_->instances.size(), false);
+            }
+            report = !reportedVehicleEyes[instanceIndex];
+            reportedVehicleEyes[instanceIndex] = true;
+        }
+        if (report) {
+            const glm::vec3 eyeInVisual = glm::vec3(
+                    glm::inverse(model) * glm::vec4(frame.camera.position, 1.0f));
+            std::fprintf(stderr,
+                         "vehicle eye-in-visual instance=%zu value=%g,%g,%g "
+                         "origin=%g,%g,%g mesh=%u material=%u object=%s\n",
+                         instanceIndex, eyeInVisual.x, eyeInVisual.y,
+                         eyeInVisual.z, model[3].x, model[3].y,
+                         model[3].z, instance.meshIndex,
+                         instance.materialIndex,
+                         instance.provenance.sceneObjectId.c_str());
+        }
+    }
+    const glm::vec4 tint =
+            scene_->materials[instance.materialIndex].additive
+            ? glm::vec4(2.4f, 2.4f, 2.4f, 1.0f)
+            : (textureIndex >= 0 || useVehicleSkin
+                       ? glm::vec4(1.0f)
+                       : MaterialTint(
+                                 scene_->materials[
+                                         instance.materialIndex]));
+    const auto bindTextureWithLodBias = [&](std::int32_t index,
+                                            float lodBias) {
+        if (index < 0 ||
+            static_cast<std::size_t>(index) >= textures_.size()) {
+            bindTexture(false, 0u);
+            return;
+        }
+        const Texture &texture = textures_[static_cast<std::size_t>(index)];
+        bindTexture(false, texture.name);
+        if (!texture.cube) unitSampling().lodBias = lodBias;
+    };
+    const auto primaryLodBias = [&]() {
+        const sandbox::PhysicsSandboxMaterialBitmap *color =
+                facts.primaryColorBitmap >= 0
+                ? &instanceMaterial.bitmaps[static_cast<std::size_t>(facts.primaryColorBitmap)]
+                : nullptr;
+        if (color == nullptr) return 0.0f;
+        if ((color->archivedSamplerFlags & 0x80u) == 0u) {
+            return color->archivedMipMapLodBias;
+        }
+        // The bias follows the camera distance.
+        if (dynamics != nullptr) dynamics->uncacheable = true;
+        const float start = std::clamp(
+                color->archivedMipMapLodBias, 0.0f, 0.999f);
+        const float fraction = std::clamp(
+                (treeMipFraction - start) / (1.0f - start),
+                0.0f, 1.0f);
+        return textureIndex >= 0 &&
+                static_cast<std::size_t>(textureIndex) < textures_.size()
+                ? textures_[static_cast<std::size_t>(textureIndex)]
+                          .maximumMipBias * fraction
+                : 0.0f;
+    }();
+    const glm::vec3 cloudBoundsMinimum{
+            sourceMesh.boundsMin.x,
+            sourceMesh.boundsMin.y,
+            sourceMesh.boundsMin.z};
+    const glm::vec3 cloudBoundsExtent{
+            sourceMesh.boundsMax.x - sourceMesh.boundsMin.x,
+            sourceMesh.boundsMax.y - sourceMesh.boundsMin.y,
+            sourceMesh.boundsMax.z - sourceMesh.boundsMin.z};
+    const glm::vec3 cloudBoundsScale{
+            cloudBoundsExtent.x != 0.0f ? 1.0f / cloudBoundsExtent.x
+                                        : 0.0f,
+            cloudBoundsExtent.y != 0.0f ? 1.0f / cloudBoundsExtent.y
+                                        : 0.0f,
+            cloudBoundsExtent.z != 0.0f ? 1.0f / cloudBoundsExtent.z
+                                        : 0.0f};
+    const glm::vec3 cloudBoundsOffset =
+            -cloudBoundsMinimum * cloudBoundsScale;
+    // Only the sprite (63) and cloud (60) shaders read the box.
+    if (materialMode == 60 || materialMode == 63) {
+        ds.SetFloats(cloudBBoxScaleSlot_, glm::value_ptr(cloudBoundsScale), 3u, 1);
+        ds.SetFloats(cloudBBoxOffsetSlot_, glm::value_ptr(cloudBoundsOffset), 3u, 1);
+    }
+    const glm::mat4 spriteModel = packedLowQualitySprite ? glm::mat4(1.0f) : model;
+    ds.SetMatrix4(modelSlot_, glm::value_ptr(spriteModel), 1, false);
+    const auto &cloudUv =
+            materialCloudUvCaches_[instance.materialIndex].Value();
+    const bool useVehicleCamera =
+            frame.pass.localVehicleCamera && instance.dynamicVehicle &&
+            instance.dynamicVehicleIndex == 0u &&
+            frame.vehicleCamera.separate &&
+            materialMode != 9 && materialMode != 43 &&
+            !frame.pass.vdepCapture && frame.pass.water.viewProjection == nullptr;
+    glm::mat4 instanceViewProjection =
+            frame.pass.water.viewProjection != nullptr
+                    ? *frame.pass.water.viewProjection
+                    : (frame.pass.vdepCapture
+                       ? frame.vdepViewProjection
+                       : (useVehicleCamera
+                          ? NativeVehicleMaterialCameraSample(
+                                    frame.camera.viewProjection, &frame.vehicleCamera.viewProjection)
+                          : frame.camera.viewProjection));
+    const auto &projectionMaterial = scene_->materials[instance.materialIndex];
+    const auto projectionRequirements = materialPreparedShaderRequirements_[instance.materialIndex].value_or(
+            projectionMaterial.effectiveShaderRequirementFlags.value_or(
+                    projectionMaterial.shaderRequirementFlags));
+    setUniform1i(ignoreUserClipPlanesSlot_,
+            NativeShaderProjection::IgnoresUserClipPlanes(projectionRequirements));
+    const bool hasPackedPosition = worldPackedPositionBuffer_ != 0u &&
+            instanceIndex < worldPackedPositionOffsets_.size() &&
+            worldPackedPositionOffsets_[instanceIndex] != NativePackedWorldPositions::Missing &&
+            NativePackedWorldPositionCanReplaceModelTransform(sourceMesh.sprite, materialMode);
+    const bool hasPackedFramePosition = hasPackedPosition &&
+            instanceIndex < worldPackedPositionFrames_.size() && worldPackedPositionFrames_[instanceIndex];
+    // Merged visuals quantize after their CPU merge transform. Their
+    // separate prepared vector streams are not supplied by this path.
+    const bool nativeUnitVectorCompression = mesh.nativeUnitVectorBuffer != 0u &&
+            !instance.dynamicVehicle && !instance.dynamicCloud &&
+            (instanceIndex >= worldPackedInstances_.size() || !worldPackedInstances_[instanceIndex]);
+    setUniform1i(nativeUnitVectorCompressionSlot_, nativeUnitVectorCompression);
+    const bool hasPackedWorldPosition = hasPackedPosition && !hasPackedFramePosition;
+    const bool programmable = materialUsesVisualProjection_[instance.materialIndex];
+    const bool preparedSprite = mesh.spritePositionStream &&
+            !instance.dynamicVehicle && (materialMode == 60 || materialMode == 63 || materialMode == 64);
+    setUniform1i(spritePreparedSlot_, preparedSprite);
+    const bool nativeCloudLightOcc = materialMode == 60 && preparedSprite && frame.cloudLightOccWorldProjection;
+    setUniform1i(cloudLightOccLocalSlot_, nativeCloudLightOcc);
+    if (materialMode == 60 && frame.cloudLightOccWorldProjection) {
+        if (dynamics != nullptr) {
+            dynamics->set |= WorldDynamicValues::CloudLightOccProjection;
+            dynamics->nativeCloudLightOcc = nativeCloudLightOcc;
+            dynamics->cloudLightOccWorld = NativeVisualWorldPose(model);
+        }
+        if (nativeCloudLightOcc) {
+            const auto world = NativeVisualWorldPose(model);
+            const auto rows = NativeCloudLightOcc::ProjectionRows(world, *frame.cloudLightOccWorldProjection);
+            std::array<float, 16> projection{};
+            std::copy(rows[0].begin(), rows[0].end(), projection.begin());
+            std::copy(rows[1].begin(), rows[1].end(), projection.begin() + 4);
+            std::copy(rows[2].begin(), rows[2].end(), projection.begin() + 12);
+            ds.SetMatrix4(cloudLightOccProjectionSlot_, projection.data(), 1, true);
+            if (CACHED_GETENV("FOREVERVIEWER_TRACE_CLOUD_PROJECTION")) {
+                std::array<float, 16> uploaded{};
+                ds.Get(cloudLightOccProjectionSlot_, uploaded.data(), 16u);
+                const auto word = [](float value) {
+                    std::uint32_t bits; std::memcpy(&bits, &value, sizeof bits); return bits;
+                };
+                std::fprintf(stderr, "cloud-projection %zu", instanceIndex);
+                for (const auto value : world) std::fprintf(stderr, " %08x", word(value));
+                for (const auto value : *frame.cloudLightOccWorldProjection) std::fprintf(stderr, " %08x", word(value));
+                for (unsigned row : {0u, 1u, 3u}) for (unsigned column = 0; column < 4; ++column)
+                    std::fprintf(stderr, " %08x", word(uploaded[column * 4 + row]));
+                for (unsigned row : {0u, 1u, 3u}) for (unsigned column = 0; column < 4; ++column)
+                    std::fprintf(stderr, " %08x", word(frame.legacyCloudLightOccProjection[column][row]));
+                std::fputc('\n', stderr);
+            }
+        } else {
+            ds.SetMatrix4(cloudLightOccProjectionSlot_, glm::value_ptr(frame.legacyCloudLightOccProjection), 1, false);
+        }
+    }
+    const int visualCoordinates = NativeVisualProjectionCoordinates(
+            programmable, sourceMesh.sprite, instance.dynamicVehicle,
+            instanceIndex < worldPackedInstances_.size() && worldPackedInstances_[instanceIndex],
+            hasPackedWorldPosition, preparedSprite, hasPackedFramePosition);
+    setUniform1i(visualProjectionCoordinatesSlot_, visualCoordinates);
+    const bool nativeCloudUv = cloudUv.has_value() &&
+            (materialMode == 45 || materialMode == 63 || materialMode == 64 || (programmable && !sourceMesh.sprite &&
+             !instance.dynamicVehicle && !instance.dynamicCloud));
+    setUniform1i(useNativeCloudUvSlot_, nativeCloudUv);
+    // Generator 12 composes the submitted position stream's world pose,
+    // not the source visual's placement after VPacker has merged it.
+    const auto cloudWorld = visualCoordinates == 2 || packedLowQualitySprite ? NativeVisualWorldPose(glm::mat4(1.0f))
+            : visualCoordinates == 3 ? *worldPackedPositionFrames_[instanceIndex]
+            : NativeVisualWorldPose(model);
+    if (nativeCloudUv) {
+        const auto rows = NativeProjectedCloudUvRows(cloudWorld, *cloudUv);
+        ds.SetFloats(cloudUvRowsSlot_, rows[0].data(), 4u, 2);
+        if (dynamics != nullptr) {
+            dynamics->set |= WorldDynamicValues::CloudUvRows;
+            dynamics->cloudWorld = cloudWorld;
+        }
+    }
+    const bool nativeScenePass = frame.pass.mainSceneColor || frame.pass.water.viewProjection != nullptr;
+    const bool nativeRaster = nativeScenePass && visualCoordinates != 0;
+    setUniform1i(nativeRasterSlot_, nativeRaster);
+    const auto &instanceNativeProjection = frame.pass.water.viewProjection != nullptr
+            ? frame.pass.water.capture->nativeProjection
+            : frame.pass.vdepCapture ? frame.nativeVdepProjection
+            : useVehicleCamera ? frame.vehicleCamera.nativeProjection : frame.camera.nativeProjection;
+    const glm::mat4 &instanceView = frame.pass.water.viewProjection != nullptr
+            ? *frame.pass.water.view
+            : useVehicleCamera ? frame.vehicleCamera.view : frame.camera.view;
+    auto visualModelView = preparedSprite || visualCoordinates != 0
+            ? (visualCoordinates == 2 || packedLowQualitySprite ? NativeVisualViewPose(instanceView)
+               : visualCoordinates == 3 ? NativeVisualTransform::Compose(
+                         *worldPackedPositionFrames_[instanceIndex], NativeVisualViewPose(instanceView))
+               : frame.poses.ModelView(instance, model, NativeVisualViewPose(instanceView)))
+            : NativeVisualTransform::Pose{};
+    if (nativeScenePass && instance.staticVisionCorpus && instance.highMipVisualPose &&
+            instance.renderLayer == sandbox::PhysicsSandboxRenderLayer::World &&
+            !packedLowQualitySprite && (preparedSprite || visualCoordinates == 1)) {
+        // RenderStaticGridTree -> RenderTree retains a separate camera
+        // stack; composing the flattened world pose reassociates it.
+        const auto &pose = *instance.highMipVisualPose;
+        visualModelView = NativeVisualTransform::Compose(
+                NativeVisualWorldPose(ToMatrix(pose.parentTransform)), NativeVisualViewPose(instanceView));
+        for (const auto &local : pose.localTransforms) {
+            visualModelView = NativeVisualTransform::Compose(
+                    NativeVisualWorldPose(ToMatrix(local)), visualModelView);
+        }
+    }
+    // Sprites whose quads' four vertices hold one point expand on the
+    // GPU (see uSpriteExpand); the others' corners are made here.
+    const bool spriteExpand = preparedSprite && mesh.spriteShared && !packedLowQualitySprite;
+    setUniform1i(spriteExpandSlot_, spriteExpand);
+    // A prepared sprite's corners (and colors) for this draw.
+    vk::RingSpan spritePositions{};
+    vk::RingSpan spriteColors{};
+    if (preparedSprite) {
+        // Projection reflects X (viewport bit 0). RenderCameraNormal sets
+        // camera bit 0; TexRender_Water_PlaneR clears it for reflection.
+        const auto axes = NativeSpriteGeometry::Initialize(visualModelView, 1u,
+                frame.pass.water.viewProjection != nullptr && frame.pass.water.mirrored ? 0u : 1u);
+        constexpr std::array<unsigned, 4> PerimeterToNative{0u, 1u, 3u, 2u};
+        if (spriteExpand) {
+            const std::array<float, 8> spriteAxes{axes.height[0], axes.height[1], axes.height[2], 0.0f,
+                                                  axes.width[0], axes.width[1], axes.width[2], 0.0f};
+            ds.SetFloats(spriteAxesSlot_, spriteAxes.data(), 4u, 2);
+            std::array<float, 16> cornerColors{};
+            if (materialMode == 64) {
+                const auto corners = NativeSpriteGeometry::LowQualityColors(axes, NativeVisualWorldPose(spriteModel));
+                for (unsigned vertex = 0u; vertex < 4u; ++vertex) {
+                    // As the BGRA attribute reads it.
+                    const std::uint32_t color = corners[PerimeterToNative[vertex]];
+                    cornerColors[vertex * 4u] = static_cast<float>((color >> 16u) & 255u) / 255.0f;
+                    cornerColors[vertex * 4u + 1u] = static_cast<float>((color >> 8u) & 255u) / 255.0f;
+                    cornerColors[vertex * 4u + 2u] = static_cast<float>(color & 255u) / 255.0f;
+                    cornerColors[vertex * 4u + 3u] = static_cast<float>(color >> 24u) / 255.0f;
+                }
+            }
+            ds.SetMatrix4(spriteCornerColorsSlot_, cornerColors.data(), 1, false);
+        }
+        std::vector<NativeSpriteGeometry::Vector> positions(spriteExpand ? 0u : sourceMesh.vertices.size());
+        for (std::size_t first = 0; first < positions.size(); first += 4u) {
+            const auto &point = sourceMesh.vertices[first];
+            const auto center = packedLowQualitySprite
+                    ? worldPackedSpriteCenters_[worldPackedSpriteOffsets_[instanceIndex] + first / 4u]
+                    : NativeSpriteGeometry::Vector{point.position.x, point.position.y, point.position.z};
+            const auto quad = NativeSpriteGeometry::Expand(axes,
+                    center,
+                    point.normal.x, point.normal.z);
+            for (unsigned corner = 0; corner < 4; ++corner) {
+                positions[first + corner] = quad[PerimeterToNative[corner]];
+            }
+        }
+        if (!spriteExpand) spritePositions = ds.Stream(positions.data(), positions.size() * sizeof(positions[0]), 4u);
+        if (materialMode == 64 && !spriteExpand) {
+            const auto corners = NativeSpriteGeometry::LowQualityColors(axes, NativeVisualWorldPose(spriteModel));
+            std::vector<std::uint32_t> colors(positions.size());
+            for (std::size_t vertex = 0; vertex < colors.size(); ++vertex)
+                colors[vertex] = corners[PerimeterToNative[vertex % 4u]];
+            spriteColors = ds.Stream(colors.data(), colors.size() * sizeof(colors[0]), 4u);
+        }
+        SortSpriteMesh(ds, &mesh, sourceMesh, visualModelView, instance.dynamicCloud, frame.spriteFrame);
+    }
+    if (NativeShaderProjection::OverridesDepth(projectionRequirements)) {
+        const glm::mat4 &instanceProjection = frame.pass.water.viewProjection != nullptr
+                ? frame.pass.water.capture->projection
+                : frame.pass.vdepCapture ? frame.vdepProjection
+                : useVehicleCamera ? frame.vehicleCamera.projection : frame.camera.projection;
+        // Native shader bias changes the active pass projection before
+        // composing visual/camera transforms, not the camera's far plane.
+        instanceViewProjection = NativeShaderOpenGlProjection(
+                instanceProjection, projectionRequirements) * instanceView;
+    }
+    ds.SetMatrix4(viewProjectionSlot_, glm::value_ptr(instanceViewProjection), 1, false);
+    setUniform1i(nativeFogEnabledSlot_,
+                frame.fog.enabled && !frame.pass.vdepCapture
+                        ? true : false);
+    setUniform1i(nativeWorldFogEnabledSlot_,
+                frame.fog.worldEnabled &&
+                        NativeWorldShaderFogEnabled(projectionRequirements) &&
+                        !instance.dynamicCloud
+                        ? true : false);
+    const glm::mat4 modelViewProjection = visualCoordinates != 0
+            ? NativeVisualClipMatrix(instanceNativeProjection, visualModelView, projectionRequirements)
+            : instanceViewProjection * model;
+    if (instance.dynamicVehicle && frame.pass.water.viewProjection &&
+            CACHED_GETENV("FOREVERVIEWER_WATER_DRAW_DUMP")) {
+        const auto *time = CACHED_GETENV("FOREVERVIEWER_WATER_DRAW_DUMP_MS");
+        if (time && frame.state.timeMs == std::strtoull(time, nullptr, 10)) {
+            std::fprintf(stderr, "water vehicle instance=%zu material=%u visual=%d reflection=%d model=",
+                    instanceIndex, instance.materialIndex, visualCoordinates, frame.pass.water.reflection);
+            for (unsigned i = 0; i < 16; ++i) std::fprintf(stderr, " %.9g", glm::value_ptr(model)[i]);
+            std::fprintf(stderr, " mvp=");
+            for (unsigned i = 0; i < 16; ++i) std::fprintf(stderr, " %.9g", glm::value_ptr(modelViewProjection)[i]);
+            std::fputc('\n', stderr);
+        }
+    }
+    ds.SetMatrix4(visualProjectionSlot_, glm::value_ptr(modelViewProjection), 1, false);
+    // GPU culling: positions are uVisualProjection * local (visual
+    // coordinates 1) or uViewProjection * uModel * local (0), local
+    // inside the mesh's position box; packed or generated positions,
+    // sprites and deformed fences are not.
+    // Packed positions (visual coordinates 2 and 3, or a packed world
+    // stream) are what the matrix transforms, boxed per instance.
+    cull = {};
+    const bool cullPacked = visualCoordinates >= 2 || hasPackedWorldPosition;
+    const bool cullBoxed = cullPacked
+            ? instanceIndex < worldPackedPositionBoxes_.size() && worldPackedPositionBoxes_[instanceIndex][7] != 0.0f
+            : mesh.hasPositionBox;
+    if (frame.profile != nullptr && frame.worldGpuCulling) {
+        // Why draws are not culled (frame profile).
+        const int reason = !cullBoxed ? 1 : sourceMesh.sprite || preparedSprite ? 2 : mesh.classicDynamic ? 3
+                : instance.dynamicCloud ? 4 : materialMode == 22 ? 5 : 0;
+        (*frame.worldCullReasons)[reason].fetch_add(1, std::memory_order_relaxed);
+    }
+    if (frame.worldGpuCulling && cullBoxed && !sourceMesh.sprite && !preparedSprite && !mesh.classicDynamic &&
+            !instance.dynamicCloud && materialMode != 22) {
+        const glm::mat4 cullModel = cullPacked ? glm::mat4(1.0f) : spriteModel;
+        const glm::mat4 clip = visualCoordinates != 0 ? modelViewProjection : instanceViewProjection * cullModel;
+        std::memcpy(cull.clip.data(), glm::value_ptr(clip), sizeof cull.clip);
+        if (cullPacked) {
+            const auto &box = worldPackedPositionBoxes_[instanceIndex];
+            cull.center = {box[0], box[1], box[2], 0.0f};
+            cull.half = {box[4], box[5], box[6], 0.0f};
+        } else {
+            cull.center = mesh.positionCenter;
+            cull.half = mesh.positionHalf;
+        }
+        cull.flags = vk::CullFrustum;
+        // Visual coordinates' clip depth is D3D's 0..w; outside native
+        // raster the shader maps it to -w..w (2z - w).
+        if (visualCoordinates != 0 && !nativeRaster) cull.flags |= vk::CullDepthDirect;
+        if (dynamics != nullptr) {
+            dynamics->cull = cull;
+            dynamics->cullVisual = visualCoordinates != 0;
+            dynamics->cullViewProjection = instanceViewProjection;
+            dynamics->cullModel = cullModel;
+        }
+    }
+    if (materialMode == 33) {
+        NativeScreenTextureRows rows{};
+        for (const auto &bitmap : projectionMaterial.bitmaps) {
+            if (bitmap.samplerName != "RenderEnv" || !bitmap.generatedUv ||
+                NativeShaderUvGenerateMode(*bitmap.generatedUv) != 16u ||
+                bitmap.fileGenIntegerParameters.size() < 2 ||
+                bitmap.fileGenIntegerParameters[0] == 0 || bitmap.fileGenIntegerParameters[1] == 0)
+                continue;
+            const auto visualProjection = NativeVisualTransform::Project(visualModelView,
+                    NativeShaderProjection::ApplyDepth(instanceNativeProjection, projectionRequirements));
+            // CopyNativeWaterTextureRows publishes top-origin storage.
+            // The normal camera viewport retains its native flags (1).
+            rows = NativeScreenTextureProjection(visualProjection,
+                    bitmap.fileGenIntegerParameters[0], bitmap.fileGenIntegerParameters[1],
+                    1u, NativeBitmapOrigin(bitmap.archivedFlags54.value_or(0u), true),
+                    bitmap.textureCoordinateTransform);
+            if (dynamics != nullptr) dynamics->screenBitmap = &bitmap;
+            break;
+        }
+        ds.SetFloats(waterScreenProjectionSlot_, rows[0].data(), 4u, 3);
+        if (dynamics != nullptr) dynamics->set |= WorldDynamicValues::WaterScreenProjection;
+    }
+    const auto fogPlane = NativeWorldFogPlane(
+            {modelViewProjection[0][3], modelViewProjection[1][3],
+             modelViewProjection[2][3], modelViewProjection[3][3]},
+            frame.fog.start, frame.fog.end);
+    ds.SetFloats(nativeFogPlaneSlot_, fogPlane.data(), 4u, 1);
+    const glm::vec3 instanceCameraPosition = frame.pass.water.cameraPosition != nullptr
+            ? *frame.pass.water.cameraPosition
+            : useVehicleCamera
+            ? NativeVehicleMaterialCameraSample(frame.camera.position, &frame.vehicleCamera.position)
+            : frame.camera.position;
+    ds.SetFloats(cameraPositionSlot_, glm::value_ptr(instanceCameraPosition), 3u, 1);
+    if (dynamics != nullptr) {
+        dynamics->materialMode = materialMode;
+        dynamics->visualCoordinates = visualCoordinates;
+        dynamics->preparedSprite = preparedSprite;
+        dynamics->packedLowQualitySprite = packedLowQualitySprite;
+        dynamics->requirements = projectionRequirements;
+        dynamics->set |= WorldDynamicValues::ViewProjection | WorldDynamicValues::VisualProjection |
+                WorldDynamicValues::FogPlane | WorldDynamicValues::CameraPosition;
+        dynamics->uncacheable = dynamics->uncacheable || useVehicleCamera || preparedSprite;
+    }
+    std::array<const sandbox::PhysicsSandboxMaterialBitmap *, 4> terrainBitmaps{};
+    std::size_t terrainLayerCount = 0;
+    if (visualCoordinates != 0) {
+        if (materialMode >= 1 && materialMode <= 3) terrainLayerCount = 4;
+        else if (materialMode == 18 || materialMode == 19 ||
+                 materialMode == 49 || materialMode == 51) terrainLayerCount = 3;
+        else if (materialMode == 10 || materialMode == 11 || materialMode == 24 ||
+                 materialMode == 25 || materialMode == 29 || materialMode == 48 ||
+                 materialMode == 53 || materialMode == 62) terrainLayerCount = 1;
+        // These single-address programs load GbxVPositionToTexCoord0,
+        // including PDisp's DispH01 address rather than its diffuse layer.
+        if (terrainLayerCount == 1 && !projectionMaterial.bitmaps.empty())
+            terrainBitmaps[0] = &projectionMaterial.bitmaps.front();
+        constexpr std::array<std::string_view, 4> layers{"Blend1", "Blend2", "BlendI", "Stripe"};
+        for (std::size_t layer = 0; terrainLayerCount > 1 && layer < terrainLayerCount; ++layer) {
+            const auto found = std::find_if(projectionMaterial.bitmaps.begin(),
+                    projectionMaterial.bitmaps.end(), [&](const auto &bitmap) {
+                        return bitmap.samplerName == layers[layer];
+                    });
+            if (found != projectionMaterial.bitmaps.end()) terrainBitmaps[layer] = &*found;
+        }
+    }
+    const bool nativeTerrainUv = terrainLayerCount != 0 && std::all_of(
+            terrainBitmaps.begin(), terrainBitmaps.begin() + terrainLayerCount,
+            [](const auto *bitmap) { return bitmap != nullptr && bitmap->generatedUv &&
+                    NativeShaderUvGenerateMode(*bitmap->generatedUv) == 4u; });
+    setUniform1i(nativeTerrainUvSlot_, nativeTerrainUv ? static_cast<int>(terrainLayerCount) : 0);
+    if (nativeTerrainUv) {
+        const auto world = visualCoordinates == 2 ? NativeVisualWorldPose(glm::mat4(1.0f))
+                : visualCoordinates == 3 ? *worldPackedPositionFrames_[instanceIndex]
+                : NativeVisualWorldPose(model);
+        const auto eye = MakeNativeWaterEyeContext(world, instanceCameraPosition).eyeInVisual;
+        std::array<std::array<float, 4>, 8> rows{};
+        for (std::size_t layer = 0; layer < terrainLayerCount; ++layer) {
+            const auto &bitmap = *terrainBitmaps[layer];
+            const auto address = NativeWorldSamplerAddress(
+                    bitmap.archivedSamplerFlags, bitmap.archivedFlags4c);
+            const auto flags = (bitmap.archivedSamplerFlags & ~0x78u) |
+                    (address[0] << 3u) | (address[1] << 5u);
+            const auto pair = NativeTerrainUvRows(world, bitmap.textureCoordinateTransform,
+                    {eye.x, eye.y, eye.z}, flags);
+            rows[layer * 2] = pair[0];
+            rows[layer * 2 + 1] = pair[1];
+        }
+        ds.SetFloats(terrainUvRowsSlot_, rows[0].data(), 4u, 8);
+        if (dynamics != nullptr) {
+            dynamics->set |= WorldDynamicValues::TerrainUvRows;
+            dynamics->terrainWorld = world;
+            dynamics->terrainLayerCount = terrainLayerCount;
+            dynamics->terrainBitmaps = terrainBitmaps;
+        }
+    }
+    const bool nativeTunnelReflection = materialMode == 27 && visualCoordinates == 2 &&
+            tunnelPackedNormalBuffer_ != 0u && instanceIndex < tunnelPackedNormalOffsets_.size() &&
+            tunnelPackedNormalOffsets_[instanceIndex] != NativePackedWorldPositions::Missing;
+    setUniform1i(nativeTunnelReflectionSlot_, nativeTunnelReflection);
+    const auto &shaderPasses = scene_->materials[instance.materialIndex].shaderPasses;
+    const bool nativeBayEye = NativeBayUsesVertexEye(shaderPasses, materialMode, visualCoordinates);
+    setUniform1i(nativeBayEyeSlot_, nativeBayEye);
+    if (nativeBayEye) {
+        const auto world = NativeVisualWorldPose(visualCoordinates == 2 ? glm::mat4(1.0f) : model);
+        const auto context = MakeNativeWaterEyeContext(world, instanceCameraPosition);
+        ds.SetFloats(bayEyeInVisualSlot_, glm::value_ptr(context.eyeInVisual), 3u, 1);
+        if (dynamics != nullptr) {
+            dynamics->set |= WorldDynamicValues::BayEye;
+            dynamics->bayWorld = world;
+        }
+        ds.SetMatrix3(bayVisualToWorldSlot_, glm::value_ptr(context.visualToWorld), 1, false);
+    }
+    const bool skipFakeSpec = facts.skipFakeSpec;
+    setUniform1i(skipFakeSpecTextureSlot_, skipFakeSpec);
+    ds.Set(worldSpecularSamplerSkipsSlot_, materialMode == 5 && worldSpecularSamplerSkips[0], materialMode == 5 && worldSpecularSamplerSkips[1], materialMode == 5 && worldSpecularSamplerSkips[2], materialMode == 5 && worldSpecularSamplerSkips[3]);
+    if (nativeTunnelReflection) {
+        const auto world = NativeVisualWorldPose(glm::mat4(1.0f));
+        const auto eye = MakeNativeWaterEyeContext(world, instanceCameraPosition).eyeInVisual;
+        const auto rows = NativeReflectionUvRows(world, materialTunnelReflectionXy_[instance.materialIndex]);
+        ds.SetFloats(tunnelEyeVisualSlot_, glm::value_ptr(eye), 3u, 1);
+        if (dynamics != nullptr) dynamics->set |= WorldDynamicValues::TunnelEye;
+        ds.SetFloats(tunnelReflectionRowsSlot_, rows[0].data(), 4u, 2);
+    }
+    const bool nativeWaterEye = NativeWaterUsesVertexEye(materialMode, visualCoordinates) ||
+            (materialMode == 55 && visualCoordinates >= 1 && visualCoordinates <= 3);
+    setUniform1i(nativeWaterEyeSlot_, nativeWaterEye);
+    if (materialMode == 20 || materialMode == 30) {
+        const auto parameters = NativeWaterParameters(
+                scene_->materials[instance.materialIndex].shaderPasses);
+        ds.SetFloats(waterParametersSlot_, parameters.data(), 4u, 1);
+    }
+    if (materialMode == 32) {
+        const auto parameters = NativeBayInteriorParametersFor(
+                scene_->materials[instance.materialIndex].shaderPasses);
+        ds.SetFloats(bayGridOffsetSlot_, parameters.gridOffset.data(), 3u, 1);
+        ds.SetFloats(bayInvGridSizeSlot_, parameters.inverseGridSize.data(), 3u, 1);
+        ds.Set(baySphereScaleSlot_, parameters.sphereScale);
+    }
+    if (nativeWaterEye) {
+        const auto waterWorld = visualCoordinates == 2 ? NativeVisualWorldPose(glm::mat4(1.0f))
+                : visualCoordinates == 3 ? *worldPackedPositionFrames_[instanceIndex]
+                : NativeVisualWorldPose(model);
+        const auto context = MakeNativeWaterEyeContext(waterWorld, instanceCameraPosition);
+        ds.SetFloats(waterEyeInVisualSlot_, glm::value_ptr(context.eyeInVisual), 3u, 1);
+        if (dynamics != nullptr) {
+            dynamics->set |= WorldDynamicValues::WaterEye;
+            dynamics->waterWorld = waterWorld;
+        }
+        ds.SetMatrix3(waterVisualToWorldSlot_, glm::value_ptr(context.visualToWorld), 1, false);
+        ds.Set(waterWorldXSlot_, waterWorld[0], waterWorld[1], waterWorld[2], waterWorld[9]);
+        ds.Set(waterWorldZSlot_, waterWorld[6], waterWorld[7], waterWorld[8], waterWorld[11]);
+    }
+    const bool worldSpaceSpecular = instanceIndex < worldIdentityPackedInstances_.size() &&
+            worldIdentityPackedInstances_[instanceIndex];
+    // Plane-relative packed mode 2 still needs its merged normal and
+    // lighting streams. Its projection frame alone does not prove specular.
+    const bool nativeSpecular = materialMode >= 13 && materialMode <= 15 &&
+            (instanceIndex >= worldPackedInstances_.size() ||
+             !worldPackedInstances_[instanceIndex] || worldSpaceSpecular);
+    setUniform1i(nativeVertexSpecularSlot_, nativeSpecular && materialMode != 14);
+    setUniform1i(selfIllumCSpecLSlot_, materialMode == 13 && materialSelfIllumCSpecL_[instance.materialIndex]);
+    setUniform1i(soilWithoutOcclusionSlot_, materialMode == 49 && !hasTextureIndex(
+            materialOcclusionTextureIndices_[instance.materialIndex]));
+    setUniform1i(deferredOcclusionSlot_, deferredMaskReady_ && frame.pass.mainSceneColor && !headlightPassActive_ &&
+            instance.materialIndex < materialAmbientOcclusion_.size() &&
+            materialAmbientOcclusion_[instance.materialIndex]);
+    {
+        // RenderVisual's pre-pass queues leave out a static visual whose
+        // shader requires 0x100 (or a late phase), and the general queues
+        // the transparent shaders (archive flag 0x200000).
+        bool baseOnly = false;
+        if (deferredMaskReady_ && frame.pass.mainSceneColor && !headlightPassActive_ && !instance.dynamicVehicle) {
+            const auto queue = NativeDeferredPrepassQueue(1u, instanceMaterial.effectiveShaderRequirementFlags.value_or(
+                    instanceMaterial.shaderRequirementFlags));
+            baseOnly = !queue || (*queue != 0u && *queue != 3u && (instanceMaterial.shaderFlags & 0x200000u) != 0u);
+        }
+        setUniform1i(shadowBaseOnlySlot_, baseOnly);
+    }
+    setUniform1i(nativePixelSpecularSlot_, nativeSpecular && materialMode == 14);
+    const bool nativeNormYDiffusePrelight = materialMode == 38 &&
+            NativeWorldNormYDiffusePrelightShader(instanceMaterial) &&
+            (instanceIndex >= worldPackedInstances_.size() || !worldPackedInstances_[instanceIndex] ||
+             (worldSpaceSpecular && NativeWorldPackedNormYPrelightShader(instanceMaterial)));
+    const bool nativeBaseDiffusePrelight = (nativeNormYDiffusePrelight ||
+            ((materialMode == 16 || materialMode == 17) &&
+             NativeWorldBaseDiffusePrelightShader(instanceMaterial))) &&
+            !sourceMesh.sprite && !instance.dynamicVehicle && !instance.dynamicCloud &&
+            (instanceIndex >= worldPackedInstances_.size() ||
+             !worldPackedInstances_[instanceIndex] || worldSpaceSpecular);
+    const bool nativeTwoSidedDiffusePrelight = materialMode == 17 &&
+            !sourceMesh.sprite && !instance.dynamicVehicle && !instance.dynamicCloud &&
+            NativeWorldTwoSidedDiffusePrelightShader(instanceMaterial) &&
+            (instanceIndex >= worldPackedInstances_.size() ||
+             !worldPackedInstances_[instanceIndex] || worldSpaceSpecular);
+    setUniform1i(nativeTwoSidedDiffusePrelightSlot_, nativeTwoSidedDiffusePrelight);
+    const bool terrainMapPrelight = materialMode == 2 || materialMode == 3 ||
+            (materialMode >= 49 && materialMode <= 51);
+    if (nativeSpecular || nativeBaseDiffusePrelight || terrainMapPrelight || materialMode == 64) {
+        const NativeWorldSpecularFrame &specularFrame = instanceDerived_->SpecularFrame(
+                instanceIndex, worldSpaceSpecular ? glm::mat4(1.0f) : model,
+                frame.specularLightRotation);
+        const glm::vec3 eyeInVisual = NativeWorldSpecularEye(specularFrame, instanceCameraPosition);
+        setUniform1i(worldSpaceSpecularSlot_, worldSpaceSpecular);
+        ds.SetFloats(specularEyeVisualSlot_, glm::value_ptr(eyeInVisual), 3u, 1);
+        ds.SetFloats(specularLightDirectionVisualSlot_, glm::value_ptr(specularFrame.lightDirectionInVisual), 3u, 1);
+        ds.SetMatrix3(specularVisualToLightSlot_, glm::value_ptr(specularFrame.visualToLight), 1, false);
+        if (dynamics != nullptr) {
+            dynamics->set |= WorldDynamicValues::Specular;
+            dynamics->worldSpaceSpecular = worldSpaceSpecular;
+            dynamics->specularLight = frame.specularLightRotation;
+            dynamics->specularFrame = specularFrame;
+        }
+    }
+    ds.SetMatrix4(vdepViewProjectionSlot_, glm::value_ptr(frame.vdepViewProjection), 1, false);
+    if (dynamics != nullptr) dynamics->set |= WorldDynamicValues::VDepViewProjection;
+    ds.SetFloats(preLightScaleOffsetSlot_, preLightMapping.data(), 4u, 1);
+    setUniform1i(hasPreLightMappingSlot_,
+                hasPreLightMapping ? true : false);
+    setUniform1i(preLightUvIndexSlot_, preLightUvIndex);
+    ds.SetFloats(tintSlot_, glm::value_ptr(tint), 4u, 1);
+    const auto &genericMaterial =
+            scene_->materials[instance.materialIndex];
+    const auto fixedSkyColor = materialMode == 43
+            ? NativeFixedSkyColor(genericMaterial) : std::nullopt;
+    setUniform1i(nativeFixedSkyColorSlot_, fixedSkyColor.has_value());
+    if (fixedSkyColor) ds.SetFloats(fixedSkyColorSlot_, fixedSkyColor->data(), 4u, 1);
+    const glm::vec3 materialAmbient = genericMaterial.hasGenericMaterial
+            ? glm::make_vec3(
+                      genericMaterial.genericMaterialValues.data() + 7u)
+            : glm::vec3(1.0f);
+    const glm::vec3 materialEmissive = genericMaterial.hasGenericMaterial
+            ? glm::make_vec3(
+                      genericMaterial.genericMaterialValues.data() + 11u)
+            : glm::vec3(1.0f);
+    ds.SetFloats(materialAmbientColorSlot_, glm::value_ptr(materialAmbient), 3u, 1);
+    ds.SetFloats(materialEmissiveColorSlot_, glm::value_ptr(materialEmissive), 3u, 1);
+    const bool debugInstance = frame.diagnostics.instanceIds;
+    const std::uint32_t debugId = static_cast<std::uint32_t>(
+            &instance - scene_->instances.data()) + 1u;
+    // Vehicles are white: their silhouette, apart from the scene's ids.
+    const glm::vec3 debugColor = instance.dynamicVehicle ? glm::vec3(1.0f) : glm::vec3(
+            static_cast<float>(debugId & 0xffu) / 255.0f,
+            static_cast<float>((debugId >> 8u) & 0xffu) / 255.0f,
+            static_cast<float>((debugId >> 16u) & 0xffu) / 255.0f);
+    setUniform1i(debugInstanceSlot_,
+                debugInstance ? true : false);
+    // Only the instance-ID path reads the color.
+    if (debugInstance) {
+        ds.SetFloats(debugInstanceColorSlot_, glm::value_ptr(debugColor), 3u, 1);
+    }
+    setUniform1i(ghostOverlaySlot_, false);
+    setUniform1i(headlightPassSlot_, headlightPassActive_);
+    // Proven world delayed routes use native automatic output alpha. Preserve
+    // the existing authored/continuous-alpha path for other material modes.
+    const auto effectiveShaderApplyField =
+            materialEffectiveShaderApplyFields_[instance.materialIndex].value_or(
+                    instanceMaterial.shaderApplyField);
+    const NativeAlphaState alphaTest = nativeWorldState != nullptr
+            ? nativeWorldState->alpha : NativeAlphaTest(instanceMaterial,
+                    textureIndex >= 0 || useVehicleSkin, effectiveShaderApplyField);
+    setUniform1i(useAlphaSlot_,
+                (transparent || alphaTest.compare != 6)
+                        ? true : false);
+    setUniform1i(alphaCompareSlot_, alphaTest.compare);
+    ds.Set(alphaReferenceSlot_, alphaTest.reference);
+    if (transparent && !frame.pass.water.fogPass && nativeWorldState == nullptr) {
+        const bool automaticCutout = materialMode != 60 &&
+                alphaTest.compare != 6 &&
+                (effectiveShaderApplyField & 0x1fu) == 4u &&
+                ((effectiveShaderApplyField >> 5u) & 0x1fu) == 5u;
+        ds.BlendFunc(automaticCutout ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA,
+                     VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
+    }
+    // Coast's packed road permutation is submitted with the native
+    // DefaultClouds function at 398 ms plus the captured 8 ms scene
+    // origin. Its material clock is frozen during the countdown and then
+    // follows race time. Restrict this clock to the exact prelit
+    // CoastRoad visual so vehicle and other weather consumers retain
+    // their independently captured phase.
+    constexpr float CoastRoadCloudInitialPhase = 0.406f;
+    const bool nativeCoastRoadCloudPhase = materialMode == 14 &&
+            instance.meshIndex < meshVertexColorIsPrelight_.size() &&
+            meshVertexColorIsPrelight_[instance.meshIndex];
+    const float coastRoadCloudPhase = std::fmod(
+            CoastRoadCloudInitialPhase +
+                    0.001f * static_cast<float>(std::max(
+                            frame.state.racePresentationTimeMs, 0)),
+            1.0f);
+    ds.Set(cloudPhaseSlot_, nativeCoastRoadCloudPhase
+            ? coastRoadCloudPhase : frame.cloudPhase);
+    if (dynamics != nullptr) {
+        dynamics->set |= WorldDynamicValues::CloudPhase;
+        dynamics->coastRoadCloudPhase = nativeCoastRoadCloudPhase;
+    }
+    setUniform1i(materialModeSlot_, materialMode);
+    if (instanceMaterial.water) {
+        const auto &captures = frame.materialWaterCaptures[instance.materialIndex];
+        for (unsigned slot = 0; slot < captures.size(); ++slot) {
+            const auto *capture = captures[slot];
+            activateTexture(19u + slot);
+            const bool native = materialMode == 20 || materialMode == 30 || materialMode == 33;
+            bindTexture(false, capture == nullptr ? 0u
+                    : capture->standIn != 0u ? capture->standIn
+                    : native ? capture->target->nativeColor : capture->target->color);
+            if (capture) ds.SetFloats(slot == 0u ? waterReflectionProjectionSlot_ : waterRefractionProjectionSlot_, capture->coordinates.data(), 4u, 3);
+            if (capture && dynamics != nullptr) {
+                dynamics->set |= slot == 0u ? WorldDynamicValues::WaterReflectionProjection
+                                            : WorldDynamicValues::WaterRefractionProjection;
+            }
+        }
+        activateTexture(0u);
+    }
+    setUniform1i(vertexColorIsPrelightSlot_,
+                instance.meshIndex < meshVertexColorIsPrelight_.size() &&
+                        meshVertexColorIsPrelight_[instance.meshIndex]
+                ? true : false);
+    setUniform1i(nativeWarpLightingSlot_,
+                nativeWarpLighting ? true : false);
+    setUniform1i(nativeWarpScreenShadowSlot_,
+                materialMode == 4 &&
+                        NativeWarpScreenUsesDirectionalShadow(
+                                scene_->materials[instance.materialIndex]
+                                        .sourcePath,
+                                vehicleRgbLightFromMap_)
+                ? true : false);
+    setUniform1i(nativeStartLogoSlot_,
+                nativeStartLogo ? true : false);
+    setUniform1i(nativeRoadGridSlot_,
+                nativeRoadGrid ? true : false);
+    setUniform1i(nativeWarpMaterialSlot_,
+                nativeWarpMaterial ? true : false);
+    auto materialAnimation = BaySignAnimation(
+            scene_->materials[instance.materialIndex].sourcePath,
+            shaderFunctionAdapterTimeMs_);
+    if (materialMode == 59) {
+        materialAnimation[0] = NativeStadiumStartLightPhase(
+                frame.state.racePresentationTimeMs);
+    }
+    ds.SetFloats(materialAnimationSlot_, materialAnimation.data(), 2u, 1);
+    if (dynamics != nullptr) {
+        dynamics->set |= WorldDynamicValues::MaterialAnimation;
+        dynamics->signPeriod = BaySignPeriod(scene_->materials[instance.materialIndex].sourcePath);
+    }
+    const glm::vec3 vdepEyeVisual = glm::vec3(
+            instanceDerived_->InverseModel(instanceIndex, model) *
+            glm::vec4(frame.camera.position, 1.0f));
+    ds.SetFloats(vdepEyeVisualSlot_, glm::value_ptr(vdepEyeVisual), 3u, 1);
+    if (dynamics != nullptr) {
+        dynamics->set |= WorldDynamicValues::SlotEye;
+        dynamics->inverseModel = instanceDerived_->InverseModel(instanceIndex, model);
+    }
+    if (materialMode == 63) {
+        const glm::vec3 nativeSunInVisual = glm::normalize(
+                glm::inverse(glm::mat3(model)) * -frame.sunDirection);
+        ds.SetFloats(spriteSunDirectionSlot_, glm::value_ptr(nativeSunInVisual), 3u, 1);
+    }
+    if (materialMode == 63 || materialMode == 64) {
+        ds.SetUnsigned(spriteAtlasGridSlot_, sourceMesh.spriteAtlasGridU, sourceMesh.spriteAtlasGridV);
+        setUniform1i(spriteUseAtlasSlot_,
+                     (sourceMesh.spriteFlags & 0x40u) != 0u);
+    }
+    ds.Set(vdepTreeMipMaxZSlot_, foreverviewer::NativeVDepMipMaximum(
+                        instance.lodFarDistance,
+                        frame.mips.projectionFactor));
+    if (dynamics != nullptr) dynamics->set |= WorldDynamicValues::VDepTreeMipMaxZ;
+    setUniform1i(vehicleMaterialSlot_,
+                vehicleMaterial ? true : false);
+    const char *materialDebug = frame.diagnostics.materialDebug;
+    setUniform1i(materialDebugModeSlot_, materialDebug != nullptr
+            ? std::atoi(materialDebug) : 0);
+    setUniform1i(receivesShadowsSlot_,
+                !captureLighting.shadows ||
+                !worldShadowMapsEnabled_ || !directionalLightCastsShadows_ || lowSunWithoutWorldShadows_ ||
+                        scene_->materials[instance.materialIndex].water ||
+                        NativeWorldDirectionalShadowReceiverRejected(
+                                instance.shadowReceiverGroupMask,
+                                scene_->materials[instance.materialIndex]
+                                        .shaderShadowReceiverGroupMask)
+                        ? false : true);
+    activateTexture(0u);
+    if (materialMode == 9) {
+        bindTexture(false, skyColorTexture_);
+        setUniform1i(hasTextureSlot_, true);
+    } else if (materialMode == 43 && skyCeilingTexture_ != 0u) {
+        bindTexture(false, skyCeilingTexture_);
+        setUniform1i(hasTextureSlot_, true);
+    } else if (useVehicleSkin) {
+        bindTexture(false, selectedVehicleSkinTexture);
+        setUniform1i(hasTextureSlot_, true);
+        setUniform1i(hasTextureSlot_, true);
+    } else if (textureIndex >= 0 &&
+        static_cast<std::size_t>(textureIndex) < textures_.size()) {
+        bindTextureWithLodBias(textureIndex, primaryLodBias);
+        setUniform1i(hasTextureSlot_, true);
+    } else {
+        bindTexture(false, 0u);
+        setUniform1i(hasTextureSlot_, false);
+    }
+    setUniform1i(spriteSlot_, mesh.sprite ? true : false);
+    const auto bindMaterialTexture = [&](
+            std::uint32_t unit, std::int32_t index, const vk::Constant & /* sampler, on unit */,
+            const vk::Constant &presentLocation, bool allowed) {
+        activateTexture(unit);
+        const bool present = allowed && index >= 0 &&
+                static_cast<std::size_t>(index) < textures_.size() &&
+                textures_[static_cast<std::size_t>(index)].name != 0u;
+        if (present) {
+            bindTextureWithLodBias(index, 0.0f);
+        } else {
+            bindTexture(false, 0u);
+        }
+        setUniform1i(presentLocation, present ? true : false);
+    };
+    bindMaterialTexture(2u, normalTextureIndex,
+                        normalTextureSlot_, hasNormalTextureSlot_,
+                        foreverviewer::NativeMaterialNormalTextureAllowed(
+                                materialMode, mesh.hasTangents) &&
+                                !(materialMode == 5 && worldSpecularSamplerSkips[3]));
+    bindMaterialTexture(3u, specularTextureIndex,
+                        specularTextureSlot_,
+                        hasSpecularTextureSlot_, true);
+    bindSampler(3u, materialGeneratedSpecularSamplers_[instance.materialIndex]);
+    bindMaterialTexture(4u, selfIllumTextureIndex,
+                        selfIllumTextureSlot_,
+                        hasSelfIllumTextureSlot_, true);
+    activateTexture(6u);
+    const bool hasArchivedLighting =
+            hasTextureIndex(lightingTextureIndex) &&
+            (mesh.hasUv1 || materialMode == 1);
+    bindTexture(false,
+                  vehicleMaterial && frame.hasLightFromMap
+                     ? lightFromMapColorTexture_
+                     : 0u);
+    if (vehicleMaterial && frame.hasLightFromMap) {
+        const auto &bitmaps = scene_->materials[instance.materialIndex].bitmaps;
+        const auto sampler = std::find_if(
+                bitmaps.begin(), bitmaps.end(), [](const auto &bitmap) {
+                    return bitmap.samplerName == "LightFromMap";
+                });
+        unitSampling().minLod = static_cast<float>(NativeLightFromMapSamplerMinLod(
+                        sampler != bitmaps.end() ? sampler->archivedSamplerFlags : 0u,
+                        !vehicleRgbLightFromMap_,
+                        VehicleLightFromMapAtlasSize / frame.lightFromMapAtlasGrid));
+    }
+    if (!vehicleMaterial && hasArchivedLighting) {
+        bindTextureWithLodBias(lightingTextureIndex, 0.0f);
+    }
+    setUniform1i(hasLightingTextureSlot_,
+                hasArchivedLighting
+                ? true : false);
+    setUniform1i(generatedLightingSlot_,
+                hasGeneratedLighting &&
+                        (nativeDaySpecular || !nativeAmbientOcclusion) &&
+                        !(nativeDaySpecular && worldSpecularSamplerSkips[0])
+                        ? true : false);
+    bindMaterialTexture(7u, fresnelTextureIndex,
+                        fresnelTextureSlot_,
+                        hasFresnelTextureSlot_, true);
+    const auto bindAuxiliaryTexture = [&](
+            std::uint32_t unit, std::int32_t index,
+            const vk::Constant & /* sampler, on unit */) {
+        activateTexture(unit);
+        if (hasTextureIndex(index)) {
+            bindTextureWithLodBias(index, 0.0f);
+        } else {
+            bindTexture(false, 0u);
+        }
+    };
+    if (vehicleMaterial) {
+        bindMaterialTexture(9u, dirtTextureIndex,
+                            dirtTextureSlot_,
+                            hasDirtTextureSlot_, true);
+        bindMaterialTexture(10u, translucentTextureIndex,
+                            translucentTextureSlot_,
+                            hasTranslucentTextureSlot_, true);
+    } else {
+        bindMaterialTexture(9u, -1, dirtTextureSlot_,
+                            hasDirtTextureSlot_, false);
+        const bool bayInterior = materialMode == 32;
+        bindMaterialTexture(10u, bayInterior ? translucentTextureIndex : -1,
+                            translucentTextureSlot_,
+                            hasTranslucentTextureSlot_, bayInterior);
+        bindAuxiliaryTexture(9u, blend2TextureIndex,
+                             blend2TextureSlot_);
+        if (!bayInterior)
+            bindAuxiliaryTexture(10u, blendMaskTextureIndex,
+                                 blendMaskTextureSlot_);
+        if (materialMode == 43 && skyTexture_ != 0u) {
+            activateTexture(9u);
+            bindTexture(false, skyTexture_);
+        }
+    }
+    bindAuxiliaryTexture(11u, stripeTextureIndex,
+                         stripeTextureSlot_);
+    // The live VHigh PC3 permutation binds the material's packed Lighting
+    // bitmap here: RGB is the additive directional term and alpha is the
+    // authored occlusion multiplier. The separately named Occlusion map is
+    // used by lower-quality/source permutations, not f52bce95.
+    if (materialMode == 60 && cloudLightOccTexture_ != 0u) {
+        activateTexture(12u);
+        bindTexture(false, cloudLightOccTexture_);
+    } else {
+        const bool packedGeneratedPreLight =
+                hasGeneratedLighting && lightMapTexturePackedAd_ &&
+                !hasTextureIndex(preLightTextureIndex);
+        const std::int32_t worldLightingInputIndex =
+                (materialMode == 5 || materialMode == 36) &&
+                        (packedGeneratedPreLight || nativeAmbientOcclusion) &&
+                        !nativeWarpLighting
+                ? occlusionTextureIndex
+                : NativeWorldLightingInputIndex(
+                          materialMode, lightingTextureIndex,
+                          occlusionTextureIndex);
+        bindAuxiliaryTexture(12u,
+                             worldLightingInputIndex,
+                             occlusionTextureSlot_);
+    }
+    activateTexture(13u);
+    const std::uint32_t selectedPreLightTexture =
+            hasTextureIndex(preLightTextureIndex)
+            ? textures_[static_cast<std::size_t>(
+                      preLightTextureIndex)].name
+            : ((materialMode == 2 || materialMode == 3 ||
+                materialMode == 5 || materialMode == 36 || materialMode == 61 ||
+                materialMode == 62 ||
+                (materialMode >= 49 && materialMode <= 53))
+                       ? lightMapTexture_ : 0u);
+    bindTexture(false, selectedPreLightTexture);
+    setUniform1i(
+            packedPreLightSlot_,
+            nativeDaySpecular || nativeAmbientOcclusion || (lightMapTexturePackedAd_ &&
+                    selectedPreLightTexture == lightMapTexture_ &&
+                    selectedPreLightTexture != 0u)
+                    ? true : false);
+    bindAuxiliaryTexture(14u, maskTextureIndex,
+                         maskTextureSlot_);
+    activateTexture(8u);
+    // TDiffG PX2 CSpecL_Pixel binds the launcher-quality, physically
+    // rebased DefaultClouds resource. Native terrain captures expose mip
+    // 3 as a 64-square texture rather than the full VHigh mood texture.
+    const bool usesRebasedCloudTexture = vehicleMaterial ||
+            materialMode == 14;
+    const std::uint32_t selectedCloudTexture = usesRebasedCloudTexture
+            ? vehicleCloudTexture_ : cloudTexture_;
+    bindTexture(false,
+                  hasGeneratedLighting || hasArchivedLighting ||
+                          materialMode != 0
+                  ? selectedCloudTexture : 0u);
+    setUniform1i(skipCloudTextureSlot_, NativeWorldSkipsPlainSampler(
+            scene_->materials[instance.materialIndex].shaderPasses.size(),
+            cloudFileGenKind_) ? true : false);
+    setUniform1i(hasCloudTextureSlot_,
+                (hasGeneratedLighting || hasArchivedLighting ||
+                 materialMode != 0) && selectedCloudTexture != 0u
+                ? true : false);
+    activateTexture(5u);
+    if (reflective && reflectionTexture == environmentTexture_) {
+        // Native Bay optical samplers bind all nine levels of the
+        // 256-square cube with MAXMIPLEVEL zero (RecordSamplerStates).
+        // Retain the existing selection for other world permutations:
+        // base level 3, sampled from its copy.
+        const bool nativeBayCube = NativeBayProgramPairMatches(
+                scene_->materials[instance.materialIndex].shaderPasses,
+                materialMode);
+        const bool allLevels = vehicleMaterial || nativeBayCube || materialMode == 42;
+        bindTexture(true, allLevels ? environmentTexture_ : environmentTextureFromLevel3_);
+        if (materialMode == 42) bindSampler(5u, materialEnvironmentCubeSamplers_[instance.materialIndex]);
+        if (frame.diagnostics.traceNativeWorldState && nativeBayCube) {
+            std::fprintf(stderr,
+                    "native-bay-cube instance=%zu mode=%d base-level=%d\n",
+                    instanceIndex, materialMode, allLevels ? 0 : 3);
+        }
+    } else {
+        bindTexture(true,
+                      reflective ? reflectionTexture : 0u);
+    }
+    setUniform1i(hasEnvironmentTextureSlot_,
+                reflective ? true : false);
+    ds.Set(environmentStrengthSlot_, reflectionStrength);
+    const bool hasParaSphere = hasTextureIndex(paraSphereTextureIndex) &&
+            textures_[static_cast<std::size_t>(
+                    paraSphereTextureIndex)].cube;
+    activateTexture(22u);
+    bindTexture(true, hasParaSphere
+            ? textures_[static_cast<std::size_t>(
+                      paraSphereTextureIndex)].name
+            : 0u);
+    activateTexture(15u);
+    bindTexture(true,
+                  NativeWorldUsesSoftEnvironment(materialMode)
+                          ? ambientCubeTexture_ : 0u);
+    const bool hasCubeInvHemi = vehicleMaterial &&
+            hasTextureIndex(cubeInvHemiTextureIndex) &&
+            textures_[static_cast<std::size_t>(
+                    cubeInvHemiTextureIndex)].cube;
+    const bool hasNormalizationCube = (materialMode == 24 || materialMode == 25 || materialMode == 55) &&
+            hasTextureIndex(normalizationCubeTextureIndex) &&
+            textures_[static_cast<std::size_t>(normalizationCubeTextureIndex)].cube;
+    activateTexture(16u);
+    bindTexture(true, hasNormalizationCube
+            ? textures_[static_cast<std::size_t>(normalizationCubeTextureIndex)].name
+            : hasCubeInvHemi
+            ? textures_[static_cast<std::size_t>(
+                      cubeInvHemiTextureIndex)].name
+            : 0u);
+    setUniform1i(hasNormalizationCubeSlot_, hasNormalizationCube);
+    activateTexture(17u);
+    bindTexture(false,
+                  hasCubeInvHemi ? hemiSpecTexture_ : 0u);
+    setUniform1i(hasHemiSpecSlot_,
+                hasCubeInvHemi ? true : false);
+    activateTexture(18u);
+    if (hasTextureIndex(skyHorizonTextureIndex)) {
+        bindTextureWithLodBias(skyHorizonTextureIndex, 0.0f);
+    } else {
+        bindTexture(false, 0u);
+    }
+    activateTexture(21u);
+    bindTexture(false,
+                  materialMode == 22 ? vdepColorTexture_ : 0u);
+    ds.SetFloats(skyCloudsMinSlot_, skyCloudsMin_, 3u, 1);
+    ds.SetFloats(skyCloudsMaxSlot_, skyCloudsMax_, 3u, 1);
+    std::array<float, 6u> skyTransform = materialMode == 43
+            ? materialSkyCloudTransforms_[instance.materialIndex]
+            : materialSkyGradientTransforms_[instance.materialIndex];
+    if (materialMode == 43) {
+        if (const auto &function = materialSkyCloudFunctions_[instance.materialIndex]) {
+            if (const auto xy = NativeShaderUvType4Transform(function->base, function->velocity,
+                        function->scale, NativeShaderUvTimePhase(shaderFunctionAdapterTimeMs_, function->period),
+                        function->signalFlags)) {
+                skyTransform = *xy;
+                if (dynamics != nullptr) dynamics->uncacheable = true;
+            }
+        }
+    }
+    const std::array<float, 3u> skyGradientU{
+            skyTransform[0], skyTransform[2], skyTransform[4]};
+    const std::array<float, 3u> skyGradientV{
+            skyTransform[1], skyTransform[3], skyTransform[5]};
+    ds.SetFloats(skyGradientUSlot_, skyGradientU.data(), 3u, 1);
+    ds.SetFloats(skyGradientVSlot_, skyGradientV.data(), 3u, 1);
+    const auto worldSamplerBindings =
+            NativeWorldMaterialSamplerBindings(materialMode);
+    const bool worldSamplerAnisotropy =
+            !worldSamplerBindings.front().samplerName.empty() &&
+            frame.anisotropicFilteringSupported;
+    const auto requestsAnisotropy = [&](std::string_view samplerName,
+                                        std::int32_t index) {
+        const auto &bitmaps =
+                scene_->materials[instance.materialIndex].bitmaps;
+        const auto sampler = std::find_if(
+                bitmaps.begin(), bitmaps.end(), [&](const auto &bitmap) {
+                    return bitmap.samplerName == samplerName;
+                });
+        if (sampler != bitmaps.end()) {
+            return NativeWorldUsesAnisotropicSampler(
+                    sampler->archivedSamplerFlags,
+                    sampler->archivedFlags50);
+        }
+        return hasTextureIndex(index) &&
+                textures_[static_cast<std::size_t>(index)].anisotropic;
+    };
+    const bool promoteWorldTrilinear = NativeWorldPromotesTrilinear(
+            nativeWarpLighting, nativeStartLogo, transparent);
+    const auto worldSamples = [&](std::string_view samplerName,
+                                  std::int32_t index, float maximum) {
+        return NativeWorldSamplerAnisotropy(
+                requestsAnisotropy(samplerName, index), promoteWorldTrilinear,
+                static_cast<float>(anisotropicSampleCount_), maximum);
+    };
+    // Mode 4's first two texture roles are Advert and Mask, not the
+    // Diffuse and Normal roles used by the world specular family.
+    const bool screenMaterial = materialMode == 4;
+    ds.Set(worldTextureAnisotropicSlot_, worldSamples(screenMaterial ? "Advert" : "Diffuse",
+                             textureIndex,
+                             anisotropicSampleCount_) > 1.0f, worldSamples(screenMaterial ? "Mask" : "Normal",
+                             screenMaterial ? maskTextureIndex
+                                            : normalTextureIndex,
+                             anisotropicSampleCount_) > 1.0f, worldSamples("Specular", specularTextureIndex,
+                             anisotropicSampleCount_) > 1.0f);
+    // Sampling this draw gives a material texture on a unit: its own,
+    // changed for the draw only.
+    const auto textureSamplingAt = [&](std::uint32_t unit, std::int32_t index) -> vk::SamplerDesc * {
+        if (!hasTextureIndex(index)) return nullptr;
+        activateTexture(unit);
+        bindTexture(false, textures_[static_cast<std::size_t>(index)].name);
+        return &unitSampling();
+    };
+    const auto samplerTextureIndex = [&](unsigned unit) -> std::int32_t {
+        switch (unit) {
+        case 0u: return textureIndex;
+        case 2u: return normalTextureIndex;
+        case 3u: return specularTextureIndex;
+        case 4u: return selfIllumTextureIndex;
+        case 9u: return blend2TextureIndex;
+        case 10u: return translucentTextureIndex;
+        case 14u: return maskTextureIndex;
+        default: return -1;
+        }
+    };
+    if (materialMode == 22) {
+        constexpr std::array<VkSamplerAddressMode, 4u> addresses{
+                VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER};
+        for (std::size_t i = 0u; i < worldSamplerBindings.size(); ++i) {
+            const auto &binding = worldSamplerBindings[i];
+            const auto index = samplerTextureIndex(binding.textureUnit);
+            if (binding.samplerName.empty() || !hasTextureIndex(index)) continue;
+            const auto sampler = std::find_if(
+                    instanceMaterial.bitmaps.begin(), instanceMaterial.bitmaps.end(),
+                    [&](const auto &bitmap) {
+                        return bitmap.samplerName == binding.samplerName;
+                    });
+            if (sampler == instanceMaterial.bitmaps.end()) continue;
+            // VDep's FenceA and FadeXZ inherit independent bitmap defaults.
+            const auto address = NativeWorldSamplerAddress(
+                    sampler->archivedSamplerFlags, sampler->archivedFlags4c);
+            vk::SamplerDesc &sampling = *textureSamplingAt(binding.textureUnit, index);
+            sampling.addressU = addresses[address[0]];
+            sampling.addressV = addresses[address[1]];
+            sampling.lodBias = NativeWorldSamplerLodBias(
+                    sampler->archivedSamplerFlags,
+                    sampler->archivedMipMapLodBias,
+                    sampler->archivedBitmapMipMapLodBias);
+        }
+    }
+    if (worldSamplerAnisotropy) {
+        const float maximum = frame.maximumAnisotropy;
+        for (const auto &binding : worldSamplerBindings) {
+            if (binding.samplerName.empty()) continue;
+            const std::int32_t index = samplerTextureIndex(binding.textureUnit);
+            if (vk::SamplerDesc *sampling = textureSamplingAt(binding.textureUnit, index)) {
+                sampling->anisotropy = worldSamples(binding.samplerName, index, maximum);
+            }
+        }
+    }
+    const auto setTextureAddress = [&](std::uint32_t unit, std::int32_t index,
+                                       VkSamplerAddressMode wrapS, VkSamplerAddressMode wrapT) {
+        if (vk::SamplerDesc *sampling = textureSamplingAt(unit, index)) {
+            sampling->addressU = wrapS;
+            sampling->addressV = wrapT;
+        }
+    };
+    if (materialMode == 5 || materialMode == 36) {
+        // The native start-road draw is intentionally asymmetric:
+        // stages 0-2 wrap U but clamp V. This keeps its mirrored mesh
+        // seam on the neutral top row instead of blending the green
+        // opposite edge. Other mode-5 maps wrap both axes, while the
+        // start logo clamps both.
+        const VkSamplerAddressMode wrapS = nativeStartLogo
+                ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        const VkSamplerAddressMode wrapT = nativeStartLogo || nativeRoadMain
+                ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        setTextureAddress(0u, textureIndex, wrapS, wrapT);
+        setTextureAddress(2u, normalTextureIndex, wrapS, wrapT);
+        setTextureAddress(3u, specularTextureIndex, wrapS, wrapT);
+    }
+    // The native PC3 Fresnel sampler clamps grazing view directions, as
+    // both captured vehicle Fresnel stages do (Repeat wraps negative
+    // reflected Z on the side glass).
+    if ((NativeWorldUsesClampedFresnel(materialMode) && hasTextureIndex(fresnelTextureIndex)) ||
+        materialMode == 7 || materialMode == 8) {
+        setTextureAddress(7u, fresnelTextureIndex, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                          VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    }
+    activateTexture(0u);
+    const auto surfaceSamplerBindings = NativeWorldSurfaceSamplerBindings(materialMode);
+    for (std::size_t slot = 0; slot < surfaceSamplerBindings.size(); ++slot) {
+        const auto &sampler = materialSurfaceSamplers_[instance.materialIndex][slot];
+        if (sampler) bindSampler(surfaceSamplerBindings[slot].textureUnit, sampler);
+    }
+    const auto classicSamplerBindings = NativeWorldClassicSamplerBindings(materialMode);
+    for (std::size_t slot = 0u; slot < classicSamplerBindings.size(); ++slot) {
+        if (!classicSamplerBindings[slot].samplerName.empty())
+            bindSampler(classicSamplerBindings[slot].textureUnit,
+                        materialClassicSamplers_[instance.materialIndex][slot]);
+    }
+    const auto waterSamplerBindings = NativeWorldWaterSamplerBindings(materialMode);
+    for (std::size_t slot = 0u; slot < waterSamplerBindings.size(); ++slot) {
+        if (!waterSamplerBindings[slot].samplerName.empty())
+            bindSampler(waterSamplerBindings[slot].textureUnit,
+                        materialWaterSamplers_[instance.materialIndex][slot]);
+    }
+    if (materialMode == 60 || materialMode == 63 || materialMode == 64) {
+        // Both native atlas paths clamp U/V with trilinear, non-anisotropic
+        // sampling.
+        bindSampler(0u, cloudAtlasSampler_);
+    }
+    const auto &drawBitmaps =
+            scene_->materials[instance.materialIndex].bitmaps;
+    const bool pointAdvert = materialMode == 4 &&
+            hasTextureIndex(textureIndex) &&
+            std::any_of(drawBitmaps.begin(), drawBitmaps.end(),
+                        [](const auto &bitmap) {
+                return bitmap.samplerName == "Advert" &&
+                        NativeWorldUsesPointSampler(
+                                bitmap.archivedSamplerFlags);
+            });
+    if (pointAdvert) {
+        // TSelfI TDiffA PX2 preserves the Advert keeper's point filter.
+        vk::SamplerDesc &sampling = unitSampling();
+        sampling.minFilter = sampling.magFilter = VK_FILTER_NEAREST;
+        sampling.mipmap = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    }
+    if (mesh.sprite || materialDoubleSided_[instance.materialIndex]) {
+        ds.CullEnable(false);
+    } else {
+        ds.CullEnable(true);
+    }
+    // The mesh's vertex input, with the unit vectors it was packed with,
+    // and this draw's sprite streams and sorted indices.
+    const bool cachedNativeVectors = nativeUnitVectorCompression && mesh.hasNativeUnitVectorInput;
+    vk::VertexInputState &input = ds.Vertices();
+    sharedGeometry = mesh.shared && spritePositions.buffer == VK_NULL_HANDLE &&
+            spriteColors.buffer == VK_NULL_HANDLE && (!cachedNativeVectors || mesh.sharedNativeVectors);
+    if (sharedGeometry) {
+        input = cachedNativeVectors ? sharedNativeUnitVectorInputs_[mesh.packedColor]
+                                    : sharedVertexInputs_[mesh.packedColor];
+    } else {
+        input = cachedNativeVectors ? mesh.nativeUnitVectorInput : mesh.vertexInput;
+    }
+    if (spritePositions.buffer != VK_NULL_HANDLE) {
+        input.buffers[SpritePositionBinding] = spritePositions.buffer;
+        input.offsets[SpritePositionBinding] = spritePositions.offset;
+    }
+    if (spriteColors.buffer != VK_NULL_HANDLE) {
+        input.buffers[SpriteColorBinding] = spriteColors.buffer;
+        input.offsets[SpriteColorBinding] = spriteColors.offset;
+    }
+    SortedSpriteIndices::Apply(&mesh, input, frame.spriteFrame);
+    const bool hasGeneratedPrelight =
+            ((materialMode >= 13 && materialMode <= 19) ||
+             materialMode == 24 || materialMode == 25 || materialMode == 29 ||
+             materialMode == 31 || materialMode == 32 ||
+             materialMode == 38 || materialMode == 42 || materialMode == 46 || materialMode == 48) &&
+            instanceIndex < worldVertexPrelightOffsets_.size() &&
+            worldVertexPrelightOffsets_[instanceIndex] !=
+                    std::numeric_limits<std::size_t>::max();
+    setUniform1i(hasGeneratedPrelightSlot_, hasGeneratedPrelight);
+    setUniform1i(worldSpacePrelightSlot_, hasGeneratedPrelight &&
+            worldPackedInstances_[instanceIndex]);
+    bool useTransTreeMip = false;
+    float transTreeMipAlpha = 1.0f;
+    if (materialMode == 38 && (hasGeneratedPrelight || nativeNormYDiffusePrelight) &&
+        scene_->materials[instance.materialIndex].shaderTransTreeMipEnabled) {
+        const bool packed = instanceIndex < worldPackedInstances_.size() &&
+                worldPackedInstances_[instanceIndex];
+        if (packed || instance.mipBindings.empty()) {
+            // AddNewPacked creates a parentless TreePacked; the native
+            // GenColorAlpha constant keeps its default one.
+            useTransTreeMip = true;
+        } else {
+            // The alpha follows the mip selection each frame: a value
+            // of the frame; the shading differs without a fresh one
+            // (frames where that changes draw it by its code).
+            const auto &nearest = instance.mipBindings.back();
+            const bool main = frame.visibility.TreeMipFromMain(nearest.selectorIndex);
+            const std::optional<float> alpha = frame.visibility.TreeMipAlpha(nearest.selectorIndex, main);
+            if (alpha) {
+                useTransTreeMip = true;
+                transTreeMipAlpha = *alpha;
+            }
+            if (dynamics != nullptr) {
+                dynamics->set |= WorldDynamicValues::TreeMipAlpha;
+                dynamics->treeMipSelector = nearest.selectorIndex;
+                dynamics->treeMipMain = main;
+                dynamics->treeMipFresh = alpha.has_value();
+            }
+        }
+    }
+    setUniform1i(useTransTreeMipSlot_, useTransTreeMip);
+    ds.Set(transTreeMipAlphaSlot_, transTreeMipAlpha);
+    // An unproved/stale MIP constant must not masquerade as native alpha.
+    const bool nativeDiffusePrelightReady = nativeBaseDiffusePrelight &&
+            (!nativeNormYDiffusePrelight || !instanceMaterial.shaderTransTreeMipEnabled || useTransTreeMip);
+    setUniform1i(nativeBaseDiffusePrelightSlot_, nativeDiffusePrelightReady);
+    if (frame.diagnostics.traceWorldPrelight &&
+        (materialMode == 17 || materialMode == 19 || materialMode == 31 ||
+         materialMode == 32 || materialMode == 38)) {
+        std::fprintf(stderr,
+                "world-prelight instance=%zu mesh=%u generated=%d packed=%d "
+                "selector=%u mip-alpha-enabled=%d mip-alpha=%a native-normy=%d native-diffuse=%d\n",
+                instanceIndex, instance.meshIndex, hasGeneratedPrelight,
+                instanceIndex < worldPackedInstances_.size() &&
+                        worldPackedInstances_[instanceIndex],
+                instance.mipBindings.empty() ? UINT32_MAX
+                        : instance.mipBindings.back().selectorIndex,
+                useTransTreeMip, static_cast<double>(transTreeMipAlpha),
+                nativeNormYDiffusePrelight, nativeDiffusePrelightReady);
+    }
+    // Per-instance streams: generated prelight colors (10), packed
+    // world positions (11) and tunnel normals (13). They follow the
+    // mesh's own vertex numbering: with the shared geometry the
+    // program reads the first two from the storage blocks at the
+    // mesh's place in it (uStreamPull; drawInstancesAfter binds the
+    // blocks); tunnel normals keep the mesh's own buffers.
+    static const bool streamPullOff = std::getenv("FOREVERVIEWER_STREAM_PULL") != nullptr &&
+            std::strcmp(std::getenv("FOREVERVIEWER_STREAM_PULL"), "0") == 0;
+    const bool pullStreams = !streamPullOff && sharedGeometry && !nativeTunnelReflection && streamBlocksBound &&
+            (hasGeneratedPrelight || hasPackedPosition) && streamPullSlot_.Valid() &&
+            drawDataBindings_[1] >= 0 && drawDataBindings_[2] >= 0;
+    if (sharedGeometry && !pullStreams && (hasGeneratedPrelight || hasPackedPosition || nativeTunnelReflection)) {
+        sharedGeometry = false;
+        input = cachedNativeVectors ? mesh.nativeUnitVectorInput : mesh.vertexInput;
+        SortedSpriteIndices::Apply(&mesh, input, frame.spriteFrame);
+    }
+    std::array<int, 4> streamPull{};
+    if (pullStreams) {
+        const auto shift = static_cast<std::int64_t>(mesh.sharedFirstVertex);
+        if (hasGeneratedPrelight) {
+            streamPull[0] = static_cast<int>(
+                    static_cast<std::int64_t>(worldVertexPrelightOffsets_[instanceIndex] / 4u) - shift);
+            streamPull[2] = 1;
+        }
+        if (hasPackedPosition) {
+            streamPull[1] = static_cast<int>(
+                    static_cast<std::int64_t>(worldPackedPositionOffsets_[instanceIndex]) - shift);
+            streamPull[3] = 1;
+        }
+    }
+    ds.Set(streamPullSlot_, streamPull[0], streamPull[1], streamPull[2], streamPull[3]);
+    if (hasGeneratedPrelight && !pullStreams) {
+        input.Binding(PrelightBinding, gpu_->Handle(worldVertexPrelightBuffer_),
+                      worldVertexPrelightOffsets_[instanceIndex], 4u);
+        input.Attribute(10u, PrelightBinding, VK_FORMAT_B8G8R8A8_UNORM, 0u);
+    } else {
+        input.RemoveAttribute(10u);
+    }
+    setUniform1i(hasPackedWorldPositionSlot_, hasPackedWorldPosition);
+    if (hasPackedPosition && !pullStreams) {
+        input.Binding(PackedPositionBinding, gpu_->Handle(worldPackedPositionBuffer_),
+                      worldPackedPositionOffsets_[instanceIndex] * 3u * sizeof(float), 3u * sizeof(float));
+        input.Attribute(11u, PackedPositionBinding, VK_FORMAT_R32G32B32_SFLOAT, 0u);
+    } else {
+        input.RemoveAttribute(11u);
+    }
+    if (nativeTunnelReflection) {
+        input.Binding(TunnelNormalBinding, gpu_->Handle(tunnelPackedNormalBuffer_),
+                      tunnelPackedNormalOffsets_[instanceIndex] * sizeof(std::uint32_t), sizeof(std::uint32_t));
+        input.Attribute(13u, TunnelNormalBinding, VK_FORMAT_A2B10G10R10_SNORM_PACK32, 0u);
+    } else {
+        input.RemoveAttribute(13u);
+    }
+    if (nativeUnitVectorCompression && !cachedNativeVectors) {
+        SetUnitVectorAttributes(input, gpu_->Handle(mesh.nativeUnitVectorBuffer));
+    }
+    if (materialMode == 26) {
+        // The native fixed-function rear-light draw uses D3DCMP_LESSEQUAL.
+        // Its D24 value is equal to the body at parts of the inset lamp
+        // surface, so the stricter vehicle compare hides the housing.
+        ds.DepthCompare(VK_COMPARE_OP_LESS_OR_EQUAL);
+    }
+    // D3D9's fixed-point depth interpolator keeps a shallow inner body
+    // triangle in front where OpenGL reverses two values separated by
+    // less than one millionth. A tiny slope term reproduces that ordering
+    // without applying a constant bias to the body against the world.
+    if (nativeMainVehicleBody || nativeStartRoadBorder) {
+        ds.PolygonOffsetEnable(true);
+        if (nativeStartRoadBorder) {
+            // D3D's fixed-point interpolation keeps the coplanar border
+            // in front of the start-logo quad by thirteen D24 units.
+            ds.PolygonOffsetValues(0.0f, -13.0f);
+        } else {
+            ds.PolygonOffsetValues(0.0006f, 0.0f);
+        }
+    }
+    if (nativeWorldState != nullptr) {
+        BindNativeWorldState(*nativeWorldState, ds);
+    }
+    if (headlightPassActive_) {
+        // The headlight pass adds its term to what the scene drew;
+        // a translucent surface's, weighed by its output alpha.
+        ds.BlendEnable(true);
+        // An opaque CSpecL receiver's projector program writes
+        // LightReflect * gloss as its alpha (the lamp reflections'
+        // mask); the others leave the alpha as drawn.
+        const bool writesReflectAlpha = !instanceMaterial.transparent &&
+                (materialMode == 13 || materialMode == 14) &&
+                !materialSelfIllumCSpecL_[instance.materialIndex];
+        ds.BlendFuncSeparate(instanceMaterial.transparent ? VK_BLEND_FACTOR_SRC_ALPHA : VK_BLEND_FACTOR_ONE,
+                             VK_BLEND_FACTOR_ONE,
+                             writesReflectAlpha ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ZERO,
+                             writesReflectAlpha ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE);
+        // Bay's glass (mode 32) feeds the projector into its reflection
+        // weight, so its pass redraws the whole opaque result instead.
+        if (materialMode == 32 && !instanceMaterial.transparent) ds.BlendEnable(false);
+        ds.DepthWrite(false);
+    }
+    const NativeMainRasterScope nativeRasterScope(ds, nativeRaster,
+            frame.pass.water.viewProjection != nullptr ? frame.pass.water.width : frame.width,
+            frame.pass.water.viewProjection != nullptr ? frame.pass.water.height : frame.height,
+            frame.pass.water.topOrigin);
+    bool authoredDrawn = false;
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    const auto &retained = materialAuthoredWorld_[instance.materialIndex];
+    if (retained && frame.pass.mainSceneColor && nativeRaster && nativeDiffuseIndex >= 0 && !debugInstance && !frame.pass.water.fogPass && !headlightPassActive_ && !deferredPrepassActive_ &&
+            !sourceMesh.sprite && !instance.dynamicVehicle && !instance.dynamicCloud) {
+        const VkBuffer vertices = gpu_->Handle(mesh.vertexBuffer);
+        std::array<AuthoredVertexStream, 4> streams{{
+            {EPlugVDcl_Position, EPlugVDclType_Float3, vertices, sizeof(GpuVertex), offsetof(GpuVertex, position)},
+            {EPlugVDcl_Normal, EPlugVDclType_Float3, vertices, sizeof(GpuVertex), offsetof(GpuVertex, normal)},
+            {EPlugVDcl_Color0, mesh.packedColor ? EPlugVDclType_ColorD3D : EPlugVDclType_Float4,
+                    vertices, sizeof(GpuVertex), offsetof(GpuVertex, color)},
+            {EPlugVDcl_TexCoord0, EPlugVDclType_Float2, vertices, sizeof(GpuVertex), offsetof(GpuVertex, uv)}}};
+        if (visualCoordinates == 2 || visualCoordinates == 3) {
+            streams[0].buffer = gpu_->Handle(worldPackedPositionBuffer_);
+            streams[0].stride = 3 * sizeof(float);
+            streams[0].offset = worldPackedPositionOffsets_[instanceIndex] * 3 * sizeof(float);
+        }
+        if (nativeUnitVectorCompression) {
+            streams[1].type = EPlugVDclType_Dec3N;
+            streams[1].buffer = gpu_->Handle(mesh.nativeUnitVectorBuffer);
+            streams[1].stride = sizeof(GpuNativeUnitVectors);
+            streams[1].offset = offsetof(GpuNativeUnitVectors, packed);
+        }
+        AuthoredWorldPass::Draw draw;
+        draw.streams = streams.data(); draw.streamCount = streams.size();
+        draw.indices = gpu_->Handle(mesh.indexBuffer); draw.count = mesh.indexCount;
+        draw.alphaTest = {static_cast<std::uint32_t>(alphaTest.compare + 2),
+                static_cast<std::uint32_t>(std::lround(alphaTest.reference * 255.0f)), 0u};
+        draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
+            if (request.definition == 0u && request.usage == 0u && count == 4u) {
+                std::array<std::array<float, 4>, 4> rows;
+                for (std::size_t row = 0; row < 4; ++row)
+                    for (std::size_t column = 0; column < 4; ++column)
+                        rows[row][column] = modelViewProjection[column][row];
+                std::memcpy(words, rows.data(), sizeof rows);
+                return true;
+            }
+            if (request.definition == 152u && request.usage == 1u && count == 2u && cloudUv) {
+                const auto rows = NativeProjectedCloudUvRows(cloudWorld, *cloudUv);
+                std::memcpy(words, rows.data(), sizeof rows);
+                return true;
+            }
+            return retained->LoadUvConstants(request, words, count);
+        };
+        const std::optional<vk::SamplerDesc> diffuseSampler = unitSamplers[0];
+        draw.texture = [&](const NativeAuthoredSampler &sampler, CPlugBitmapAddress &)
+                -> std::optional<AuthoredShaderTextureBinding> {
+            if (sampler.dimension != 1u) return {};
+            if (sampler.name == "Diffuse") return AuthoredShaderTextureBinding{0u,
+                    textures_[static_cast<std::size_t>(nativeDiffuseIndex)].name,
+                    materialAuthoredTSelfI_[instance.materialIndex]
+                        ? materialAuthoredTSelfISamplers_[instance.materialIndex][0] : diffuseSampler};
+            if (sampler.name == "Clouds" && cloudUv && materialAuthoredTSelfI_[instance.materialIndex])
+                return AuthoredShaderTextureBinding{0u, nativeCloudTexture_,
+                        materialAuthoredTSelfISamplers_[instance.materialIndex][1]};
+            return {};
+        };
+        std::string diagnostic;
+        applyUnits();
+        authoredDrawn = retained->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, &diagnostic) &&
+                retained->DrawElements(draw, &diagnostic);
+        if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+            std::fprintf(stderr, "authored-world-draw instance=%zu material=%u drawn=%d diagnostic=%s\n",
+                    instanceIndex, instance.materialIndex, authoredDrawn, diagnostic.c_str());
+    }
+    const auto &authored = materialAuthoredPreLight_[instance.materialIndex];
+    if (!authoredDrawn && authored && frame.pass.mainSceneColor && nativeRaster && nativeDiffuseRows && !debugInstance && !frame.pass.water.fogPass && !headlightPassActive_ && !deferredPrepassActive_ &&
+            !sourceMesh.sprite && !instance.dynamicVehicle && !instance.dynamicCloud) {
+        AuthoredPreLight::Draw draw;
+        draw.alphaTest = {static_cast<std::uint32_t>(alphaTest.compare + 2),
+                static_cast<std::uint32_t>(std::lround(alphaTest.reference * 255.0f)), 0};
+        for (std::size_t row = 0; row < 4; ++row)
+            for (std::size_t column = 0; column < 4; ++column)
+                draw.cameraRows[row][column] = modelViewProjection[column][row];
+        const VkBuffer vertices = gpu_->Handle(mesh.vertexBuffer);
+        draw.position = {vertices, sizeof(GpuVertex), offsetof(GpuVertex, position)};
+        if (visualCoordinates == 2 || visualCoordinates == 3)
+            draw.position = {gpu_->Handle(worldPackedPositionBuffer_), 3 * sizeof(float),
+                    worldPackedPositionOffsets_[instanceIndex] * 3 * sizeof(float)};
+        draw.color = {vertices, sizeof(GpuVertex), offsetof(GpuVertex, color)};
+        draw.uv = {vertices, sizeof(GpuVertex), offsetof(GpuVertex, uv)};
+        draw.packedColor = mesh.packedColor;
+        draw.indices = gpu_->Handle(mesh.indexBuffer);
+        draw.count = mesh.indexCount;
+        draw.diffuse = textures_[static_cast<std::size_t>(textureIndex)].name;
+        draw.sampler = unitSamplers[0];
+        std::string diagnostic;
+        applyUnits();
+        authoredDrawn = authored->DrawElements(draw, &diagnostic);
+        if (!authoredDrawn)
+            std::fprintf(stderr, "Authored PreLight draw fallback: %s\n", diagnostic.c_str());
+        if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+            std::fprintf(stderr, "authored-prelight-draw instance=%zu material=%u drawn=%d coordinates=%d\n",
+                    instanceIndex, instance.materialIndex, authoredDrawn, visualCoordinates);
+    }
+    const auto &authoredCloud = materialAuthoredTSelfI_[instance.materialIndex];
+    if (!authoredDrawn && authoredCloud && materialMode == 47 && frame.pass.mainSceneColor && nativeRaster &&
+            nativeDiffuseIndex >= 0 && cloudUv && !debugInstance && !frame.pass.water.fogPass && !headlightPassActive_ && !deferredPrepassActive_ &&
+            !sourceMesh.sprite && !instance.dynamicVehicle && !instance.dynamicCloud) {
+        AuthoredTSelfI::Draw draw;
+        draw.alphaTest = {static_cast<std::uint32_t>(alphaTest.compare + 2),
+                static_cast<std::uint32_t>(std::lround(alphaTest.reference * 255.0f)), 0};
+        for (std::size_t row = 0; row < 4; ++row)
+            for (std::size_t column = 0; column < 4; ++column)
+                draw.cameraRows[row][column] = modelViewProjection[column][row];
+        // The loader uses the world pose of the submitted position stream,
+        // not the pre-merge placement of a visual packed into world/frame coordinates.
+        draw.cloudRows = NativeProjectedCloudUvRows(cloudWorld, *cloudUv);
+        const VkBuffer vertices = gpu_->Handle(mesh.vertexBuffer);
+        draw.position = {vertices, sizeof(GpuVertex), offsetof(GpuVertex, position)};
+        if (visualCoordinates == 2 || visualCoordinates == 3)
+            draw.position = {gpu_->Handle(worldPackedPositionBuffer_), 3 * sizeof(float),
+                    worldPackedPositionOffsets_[instanceIndex] * 3 * sizeof(float)};
+        draw.normal = {vertices, sizeof(GpuVertex), offsetof(GpuVertex, normal)};
+        draw.packedNormal = nativeUnitVectorCompression;
+        if (draw.packedNormal)
+            draw.normal = {gpu_->Handle(mesh.nativeUnitVectorBuffer), sizeof(GpuNativeUnitVectors),
+                    offsetof(GpuNativeUnitVectors, packed)};
+        draw.uv = {vertices, sizeof(GpuVertex), offsetof(GpuVertex, uv)};
+        draw.indices = gpu_->Handle(mesh.indexBuffer);
+        draw.count = mesh.indexCount;
+        draw.diffuse = textures_[static_cast<std::size_t>(nativeDiffuseIndex)].name;
+        draw.clouds = nativeCloudTexture_;
+        draw.diffuseSampler = materialAuthoredTSelfISamplers_[instance.materialIndex][0];
+        draw.cloudSampler = materialAuthoredTSelfISamplers_[instance.materialIndex][1];
+        std::string diagnostic;
+        applyUnits();
+        authoredDrawn = authoredCloud->DrawElements(draw, &diagnostic);
+        if (!authoredDrawn)
+            std::fprintf(stderr, "Authored TSelfI draw fallback: %s\n", diagnostic.c_str());
+        if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+            std::fprintf(stderr, "authored-tselfi-draw instance=%zu material=%u drawn=%d coordinates=%d clock=%u\n",
+                    instanceIndex, instance.materialIndex, authoredDrawn, visualCoordinates,
+                    materialCloudUvCaches_[instance.materialIndex].SelectedAdapterTimeMs().value_or(0u));
+    }
+#endif
+    if (frame.pass.water.fogPass) {
+        const auto index = materialWaterFogAlphaTextureIndices_[instance.materialIndex];
+        const auto shader = NativeWaterFog::Shader(visualCoordinates != 0,
+                NativeWaterFog::Tiled(scene_->water.has_value(), frame.waterZone.renderTileHeight),
+                materialPreparedShaderRequirements_[instance.materialIndex].value_or(
+                        instanceMaterial.shaderRequirementFlags), index >= 0);
+        ds.Set(waterFogHasAlphaSlot_, (shader & 1u) != 0u);
+        ds.Set(waterFogTiledSlot_, shader >= 30u);
+        activateTexture(0u);
+        bindTexture(false, index >= 0 ? textures_[index].name : 0u);
+        bindSampler(0u, materialWaterFogAlphaSamplers_[instance.materialIndex]);
+    }
+    if (frame.profile != nullptr && &ds == &MainState()) frame.profile->Count("draws");
+    if (!authoredDrawn && materialMode == 8 && !frame.pass.water.fogPass) {
+        ds.Set(vehicleGlassPassSlot_, 1);
+        ds.BlendFunc(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO);
+        drawMesh(mesh, false);
+        ds.Set(vehicleGlassPassSlot_, 2);
+        ds.BlendFunc(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE);
+        drawMesh(mesh, false);
+        ds.BlendFunc(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
+        ds.Set(vehicleGlassPassSlot_, 1);
+    } else if (!authoredDrawn) {
+        drawMesh(mesh, materialMode == 37);
+    }
+    // Later draws of the program but this function's set these.
+    ds.Set(hasPackedWorldPositionSlot_, false);
+    ds.Set(streamPullSlot_, 0, 0, 0, 0);
+    setUniform1i(nativeDiffuseRowsSlot_, false);
+    if (nativeUnitVectorCompression) setUniform1i(nativeUnitVectorCompressionSlot_, false);
+    if (materialMode == 26) {
+        ds.DepthCompare(VK_COMPARE_OP_LESS);
+    }
+    if (nativeMainVehicleBody || nativeStartRoadBorder || nativeWorldState != nullptr) {
+        ds.PolygonOffsetEnable(false);
+    }
+}
+
+}  // namespace foreverviewer

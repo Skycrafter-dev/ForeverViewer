@@ -1,0 +1,622 @@
+#include "app/viewer/draw/instance_recording.h"
+#include "app/viewer/draw/world_vertex_layout.h"
+#include "app/viewer/draw_profile.h"
+#include "app/viewer/frame/frame_camera.h"
+#include "app/viewer/frame/frame_clock.h"
+#include "app/viewer/frame/frame_context.h"
+#include "app/viewer/frame/frame_scheduler.h"
+#include "app/viewer/frame/instance_poses.h"
+#include "app/viewer/frame/instance_visibility.h"
+#include "app/viewer/frame/mip_selection.h"
+#include "app/viewer/frame/sub_visual_animation.h"
+#include "app/viewer/hud_timer.h"
+#include "app/viewer/instance_derived_values.h"
+#include "app/viewer/native_camera_projection.h"
+#include "app/viewer/native_cloud_light_occ.h"
+#include "app/viewer/native_screen_texture.h"
+#include "app/viewer/native_shader_uv.h"
+#include "app/viewer/native_visual_projection.h"
+#include "app/viewer/native_water_eye.h"
+#include "app/viewer/native_world_specular.h"
+#include "app/viewer/render_diagnostics.h"
+#include "app/viewer/renderer_internals.h"
+#include "app/viewer/renderer_shared.h"
+#include "app/viewer/renderer_vehicle_shadows.h"
+#include "app/viewer/renderer_water_capture.h"
+#include "app/viewer/standalone_lightmap_baker.h"
+#include "app/viewer/vdep_fence.h"
+#include "app/viewer/world_fog.h"
+#include "app/viewer/world_light_binding.h"
+#include "app/viewer/world_packets.h"
+
+#include <glm/gtc/type_ptr.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace foreverviewer {
+
+namespace sandbox = forevervalidator::experimental;
+
+namespace {
+
+// Ends a world-packet capture however the draw returns.
+struct PacketCaptureScope {
+    vk::DrawState &state;
+    ~PacketCaptureScope() {
+        state.Capture(nullptr);
+        dynamicsCapture = nullptr;
+    }
+};
+
+}  // namespace
+
+InstanceRecording::~InstanceRecording() {
+    // FOREVERVIEWER_PACKET_STATS: the replayed and captured instances of
+    // every 120th frame.
+    static std::uint64_t frames = 0u;
+    if (PacketStats() && frames++ % 120u == 0u) {
+        std::fprintf(stderr, "packets: replayed %zu captured %zu\n", packetsReplayed.load(), packetsCaptured.load());
+    }
+}
+
+// This frame's values of a captured instance's dynamic inputs, as
+// drawInstanceWith makes them; false when the packet no longer fits
+// the frame (its instance must be captured again).
+bool Renderer::EvaluateInstanceDynamics(const FrameContext &frame, const WorldPacket &packet, WorldDynamicValues &out) {
+    using V = WorldDynamicValues;
+    // The packet's own inputs first; the others only where a value needs them.
+    const InstanceReplayInputs &hot = packet.hot;
+    const InstanceDynamics &in = *packet.inputs;
+    const auto &instance = scene_->instances[hot.instanceIndex];
+    const std::size_t instanceIndex = hot.instanceIndex;
+    const glm::mat4 &model = hot.model;
+    const std::uint32_t set = hot.set;
+    const int visualCoordinates = hot.visualCoordinates;
+    const std::uint32_t requirements = hot.requirements;
+    out.set = set;
+    const auto copyMatrix = [](const glm::mat4 &matrix, std::array<float, 16> &to) {
+        std::memcpy(to.data(), glm::value_ptr(matrix), sizeof(float) * 16u);
+    };
+    const auto storeVector = [](const glm::vec3 &vector, std::array<float, 3> &to) {
+        to = {vector.x, vector.y, vector.z};
+    };
+    const glm::mat4 &instanceView = frame.pass.water.viewProjection != nullptr ? *frame.pass.water.view : frame.camera.view;
+    glm::mat4 instanceViewProjection = frame.pass.water.viewProjection != nullptr ? *frame.pass.water.viewProjection
+            : frame.pass.vdepCapture ? frame.vdepViewProjection : frame.camera.viewProjection;
+    if (NativeShaderProjection::OverridesDepth(requirements)) {
+        const glm::mat4 &instanceProjection = frame.pass.water.viewProjection != nullptr
+                ? frame.pass.water.capture->projection : frame.pass.vdepCapture ? frame.vdepProjection : frame.camera.projection;
+        instanceViewProjection = NativeShaderOpenGlProjection(instanceProjection, requirements) * instanceView;
+    }
+    if ((set & V::ViewProjection) != 0u) copyMatrix(instanceViewProjection, out.viewProjection);
+    if ((set & (V::VisualProjection | V::FogPlane | V::WaterScreenProjection)) != 0u) {
+        const auto &instanceNativeProjection = frame.pass.water.viewProjection != nullptr
+                ? frame.pass.water.capture->nativeProjection : frame.pass.vdepCapture ? frame.nativeVdepProjection : frame.camera.nativeProjection;
+        const bool preparedSprite = hot.preparedSprite;
+        const bool packedLowQualitySprite = hot.packedLowQualitySprite;
+        auto visualModelView = preparedSprite || visualCoordinates != 0
+                ? (visualCoordinates == 2 || packedLowQualitySprite ? NativeVisualViewPose(instanceView)
+                   : visualCoordinates == 3 ? NativeVisualTransform::Compose(
+                             *worldPackedPositionFrames_[instanceIndex], NativeVisualViewPose(instanceView))
+                   : frame.poses.ModelView(instance, model, NativeVisualViewPose(instanceView)))
+                : NativeVisualTransform::Pose{};
+        const bool nativeScenePass = frame.pass.mainSceneColor || frame.pass.water.viewProjection != nullptr;
+        if (nativeScenePass && instance.staticVisionCorpus && instance.highMipVisualPose &&
+                instance.renderLayer == sandbox::PhysicsSandboxRenderLayer::World &&
+                !packedLowQualitySprite && (preparedSprite || visualCoordinates == 1)) {
+            const auto &pose = *instance.highMipVisualPose;
+            visualModelView = NativeVisualTransform::Compose(
+                    NativeVisualWorldPose(ToMatrix(pose.parentTransform)), NativeVisualViewPose(instanceView));
+            for (const auto &local : pose.localTransforms) {
+                visualModelView = NativeVisualTransform::Compose(
+                        NativeVisualWorldPose(ToMatrix(local)), visualModelView);
+            }
+        }
+        const glm::mat4 modelViewProjection = visualCoordinates != 0
+                ? NativeVisualClipMatrix(instanceNativeProjection, visualModelView, requirements)
+                : instanceViewProjection * model;
+        if ((set & V::VisualProjection) != 0u) copyMatrix(modelViewProjection, out.visualProjection);
+        if ((set & V::WaterScreenProjection) != 0u) {
+            NativeScreenTextureRows rows{};
+            if (const auto *bitmap = in.screenBitmap) {
+                const auto visualProjection = NativeVisualTransform::Project(visualModelView,
+                        NativeShaderProjection::ApplyDepth(instanceNativeProjection, requirements));
+                rows = NativeScreenTextureProjection(visualProjection,
+                        bitmap->fileGenIntegerParameters[0], bitmap->fileGenIntegerParameters[1],
+                        1u, NativeBitmapOrigin(bitmap->archivedFlags54.value_or(0u), true),
+                        bitmap->textureCoordinateTransform);
+            }
+            std::memcpy(out.waterScreenProjection.data(), rows[0].data(), sizeof(float) * 12u);
+        }
+        if ((set & V::FogPlane) != 0u) {
+            out.fogPlane = NativeWorldFogPlane(
+                    {modelViewProjection[0][3], modelViewProjection[1][3],
+                     modelViewProjection[2][3], modelViewProjection[3][3]},
+                    frame.fog.start, frame.fog.end);
+        }
+    }
+    const glm::vec3 instanceCameraPosition = frame.pass.water.cameraPosition != nullptr
+            ? *frame.pass.water.cameraPosition : frame.camera.position;
+    if ((set & V::CameraPosition) != 0u) storeVector(instanceCameraPosition, out.cameraPosition);
+    if ((set & V::TerrainUvRows) != 0u) {
+        const auto eye = MakeNativeWaterEyeContext(in.terrainWorld, instanceCameraPosition).eyeInVisual;
+        std::array<std::array<float, 4>, 8> rows{};
+        for (std::size_t layer = 0; layer < in.terrainLayerCount; ++layer) {
+            const auto &bitmap = *in.terrainBitmaps[layer];
+            const auto address = NativeWorldSamplerAddress(
+                    bitmap.archivedSamplerFlags, bitmap.archivedFlags4c);
+            const auto flags = (bitmap.archivedSamplerFlags & ~0x78u) |
+                    (address[0] << 3u) | (address[1] << 5u);
+            const auto pair = NativeTerrainUvRows(in.terrainWorld, bitmap.textureCoordinateTransform,
+                    {eye.x, eye.y, eye.z}, flags);
+            rows[layer * 2] = pair[0];
+            rows[layer * 2 + 1] = pair[1];
+        }
+        std::memcpy(out.terrainUvRows.data(), rows[0].data(), sizeof(float) * 32u);
+    }
+    if ((set & V::BayEye) != 0u) {
+        storeVector(MakeNativeWaterEyeContext(in.bayWorld, instanceCameraPosition).eyeInVisual, out.bayEye);
+    }
+    if ((set & V::TunnelEye) != 0u) {
+        const auto world = NativeVisualWorldPose(glm::mat4(1.0f));
+        storeVector(MakeNativeWaterEyeContext(world, instanceCameraPosition).eyeInVisual, out.tunnelEye);
+    }
+    if ((set & V::WaterEye) != 0u) {
+        storeVector(MakeNativeWaterEyeContext(in.waterWorld, instanceCameraPosition).eyeInVisual, out.waterEye);
+    }
+    if ((set & V::Specular) != 0u) {
+        const NativeWorldSpecularFrame &specularFrame = instanceDerived_->SpecularFrame(
+                instanceIndex, in.worldSpaceSpecular ? glm::mat4(1.0f) : model, frame.specularLightRotation);
+        storeVector(NativeWorldSpecularEye(specularFrame, instanceCameraPosition), out.specularEye);
+        storeVector(specularFrame.lightDirectionInVisual, out.specularLightDirection);
+        std::memcpy(out.specularVisualToLight.data(), glm::value_ptr(specularFrame.visualToLight), sizeof(float) * 9u);
+    }
+    if ((set & V::VDepViewProjection) != 0u) copyMatrix(frame.vdepViewProjection, out.vdepViewProjection);
+    if ((set & V::CloudUvRows) != 0u) {
+        const auto &cloudUv = materialCloudUvCaches_[instance.materialIndex].Value();
+        if (!cloudUv) return false;
+        const auto rows = NativeProjectedCloudUvRows(in.cloudWorld, *cloudUv);
+        std::memcpy(out.cloudUvRows.data(), rows[0].data(), sizeof(float) * 8u);
+    }
+    if ((set & V::CloudLightOccProjection) != 0u) {
+        if (!frame.cloudLightOccWorldProjection) return false;
+        if (!in.nativeCloudLightOcc) {
+            copyMatrix(frame.legacyCloudLightOccProjection, out.cloudLightOccProjection);
+            out.cloudLightOccTransposed = false;
+        } else {
+            const auto rows = NativeCloudLightOcc::ProjectionRows(in.cloudLightOccWorld, *frame.cloudLightOccWorldProjection);
+            std::array<float, 16> projection{};
+            std::copy(rows[0].begin(), rows[0].end(), projection.begin());
+            std::copy(rows[1].begin(), rows[1].end(), projection.begin() + 4);
+            std::copy(rows[2].begin(), rows[2].end(), projection.begin() + 12);
+            out.cloudLightOccProjection = projection;
+            out.cloudLightOccTransposed = true;
+        }
+    }
+    if ((set & V::CloudPhase) != 0u) {
+        constexpr float CoastRoadCloudInitialPhase = 0.406f;
+        out.cloudPhase = in.coastRoadCloudPhase
+                ? std::fmod(CoastRoadCloudInitialPhase +
+                                    0.001f * static_cast<float>(std::max(frame.state.racePresentationTimeMs, 0)),
+                            1.0f)
+                : frame.cloudPhase;
+    }
+    if ((set & (V::WaterReflectionProjection | V::WaterRefractionProjection)) != 0u) {
+        const auto &captures = frame.materialWaterCaptures[instance.materialIndex];
+        if (((set & V::WaterReflectionProjection) != 0u) != (captures[0] != nullptr) ||
+            ((set & V::WaterRefractionProjection) != 0u) != (captures[1] != nullptr)) {
+            return false;
+        }
+        if (captures[0] != nullptr) std::memcpy(out.waterReflectionProjection.data(), captures[0]->coordinates.data(), sizeof(float) * 12u);
+        if (captures[1] != nullptr) std::memcpy(out.waterRefractionProjection.data(), captures[1]->coordinates.data(), sizeof(float) * 12u);
+    }
+    if ((set & V::MaterialAnimation) != 0u) {
+        auto materialAnimation = BaySignAnimationWithPeriod(hot.signPeriod, shaderFunctionAdapterTimeMs_);
+        if (hot.materialMode == 59) materialAnimation[0] = NativeStadiumStartLightPhase(frame.state.racePresentationTimeMs);
+        out.materialAnimation = {materialAnimation[0], materialAnimation[1]};
+    }
+    if ((set & V::SubVisual) != 0u) {
+        const auto &sub = in.subVisual;
+        std::uint32_t subVisualFrame = 0u;
+        SubVisualAt(frame.times.subVisualTimeSeconds, sub.initialPhase, sub.period, sub.frames, subVisualFrame, out.subVisualWeight);
+        out.subVisualOffset = static_cast<std::int32_t>(subVisualFrame * sub.vertices) -
+                static_cast<std::int32_t>(sub.capturedFrame * sub.vertices);
+    }
+    if ((set & V::SlotEye) != 0u) storeVector(glm::vec3(in.inverseModel * glm::vec4(frame.camera.position, 1.0f)), out.slotEye);
+    if ((set & V::VDepTreeMipMaxZ) != 0u) {
+        out.vdepTreeMipMaxZ = foreverviewer::NativeVDepMipMaximum(instance.lodFarDistance, frame.mips.projectionFactor);
+    }
+    if ((set & V::TreeMipAlpha) != 0u) {
+        // (The captured source and freshness only.)
+        if (frame.visibility.TreeMipFromMain(in.treeMipSelector) != in.treeMipMain) return false;
+        const std::optional<float> alpha = frame.visibility.TreeMipAlpha(in.treeMipSelector, in.treeMipMain);
+        if (alpha.has_value() != in.treeMipFresh) return false;
+        out.treeMipAlpha = alpha ? *alpha : 1.0f;
+    }
+    return true;
+}
+
+// Sets a replayed draw's dynamic values, as drawInstanceWith does.
+// ds: a vk::DrawState, or a vk::RecordWriter writing a record.
+template <typename Target>
+void Renderer::ApplyInstanceDynamics(Target &ds, const WorldDynamicValues &values) const {
+    using V = WorldDynamicValues;
+    const std::uint32_t set = values.set;
+    if ((set & V::ViewProjection) != 0u) ds.SetMatrix4(viewProjectionSlot_, values.viewProjection.data(), 1, false);
+    if ((set & V::VisualProjection) != 0u) ds.SetMatrix4(visualProjectionSlot_, values.visualProjection.data(), 1, false);
+    if ((set & V::WaterScreenProjection) != 0u) ds.SetFloats(waterScreenProjectionSlot_, values.waterScreenProjection.data(), 4u, 3);
+    if ((set & V::FogPlane) != 0u) ds.SetFloats(nativeFogPlaneSlot_, values.fogPlane.data(), 4u, 1);
+    if ((set & V::CameraPosition) != 0u) ds.SetFloats(cameraPositionSlot_, values.cameraPosition.data(), 3u, 1);
+    if ((set & V::TerrainUvRows) != 0u) ds.SetFloats(terrainUvRowsSlot_, values.terrainUvRows.data(), 4u, 8);
+    if ((set & V::BayEye) != 0u) ds.SetFloats(bayEyeInVisualSlot_, values.bayEye.data(), 3u, 1);
+    if ((set & V::TunnelEye) != 0u) ds.SetFloats(tunnelEyeVisualSlot_, values.tunnelEye.data(), 3u, 1);
+    if ((set & V::WaterEye) != 0u) ds.SetFloats(waterEyeInVisualSlot_, values.waterEye.data(), 3u, 1);
+    if ((set & V::Specular) != 0u) {
+        ds.SetFloats(specularEyeVisualSlot_, values.specularEye.data(), 3u, 1);
+        ds.SetFloats(specularLightDirectionVisualSlot_, values.specularLightDirection.data(), 3u, 1);
+        ds.SetMatrix3(specularVisualToLightSlot_, values.specularVisualToLight.data(), 1, false);
+    }
+    if ((set & V::VDepViewProjection) != 0u) ds.SetMatrix4(vdepViewProjectionSlot_, values.vdepViewProjection.data(), 1, false);
+    if ((set & V::CloudUvRows) != 0u) ds.SetFloats(cloudUvRowsSlot_, values.cloudUvRows.data(), 4u, 2);
+    if ((set & V::CloudLightOccProjection) != 0u) {
+        ds.SetMatrix4(cloudLightOccProjectionSlot_, values.cloudLightOccProjection.data(), 1,
+                      values.cloudLightOccTransposed);
+    }
+    if ((set & V::CloudPhase) != 0u) ds.Set(cloudPhaseSlot_, values.cloudPhase);
+    if ((set & V::WaterReflectionProjection) != 0u) {
+        ds.SetFloats(waterReflectionProjectionSlot_, values.waterReflectionProjection.data(), 4u, 3);
+    }
+    if ((set & V::WaterRefractionProjection) != 0u) {
+        ds.SetFloats(waterRefractionProjectionSlot_, values.waterRefractionProjection.data(), 4u, 3);
+    }
+    if ((set & V::MaterialAnimation) != 0u) ds.SetFloats(materialAnimationSlot_, values.materialAnimation.data(), 2u, 1);
+    if ((set & V::SubVisual) != 0u) ds.Set(subVisualWeightSlot_, values.subVisualWeight);
+    if ((set & V::SlotEye) != 0u) ds.SetFloats(vdepEyeVisualSlot_, values.slotEye.data(), 3u, 1);
+    if ((set & V::VDepTreeMipMaxZ) != 0u) ds.Set(vdepTreeMipMaxZSlot_, values.vdepTreeMipMaxZ);
+    if ((set & V::TreeMipAlpha) != 0u) ds.Set(transTreeMipAlphaSlot_, values.treeMipAlpha);
+}
+template void Renderer::ApplyInstanceDynamics(vk::DrawState &, const WorldDynamicValues &) const;
+template void Renderer::ApplyInstanceDynamics(vk::RecordWriter &, const WorldDynamicValues &) const;
+
+bool Renderer::DrawNeedsFrameThread(const FrameContext &frame, const sandbox::PhysicsSandboxRenderInstance &instance) const {
+static const bool vehicleDrawsOnFrameThread =
+        std::getenv("FOREVERVIEWER_VEHICLE_DRAWS_ON_FRAME_THREAD") != nullptr;
+    if (instance.dynamicVehicle && vehicleDrawsOnFrameThread) return true;
+    // Authored shaders draw only in the scene's color pass (not in
+    // captures, fog, headlight or deferred pre-passes): elsewhere their
+    // materials take the world program, drawn anywhere.
+    if (!frame.pass.mainSceneColor || frame.pass.water.fogPass || headlightPassActive_ || deferredPrepassActive_) return false;
+    const std::uint8_t needs = instance.materialIndex < materialDrawsOnFrameThread_.size()
+            ? materialDrawsOnFrameThread_[instance.materialIndex] : 0u;
+    return (instance.dynamicVehicle ? needs & 1u : needs) != 0u;
+}
+
+// Per window key met this frame, how many windows had it (few keys: a list,
+// kept from frame to frame).
+std::uint32_t Renderer::NextWindowOrdinal(std::uint64_t key) {
+    for (auto &[seen, count] : packetWindowOrdinals_) {
+        if (seen == key) return count++;
+    }
+    packetWindowOrdinals_.emplace_back(key, 1u);
+    return 0u;
+}
+
+// (`identity`: a window drawn once a frame, told apart by it rather
+// than by its order: other windows of its key may come before it in
+// some frames, not in others.)
+std::vector<WorldPacket> *Renderer::WindowPackets(const FrameContext &frame, InstanceRecording &recording,
+                                                const vk::DrawState &main, const void *identity) {
+    if (!recording.packetsUsable || frame.pass.water.stencilMask) return nullptr;
+    std::uint64_t key = 0xcbf29ce484222325ull;
+    const auto mix = [&](std::uint64_t word) { key = (key ^ word) * 0x100000001b3ull; };
+    const auto bits = [](float value) {
+        std::uint32_t word;
+        std::memcpy(&word, &value, sizeof word);
+        return word;
+    };
+    for (const std::uint64_t word : {reinterpret_cast<std::uint64_t>(frame.pass.water.bitmap),
+             static_cast<std::uint64_t>(frame.pass.water.reflection), static_cast<std::uint64_t>(frame.pass.mainSceneColor),
+             static_cast<std::uint64_t>(frame.pass.vdepCapture), static_cast<std::uint64_t>(frame.pass.water.fogPass),
+             static_cast<std::uint64_t>(frame.pass.nativeWorld), static_cast<std::uint64_t>(frame.pass.water.mirrored),
+             static_cast<std::uint64_t>(frame.pass.water.topOrigin), static_cast<std::uint64_t>(frame.pass.localVehicleCamera),
+             static_cast<std::uint64_t>(frame.fog.enabled), static_cast<std::uint64_t>(frame.fog.worldEnabled),
+             static_cast<std::uint64_t>(frame.diagnostics.noLocalLights), reinterpret_cast<std::uint64_t>(frame.pass.water.visibleFilters),
+             static_cast<std::uint64_t>(frame.pass.water.viewProjection != nullptr),
+             static_cast<std::uint64_t>(frame.diagnostics.instanceIds),
+             // Depth-only windows (occluders) apart: windows of a key are
+             // told apart by their order, which must not change.
+             reinterpret_cast<std::uint64_t>(main.DepthOnlyMode())}) {
+        mix(word);
+    }
+    const vk::DrawState::Saved saved = main.Save();
+    // The specialization follows the constants each draw resolves its
+    // pipeline with (those the packets carry): not the window's start
+    // (the last draw's).
+    vk::PipelineDesc keyDesc = saved.desc;
+    keyDesc.specialized = {};
+    mix(vk::PipelineDescHash{}(keyDesc));
+    mix(reinterpret_cast<std::uint64_t>(saved.program));
+    mix(static_cast<std::uint64_t>(saved.cullEnabled) | static_cast<std::uint64_t>(saved.cullFace) << 1u |
+        static_cast<std::uint64_t>(saved.topOrigin) << 8u | static_cast<std::uint64_t>(saved.scissorEnabled) << 9u);
+    for (const std::uint32_t word : saved.stencil) mix(word);
+    // (The depth bias values only while it is on: the draws that turn
+    // it on set them, see drawInstanceWith; the additive pass leaves its
+    // own to later frames.)
+    if (saved.desc.depthBias) {
+        for (const float value : saved.depthBias) mix(bits(value));
+    }
+    for (const float value : saved.viewport) mix(bits(value));
+    for (const float value : saved.depthRange) mix(bits(value));
+    if (identity != nullptr) {
+        mix(reinterpret_cast<std::uint64_t>(identity));
+    } else {
+        key ^= static_cast<std::uint64_t>(NextWindowOrdinal(key)) << 56u;
+    }
+    std::vector<WorldPacket> &window = worldPackets_[key];
+    if (window.size() != scene_->instances.size()) window.assign(scene_->instances.size(), WorldPacket{});
+    return &window;
+}
+
+// The per-instance streams' storage blocks, which draws of the shared
+// geometry read (uStreamPull) while the window draws.
+void Renderer::BindStreams(vk::DrawState &state, bool bind) {
+    if (drawDataBindings_[1] < 0 || drawDataBindings_[2] < 0) return;
+    streamBlocksBound = bind;
+    state.StorageBuffer(static_cast<std::uint32_t>(drawDataBindings_[1]),
+                        bind ? gpu_->Handle(worldVertexPrelightBuffer_) : VkBuffer{VK_NULL_HANDLE});
+    state.StorageBuffer(static_cast<std::uint32_t>(drawDataBindings_[2]),
+                        bind ? gpu_->Handle(worldPackedPositionBuffer_) : VkBuffer{VK_NULL_HANDLE});
+}
+
+// Counts the changes of the resident main window's packets (its ranges'
+// coverage holds while there are none).
+void Renderer::CountResidentPacketChange(const WorldPacket &packet) {
+    const auto *packets = static_cast<const std::vector<WorldPacket> *>(residentMain_.packets);
+    if (packets != nullptr && &packet >= packets->data() && &packet < packets->data() + packets->size()) {
+        packetCaptures_.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
+// Captures an instance's draws into its packet (drawing them).
+void Renderer::CapturePacket(const FrameContext &frame, WorldPacket &packet,
+                             const sandbox::PhysicsSandboxRenderInstance &instance, vk::DrawState &ds) {
+    packet.draws.clear();
+    ++packet.captures;
+    packet.stale = false;
+    CountResidentPacketChange(packet);
+    thread_local InstanceDynamics inputs;
+    inputs = InstanceDynamics{};
+    {
+        PacketCaptureScope captureScope{ds};
+        dynamicsCapture = &inputs;
+        ds.Capture(&packet.draws);
+        DrawInstance(instance, ds, frame);
+        ds.CaptureEnd();
+    }
+    if ((inputs.set & WorldDynamicValues::SubVisual) != 0u) {
+        // (Every draw of the instance must be of the animation.)
+        std::uint32_t draws = 0u;
+        for (const auto &draw : packet.draws) draws += draw.end ? 0u : 1u;
+        if (draws != inputs.subVisual.draws) inputs.uncacheable = true;
+    }
+    packet.valid = !inputs.uncacheable && !packet.draws.empty() && !packet.draws.front().end;
+    packet.drewNothing = !inputs.uncacheable && !packet.valid;
+    packet.drewNothingEligible = packet.drewNothing && (captureAnyLevel || frame.visibility.DrawEligible(instance));
+    if (packet.valid) {
+        packet.hot.From(inputs);
+        packet.inputs = std::make_shared<const InstanceDynamics>(inputs);
+    } else {
+        packet.draws.clear();
+        packet.inputs.reset();
+        packet.retry = InstanceRecording::PacketRetryFrames;
+    }
+}
+
+// (`minimumChunk`: the fewest draws a worker's chunk takes; lower for
+// windows whose draws cost much each.)
+void Renderer::DrawInstancesAfter(const FrameContext &frame, InstanceRecording &recording,
+                                  const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &instances,
+                                  FunctionRef<void(vk::DrawState &, const sandbox::PhysicsSandboxRenderInstance &)> beforeEach,
+                                  std::size_t minimumChunkDraws) {
+    const std::size_t minimumChunk = minimumChunkDraws != 0u ? minimumChunkDraws : InstanceRecording::MinimumChunkDraws;
+    vk::DrawState &main = MainState();
+    if (frame.profile != nullptr && InstanceRecording::InstanceStats()) {
+        // Diagnostic: the window's distinct mesh+material pairs.
+        thread_local std::unordered_set<std::uint64_t> pairs;
+        pairs.clear();
+        for (const auto *instance : instances) {
+            pairs.insert((static_cast<std::uint64_t>(instance->meshIndex) << 32u) | instance->materialIndex);
+        }
+        frame.profile->Count("imeshmat", static_cast<long>(pairs.size()));
+    }
+    // Water stencil masks draw through the frame thread's state.
+    if (!drawWorkers_ || frame.pass.water.stencilMask || instances.size() < std::min(InstanceRecording::MinimumRecordedDraws, minimumChunk)) {
+        BindStreams(main, true);
+        main.Batch(InstanceRecording::WorldBatching());
+        for (const auto *instance : instances) {
+            beforeEach(main, *instance);
+            DrawInstance(*instance, main, frame);
+        }
+        main.Batch(false);
+        BindStreams(main, false);
+        if (frame.profile != nullptr) frame.profile->Count("draws", static_cast<long>(instances.size()));
+        return;
+    }
+    const std::size_t chunkDraws = std::max<std::size_t>(
+            (instances.size() + InstanceRecording::ChunksPerThread * drawWorkers_->Threads() - 1u) /
+                    (InstanceRecording::ChunksPerThread * drawWorkers_->Threads()),
+            minimumChunk);
+    recording.chunks.clear();
+    for (std::size_t index = 0u; index < instances.size();) {
+        InstanceRecording::DrawChunk chunk{index, index, DrawNeedsFrameThread(frame, *instances[index])};
+        while (chunk.last < instances.size() && chunk.last - chunk.first < chunkDraws &&
+               DrawNeedsFrameThread(frame, *instances[chunk.last]) == chunk.frameThread) {
+            ++chunk.last;
+        }
+        recording.chunks.push_back(chunk);
+        index = chunk.last;
+    }
+    // The window's packets, by scene instance; an instance drawn twice
+    // in the window draws as before the second time.
+    std::vector<WorldPacket> *const packets = WindowPackets(frame, recording, main);
+    if (packets != nullptr) {
+        const std::uint32_t serial = ++worldPacketSerial_;
+        packetDraws_.assign(instances.size(), 0u);
+        for (std::size_t index = 0u; index < instances.size(); ++index) {
+            const auto sceneIndex = static_cast<std::size_t>(instances[index] - scene_->instances.data());
+            if (worldPacketStamps_[sceneIndex] == serial) continue;
+            worldPacketStamps_[sceneIndex] = serial;
+            packetDraws_[index] = 1u;
+        }
+    }
+    const std::uint64_t generation = gpu_->ResourceGeneration();
+    vk::Pass &pass = gpu_->EnsurePass();
+    // The pass's GPU cull (Gpu::CullNextPass before it began), against
+    // each draw's own clip matrix: the view gives the target's size and
+    // a pixel of margin for the subpixel origin the shader adds.
+    vk::CullPass *const cullPass = frame.worldGpuCulling ? gpu_->CurrentCullPass() : nullptr;
+    std::uint32_t cullView = 0u;
+    if (cullPass != nullptr) {
+        vk::CullView view;
+        // The pass's size: a target's own size fields may be unset.
+        const vk::PassTarget &target = pass.Target();
+        view.viewport = {0.0f, 0.0f, static_cast<float>(target.width), static_cast<float>(target.height)};
+        view.marginPixels = 1.0f;
+        view.depthPlanes = false;
+        cullView = gpu_->Culling().View(cullPass, view);
+    }
+    const std::vector<vk::Recorder *> segments = pass.Segments(static_cast<std::uint32_t>(recording.chunks.size()));
+    if (frame.profile != nullptr) {
+        frame.profile->Count("chunks", static_cast<long>(recording.chunks.size()));
+        long frameThreadChunks = 0;
+        for (const InstanceRecording::DrawChunk &chunk : recording.chunks) frameThreadChunks += chunk.frameThread ? 1 : 0;
+        frame.profile->Count("frame-thread chunks", frameThreadChunks);
+    }
+    // The frame thread records its chunks through main while the workers
+    // run; they start from a snapshot of main as the window begins.
+    const bool frameThreadChunks = std::any_of(recording.chunks.begin(), recording.chunks.end(),
+                                               [](const InstanceRecording::DrawChunk &chunk) { return chunk.frameThread; });
+    vk::DrawState *start = &main;
+    if (frameThreadChunks) {
+        start = &gpu_->Snapshot();
+        start->SnapshotOf(main);
+    }
+    // The state the window's last chunk left, when a worker drew it.
+    vk::DrawState *lastChunkState = nullptr;
+    drawWorkers_->Run(recording.chunks.size(), [&](std::size_t index) {
+        const InstanceRecording::DrawChunk &chunk = recording.chunks[index];
+        if (chunk.frameThread) return;
+        vk::DrawState &ds = gpu_->Worker(vk::Context::ThreadSlot());
+        if (index + 1u == recording.chunks.size()) lastChunkState = &ds;
+        ds.CopyStateFrom(*start);
+        ds.RecordInto(segments[index]);
+        BindStreams(ds, true);
+        ds.Batch(InstanceRecording::WorldBatching());
+        ds.CullInto(cullPass != nullptr ? &gpu_->Culling() : nullptr, cullPass, cullView);
+        std::size_t replayed = 0u, captured = 0u;
+        for (std::size_t draw = chunk.first; draw < chunk.last; ++draw) {
+            const auto &instance = *instances[draw];
+            beforeEach(ds, instance);
+            WorldPacket *packet = packets != nullptr && packetDraws_[draw] != 0u
+                    ? &(*packets)[static_cast<std::size_t>(&instance - scene_->instances.data())] : nullptr;
+            if (packet == nullptr) {
+                DrawInstance(instance, ds, frame);
+                continue;
+            }
+            if (packet->valid) {
+                // Instances of other LODs (or hidden) draw nothing.
+                if (!frame.visibility.DrawEligible(instance)) continue;
+                thread_local WorldDynamicValues values;
+                if (packet->draws.front().generation == generation &&
+                    EvaluateInstanceDynamics(frame, *packet, values)) {
+                    WorldCullBounds replayCull{};
+                    if (packet->hot.cullFlags != 0u) {
+                        const InstanceDynamics &inputs = *packet->inputs;
+                        replayCull = ReplayWorldCullBounds(
+                                inputs.cull, inputs.cullVisual, inputs.cullViewProjection, inputs.cullModel,
+                                (values.set & WorldDynamicValues::VisualProjection) != 0u
+                                        ? values.visualProjection.data() : nullptr,
+                                (values.set & WorldDynamicValues::ViewProjection) != 0u
+                                        ? values.viewProjection.data() : nullptr);
+                    }
+                    for (const auto &captureDraw : packet->draws) {
+                        if (captureDraw.end) {
+                            ds.ReplayEnd(captureDraw);
+                            continue;
+                        }
+                        ds.Replay(captureDraw, [&](vk::DrawState &state) {
+                            ApplyInstanceDynamics(state, values);
+                            ApplyWorldCullBounds(state, replayCull, program_.get());
+                        }, (values.set & WorldDynamicValues::SubVisual) != 0u ? values.subVisualOffset : 0);
+                    }
+                    ++replayed;
+                    continue;
+                }
+                packet->valid = false;
+                CountResidentPacketChange(*packet);
+            }
+            if (packet->retry != 0u) {
+                --packet->retry;
+                DrawInstance(instance, ds, frame);
+                continue;
+            }
+            CapturePacket(frame, *packet, instance, ds);
+            ++captured;
+        }
+        if (InstanceRecording::PacketStats()) {
+            recording.packetsReplayed.fetch_add(replayed, std::memory_order_relaxed);
+            recording.packetsCaptured.fetch_add(captured, std::memory_order_relaxed);
+        }
+        ds.Batch(false);
+        ds.CullInto(nullptr, nullptr);
+        ds.Bounds({}, {}, 0u);
+        BindStreams(ds, false);
+        ds.RecordInto(nullptr);
+    });
+    {
+        // The workers finish before anything leaves this scope.
+        RenderWorkers::Joined joined(*drawWorkers_);
+        for (std::size_t index = 0u; index < recording.chunks.size(); ++index) {
+            const InstanceRecording::DrawChunk &chunk = recording.chunks[index];
+            if (!chunk.frameThread) continue;
+            main.RecordInto(segments[index]);
+            BindStreams(main, true);
+            main.Batch(InstanceRecording::WorldBatching());
+            main.CullInto(cullPass != nullptr ? &gpu_->Culling() : nullptr, cullPass, cullView);
+            for (std::size_t draw = chunk.first; draw < chunk.last; ++draw) {
+                beforeEach(main, *instances[draw]);
+                DrawInstance(*instances[draw], main, frame);
+            }
+            main.Batch(false);
+            main.CullInto(nullptr, nullptr);
+            main.Bounds({}, {}, 0u);
+            BindStreams(main, false);
+        }
+        drawWorkers_->WaitAllWhile([&] { return recording.scheduler.RunSideWork(); });
+    }
+    // Later draws see the state the window's draws left, as when the
+    // frame thread draws them all (GL's state carries over).
+    if (lastChunkState != nullptr) main.AdoptStateFrom(*lastChunkState);
+    // Later draws take a segment after these.
+    main.RecordInto(nullptr);
+    if (frame.profile != nullptr) frame.profile->Count("draws", static_cast<long>(instances.size()));
+}
+
+// Draws instances in order (DrawInstancesAfter with nothing before each).
+void Renderer::DrawInstances(const FrameContext &frame, InstanceRecording &recording,
+                             const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &instances) {
+    DrawInstancesAfter(frame, recording, instances, [](vk::DrawState &, const sandbox::PhysicsSandboxRenderInstance &) {});
+}
+
+}  // namespace foreverviewer

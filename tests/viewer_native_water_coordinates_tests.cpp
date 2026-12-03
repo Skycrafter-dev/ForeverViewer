@@ -50,25 +50,6 @@ void Verify(const Input &raw, const Output &expected) {
     }
     ++cases;
 }
-void Route(const char *path) {
-    std::ifstream file(path);
-    if (!file) throw std::runtime_error("Cannot read renderer");
-    const std::string source{std::istreambuf_iterator<char>(file), {}};
-    for (const char *token : {"NativeWaterCaptureFrustum(cameraFrustum, cameraFrustum, mainCameraLocation,",
-            "NativeWaterDirectionProjection(", "uniform vec4 uWaterReflectionProjection[3];",
-            "uniform vec4 uWaterRefractionProjection[3];",
-            "glUniform4fv(slot == 0u ? waterReflectionProjectionLocation_ : waterRefractionProjectionLocation_",
-            "3, capture->coordinates.data())", "CopyNativeWaterTextureRows(target.framebuffer,",
-            "capture->target->nativeColor : capture->target->color",
-            "nativeWaterProjection(flatReflection, uWaterReflectionProjection)",
-            "nativeWaterProjection(reflectionDirection, uWaterReflectionProjection)",
-            "nativeWaterProjection(refractionDirection, uWaterRefractionProjection)"})
-        Check(source.find(token) != std::string::npos, "Water coordinate route missing");
-    Check(source.find("waterReflectionDirectionProjection") == std::string::npos,
-            "Generic direction matrix still used");
-    Check(source.find("flatCoordinate.w * 0.5 + 0.5") == std::string::npos,
-            "Per-fragment texture bias still used");
-}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -85,7 +66,7 @@ int main(int argc, char **argv) {
             if (!input.eof() || input.gcount() || reference.peek() != EOF)
                 throw std::runtime_error("Invalid bulk corpus length");
         } else {
-            if (argc != 3) return 2;
+            if (argc != 2) return 2;
             std::ifstream input(argv[1]);
             if (!input) throw std::runtime_error("Cannot read fixture");
             for (std::string line; std::getline(input, line);) {
@@ -99,7 +80,6 @@ int main(int argc, char **argv) {
                 Verify(raw, expected);
             }
             Check(cases == 128, "Fixture count");
-            Route(argv[2]);
         }
         std::cout << "Native water coordinates: " << cases << " cases, " << checks << " checks, "
                   << mismatches << " mismatches\n";

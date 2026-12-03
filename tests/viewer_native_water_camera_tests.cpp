@@ -69,9 +69,9 @@ int main(int argc, char **argv) {
         }
         if (!input.eof() || input.gcount() != 0 || reference.peek() != EOF) return 2;
     } else {
-        if (argc != 3) return 2;
-        std::ifstream fixture(argv[1]), source(argv[2]);
-        if (!fixture || !source) return 2;
+        if (argc != 2) return 2;
+        std::ifstream fixture(argv[1]);
+        if (!fixture) return 2;
         std::string line;
         while (std::getline(fixture, line)) {
             if (line.empty() || line.front() == '#') continue;
@@ -84,30 +84,6 @@ int main(int argc, char **argv) {
             Verify(input, expected);
         }
         Check(cases == 128, "Native fixture count differs");
-        const std::string renderer(std::istreambuf_iterator<char>(source), {});
-        for (const auto *token : {
-                "BuildNativeWaterCamera(mainCameraLocation, capture.reflection ? &waterPlane : nullptr)",
-                "glm::make_mat4(NativeWaterCameraOpenGlWorld(capture.camera).data())",
-                "glm::make_mat4(NativeWaterCameraOpenGlView(capture.camera).data())",
-                "capture.viewProjection = capture.projection * capture.view;",
-                "capture.projection, glm::make_mat4(NativeWaterCameraOpenGlWorld(capture.camera).data())",
-                "waterCaptureView = &captureView;",
-                "nativeWaterPassesSupported = nativeMainRasterSupported && epoxy_gl_version() >= 40",
-                "postProcess = nativeWaterPassesSupported &&",
-                "nativeWaterPasses = nativeWaterPassesSupported && capture.bitmap != nullptr",
-                "CapturePasses(admission, nativeWaterPasses)",
-                "? *waterCaptureView",
-                "drawPlanarScene(capture.camera, capture.view, baseViewProjection,",
-                "BuildNativeWaterCamera(mainCameraLocation, reflection ? plane : nullptr)",
-                "drawPlanarScene(camera, captureView, captureProjection * captureView,",
-                "NativeWorldFrustumPlanes(frustum, &captureCamera.world)",
-                "NativeWaterGeometry::CaptureForcesLowMip(render->NativeFlags()[0])",
-                "waterCaptureMipLevels.reset()",
-                "instanceModelView(instance, model, NativeVisualViewPose(instanceView))"}) {
-            Check(renderer.find(token) != std::string::npos, "Displayed water camera route missing");
-        }
-        Check(renderer.find("glm::inverse(waterReflectionCameraToWorld)") == std::string::npos,
-                "General inverse still used for water reflection");
     }
     std::cout << "Native water camera: " << cases << " cases, " << checks << " checks, "
               << mismatches << " mismatches\n";

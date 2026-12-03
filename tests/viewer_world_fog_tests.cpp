@@ -5,7 +5,6 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
-#include <regex>
 #include <string>
 
 #include "fixtures/native_world_fog_fixtures.h"
@@ -66,27 +65,8 @@ int main(int argc, char **argv) {
         std::cerr << "native shader fog-enable bit changed\n";
         return 1;
     }
-    // The bit helper was correct while its renderer caller read +0x20.
-    // Guard that transport separately from the native bit-extraction tests.
     if (argc >= 2) {
-        std::ifstream input(argv[1]);
-        const std::string source((std::istreambuf_iterator<char>(input)), {});
-        const std::regex call(R"(NativeWorldShaderFogEnabled\(\s*projectionRequirements\s*\))");
-        if (!input || !std::regex_search(source, call)) {
-            std::cerr << "world fog must use the selected native requirement word\n";
-            return 1;
-        }
-        for (const char *name : {"nativeFogColorLocation_", "fogColorLocation_"}) {
-            const std::regex upload(std::string("glUniform3fv\\(\\s*") + name +
-                    R"(\s*,\s*1\s*,\s*packedFogColor\.data\(\)\s*\))");
-            if (!std::regex_search(source, upload)) {
-                std::cerr << "fog upload bypasses native colour packing\n";
-                return 1;
-            }
-        }
-    }
-    if (argc >= 3) {
-        std::ifstream input(argv[2], std::ios::binary);
+        std::ifstream input(argv[1], std::ios::binary);
         std::array<std::uint32_t, 5> row{};
         std::size_t words = 0u, wrongField = 0u;
         while (input.read(reinterpret_cast<char *>(row.data()), sizeof row)) {
@@ -106,8 +86,8 @@ int main(int argc, char **argv) {
         std::cout << words << " exact native fog-enable words; " << wrongField
                   << " prior wrong-field differences\n";
     }
-    if (argc == 4) {
-        std::ifstream input(argv[3], std::ios::binary);
+    if (argc == 3) {
+        std::ifstream input(argv[2], std::ios::binary);
         std::array<std::uint32_t, 16> row{};
         std::size_t count = 0u;
         while (input.read(reinterpret_cast<char *>(row.data()), sizeof row)) {

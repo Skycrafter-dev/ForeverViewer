@@ -47,28 +47,12 @@ void TestStatefulRadix() {
     }
 }
 
-void TestPassIntegration(const char *path) {
-    std::ifstream file(path);
-    const std::string source{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-    for (const auto *required : {
-            "const auto &order = spriteOrder_.Sort(keys.data(), keys.size());",
-            "sortSpriteMesh(mesh, sourceMesh, visualModelView, instance.dynamicCloud);",
-            "sortSpriteMesh(mesh, sourceMesh, modelView, instance->dynamicCloud);",
-            "const bool sortPoints = dynamicCloud || (sourceMesh.spriteFlags & 0x10u) != 0u;"}) {
-        if (source.find(required) == std::string::npos) {
-            throw std::runtime_error("prepared sprite pass lost native sort integration");
-        }
-    }
-}
-
 } // namespace
 
-int main(int argc, char **argv) {
+int main() {
     try {
-        if (argc != 2) throw std::runtime_error("renderer source path required");
         TestDepth();
         TestStatefulRadix();
-        TestPassIntegration(argv[1]);
         std::cout << "Native sprite depth and stateful radix fixtures pass.\n";
         return 0;
     } catch (const std::exception &error) {

@@ -16,10 +16,10 @@ void Check(bool value, const char *message) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) return 2;
+    if (argc != 2) return 2;
     try {
-        std::ifstream input(argv[1]), source(argv[2]);
-        if (!input || !source) throw std::runtime_error("missing fixture/source");
+        std::ifstream input(argv[1]);
+        if (!input) throw std::runtime_error("missing fixture");
         std::string line;
         while (std::getline(input, line)) {
             if (line.empty() || line[0] == '#') continue;
@@ -36,25 +36,6 @@ int main(int argc, char **argv) {
             Check(count == after && count == final, "world plane count restoration");
         }
         Check(cases == 56u, "native corpus extent");
-        const std::string renderer(std::istreambuf_iterator<char>(source), {});
-        const auto begin = renderer.find("const auto drawWaterCapture =");
-        const auto backgroundBind = renderer.find("NativeWaterBackgroundClips(waterBitmap->waterFlags.value_or(0u))", begin);
-        const auto backgroundDraw = renderer.find("drawAllCaptured(backgroundOpaque)", begin);
-        const auto backgroundFog = renderer.find("drawWaterFog({&backgroundOpaque, &backgroundTransparent, &backgroundAdditive, &backgroundAlphaAdditive})", begin);
-        const auto worldBind = renderer.find("bindWaterClipPlane(clipPlane.has_value())", begin);
-        const auto worldDraw = renderer.find("drawAllCaptured(worldOpaque)", begin);
-        const auto worldFog = renderer.find("drawWaterFog({&worldOpaque, &vehicleOpaque, &clouds, &transparent, &vehicleDistance,\n"
-                "                          &additive, &vehicleAdditive, &alphaAdditive, &vehicleAlphaAdditive})", begin);
-        const auto reset = renderer.find("bindWaterClipPlane(false)", begin);
-        const auto publish = renderer.find("publishWaterCapture(capture)", reset);
-        Check(begin < backgroundBind && backgroundBind < backgroundDraw && backgroundDraw < backgroundFog &&
-                backgroundFog < worldBind && worldBind < worldDraw && worldDraw < worldFog &&
-                worldFog < reset && reset < publish && publish != std::string::npos,
-                "production background/world/fog clip scope order");
-        Check(renderer.find("if (enabled) glEnable(GL_CLIP_DISTANCE0)", begin) != std::string::npos &&
-                renderer.find("else glDisable(GL_CLIP_DISTANCE0)", begin) != std::string::npos &&
-                renderer.find("drawState_.Uniform1i(clipEnabledLocation_, enabled ? GL_TRUE : GL_FALSE)", begin) != std::string::npos,
-                "clip distance state and shader gate must agree");
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 2;

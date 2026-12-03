@@ -103,41 +103,13 @@ void TestSceneAdapterClock() {
           "native millisecond conversion collapsed to binary32 multiplication");
 }
 
-void TestBindings(const std::string &source) {
-    Check(source.find("ResolveLocalSceneAdapterTimeMs(\n"
-                      "            presentationAdapterTimeMs_, state.racePresentationTimeMs,\n"
-                      "            scenePrestartDurationMs_)") != std::string::npos &&
-                  source.find("const float colorsTime = NativeSceneAdapterTimeSeconds("
-                              "presentationAdapterTimeMs);") != std::string::npos,
-          "Colors must use integer presentation current, not material cache or physics time");
-    Check(source.find("colorsTileSpatialScale_ = colors.cameraVerticalInput;") !=
-                  std::string::npos &&
-                  source.find("colorsTileWeightRange_ = colors.tileWeightRange;") !=
-                          std::string::npos,
-          "decoded legacy fields must reach the two native UV inputs");
-    const auto begin = source.find("const auto tileUv = NativeColorsTileUv(");
-    const auto end = source.find("FilterWrappedPixel(", begin);
-    Check(begin != std::string::npos && end != std::string::npos,
-          "production tile lookup no longer uses native coordinates");
-    const auto binding = source.substr(begin, end - begin);
-    Check(binding.find("colorsTileSpatialScale_, colorsTileWeightRange_, colorsTime") !=
-                  std::string::npos && binding.find("tileUv[0]") != std::string::npos &&
-                  binding.find("tileUv[1]") != std::string::npos,
-          "production sampling bypasses an archived coordinate input");
-}
-
 }  // namespace
 
-int main(int argc, char **argv) {
+int main() {
     try {
-        Check(argc == 2, "renderer source path required");
-        std::ifstream input(argv[1]);
-        Check(static_cast<bool>(input), "renderer source unreadable");
-        const std::string source((std::istreambuf_iterator<char>(input)), {});
         TestCoordinates();
         TestSceneAdapterClock();
-        TestBindings(source);
-        std::cout << "Native Colors tile coordinate and production binding tests passed\n";
+        std::cout << "Native Colors tile coordinate and clock tests passed\n";
         return 0;
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

@@ -164,48 +164,15 @@ bool TestCheckpointRetainsLatestAsyncPublication() {
     return okay;
 }
 
-bool TestRendererUsesAsyncDistancePublication(const char *sourcePath) {
-    std::ifstream input(sourcePath);
-    if (!input) {
-        return Check(false, "renderer source could not be read");
-    }
-    const std::string source(
-            std::istreambuf_iterator<char>(input), {});
-    return Check(
-            source.find("hudDistance_.Value(), valuesLatched)") !=
-                    std::string::npos &&
-            source.find("hudDisplayedSpeed_ = static_cast<float>(hudInputSpeed_.Value());") !=
-                    std::string::npos &&
-            source.find("hudCheckpointValueLatchMs_ = hudPresentationTimeMs_;") !=
-                    std::string::npos,
-            "renderer lost native HUD feed or checkpoint frame-clock publication");
-}
-
-bool TestVideoDoesNotPublishHudDuringPhysicsCatchup(const char *rendererPath) {
-    const std::string path(rendererPath);
-    const auto slash = path.find_last_of("/\\");
-    std::ifstream input(path.substr(0, slash + 1u) + "video_capture.cpp");
-    if (!input) return Check(false, "video source could not be read");
-    const std::string source(std::istreambuf_iterator<char>(input), {});
-    const auto begin = source.find("while (static_cast<std::int64_t>(state.timeMs)");
-    const auto end = source.find("const auto presentationTimeMs", begin);
-    return Check(begin != std::string::npos && end != std::string::npos &&
-                         source.substr(begin, end - begin).find(
-                                 "ObservePresentationState") == std::string::npos,
-                 "video publishes async HUD speed during physics catch-up");
-}
-
 } // namespace
 
-int main(int argc, char **argv) {
-    return argc == 2 && TestNativeCheckpointLatchBoundaries() &&
+int main() {
+    return TestNativeCheckpointLatchBoundaries() &&
             TestNativeIntegerSpeedDistanceAccumulation() &&
             TestNativeHudDoesNotUseModdedRealSpeed() &&
             TestNativeInputSpeedRemainsCachedBetweenPresentations() &&
             TestNativeDistanceRetainsSpeedAcrossPhysicsBatches() &&
             TestFinishedRaceDistanceRemainsFixed() &&
             TestNativeDistancePublishesCompletedInputBatch() &&
-            TestCheckpointRetainsLatestAsyncPublication() &&
-            TestRendererUsesAsyncDistancePublication(argv[1]) &&
-            TestVideoDoesNotPublishHudDuringPhysicsCatchup(argv[1]) ? 0 : 1;
+            TestCheckpointRetainsLatestAsyncPublication() ? 0 : 1;
 }

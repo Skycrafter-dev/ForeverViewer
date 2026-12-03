@@ -3,7 +3,17 @@
 #include <array>
 #include <atomic>
 #include "format/materials/skin_material_remap_catalog.h"
+#include "app/viewer/frame/frame_camera.h"
+#include "app/viewer/frame/frame_clock.h"
+#include "app/viewer/frame/frame_context.h"
+#include "app/viewer/frame/frame_scheduler.h"
+#include "app/viewer/frame/instance_table.h"
+#include "app/viewer/frame/mip_selection.h"
+#include "app/viewer/frame/pass_state.h"
+#include "app/viewer/shadows/shadow_cascades.h"
+#include "app/viewer/frame/plane_range.h"
 #include "app/viewer/function_ref.h"
+#include "app/viewer/native_special_shader_queue.h"
 #include "app/viewer/native_water_targets.h"
 #include "app/viewer/native_water_camera.h"
 #include "app/viewer/lightmap_bake_pipeline.h"
@@ -77,6 +87,30 @@ class NativeTexturePost;
 class NativeWaterStencil;
 class NativeWaterTargets;
 struct NativeWaterResolveProgram;
+
+struct ModelDraws;
+struct OffSceneFrame;
+struct OffSceneRun;
+enum class OffSceneMode;
+struct MainQueueLists;
+struct HeadlightPass;
+struct NativeDeferredRealProvider;
+struct LightFromMapCamera;
+struct VehicleFrame;
+struct FrameTimes;
+struct FrameCamera;
+struct VehicleCameraView;
+struct RenderDiagnostics;
+struct MainViewCulling;
+struct CloudCull;
+class FrameScheduler;
+class InstancePoses;
+struct InstanceRecording;
+struct WorldPacket;
+struct WorldDynamicValues;
+struct SceneFxOutput;
+struct FrameContext;
+class DrawProfile;
 
 class Renderer {
 public:
@@ -364,7 +398,7 @@ public:
                          int *height, std::string *error) const;
 
 private:
-    static constexpr std::size_t ShadowCascadeCount = 6u;
+    static constexpr std::size_t ShadowCascadeCount = NativeShadowCascadeCount;
     struct Mesh;
     struct Texture;
     // A directional shadow caster as the cascades draw it (see Draw).
@@ -750,22 +784,8 @@ private:
     // (center, half extents), placed by the frame's model before captures.
     std::vector<std::pair<std::uint32_t, std::array<float, 6>>> captureVehicleParts_;
     std::vector<NativeWaterCaptureMipBinding> captureCullMips_;
-    // Per scene: what the frame's per-instance draw and shadow tests read,
-    // packed small (a scene instance spans several cache lines) with its
-    // mip bindings in one array; built at the first Draw of a scene.
-    struct InstanceHot {
-        enum : std::uint8_t {
-            Visible = 1u, Drawable = 2u, MainRejected = 4u, Vehicle = 8u, Cloud = 16u, StaticVision = 32u,
-            HighMipLeaf = 64u,
-        };
-        std::uint32_t mipFirst = 0u;
-        std::uint32_t mipCount = 0u;
-        std::uint32_t lod = 0u;
-        std::uint8_t flags = 0u;
-    };
-    std::vector<InstanceHot> instanceHot_;
-    std::uint64_t instanceHotVersion_ = 0u;  // counts instanceHot_'s rebuilds
-    std::vector<NativeWaterCaptureMipBinding> instanceHotMips_;
+    // Per scene: the instances' packed draw and shadow test facts.
+    InstanceTable instanceTable_;
     std::vector<std::uint32_t> captureCullShaderVisibleIds_;
     // Per scene: its high-MIP branches by first instance (their instance
     // ranges nest).
@@ -799,6 +819,153 @@ private:
     std::size_t sceneListsCount_ = 0u;
     // Per instance of a scene, its native world state but for the depth
     // bias test (see nativeWorldBinding in Draw).
+    void UpdateLightFromMapParameters(bool printParameters);
+    // The off-scene passes (passes/off_scene.cpp).
+    // Instance windows, recorded by the draw workers through world packets
+    // (draw/instance_recorder.cpp).
+    void DrawInstancesAfter(const FrameContext &frame, InstanceRecording &recording,
+                            const std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> &instances,
+                            FunctionRef<void(vk::DrawState &,
+                                             const forevervalidator::experimental::PhysicsSandboxRenderInstance &)> beforeEach,
+                            std::size_t minimumChunkDraws = 0u);
+    void DrawInstances(const FrameContext &frame, InstanceRecording &recording,
+                       const std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> &instances);
+    bool EvaluateInstanceDynamics(const FrameContext &frame, const WorldPacket &packet, WorldDynamicValues &out);
+    template <typename Target>
+    void ApplyInstanceDynamics(Target &ds, const WorldDynamicValues &values) const;
+    bool DrawNeedsFrameThread(const FrameContext &frame,
+                              const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
+    std::uint32_t NextWindowOrdinal(std::uint64_t key);
+    std::vector<WorldPacket> *WindowPackets(const FrameContext &frame, InstanceRecording &recording,
+                                            const vk::DrawState &main, const void *identity = nullptr);
+    void BindStreams(vk::DrawState &state, bool bind);
+    void CountResidentPacketChange(const WorldPacket &packet);
+    void CapturePacket(const FrameContext &frame, WorldPacket &packet,
+                       const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance, vk::DrawState &ds);
+    // What a frame prepares before drawing (frame/frame_setup.cpp): the
+    // resident window's use, the scene's per-frame lists, the draw facts.
+    void ChooseResidentDrawing();
+    void UpdateSceneLists();
+    void UpdateDrawFacts();
+    // The main view's culling of world geometry (frame/main_view_culling.cpp).
+    void PrepareMainViewCulling(MainViewCulling &culling, const FrameContext &frame, const FrameScheduler &scheduler,
+                                bool lazyBranches);
+    bool MainBranchRejected(const MainViewCulling &culling, const FrameContext &frame, std::size_t branchIndex) const;
+    bool MainInRejectedBranch(MainViewCulling &culling, const FrameContext &frame, std::size_t scene) const;
+    // Whether an instance's conservative world box lies wholly outside one of
+    // `planes` (deformed fences' only when `cullDeformedFence`).
+    bool OutsideFrustumPlanes(const FrameContext &frame,
+                              const forevervalidator::experimental::PhysicsSandboxRenderInstance *instance,
+                              bool cullDeformedFence, PlaneRange planes) const;
+    bool MainWorldGeometryTest(MainViewCulling &culling, const FrameContext &frame,
+                               const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
+    bool MainWorldGeometryRejected(MainViewCulling &culling, const FrameContext &frame,
+                                   const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
+    // The deferred occlusion pre-passes and mask (passes/deferred_occlusion.cpp).
+    void DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &frame, InstanceRecording &recording,
+                               MainViewCulling &culling, const ShadowCascades &shadows,
+                               FunctionRef<bool(const forevervalidator::experimental::PhysicsSandboxRenderInstance &)> mainOpaqueVisible,
+                               FunctionRef<void()> drawMainWindow);
+    // FOREVERVIEWER_SHADOW_CAPTURE (shadows/shadow_dump.cpp).
+    void DumpShadowMaps(const char *path);
+    // The world program's frame values (draw/world_frame_uniforms.cpp).
+    void SetWorldFrameUniforms(vk::DrawState &ds, const forevervalidator::experimental::PhysicsSandboxStateView &state,
+                               int width, int height, const FrameTimes &frameTimes, const FrameCamera &frameCamera,
+                               const VehicleFrame &vehicleFrame, const LightFromMapCamera &lightFromMapCamera,
+                               bool vehicleReadsLightFromMap);
+    // The vehicle's hemisphere specular (vehicle/vehicle_hemisphere.cpp).
+    glm::mat3 RenderVehicleHemisphere(vk::DrawState &ds,
+                                      const forevervalidator::experimental::PhysicsSandboxStateView &state,
+                                      const forevervalidator::camera::RaceCameraOutput *vehicleCamera,
+                                      const RenderDiagnostics &diagnostics, const FrameCamera &frameCamera,
+                                      const VehicleCameraView &vehicleCameraView, const VehicleFrame &vehicleFrame,
+                                      glm::vec3 sunDirection, int width, int height);
+    // The vehicle headlight projector's pass (lighting/headlights.cpp).
+    std::optional<HeadlightPass> FindHeadlightPass(const VehicleFrame &vehicle, std::uint32_t activeVehicleLod) const;
+    void DrawHeadlightPass(vk::DrawState &ds, const FrameContext &frame, const HeadlightPass &pass,
+                           const std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> &list);
+    // The ghost car's pose (vehicle/ghost_pose.cpp).
+    void SampleGhostPose(double raceTimeMs, glm::vec3 &samplePosition, glm::quat &sampleRotation) const;
+    // The scene's light grid (lighting/light_grid.cpp).
+    void UpdateLightGrid();
+    // The sun or moon body (lighting/directional_body.cpp).
+    void DrawDirectionalBody(vk::DrawState &ds, const FrameContext &frame);
+    // The frame's water captures and their targets (water/water_captures.cpp).
+    void PrepareWaterTargets(int width, int height);
+    bool CollectWaterCaptures(const FrameCamera &camera, const std::array<float, 4> &waterPlane,
+                              std::deque<WaterCapture> &waterCaptures,
+                              std::vector<std::array<WaterCapture *, 2>> &materialWaterCaptures);
+    // Water capture publishing (water/water_captures.cpp).
+    void FlushWaterMips();
+    void PublishWaterCapture(WaterCapture &capture, bool topOrigin);
+    void ResetUncoveredDepth(vk::DrawState &ds);
+    // The main pass's queue preparation (draw/main_queue.cpp).
+    void SortTransparent(const FrameContext &frame, const MainQueueLists &lists) const;
+    void SortClouds(const FrameContext &frame, const MainQueueLists &lists) const;
+    float CloudDistanceSquared(const FrameContext &frame, const forevervalidator::experimental::PhysicsSandboxRenderInstance *instance) const;
+    bool CloudOutsideFrustum(const FrameContext &frame, const forevervalidator::experimental::PhysicsSandboxRenderInstance *instance) const;
+    void CullClouds(const FrameContext &frame, const MainQueueLists &lists, const CloudCull &cloudCull) const;
+    bool MainRealKey(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
+    bool MainWorldPlaneRejected(MainViewCulling &culling, const FrameContext &frame, const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
+    void FindRealEligible(const FrameContext &frame, const MainQueueLists &lists, MainViewCulling &culling) const;
+    bool AppendMainRealCorpus(const FrameContext &frame, const std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> &instances, bool vehicle,
+                              std::vector<NativeDeferredRealProvider> *providers) const;
+    void CheckRealSupport(const FrameContext &frame, const MainQueueLists &lists);
+    void BuildRealProviders(const FrameContext &frame, const MainQueueLists &lists) const;
+    void BuildRealQueue(const FrameContext &frame, const MainQueueLists &lists) const;
+    // The frame's draw lists (draw/instance_classification.cpp).
+    void ClassifyFrameInstances(const FrameContext &frame);
+    std::uint32_t EffectiveShaderApplyFor(std::uint32_t materialIndex) const;
+    // The clouds' culling and light occlusion (clouds/cloud_light_occlusion.cpp).
+    CloudCull BuildCloudCull(const FrameScheduler &scheduler, const InstancePoses &instancePoses) const;
+    bool CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext &frame, const FrameScheduler &scheduler,
+                                    const CloudCull &cloudCull);
+    void RecordOffScene(vk::DrawState &ds, DrawProfile *profile, const OffSceneFrame &frame);
+    void StartOffScene(OffSceneRun &run, vk::DrawState &ds, DrawProfile *profile, const OffSceneFrame &frame,
+                       OffSceneMode mode);
+    void RecordOffSceneInSlot(OffSceneRun &run, DrawProfile *regionProfile);
+    void FinishOffScene(OffSceneRun &run, DrawProfile *profile, const char *stage);
+    void RenderLightFromMap(vk::DrawState &ds, DrawProfile *profile, const OffSceneFrame &frame,
+                            const glm::mat4 &sampleVehicleWorldToLocal, bool captureRequested);
+    void RecordParticlePresentations(vk::DrawState &ds, DrawProfile *profile, const OffSceneFrame &frame);
+    void RecordShadowCascades(vk::DrawState &ds, DrawProfile *profile, const OffSceneFrame &frame);
+    // The SceneFx chain and the final composite (post/).
+    SceneFxOutput DrawSceneFx(vk::DrawState &ds, const FrameContext &frame, const RenderCameraOutput &camera,
+                              vk::TextureId foggedSceneTexture);
+    void DrawFinalComposite(vk::DrawState &ds, const FrameContext &frame, const SceneFxOutput &sceneFx);
+    void DumpFrameStage(const char *stage, vk::TextureId texture, std::uint64_t timeMs);
+    void MarkRejectedBranches(const std::vector<std::uint8_t> &branchRejected,
+                              std::vector<std::uint8_t> &instanceRejected) const;
+    void UseMeshInput(vk::DrawState &state, const Mesh &mesh, std::uint64_t spriteFrame) const;
+    void DrawMeshElements(const Mesh &mesh, std::uint32_t materialIndex, const vk::Constant &weightLocation,
+                          float subVisualTimeSeconds, bool allowAnimation = true,
+                          std::optional<float> *knownWeight = nullptr);
+    void DrawWithModel(ModelDraws &queue, const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
+                       const glm::mat4 &model, std::uint64_t spriteFrame, float subVisualTimeSeconds);
+    // The frame's shadow cascades (shadows/shadow_cascades.cpp).
+    ShadowCascades PlanShadowCascades(const FrameCamera &camera, const InstancePoses &poses,
+                                      const InstanceVisibility &visibility, std::uint32_t activeVehicleLod,
+                                      const forevervalidator::experimental::PhysicsSandboxCarState &car,
+                                      const GhostCarPose &ghost);
+    void DrawInstance(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
+                      vk::DrawState &ds, const FrameContext &frame);
+    bool PackedWorldSpriteSupported(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
+    bool CaptureOmits(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
+                      const WaterPassState &water, bool *maskReplacement) const;
+    std::pair<std::int32_t, float> MeshDrawFrame(const Mesh &mesh, std::uint32_t materialIndex,
+                                                 bool allowAnimation, float subVisualTimeSeconds) const;
+    // This frame's mip levels for the camera (frame/mip_selection.cpp).
+    void SelectMipLevels(const FrameCamera &frameCamera, const FrameScheduler &scheduler, MipSelection &mips);
+    // Per scene instance, its native world state (NativeWorldBindingOf).
+    const NativeWorldRenderState *NativeWorldBindingOf(
+            const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
+    void UpdateNativeWorldBindings();
+    const NativeWorldRenderState *NativeWorldBinding(
+            const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
+    // The D3D9 depth bias unit on the world's D24 attachment, on this device.
+    float WorldDepthBiasUnitsScale() const;
+    // Sets a native world state's blending, depth and bias.
+    void BindNativeWorldState(const NativeWorldRenderState &state, vk::DrawState &ds) const;
     std::vector<const NativeWorldRenderState *> nativeWorldBindings_;
     const void *nativeWorldBindingsScene_ = nullptr;
     const void *nativeWorldBindingsStates_ = nullptr;
@@ -875,7 +1042,10 @@ private:
         List visibleInstances, windowInstances;
         // Per instance of a list tested in slices: kept or not.
         std::vector<std::uint8_t> visibleKept;
+        // The world's special-shader (412) queue.
+        std::vector<NativeSpecialShaderQueueEntry> worldSpecial412;
         void Clear() {
+            worldSpecial412.clear();
             for (List *list : {&backgroundOpaque, &backgroundTransparent, &backgroundAdditive,
                                &backgroundAlphaAdditive, &worldOpaque, &worldOutputAlpha, &worldDistance, &water,
                                &transparent, &clouds, &additive, &alphaAdditive, &vehicleOpaque, &vehicleDistance,
@@ -885,15 +1055,17 @@ private:
         }
     };
     DrawFrameLists drawFrameLists_;
+    // The water capture textures whose mips are still to be made (FlushWaterMips).
+    std::vector<vk::TextureId> pendingWaterMips_;
     // The draw packets' per-window scratch (see Draw).
     std::vector<std::uint8_t> packetDraws_;
     std::vector<std::pair<std::uint64_t, std::uint32_t>> packetWindowOrdinals_;
-    std::array<std::uint64_t, 2> classifiedKey_{};
+    std::uint64_t classifiedKey_ = 0u;
     std::vector<std::uint32_t> frameClassifiedInstances_;
     // The world instances of the opaque, additive and alpha additive lists
     // that take the real-key queue without a native binding, and their key.
     ClassifiedLists::List realKeyUnbound_;
-    std::array<std::uint64_t, 2> realKeyUnboundKey_{};
+    std::uint64_t realKeyUnboundKey_ = 0u;
     // Per instance, whether it is eligible for and selected into the frame's
     // real-key queue (kept to save the allocations).
     std::vector<std::uint8_t> mainRealEligible_, mainRealSelected_;
@@ -1546,10 +1718,8 @@ private:
     std::uint32_t scenePrestartDurationMs_ = 0u;
     NativeLocalRaceCountdownCueState hudCountdownCueState_;
     bool hudCountdownHistoryObserved_ = false;
-    double cloudClockOriginSeconds_ = -1.0;
     forevervalidator::config::CloudFunction cloudFunction_;
-    double subVisualClockLastSeconds_ = -1.0;
-    double subVisualTimeSeconds_ = 0.0;
+    FrameClock frameClock_;
     bool observedFinish_ = false;
     std::uint32_t observedRespawnCount_ = 0u;
     RaceHudDistanceAccumulator hudDistance_;
@@ -2045,51 +2215,13 @@ private:
     std::vector<std::uint32_t> sortedMasterIndex_;
     std::vector<std::uint32_t> sortedOrder_;
     std::vector<std::uint8_t> sortedDrawn_;
-    // A water capture Draw makes this frame: the water material's bitmap,
-    // its target, the capture's camera and projection.
-    struct WaterCapture {
-        const forevervalidator::experimental::PhysicsSandboxMaterialBitmap *metadata = nullptr;
-        CPlugBitmap *bitmap = nullptr;
-        NativeWaterTarget *target = nullptr;
-        // A reflection left out (Renderer::FullQuality): no target and no
-        // capture pass; water samples this 1x1 texture of its clear colour.
-        vk::TextureId standIn = 0u;
-        bool reflection = false;
-        std::int32_t fogTextureIndex = -1;
-        std::array<float, 6> frustum{};
-        NativeVisualTransform::Matrix nativeProjection{};
-        NativeWaterCamera camera;
-        glm::mat4 projection{1.0f}, view{1.0f}, viewProjection{1.0f};
-        std::array<float, 12> coordinates{};
-    };
-    // The water capture pass Draw draws (null and false outside one):
-    // its view projection, view, capture, size, bitmap, eye, visible
-    // filters, kind and the state its draws read.
-    struct WaterPassState {
-        const glm::mat4 *viewProjection = nullptr;
-        const glm::mat4 *view = nullptr;
-        const WaterCapture *capture = nullptr;
-        int width = 0, height = 0;
-        CPlugBitmap *bitmap = nullptr;
-        const glm::vec3 *cameraPosition = nullptr;
-        const std::array<std::uint16_t, 4u> *visibleFilters = nullptr;
-        bool reflection = false;
-        bool mirrored = false;
-        bool stencilMask = false;
-        bool topOrigin = false;
-        bool fogPass = false;
-    };
-    // The fog Draw's draws read: its range, whether on (and for the
-    // world's vertex fog), its packed colour.
-    struct FogState {
-        float start = 0.0f, end = 0.0f;
-        bool enabled = false, worldEnabled = false;
-        std::array<float, 3> packedColor{};
-    };
     // Draws a water capture's passes (renderer_water_capture.cpp); `frame`
     // holds what they need of the frame Draw is drawing.
     struct WaterCaptureFrame;
     void DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture, std::uint32_t stencilBits);
+    // The frame's water captures (water/water_captures.cpp).
+    void DrawWaterCaptures(vk::DrawState &ds, const FrameContext &frame, std::deque<WaterCapture> &waterCaptures,
+                           WaterCaptureFrame &waterCaptureFrame);
     struct VehicleShadowMapsFrame;
     void DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame);
     struct VehicleShadowsFrame;
@@ -2099,6 +2231,9 @@ private:
     struct FlareFrame;
     void UpdateFlares(FlareFrame &frame);
     void DrawFlares(const FlareFrame &frame);
+    // The particles, marks, flares and fog over the scene (passes/particles_fog.cpp).
+    vk::TextureId DrawParticlesAndFog(vk::DrawState &ds, const FrameContext &frame, const FlareFrame &flareFrame,
+                                      bool deferStandardParticles, bool deferVehicleMarks);
     // Draws a resident window (renderer_resident_window.cpp); `frame` holds
     // what it needs of the frame Draw is drawing.
     // `visible` is the window's whole test, `visibleButBox` the same but
@@ -2130,6 +2265,16 @@ private:
                             const std::vector<std::uint8_t> *planeVisibility,
                             const std::vector<std::uint8_t> *branchRejected,
                             const std::vector<std::uint32_t> *order = nullptr);
+    void DrawResidentMain(ResidentWindowFrame &frame, ResidentMain &resident, vk::DrawState &main,
+                          std::uint64_t masterVersion, vk::ResidentCommands *commands, bool testsOnGpu,
+                          const std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> &master,
+                          InstanceTest visible, InstanceTest visibleButBox, InstanceTest boxed, bool fencesCulled,
+                          const std::array<glm::vec4, 6u> *planes, const std::vector<std::uint8_t> *planeVisibility,
+                          const std::vector<std::uint8_t> *branchRejected,
+                          const std::vector<std::uint32_t> *order = nullptr);
+    // The VDep capture (water/vdep_capture.cpp).
+    void RecordVdepCapture(vk::DrawState &ds, const FrameContext &frame, ResidentWindowFrame &residentFrame,
+                           const std::array<glm::vec4, 6> &sceneFrustumPlanes, bool disableVdepCulling);
     // Whether the resident windows draw (else every window draws its
     // instances' packets, as drawInstancesAfter does): FOREVERVIEWER_RESIDENT
     // =0/1 decides; else a trial after a scene's first frames times both

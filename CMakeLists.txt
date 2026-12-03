@@ -415,6 +415,51 @@ if(FOREVERVIEWER_BUILD_RENDERER)
         src/app/viewer/debug_overlay.cpp
         src/app/viewer/installed_user_content.cpp
         src/app/viewer/renderer.cpp
+        src/app/viewer/render_diagnostics.cpp
+        src/app/viewer/draw/instance_draw.cpp
+        src/app/viewer/draw/instance_classification.cpp
+        src/app/viewer/frame/frame_setup.cpp
+        src/app/viewer/draw/world_frame_uniforms.cpp
+        src/app/viewer/shadows/shadow_dump.cpp
+        src/app/viewer/vehicle/ghost_pose.cpp
+        src/app/viewer/vehicle/vehicle_hemisphere.cpp
+        src/app/viewer/water/vdep_capture.cpp
+        src/app/viewer/water/water_captures.cpp
+        src/app/viewer/frame/main_view_culling.cpp
+        src/app/viewer/draw/instance_recorder.cpp
+        src/app/viewer/draw/main_queue.cpp
+        src/app/viewer/clouds/cloud_light_occlusion.cpp
+        src/app/viewer/draw/programs.cpp
+        src/app/viewer/draw/sprite_sorting.cpp
+        src/app/viewer/draw/texture_upload.cpp
+        src/app/viewer/scene/installed_assets.cpp
+        src/app/viewer/scene/scene_upload.cpp
+        src/app/viewer/shadows/shadow_cascades.cpp
+        src/app/viewer/passes/deferred_occlusion.cpp
+        src/app/viewer/passes/off_scene.cpp
+        src/app/viewer/passes/particles_fog.cpp
+        src/app/viewer/shadows/shadow_cascade_pass.cpp
+        src/app/viewer/vehicle/particle_presentations.cpp
+        src/app/viewer/post/colors_effect.cpp
+        src/app/viewer/post/composite.cpp
+        src/app/viewer/post/scene_fx.cpp
+        src/app/viewer/vehicle/car_hologram.cpp
+        src/app/viewer/hud/race_hud.cpp
+        src/app/viewer/frame/frame_camera.cpp
+        src/app/viewer/frame/frame_clock.cpp
+        src/app/viewer/frame/instance_poses.cpp
+        src/app/viewer/frame/instance_table.cpp
+        src/app/viewer/frame/mip_selection.cpp
+        src/app/viewer/lighting/directional_body.cpp
+        src/app/viewer/lighting/headlights.cpp
+        src/app/viewer/lighting/light_grid.cpp
+        src/app/viewer/lighting/lamp_reflections.cpp
+        src/app/viewer/lighting/light_from_map.cpp
+        src/app/viewer/lighting/local_lights.cpp
+        src/app/viewer/vehicle/light_from_map_camera.cpp
+        src/app/viewer/vehicle/vehicle_frame.cpp
+        src/app/viewer/vehicle/vehicle_particles.cpp
+        src/app/viewer/vehicle/vehicle_visual_rig.cpp
         src/app/viewer/renderer_resident_window.cpp
         src/app/viewer/renderer_water_capture.cpp
         src/app/viewer/renderer_vehicle_shadows.cpp
@@ -447,24 +492,68 @@ if(FOREVERVIEWER_BUILD_RENDERER)
         PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
                "$<BUILD_INTERFACE:${FOREVERVIEWER_GLM_INCLUDE_DIR}>"
         PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    # The world program's GLSL (src/app/viewer/shaders) as char arrays:
-    # MSVC limits string literals to 64 KB.
+    # The renderer's GLSL programs (src/app/viewer/shaders) as char arrays,
+    # one generated header per file (shader.stage -> shader_stage.h) holding
+    # its symbol: MSVC limits string literals to 64 KB.
     set(fv_world_shaders "${CMAKE_CURRENT_BINARY_DIR}/generated/world_shaders")
-    foreach(stage vert frag)
-        if(stage STREQUAL "vert")
-            set(symbol WorldVertexShaderSource)
-        else()
-            set(symbol WorldFragmentShaderSource)
-        endif()
-        add_custom_command(OUTPUT "${fv_world_shaders}/world_${stage}.h"
+    set(fv_embedded_shaders
+        world.vert WorldVertexShaderSource
+        world.frag WorldFragmentShaderSource
+        hemi.vert HemiVertexShader
+        hemi.frag HemiFragmentShader
+        light_from_map.vert LightFromMapVertexShader
+        light_from_map_mip.frag LightFromMapMipFragmentShader
+        light_from_map.frag LightFromMapFragmentShader
+        shadow.vert ShadowVertexShader
+        vehicle_projector.vert VehicleProjectorVertexShader
+        vehicle_projector.frag VehicleProjectorFragmentShader
+        vehicle_flare.vert VehicleFlareVertexShader
+        vehicle_flare.frag VehicleFlareFragmentShader
+        vehicle_particle.vert VehicleParticleVertexShader
+        vehicle_particle.frag VehicleParticleFragmentShader
+        vehicle_flare_occlusion.vert VehicleFlareOcclusionVertexShader
+        vehicle_flare_occlusion.frag VehicleFlareOcclusionFragmentShader
+        shadow.frag ShadowFragmentShader
+        shadow_opaque.frag ShadowOpaqueFragmentShader
+        vehicle_shadow_caster.vert VehicleShadowCasterVertexShader
+        vehicle_shadow_caster.frag VehicleShadowCasterFragmentShader
+        vehicle_shadow_blur.vert VehicleShadowBlurVertexShader
+        vehicle_shadow_blur.frag VehicleShadowBlurFragmentShader
+        vehicle_shadow_receiver.vert VehicleShadowReceiverVertexShader
+        vehicle_shadow_receiver.frag VehicleShadowReceiverFragmentShader
+        cloud_light_occ.vert CloudLightOccVertexShader
+        cloud_light_occ.frag CloudLightOccFragmentShader
+        cloud_light_occ_copy.frag CloudLightOccCopyFragmentShader
+        post.vert PostVertexShader
+        vdep_gutter.frag VDepGutterFragmentShader
+        depth_blur.frag DepthBlurFragmentShader
+        post.frag PostFragmentShader
+        fog.frag FogFragmentShader
+        bloom.frag BloomFragmentShader
+        colors.frag ColorsFragmentShader
+        sky.vert SkyVertexShader
+        sky.frag SkyFragmentShader
+        hud.vert HudVertexShader
+        hud.frag HudFragmentShader
+        lamp_reflection.vert LampReflectionVertexShader
+        lamp_reflection.frag LampReflectionFragmentShader
+    )
+    list(LENGTH fv_embedded_shaders fv_embedded_count)
+    math(EXPR fv_embedded_last "${fv_embedded_count} - 1")
+    foreach(index RANGE 0 ${fv_embedded_last} 2)
+        math(EXPR symbol_index "${index} + 1")
+        list(GET fv_embedded_shaders ${index} file)
+        list(GET fv_embedded_shaders ${symbol_index} symbol)
+        string(REPLACE "." "_" header "${file}")
+        add_custom_command(OUTPUT "${fv_world_shaders}/${header}.h"
             COMMAND "${CMAKE_COMMAND}"
-                "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/shaders/world.${stage}"
-                "-DOUTPUT=${fv_world_shaders}/world_${stage}.h" "-DSYMBOL=${symbol}"
+                "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/shaders/${file}"
+                "-DOUTPUT=${fv_world_shaders}/${header}.h" "-DSYMBOL=${symbol}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_text.cmake"
-            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/shaders/world.${stage}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/shaders/${file}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_text.cmake"
             VERBATIM)
-        target_sources(foreverviewer_render PRIVATE "${fv_world_shaders}/world_${stage}.h")
+        target_sources(foreverviewer_render PRIVATE "${fv_world_shaders}/${header}.h")
     endforeach()
     target_include_directories(foreverviewer_render PRIVATE "${fv_world_shaders}")
     # What the occluder pre-pass relies on in world.frag.
@@ -1413,8 +1502,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     forevervalidator_configure_target(forevervalidator-water-scene-archive-tests)
     add_test(NAME forevervalidator-water-scene-archive
         COMMAND forevervalidator-water-scene-archive-tests
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/water_scene_native.tsv"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/water_scene_native.tsv")
 
     add_executable(forevervalidator-water-clip-scope-tests tests/water_clip_scope_tests.cpp)
     target_include_directories(forevervalidator-water-clip-scope-tests PRIVATE
@@ -1422,8 +1510,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     forevervalidator_configure_target(forevervalidator-water-clip-scope-tests)
     add_test(NAME forevervalidator-water-clip-scope
         COMMAND forevervalidator-water-clip-scope-tests
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/water_clip_scope_native.tsv"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/water_clip_scope_native.tsv")
 
     add_executable(forevervalidator-capture-lighting-native-tests tests/capture_lighting_native_tests.cpp)
     target_include_directories(forevervalidator-capture-lighting-native-tests PRIVATE
@@ -1720,7 +1807,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
 
     add_executable(forevervalidator-bitmap-mip-tests tests/bitmap_mip_tests.cpp)
     target_include_directories(forevervalidator-bitmap-mip-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(forevervalidator-bitmap-mip-tests PRIVATE forevervalidator_core)
+    target_link_libraries(forevervalidator-bitmap-mip-tests PRIVATE forevervalidator_core foreverviewer_vk)
     forevervalidator_configure_target(forevervalidator-bitmap-mip-tests)
     add_test(NAME forevervalidator-bitmap-mip COMMAND forevervalidator-bitmap-mip-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/bitmap_mip_native.tsv")
@@ -2243,7 +2330,6 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
             COMMAND foreverviewer-native-world-flare-inputs-tests
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/world_flare_inputs_native.tsv"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/weather_time_filter_native.tsv"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/weather_lifecycle_native.tsv")
 
         add_executable(foreverviewer-native-world-fixed-state-tests
@@ -2437,8 +2523,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/src")
     forevervalidator_configure_target(foreverviewer-native-bink-color-tests)
     add_test(NAME foreverviewer-native-bink-color
-        COMMAND foreverviewer-native-bink-color-tests
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+        COMMAND foreverviewer-native-bink-color-tests)
 
     if(NOT TARGET JPEG::JPEG)
         find_package(JPEG REQUIRED)
@@ -2447,10 +2532,9 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         tests/viewer_native_projector_tests.cpp)
     target_include_directories(foreverviewer-native-projector-tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_link_libraries(foreverviewer-native-projector-tests PRIVATE JPEG::JPEG)
+    target_link_libraries(foreverviewer-native-projector-tests PRIVATE JPEG::JPEG foreverviewer_vk)
     forevervalidator_configure_target(foreverviewer-native-projector-tests)
-    add_test(NAME foreverviewer-native-projector COMMAND foreverviewer-native-projector-tests
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+    add_test(NAME foreverviewer-native-projector COMMAND foreverviewer-native-projector-tests)
 
     add_executable(foreverviewer-vehicle-particle-ring-tests
         tests/viewer_vehicle_particle_ring_tests.cpp)
@@ -2564,8 +2648,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     forevervalidator_configure_target(
         forevervalidator-viewer-hud-speed-distance-tests)
     add_test(NAME forevervalidator-viewer-hud-speed-distance
-             COMMAND forevervalidator-viewer-hud-speed-distance-tests
-                     "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+             COMMAND forevervalidator-viewer-hud-speed-distance-tests)
 
     add_executable(forevervalidator-viewer-camera-profile-argument-tests
         tests/viewer_camera_profile_argument_tests.cpp)
@@ -2655,14 +2738,6 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator-viewer-world-light-binding-tests)
     add_test(NAME forevervalidator-viewer-world-light-binding
              COMMAND forevervalidator-viewer-world-light-binding-tests)
-
-    add_executable(foreverviewer-gl-backend-tests
-        tests/viewer_gl_backend_tests.cpp)
-    target_include_directories(foreverviewer-gl-backend-tests PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    forevervalidator_configure_target(foreverviewer-gl-backend-tests)
-    add_test(NAME foreverviewer-gl-backend
-             COMMAND foreverviewer-gl-backend-tests)
 
     add_executable(foreverviewer-native-deferred-occlusion-tests
         tests/viewer_native_deferred_occlusion_tests.cpp)
@@ -2847,8 +2922,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/src")
     forevervalidator_configure_target(foreverviewer-native-shader-projection-tests)
     add_test(NAME foreverviewer-native-shader-projection
-             COMMAND foreverviewer-native-shader-projection-tests
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+             COMMAND foreverviewer-native-shader-projection-tests)
 
     add_executable(foreverviewer-native-camera-view-tests
         tests/viewer_native_camera_view_tests.cpp)
@@ -2858,9 +2932,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         forevervalidator_core)
     forevervalidator_configure_target(foreverviewer-native-camera-view-tests)
     add_test(NAME foreverviewer-native-camera-view
-             COMMAND foreverviewer-native-camera-view-tests
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/main.cpp"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/video_capture.cpp")
+             COMMAND foreverviewer-native-camera-view-tests)
 
     add_executable(foreverviewer-native-visual-projection-tests
         tests/viewer_native_visual_projection_tests.cpp)
@@ -2869,8 +2941,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/src")
     forevervalidator_configure_target(foreverviewer-native-visual-projection-tests)
     add_test(NAME foreverviewer-native-visual-projection
-             COMMAND foreverviewer-native-visual-projection-tests
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+             COMMAND foreverviewer-native-visual-projection-tests)
 
     add_executable(foreverviewer-native-water-eye-tests
         tests/viewer_native_water_eye_tests.cpp)
@@ -2878,8 +2949,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/src")
     forevervalidator_configure_target(foreverviewer-native-water-eye-tests)
     add_test(NAME foreverviewer-native-water-eye
-             COMMAND foreverviewer-native-water-eye-tests
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+             COMMAND foreverviewer-native-water-eye-tests)
 
     add_executable(foreverviewer-native-water-camera-tests
         tests/viewer_native_water_camera_tests.cpp)
@@ -2888,8 +2958,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     forevervalidator_configure_target(foreverviewer-native-water-camera-tests)
     add_test(NAME foreverviewer-native-water-camera
              COMMAND foreverviewer-native-water-camera-tests
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/water_camera_native.tsv"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/water_camera_native.tsv")
 
     add_executable(foreverviewer-native-water-parameters-tests
         tests/viewer_native_water_parameters_tests.cpp)
@@ -2907,8 +2976,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     forevervalidator_configure_target(foreverviewer-native-water-coordinates-tests)
     add_test(NAME foreverviewer-native-water-coordinates
              COMMAND foreverviewer-native-water-coordinates-tests
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/water_coordinates_native.tsv"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/water_coordinates_native.tsv")
 
     add_executable(foreverviewer-native-screen-texture-tests
         tests/viewer_native_screen_texture_tests.cpp)
@@ -2917,8 +2985,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     forevervalidator_configure_target(foreverviewer-native-screen-texture-tests)
     add_test(NAME foreverviewer-native-screen-texture
              COMMAND foreverviewer-native-screen-texture-tests
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/screen_texture_native.tsv"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/screen_texture_native.tsv")
 
     add_executable(foreverviewer-native-sprite-geometry-tests
         tests/viewer_native_sprite_geometry_tests.cpp)
@@ -2934,8 +3001,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/src")
     forevervalidator_configure_target(foreverviewer-native-sprite-order-tests)
     add_test(NAME foreverviewer-native-sprite-order
-             COMMAND foreverviewer-native-sprite-order-tests
-                     "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+             COMMAND foreverviewer-native-sprite-order-tests)
 
     add_executable(foreverviewer-native-cloud-light-occ-tests
         tests/viewer_native_cloud_light_occ_tests.cpp)
@@ -2952,8 +3018,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     target_link_libraries(foreverviewer-native-cloud-motion-tests PRIVATE ForeverValidator::core)
     forevervalidator_configure_target(foreverviewer-native-cloud-motion-tests)
     add_test(NAME foreverviewer-native-cloud-motion
-             COMMAND foreverviewer-native-cloud-motion-tests
-                     "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+             COMMAND foreverviewer-native-cloud-motion-tests)
 
     add_executable(foreverviewer-native-cloud-visibility-tests
         tests/viewer_native_cloud_visibility_tests.cpp)
@@ -2962,8 +3027,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     target_link_libraries(foreverviewer-native-cloud-visibility-tests PRIVATE ForeverValidator::core)
     forevervalidator_configure_target(foreverviewer-native-cloud-visibility-tests)
     add_test(NAME foreverviewer-native-cloud-visibility
-             COMMAND foreverviewer-native-cloud-visibility-tests
-                     "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+             COMMAND foreverviewer-native-cloud-visibility-tests)
 
     add_executable(foreverviewer-native-world-object-culling-tests
         tests/viewer_native_world_object_culling_tests.cpp)
@@ -3070,8 +3134,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
             "${CMAKE_CURRENT_SOURCE_DIR}/src")
         forevervalidator_configure_target(foreverviewer-native-colors-tile-tests)
         add_test(NAME foreverviewer-native-colors-tile
-            COMMAND foreverviewer-native-colors-tile-tests
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+            COMMAND foreverviewer-native-colors-tile-tests)
 
         add_executable(foreverviewer-native-gpu-time-tests
             tests/viewer_native_gpu_time_tests.cpp)
@@ -3079,8 +3142,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
             "${CMAKE_CURRENT_SOURCE_DIR}/src")
         forevervalidator_configure_target(foreverviewer-native-gpu-time-tests)
         add_test(NAME foreverviewer-native-gpu-time
-            COMMAND foreverviewer-native-gpu-time-tests
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+            COMMAND foreverviewer-native-gpu-time-tests)
 
     endif()
 
@@ -3090,8 +3152,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/src")
     forevervalidator_configure_target(forevervalidator-viewer-world-fog-tests)
     add_test(NAME forevervalidator-viewer-world-fog
-             COMMAND forevervalidator-viewer-world-fog-tests
-                 "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+             COMMAND forevervalidator-viewer-world-fog-tests)
 
     add_executable(forevervalidator-viewer-vehicle-flare-composition-tests
         tests/viewer_vehicle_flare_composition_tests.cpp)
@@ -3121,8 +3182,7 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-viewer-native-flare-draw
         COMMAND forevervalidator-viewer-native-flare-draw-tests
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/directional_flare_draw_native.tsv"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/point_flare_draw_native.tsv"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/renderer.cpp")
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/point_flare_draw_native.tsv")
 
     add_executable(forevervalidator-viewer-native-vehicle-shadow-tests
         tests/viewer_native_vehicle_shadow_tests.cpp)

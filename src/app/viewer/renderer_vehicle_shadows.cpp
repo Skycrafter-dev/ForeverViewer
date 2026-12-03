@@ -192,6 +192,7 @@
 
 #include "app/viewer/renderer_shared.h"
 #include "app/viewer/renderer_vehicle_shadows.h"
+#include "app/viewer/render_diagnostics.h"
 
 namespace foreverviewer {
 namespace sandbox = forevervalidator::experimental;
@@ -309,7 +310,7 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
                     (corner & 4u) != 0u ? casterBoundsMaximum.z
                                         : casterBoundsMinimum.z};
         }
-        if (CACHED_GETENV("FOREVERVIEWER_DIAGNOSTICS") != nullptr) {
+        if (RenderDiagnostics::Get().diagnostics) {
             std::fprintf(stderr,
                          "live vehicle shadow bounds=%g,%g,%g-%g,%g,%g "
                          "center=%g,%g,%g\n",
@@ -366,7 +367,7 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
                         frustum.minimum.x, frustum.maximum.x,
                         frustum.minimum.y, frustum.maximum.y,
                         -frustum.maximum.z, -frustum.minimum.z);
-                if (CACHED_GETENV("FOREVERVIEWER_DIAGNOSTICS") != nullptr) {
+                if (RenderDiagnostics::Get().diagnostics) {
                     std::fprintf(
                             stderr,
                             "live vehicle shadow frustum layer=%u "
@@ -395,7 +396,7 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
                             moodAmbientSettings_.vehicleShadowStrength);
                     sunShadowFactor = glm::vec3(factor.x, factor.y, factor.z);
                 }
-                if (CACHED_GETENV("FOREVERVIEWER_DIAGNOSTICS") != nullptr) {
+                if (RenderDiagnostics::Get().diagnostics) {
                     std::fprintf(stderr, "live vehicle sun shadow factor=%g,%g,%g color=%g,%g,%g strength=%g\n",
                                  sunShadowFactor.x, sunShadowFactor.y, sunShadowFactor.z,
                                  sunColor_[0], sunColor_[1], sunColor_[2],
@@ -412,7 +413,7 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
                         -1.0f,
                         false,
                         NativeDirectionalVehicleShadowSurfaceAttenuation});
-                if (CACHED_GETENV("FOREVERVIEWER_DIAGNOSTICS") != nullptr) {
+                if (RenderDiagnostics::Get().diagnostics) {
                     const glm::vec4 &plane =
                             liveVehicleShadows.back().distanceFadePlane;
                     std::fprintf(stderr,
@@ -1201,7 +1202,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                 const sandbox::PhysicsSandboxRenderInstance *instance = worldOpaque[projectorCandidates[candidate]];
                 const glm::mat4 model = instanceModel(*instance);
                 if (const char *value =
-                            CACHED_GETENV("FOREVERVIEWER_INSTANCE_INFO")) {
+                            RenderDiagnostics::Get().instanceInfo) {
                     const std::size_t projectorInstanceIndex =
                             static_cast<std::size_t>(
                                     instance - scene_->instances.data());

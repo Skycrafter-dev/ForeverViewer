@@ -91,7 +91,7 @@ int OpenContext(const Options &options, std::uint32_t flags, fvr::Context *conte
 }
 
 fvr_blocks_desc ShowroomDesc() {
-    static const fvr_block block{"StadiumRoadMain", 16u, 1u, 16u, 0u, 0u, FVR_BLOCK_GROUND};
+    static const fvr_block block{sizeof(fvr_block), "StadiumRoadMain", 16u, 1u, 16u, 0u, 0u, FVR_BLOCK_GROUND};
     fvr_blocks_desc desc = FVR_INIT(fvr_blocks_desc);
     desc.flags = FVR_SCENE_NO_DECORATION;
     desc.name = "module-tests-showroom";
@@ -118,13 +118,16 @@ fvr_vehicle ShowroomCarPose() {
 }
 
 fvr_view ShowroomView(int frame, const fvr_vehicle *car) {
-    fvr_view view = FVR_INIT(fvr_view);
+    thread_local fvr_camera camera;
+    camera = FVR_INIT(fvr_camera);
     const float angle = 0.6f + 0.25f * static_cast<float>(frame);
-    view.camera.position[0] = ShowroomCar[0] + 9.0f * std::cos(angle);
-    view.camera.position[1] = ShowroomCar[1] + 3.5f;
-    view.camera.position[2] = ShowroomCar[2] + 9.0f * std::sin(angle);
-    std::copy_n(ShowroomCar, 3, view.camera.target);
-    view.camera.vertical_fov_degrees = 55.0f;
+    camera.position[0] = ShowroomCar[0] + 9.0f * std::cos(angle);
+    camera.position[1] = ShowroomCar[1] + 3.5f;
+    camera.position[2] = ShowroomCar[2] + 9.0f * std::sin(angle);
+    std::copy_n(ShowroomCar, 3, camera.target);
+    camera.vertical_fov_degrees = 55.0f;
+    fvr_view view = FVR_INIT(fvr_view);
+    view.camera = &camera;
     view.time_seconds = 0.5 + 0.25 * frame;
     view.vehicles = car;
     view.vehicle_count = car != nullptr ? 1u : 0u;
@@ -149,12 +152,15 @@ fvr_view StartView(const fvr_scene_info &info, const fvr_vehicle *car, double se
     const float *q = info.start_rotation;
     const float forward[3] = {2.0f * (q[0] * q[2] + q[3] * q[1]), 2.0f * (q[1] * q[2] - q[3] * q[0]),
                               1.0f - 2.0f * (q[0] * q[0] + q[1] * q[1])};
-    fvr_view view = FVR_INIT(fvr_view);
+    thread_local fvr_camera camera;
+    camera = FVR_INIT(fvr_camera);
     for (int axis = 0; axis < 3; ++axis) {
-        view.camera.position[axis] = info.start_position[axis] - 7.0f * forward[axis];
-        view.camera.target[axis] = info.start_position[axis] + 4.0f * forward[axis];
+        camera.position[axis] = info.start_position[axis] - 7.0f * forward[axis];
+        camera.target[axis] = info.start_position[axis] + 4.0f * forward[axis];
     }
-    view.camera.position[1] += 2.5f;
+    camera.position[1] += 2.5f;
+    fvr_view view = FVR_INIT(fvr_view);
+    view.camera = &camera;
     view.time_seconds = seconds;
     view.vehicles = car;
     view.vehicle_count = car != nullptr ? 1u : 0u;

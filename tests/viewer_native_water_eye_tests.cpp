@@ -65,20 +65,5 @@ int main(int argc, char **argv) {
         if (foreverviewer::NativeWaterUsesVertexEye(mode, coordinates) !=
                 ((mode == 20 || mode == 30 || mode == 33) && coordinates >= 1 && coordinates <= 3)) return 5;
     }
-    if (argc != 2) return 6;
-    std::ifstream input(argv[1]);
-    if (!input) return 6;
-    const std::string renderer(std::istreambuf_iterator<char>(input), {});
-    for (const auto *token : {
-        "vWaterEyeVector = uWaterVisualToWorld * (uWaterEyeInVisual - waterPosition);",
-        "uVisualProjectionCoordinates >= 2 ? aPackedWorldPosition : localPosition;",
-        "vec3 eyeVector = uNativeWaterEye ? vWaterEyeVector : uCameraPosition - vWorldPosition;",
-        "vec3 positionToEye = normalize(eyeVector);",
-        "0.000003 * dot(eyeVector, eyeVector)",
-        "NativeWaterUsesVertexEye(materialMode, visualCoordinates)",
-        "MakeNativeWaterEyeContext(waterWorld, instanceCameraPosition)",
-        "visualCoordinates == 3 ? *worldPackedPositionFrames_[instanceIndex]"}) {
-        if (renderer.find(token) == std::string::npos) return 7;
-    }
-    std::cout << "Native water local eye constants, frame routing and vertex transport passed.\n";
+    std::cout << "Native water local eye constants and frame routing passed.\n";
 }

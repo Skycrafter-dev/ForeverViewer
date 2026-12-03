@@ -52,7 +52,7 @@ NativeWorldAuthoredDepthBias(std::uint32_t effectiveRequirementFlags) {
 
 // The main world depth attachment is D24: D3D9 bias units are 2^-24. NVIDIA's
 // Vulkan writer doubles non-exact units; other drivers apply the spec's r.
-inline constexpr std::optional<float>
+inline constexpr float
 NativeWorldD24DepthBiasUnitsScale(std::uint32_t vendorId) {
   return vendorId == 0x10deu ? 8388608.0f : 16777216.0f;
 }

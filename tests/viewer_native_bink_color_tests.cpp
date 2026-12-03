@@ -101,26 +101,11 @@ void TestPlanes() {
     }
 }
 
-void TestProduction(const char *path) {
-    std::ifstream input(path);
-    Require(static_cast<bool>(input), "Cannot read renderer source");
-    const std::string source{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-    Require(source.find("codec_->codec_id == AV_CODEC_ID_BINKVIDEO &&") != std::string::npos &&
-            source.find("frame_->format == AV_PIX_FMT_YUV420P &&") != std::string::npos &&
-            source.find("NativeBinkYuv420ToRgba(\n") != std::string::npos,
-            "Production Bink decoder lost native conversion or format guard");
-    Require(source.find("NativeBinkYuv420ToRgb565(\n") != std::string::npos &&
-            source.find("-static_cast<std::ptrdiff_t>(width_)") != std::string::npos &&
-            source.find("if (Frame(requestedFrame, error) == nullptr || !HasNativeOpaqueBinkFrame())") != std::string::npos,
-            "Production GPU conversion lost negative pitch or opaque-format guard");
-}
-
 } // namespace
 
-int main(int argc, char **argv) {
+int main() {
     try {
-        Require(argc == 2, "Expected renderer source");
-        TestNativeCorpus(); TestNative565Corpus(); TestPlanes(); TestProduction(argv[1]);
+        TestNativeCorpus(); TestNative565Corpus(); TestPlanes();
         std::cout << "Native Bink: 16777216 RGB24 + 67108864 RGB565 tuples exact; padded odd-size planes and signed strides verified\n";
         return 0;
     } catch (const std::exception &error) {

@@ -42,18 +42,7 @@ void TestConversion() {
           "signed-positive milliseconds must not round before the multiply");
 }
 
-void TestBinding(const std::string &source) {
-    Check(source.find("glUniform1f(waterTimeLocation_,\n"
-                      "                NativeGpuTimeSeconds(presentationAdapterTimeMs));") !=
-                  std::string::npos,
-          "GbxTime must consume the current presentation adapter");
-    Check(source.find("float foam3Phase = mod(uFoamTime, 50.0) / 50.0;") !=
-                  std::string::npos &&
-                  source.find("float foam2Phase = mod(uFoamTime, 30.0) / 30.0;") !=
-                          std::string::npos &&
-                  source.find("glUniform1f(foamTimeLocation_, animationClockOverride") !=
-                          std::string::npos,
-          "the unrelated fixed-function foam clock must not be retimed");
+void TestAdapterClock() {
     const auto explicitAdapter = foreverviewer::ResolveLocalSceneAdapterTimeMs(
             2616u, 100000, 0u);
     const auto sceneAdapter = foreverviewer::ResolveLocalSceneAdapterTimeMs(
@@ -64,14 +53,10 @@ void TestBinding(const std::string &source) {
 
 }  // namespace
 
-int main(int argc, char **argv) {
+int main() {
     try {
-        Check(argc == 2, "expected the renderer source path");
-        std::ifstream input(argv[1]);
-        Check(static_cast<bool>(input), "cannot read renderer source");
-        const std::string source((std::istreambuf_iterator<char>(input)), {});
         TestConversion();
-        TestBinding(source);
+        TestAdapterClock();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

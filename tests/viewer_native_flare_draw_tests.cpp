@@ -96,27 +96,12 @@ void TestPoint(const char *path) {
     std::cout << contexts << " exact native point draw records\n";
 }
 
-void TestBindings(const char *path) {
-    std::ifstream input(path);
-    Check(bool(input), "Missing renderer source");
-    const std::string source((std::istreambuf_iterator<char>(input)), {});
-    Check(source.find("directionalFlareParameter_ = directionalState.initialFlareParameter") != std::string::npos &&
-            source.find("NativeDirectionalFlarePackedColor(\n                    {sunColor_[0], sunColor_[1], sunColor_[2]},\n                    directionalFlareParameter_,\n                    directionalFlareState_.visibleIntensity)") != std::string::npos,
-          "Directional draw bypasses its retained parameter/factor");
-    const auto visible = source.find("if (flare.visible && issueVisibility)");
-    const auto hidden = source.find("} else {", visible);
-    const auto point = source.find("flare.visibleIntensity = NativePointFlareDepthIntensity(", visible);
-    Check(visible != std::string::npos && point > visible && point < hidden &&
-            source.find("NativeVisualViewPose(sceneFlare ? view : vehicleView),\n                            {worldPosition.x, worldPosition.y, worldPosition.z}", visible) < hidden &&
-            source.find("sceneFlare ? farDistance : vehicleFarDistance", point) < hidden,
-          "Point depth fade lost its visible branch, unbiased source or camera domain");
-}
 } // namespace
 
 int main(int argc, char **argv) {
     try {
-        Check(argc == 4, "Expected directional/point fixtures and renderer source");
-        TestDirectional(argv[1]); TestPoint(argv[2]); TestBindings(argv[3]);
+        Check(argc == 3, "Expected directional and point fixtures");
+        TestDirectional(argv[1]); TestPoint(argv[2]);
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

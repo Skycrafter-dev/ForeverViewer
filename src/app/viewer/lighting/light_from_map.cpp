@@ -1,0 +1,506 @@
+#include "app/viewer/draw/glsl_program.h"
+#include "app/viewer/draw/material_helpers.h"
+#include "app/viewer/draw/render_targets.h"
+#include "app/viewer/passes/off_scene.h"
+#include "app/viewer/renderer.h"
+#include "app/viewer/renderer_internals.h"
+#include "app/viewer/renderer_opaque_cells.h"
+#include "app/viewer/vehicle_light_from_map.h"
+#include "app/viewer/vehicle_particle_emitter_state.h"
+#include "format/archive/archive_class_ids.h"
+#include "light_from_map_frag.h"
+#include "light_from_map_mip_frag.h"
+#include "light_from_map_vert.h"
+#include "post_vert.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+
+namespace foreverviewer {
+
+
+bool Renderer::BuildLightFromMapProgram(std::string *error) {
+    lightFromMapProgram_ = BuildGlslProgram(*gpu_, LightFromMapVertexShader, LightFromMapFragmentShader, "light from map", error);
+    if (!lightFromMapProgram_) return false;
+    lightFromMapModelSlot_ = lightFromMapProgram_->Uniform("uModel");
+    lightFromMapWorldToLocalSlot_ = lightFromMapProgram_->Uniform("uVehicleWorldToLocal");
+    lightFromMapCameraCenterHalfSlot_ = lightFromMapProgram_->Uniform("uCameraCenterHalf");
+    lightFromMapCameraDepthCenterHalfSlot_ = lightFromMapProgram_->Uniform("uCameraDepthCenterHalf");
+    lightFromMapCameraToWhiteSlot_ = lightFromMapProgram_->Uniform("uCameraToWhite");
+    lightFromMapSubVisualWeightSlot_ = lightFromMapProgram_->Uniform("uSubVisualWeight");
+    lightFromMapPreLightScaleOffsetSlot_ = lightFromMapProgram_->Uniform("uPreLightScaleOffset");
+    lightFromMapPreLightUvIndexSlot_ = lightFromMapProgram_->Uniform("uPreLightUvIndex");
+    lightFromMapPreLightTextureSlot_ = lightFromMapProgram_->Uniform("uPreLightTexture");
+    lightFromMapPackedPreLightSlot_ = lightFromMapProgram_->Uniform("uPackedPreLightAD");
+    lightFromMapLightGenScaleTransSlot_ = lightFromMapProgram_->Uniform("uLightGenScaleTrans");
+    lightFromMapRasterOffsetSlot_ = lightFromMapProgram_->Uniform("uRasterOffset");
+
+    lightFromMapMipProgram_ = BuildGlslProgram(*gpu_, PostVertexShader, LightFromMapMipFragmentShader,
+                                               "light from map mip", error);
+    if (!lightFromMapMipProgram_) return false;
+    lightFromMapMipTextureSlot_ = lightFromMapMipProgram_->Uniform("uTexture");
+    lightFromMapMipSourceLevelSlot_ = lightFromMapMipProgram_->Uniform("uSourceLevel");
+    lightFromMapMipVertexInput_.Clear();
+
+    constexpr std::uint32_t AtlasSize = VehicleLightFromMapAtlasSize;
+    constexpr std::uint32_t AtlasMipCount = VehicleLightFromMapMipCount;
+    lightFromMapColorTexture_ = CreateRenderTexture(*gpu_, VK_FORMAT_R8G8B8A8_UNORM, AtlasSize, AtlasSize,
+                                                    VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                                    "light from map", AtlasMipCount);
+    gpu_->Sampling(lightFromMapColorTexture_).minLod = 0.0f;
+    lightFromMapMipTexture_ = CreateRenderTexture(*gpu_, VK_FORMAT_R8G8B8A8_UNORM, AtlasSize / 2u, AtlasSize / 2u,
+                                                  VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                                  "light from map mips", AtlasMipCount - 1u);
+    gpu_->Sampling(lightFromMapMipTexture_).mipmaps = false;
+    lightFromMapDepthTexture_ = CreateRenderTexture(*gpu_, Depth24Format(gpu_->GetDevice()), AtlasSize, AtlasSize,
+                                                    VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                                    "light from map depth");
+    return true;
+}
+
+// The scene's LightFromMap bitmap parameters: its last LightFromMap bitmap's
+// minimum atlas grid and object Y range, found once per scene (each call
+// with printParameters, which prints them).
+void Renderer::UpdateLightFromMapParameters(bool printParameters) {
+    if (lightFromMapParametersScene_ == sceneGeneration_ && !printParameters) return;
+    lightFromMapAtlasGrid_ = 2u;
+    lightFromMapObjectYRange_ = {0.05f, 5.0f};
+    lightFromMapParametersScene_ = sceneGeneration_;
+    for (const auto &material : scene_->materials) {
+        for (const auto &bitmap : material.bitmaps) {
+            if (bitmap.renderClassId != TMNF_CLASS_CPlugBitmapRenderLightFromMap) continue;
+            lightFromMapAtlasGrid_ = std::max(bitmap.lightFromMapMinimumAtlasGrid.value_or(2u), 1u);
+            lightFromMapObjectYRange_ = bitmap.lightFromMapObjectYRange.value_or(lightFromMapObjectYRange_);
+            if (printParameters) {
+                std::fprintf(stderr, "LightFromMap draw parameters grid=%u objectY=%g,%g source=%s\n",
+                             lightFromMapAtlasGrid_, lightFromMapObjectYRange_[0], lightFromMapObjectYRange_[1],
+                             bitmap.sourcePath.c_str());
+            }
+        }
+    }
+}
+
+void Renderer::RecordLightFromMapRead(LightFromMapRead &read) {
+    if (!read.buffer) {
+        read.buffer = std::make_shared<vk::Buffer>(gpu_->Vulkan().Memory(), 64u, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                                   vk::MemoryUse::Readback);
+    }
+    vk::Image &atlas = gpu_->ImageOf(lightFromMapColorTexture_);
+    VkCommandBuffer commands = gpu_->Outside();
+    const VkImageLayout layout = atlas.Layout();
+    atlas.Transition(commands, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 5u, 0u, 1u};
+    copy.imageExtent = {4u, 4u, 1u};
+    vkCmdCopyImageToBuffer(commands, atlas.Handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, read.buffer->Handle(),
+                           1u, &copy);
+    atlas.Transition(commands, layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                                                  : layout);
+    read.frame = gpu_->CurrentFrame()->Number();
+    read.request = lightFromMapReadFrame_;
+}
+
+std::array<std::uint8_t, 64u> Renderer::FinishLightFromMapRead(const LightFromMapRead &read) {
+    std::array<std::uint8_t, 64u> mip5{};
+    if (!read.buffer || read.frame == 0u) return mip5;
+    // Waiting for this frame's read runs the frame so far: end the pass.
+    if (gpu_->CurrentFrame() != nullptr && gpu_->CurrentFrame()->Number() == read.frame) gpu_->EndPass();
+    gpu_->Vulkan().WaitFor(read.frame);
+    read.buffer->Invalidate();
+    std::memcpy(mip5.data(), read.buffer->Mapped(), mip5.size());
+    return mip5;
+}
+
+void Renderer::RequestLightFromMapColors(std::uint32_t request, bool rgb,
+                                           const std::array<float, 4> &scaleTrans) {
+    if (lightFromMapReads_.size() <= request) lightFromMapReads_.resize(request + 1u);
+    LightFromMapRead &read = lightFromMapReads_[request][lightFromMapReadFrame_ % 2u];
+    RecordLightFromMapRead(read);
+    read.rgb = rgb;
+    read.scaleTrans = scaleTrans;
+}
+
+std::optional<VehicleParticleLightFromMapColors> Renderer::ReadLightFromMapColors(std::uint32_t request) {
+    if (request >= lightFromMapReads_.size()) return std::nullopt;
+    auto &ring = lightFromMapReads_[request];
+    // The previous frame's read of the request, else this frame's.
+    LightFromMapRead *read = &ring[(lightFromMapReadFrame_ + 1u) % 2u];
+    if (read->frame == 0u || read->request + 1u != lightFromMapReadFrame_) {
+        read = &ring[lightFromMapReadFrame_ % 2u];
+        if (read->frame == 0u || read->request != lightFromMapReadFrame_) return std::nullopt;
+    }
+    return NativeVehicleParticleLightFromMapColorsFromMip5(FinishLightFromMapRead(*read), read->rgb,
+                                                          read->scaleTrans);
+}
+
+void Renderer::ResolveLightFromMapColors() {
+    if (!lightFromMapColorsPending_) return;
+    lightFromMapColorsPending_ = false;
+    if (lightFromMapAsync_) {
+        if (auto colors = ReadLightFromMapColors(0u)) vehicleParticleLightFromMapColors_ = *colors;
+        return;
+    }
+    vehicleParticleLightFromMapColors_ =
+            NativeVehicleParticleLightFromMapColorsFromMip5(
+                    FinishLightFromMapRead(lightFromMapPendingRead_), pendingLightFromMapRgb_,
+                    pendingLightGenScaleTrans_);
+}
+
+// Renders the vehicle's light from map: the nearby world seen from the
+// vehicle into the atlas, as at the vehicle pose `sampleVehicleWorldToLocal`.
+void Renderer::RenderLightFromMap(vk::DrawState &ds, DrawProfile *const profile, const OffSceneFrame &frame,
+                                  const glm::mat4 &sampleVehicleWorldToLocal, bool captureRequested) {
+    if (!frame.hasLightFromMap) return;
+    gpu_->SetTarget(TextureTarget(*gpu_, lightFromMapColorTexture_, lightFromMapDepthTexture_));
+    ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(128), static_cast<float>(128));
+    // Native LightFromMap enables depth testing and writes explicitly.
+    // Do not depend on the previous frame having rendered the HUD.
+    ds.DepthTest(true);
+    ds.DepthWrite(true);
+    ds.Scissor(false);
+    ds.ClearColor(1.0f, 1.0f, 1.0f, 1.0f);
+    ds.ClearDepthStencil(true, 1.0f);
+    // D3D's first (top-left) cell occupies the upper-left OpenGL texture
+    // quadrant.
+    const std::int32_t lightFromMapTileSize = static_cast<std::int32_t>(
+            128u / frame.lightFromMapAtlasGrid);
+    ds.Viewport(static_cast<float>(0), static_cast<float>(128 - lightFromMapTileSize), static_cast<float>(lightFromMapTileSize), static_cast<float>(lightFromMapTileSize));
+    ds.UseProgram(lightFromMapProgram_.get());
+    ds.SetMatrix4(lightFromMapWorldToLocalSlot_, glm::value_ptr(sampleVehicleWorldToLocal), 1, false);
+    ds.SetFloats(lightFromMapCameraCenterHalfSlot_, glm::value_ptr(frame.lightFromMap.centerHalf), 4u, 1);
+    ds.SetFloats(lightFromMapCameraDepthCenterHalfSlot_, glm::value_ptr(frame.lightFromMap.depthCenterHalf), 2u, 1);
+    ds.SetFloats(lightFromMapCameraToWhiteSlot_, glm::value_ptr(frame.lightFromMap.cameraToWhite), 2u, 1);
+    ds.SetFloats(lightFromMapLightGenScaleTransSlot_, lightGenScaleTrans_, 4u, 1);
+    // DXVK submits (0.5, 128.5, 64, -64). The viewer's positive-height
+    // GL viewport therefore needs the opposite half-pixel sign on Y.
+    const auto nativeLightFromMapRasterOffset =
+            NativeLightFromMapRasterOffset(
+                    static_cast<std::uint32_t>(lightFromMapTileSize));
+    const glm::vec2 lightFromMapRasterOffset{
+            nativeLightFromMapRasterOffset[0],
+            nativeLightFromMapRasterOffset[1]};
+    ds.SetFloats(lightFromMapRasterOffsetSlot_, glm::value_ptr(lightFromMapRasterOffset), 2u, 1);
+    ds.BlendEnable(false);
+    // The native generator uses D3DCULL_CCW. The mesh upload preserves
+    // that front-face winding, so the corresponding OpenGL state culls
+    // back faces. Culling the front set makes the road underside win the
+    // capture depth and turns the vehicle light map nearly black.
+    ds.CullEnable(true);
+    ds.CullFace(VK_CULL_MODE_BACK_BIT);
+    // The native D3D9 generator and race viewport both keep LESSEQUAL.
+    ds.DepthCompare(VK_COMPARE_OP_LESS_OR_EQUAL);
+    // CPlugBitmapRender chunk 0x09086003 archives two
+    // SPlugVisibleFilters as four Nat16 values held in u32 fields. The
+    // primary item filter is (tested=0x0338, selected=0), while the
+    // secondary shader filter is (tested=0x1338, selected=0x1000).
+    // CHmsViewport::RenderItem applies the primary filter here. Do not
+    // reinterpret the adjacent tested value as its selected mask.
+    constexpr std::uint32_t LightFromMapTestedCategories = 0x0338u;
+    constexpr std::uint32_t LightFromMapSelectedCategories = 0u;
+    constexpr std::uint32_t LightFromMapTestedShaderCategories =
+            0x1338u;
+    constexpr std::uint32_t LightFromMapSelectedShaderCategories =
+            0x1000u;
+    const bool lightFromMapCullingDisabled =
+            CACHED_GETENV("FOREVERVIEWER_NO_LIGHT_FROM_MAP_CULLING") != nullptr;
+    static bool reportedLightFromMapCandidates = false;
+    const bool diagnoseLightFromMap =
+            !reportedLightFromMapCandidates &&
+            CACHED_GETENV("FOREVERVIEWER_LIGHT_FROM_MAP_DIAGNOSTICS") !=
+            nullptr;
+    std::size_t lightFromMapCandidateCount = 0u;
+    // The instances that may draw whatever the frame (those the tests
+    // below keep but for visibility and mip level), found once per
+    // scene and lighting.
+    const std::array<std::uintptr_t, 5> lightFromMapKey{
+            reinterpret_cast<std::uintptr_t>(scene_.get()), scene_->instances.size(), lightMapTexture_,
+            reinterpret_cast<std::uintptr_t>(preLightMappings_.data()), textures_.size()};
+    if (lightFromMapKey != lightFromMapCandidatesKey_) {
+        lightFromMapCandidates_.clear();
+        for (std::size_t instanceIndex = 0u; instanceIndex < scene_->instances.size(); ++instanceIndex) {
+            const auto &instance = scene_->instances[instanceIndex];
+            if (instance.dynamicVehicle || instance.dynamicCloud ||
+                (instance.visibleId & LightFromMapTestedCategories) !=
+                        (LightFromMapSelectedCategories & LightFromMapTestedCategories) ||
+                instance.meshIndex >= meshes_.size() || instance.meshIndex >= scene_->meshes.size() ||
+                instance.materialIndex >= scene_->materials.size()) {
+                continue;
+            }
+            const auto &material = scene_->materials[instance.materialIndex];
+            if ((material.shaderVisibleId & LightFromMapTestedShaderCategories) !=
+                        (LightFromMapSelectedShaderCategories & LightFromMapTestedShaderCategories) ||
+                IsRaceHiddenMaterial(material) || !HasRaceColorMaterialDefinition(material) ||
+                material.shaderPath == "Effects\\Media\\Shader\\Invisible.Shader.Gbx" ||
+                material.transparent || material.additive) {
+                continue;
+            }
+            lightFromMapCandidates_.push_back(static_cast<std::uint32_t>(instanceIndex));
+        }
+        lightFromMapCandidatesKey_ = lightFromMapKey;
+    }
+    // The capture is an orthographic column around the vehicle. An
+    // instance whose box lies wholly outside its X/Z extents (widened
+    // by the raster offset and a margin) rasterizes nothing there: the
+    // candidates are tested in parallel.
+    // The candidates that may draw, ascending.
+    std::vector<std::uint32_t> &inColumn = lightFromMapInColumn_;
+    inColumn.clear();
+    if (lightFromMapCullingDisabled) {
+        for (std::size_t candidateIndex = 0u; candidateIndex < lightFromMapCandidates_.size(); ++candidateIndex)
+            inColumn.push_back(static_cast<std::uint32_t>(candidateIndex));
+    } else {
+        const glm::mat3 rotation(sampleVehicleWorldToLocal);
+        const glm::mat3 absoluteRotation(glm::abs(rotation[0]), glm::abs(rotation[1]), glm::abs(rotation[2]));
+        const float reachX = frame.lightFromMap.centerHalf.z *
+                (1.0f + std::abs(lightFromMapRasterOffset.x) + 0.01f) + 0.05f;
+        const float reachZ = frame.lightFromMap.centerHalf.w *
+                (1.0f + std::abs(lightFromMapRasterOffset.y) + 0.01f) + 0.05f;
+        // Static boxes by world cell (BuildOpaqueCells): a cell wholly
+        // outside the column leaves out all its members, as their own
+        // tests would; the others are tested.
+        if (lightFromMapCellsKey_ != lightFromMapKey) {
+            lightFromMapCandidateList_.clear();
+            for (const std::uint32_t index : lightFromMapCandidates_)
+                lightFromMapCandidateList_.push_back(&scene_->instances[index]);
+            BuildOpaqueCells(lightFromMapCells_, lightFromMapCandidateList_, 0u, scene_.get(),
+                             [&](std::size_t position, NativeShadowBox *cellBox) {
+                const auto &box = instanceWorldBoxes_[lightFromMapCandidates_[position]];
+                if (box[3] < 0.0f) return 2;
+                *cellBox = {glm::vec3(box[0], box[1], box[2]), glm::vec3(box[3], box[4], box[5])};
+                return 1;
+            });
+            lightFromMapCellsKey_ = lightFromMapKey;
+        }
+        const auto outsideColumn = [&](const glm::vec3 &worldCenter, const glm::vec3 &worldHalf) {
+            const glm::vec3 center = glm::vec3(sampleVehicleWorldToLocal * glm::vec4(worldCenter, 1.0f));
+            const glm::vec3 half = absoluteRotation * worldHalf;
+            return std::abs(center.x - frame.lightFromMap.centerHalf.x) - half.x > reachX ||
+                    std::abs(center.z - frame.lightFromMap.centerHalf.y) - half.z > reachZ;
+        };
+        std::vector<std::uint32_t> &tested = lightFromMapTested_;
+        OpaqueCandidates(lightFromMapCells_, &tested, [&](const NativeShadowBox &cellBox) {
+            return outsideColumn(cellBox.center, cellBox.half);
+        });
+        for (const std::uint32_t candidateIndex : tested) {
+            const auto &box = instanceWorldBoxes_[lightFromMapCandidates_[candidateIndex]];
+            if (box[3] >= 0.0f &&
+                outsideColumn(glm::vec3(box[0], box[1], box[2]), glm::vec3(box[3], box[4], box[5]))) continue;
+            inColumn.push_back(candidateIndex);
+        }
+    }
+    for (const std::uint32_t candidateIndex : inColumn) {
+        const std::size_t instanceIndex = lightFromMapCandidates_[candidateIndex];
+        const auto &instance = scene_->instances[instanceIndex];
+        if (!frame.visibility.VisibleMipsActive(instance)) continue;
+        const Mesh &mesh = meshes_[instance.meshIndex];
+        const glm::mat4 model = frame.poses.Model(instance);
+        const std::array<float, 4> identityPreLight{
+                1.0f, 1.0f, 0.0f, 0.0f};
+        const std::array<float, 4> &preLightMapping =
+                instanceIndex < preLightMappings_.size()
+                ? preLightMappings_[instanceIndex]
+                : identityPreLight;
+        int preLightUvIndex =
+                materialPreLightUvIndices_[instance.materialIndex];
+        if (preLightUvIndex < 0 || preLightUvIndex > 2 ||
+            (preLightUvIndex == 1 && !mesh.hasUv1) ||
+            (preLightUvIndex == 2 && !mesh.hasUv2)) {
+            preLightUvIndex = 0;
+        }
+        const bool generatedPreLight = lightMapTexture_ != 0u &&
+                materialHasPreLightGen_[instance.materialIndex] &&
+                preLightMapping[0] > 0.0f &&
+                preLightMapping[1] > 0.0f;
+        const std::int32_t archivedPreLightIndex =
+                materialLightingTextureIndices_[instance.materialIndex];
+        const bool archivedPreLight = !generatedPreLight &&
+                archivedPreLightIndex >= 0 &&
+                static_cast<std::size_t>(archivedPreLightIndex) <
+                        textures_.size() &&
+                textures_[static_cast<std::size_t>(
+                        archivedPreLightIndex)].name != 0u && mesh.hasUv1;
+        if (!generatedPreLight && !archivedPreLight) {
+            continue;
+        }
+        if (profile != nullptr) profile->Count("lightfrommap draws");
+        if (diagnoseLightFromMap) {
+            const auto &sourceMesh =
+                    scene_->meshes[instance.meshIndex];
+            glm::vec3 localMinimum(
+                    std::numeric_limits<float>::max());
+            glm::vec3 localMaximum(
+                    std::numeric_limits<float>::lowest());
+            for (const auto &corner : std::array<glm::vec3, 8>{
+                         glm::vec3{sourceMesh.boundsMin.x,
+                                   sourceMesh.boundsMin.y,
+                                   sourceMesh.boundsMin.z},
+                         glm::vec3{sourceMesh.boundsMax.x,
+                                   sourceMesh.boundsMin.y,
+                                   sourceMesh.boundsMin.z},
+                         glm::vec3{sourceMesh.boundsMin.x,
+                                   sourceMesh.boundsMax.y,
+                                   sourceMesh.boundsMin.z},
+                         glm::vec3{sourceMesh.boundsMax.x,
+                                   sourceMesh.boundsMax.y,
+                                   sourceMesh.boundsMin.z},
+                         glm::vec3{sourceMesh.boundsMin.x,
+                                   sourceMesh.boundsMin.y,
+                                   sourceMesh.boundsMax.z},
+                         glm::vec3{sourceMesh.boundsMax.x,
+                                   sourceMesh.boundsMin.y,
+                                   sourceMesh.boundsMax.z},
+                         glm::vec3{sourceMesh.boundsMin.x,
+                                   sourceMesh.boundsMax.y,
+                                   sourceMesh.boundsMax.z},
+                         glm::vec3{sourceMesh.boundsMax.x,
+                                   sourceMesh.boundsMax.y,
+                                   sourceMesh.boundsMax.z}}) {
+                const glm::vec3 local = glm::vec3(
+                        sampleVehicleWorldToLocal * model *
+                        glm::vec4(corner, 1.0f));
+                localMinimum = glm::min(localMinimum, local);
+                localMaximum = glm::max(localMaximum, local);
+            }
+            const bool overlapsTile =
+                    localMaximum.x >=
+                            frame.lightFromMap.centerHalf.x -
+                                    frame.lightFromMap.centerHalf.z &&
+                    localMinimum.x <=
+                            frame.lightFromMap.centerHalf.x +
+                                    frame.lightFromMap.centerHalf.z &&
+                    localMaximum.z >=
+                            frame.lightFromMap.centerHalf.y -
+                                    frame.lightFromMap.centerHalf.w &&
+                    localMinimum.z <=
+                            frame.lightFromMap.centerHalf.y +
+                                    frame.lightFromMap.centerHalf.w &&
+                    -localMinimum.y >= frame.lightFromMap.nearDistance &&
+                    -localMaximum.y <= frame.lightFromMap.farDistance;
+            if (overlapsTile) {
+                const auto &material =
+                        scene_->materials[instance.materialIndex];
+                std::fprintf(
+                        stderr,
+                        "LightFromMap candidate[%zu] instance=%zu "
+                        "mesh=%u material=%u local=(%g,%g,%g)-"
+                        "(%g,%g,%g) visible=0x%08x "
+                        "shaderVisible=0x%04x block=%s object=%s "
+                        "source=%s\n",
+                        lightFromMapCandidateCount++, instanceIndex,
+                        instance.meshIndex, instance.materialIndex,
+                        localMinimum.x, localMinimum.y, localMinimum.z,
+                        localMaximum.x, localMaximum.y, localMaximum.z,
+                        instance.visibleId, material.shaderVisibleId,
+                        instance.provenance.blockName.c_str(),
+                        instance.provenance.sceneObjectId.c_str(),
+                        material.sourcePath.c_str());
+            }
+        }
+        ds.SetMatrix4(lightFromMapModelSlot_, glm::value_ptr(model), 1, false);
+        const std::array<float, 4> &capturePreLightMapping =
+                generatedPreLight ? preLightMapping : identityPreLight;
+        ds.SetFloats(lightFromMapPreLightScaleOffsetSlot_, capturePreLightMapping.data(), 4u, 1);
+        ds.Set(lightFromMapPreLightUvIndexSlot_, generatedPreLight ? preLightUvIndex : 1);
+        ds.SetTexture(lightFromMapPreLightTextureSlot_,
+                      generatedPreLight
+                      ? lightMapTexture_
+                      : textures_[static_cast<std::size_t>(
+                                archivedPreLightIndex)].name);
+        ds.Set(lightFromMapPackedPreLightSlot_, generatedPreLight && lightMapTexturePackedAd_
+                        ? true : false);
+        UseMeshInput(ds, mesh, frame.spriteFrame);
+        DrawMeshElements(mesh, instance.materialIndex, lightFromMapSubVisualWeightSlot_,
+                         frame.subVisualTimeSeconds);
+    }
+    if (diagnoseLightFromMap) {
+        reportedLightFromMapCandidates = true;
+    }
+    if (captureRequested) {
+        if (const char *capturePath =
+                    CACHED_GETENV("FOREVERVIEWER_LIGHT_FROM_MAP_CAPTURE")) {
+            constexpr std::size_t AtlasSize = 128u;
+            const auto texels = gpu_->Read(gpu_->ImageOf(lightFromMapColorTexture_), 0u, 0u, 0, 0,
+                                           AtlasSize, AtlasSize);
+            std::vector<unsigned char> pixels(AtlasSize * AtlasSize * 3u);
+            for (std::size_t texel = 0u; texel < AtlasSize * AtlasSize; ++texel) {
+                std::memcpy(pixels.data() + texel * 3u, texels.data() + texel * 4u, 3u);
+            }
+            std::ofstream output(capturePath, std::ios::binary);
+            if (output) {
+                output << "P6\n" << AtlasSize << ' ' << AtlasSize
+                       << "\n255\n";
+                constexpr std::size_t RowBytes = AtlasSize * 3u;
+                for (std::size_t y = AtlasSize; y-- > 0u;) {
+                    output.write(reinterpret_cast<const char *>(
+                                         pixels.data() + y * RowBytes),
+                                 static_cast<std::streamsize>(RowBytes));
+                }
+            }
+        }
+    }
+    // Generated mipmaps do not match DXVK's byte rounding. Reduce each
+    // stored level explicitly, then copy it into the sampled atlas chain.
+    ds.UseProgram(lightFromMapMipProgram_.get());
+    ds.SetTexture(lightFromMapMipTextureSlot_, lightFromMapColorTexture_);
+    ds.Vertices() = lightFromMapMipVertexInput_;
+    ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    ds.DepthTest(false);
+    ds.CullEnable(false);
+    constexpr std::int32_t LightFromMapAtlasSize = VehicleLightFromMapAtlasSize;
+    constexpr std::int32_t LightFromMapMipCount = VehicleLightFromMapMipCount;
+    for (std::int32_t destinationLevel = 1;
+         destinationLevel < LightFromMapMipCount;
+         ++destinationLevel) {
+        const std::int32_t destinationSize =
+                LightFromMapAtlasSize >> destinationLevel;
+        gpu_->SetTarget(TextureTarget(*gpu_, lightFromMapMipTexture_, 0u,
+                                      static_cast<std::uint32_t>(destinationLevel - 1)));
+        ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(destinationSize), static_cast<float>(destinationSize));
+        ds.Set(lightFromMapMipSourceLevelSlot_, destinationLevel - 1);
+        ds.Draw(3u);
+        gpu_->CopyImage(gpu_->ImageOf(lightFromMapMipTexture_), static_cast<std::uint32_t>(destinationLevel - 1),
+                        0u, 0, 0, gpu_->ImageOf(lightFromMapColorTexture_),
+                        static_cast<std::uint32_t>(destinationLevel), 0u, 0, 0,
+                        static_cast<std::uint32_t>(destinationSize), static_cast<std::uint32_t>(destinationSize));
+    }
+    if (!vehicleParticleLightFromMapColorsOverridden_ && lightFromMapAsync_) {
+        // Read back without waiting (see RequestLightFromMapColors).
+        const std::uint32_t request = captureRequested ? 0u : ++lightFromMapReadRequest_;
+        RequestLightFromMapColors(request, vehicleRgbLightFromMap_,
+                                  {lightGenScaleTrans_[0], lightGenScaleTrans_[1], lightGenScaleTrans_[2],
+                                   lightGenScaleTrans_[3]});
+        if (captureRequested) {
+            lightFromMapColorsPending_ = true;
+        } else if (auto colors = ReadLightFromMapColors(request)) {
+            vehicleParticleLightFromMapColors_ = *colors;
+        }
+    } else if (!vehicleParticleLightFromMapColorsOverridden_ && captureRequested) {
+        // The live colors are first read when particles draw; copying
+        // them into a buffer now lets the GPU finish this capture
+        // meanwhile instead of stalling the CPU on it here.
+        RecordLightFromMapRead(lightFromMapPendingRead_);
+        lightFromMapColorsPending_ = true;
+        pendingLightFromMapRgb_ = vehicleRgbLightFromMap_;
+        pendingLightGenScaleTrans_ = {lightGenScaleTrans_[0], lightGenScaleTrans_[1],
+                                      lightGenScaleTrans_[2], lightGenScaleTrans_[3]};
+    } else if (!vehicleParticleLightFromMapColorsOverridden_) {
+        std::array<std::uint8_t, 4u * 4u * 4u> mip5{};
+        const auto texels = gpu_->Read(gpu_->ImageOf(lightFromMapColorTexture_), 5u, 0u, 0, 0, 4u, 4u);
+        std::memcpy(mip5.data(), texels.data(), mip5.size());
+        vehicleParticleLightFromMapColors_ =
+                NativeVehicleParticleLightFromMapColorsFromMip5(
+                        mip5, vehicleRgbLightFromMap_,
+                        {lightGenScaleTrans_[0], lightGenScaleTrans_[1],
+                         lightGenScaleTrans_[2], lightGenScaleTrans_[3]});
+    }
+    ds.DepthTest(true);
+    ds.DepthCompare(VK_COMPARE_OP_LESS_OR_EQUAL);
+    ds.CullEnable(true);
+    ds.CullFace(VK_CULL_MODE_BACK_BIT);
+}
+
+}  // namespace foreverviewer

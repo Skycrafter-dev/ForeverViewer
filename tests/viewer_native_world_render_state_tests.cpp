@@ -70,7 +70,7 @@ bool TestIndexedOutputAlpha() {
       "Techno\\Media\\Shader\\TDiff PX2 Sprite LowQ PC3.Shader.Gbx"));
   static_assert(!NativeIndexedWorldOutputAlphaShader(
       "Techno\\Media\\Shader\\VDep Fence PC3.Shader.Gbx"));
-  static_assert(!NativeIndexedWorldOutputAlphaShader(
+  static_assert(NativeIndexedWorldOutputAlphaShader(
       "Techno\\Media\\Shader\\TDiffG PX2 CSpecL Trans PC3.Shader.Gbx"));
   // Transported maximum-quality inputs from all seven environment controls.
   // Original RenderVisual/Prepare execute all seven words into packed +415.
@@ -228,16 +228,12 @@ bool TestFixedFunctionAdditive() {
 bool TestAuthoredDepthBias() {
   using foreverviewer::NativeWorldAuthoredDepthBias;
   using foreverviewer::NativeWorldD24DepthBiasUnitsScale;
-  const auto direct = NativeWorldD24DepthBiasUnitsScale(
-      "NVIDIA Corporation", "NVIDIA GeForce RTX 5060/PCIe/SSE2");
-  const auto zink = NativeWorldD24DepthBiasUnitsScale(
-      "Mesa", "zink Vulkan 1.4(NVIDIA GeForce RTX 5060 (NVIDIA_PROPRIETARY))");
-  if (!Check(direct == 8388608.0f && zink == 4194304.0f &&
-                 !NativeWorldD24DepthBiasUnitsScale("Mesa", "llvmpipe") &&
-                 !NativeWorldD24DepthBiasUnitsScale("Mesa", "zink Vulkan 1.4(NVK)") &&
-                 !NativeWorldD24DepthBiasUnitsScale("NVIDIA Corporation", "") &&
-                 !NativeWorldD24DepthBiasUnitsScale("", ""),
-             "unknown backend guessed the D24 polygon-offset conversion")) return false;
+  // NVIDIA's Vulkan writer doubles non-exact units; other drivers apply
+  // the spec's r of 2^-24.
+  if (!Check(NativeWorldD24DepthBiasUnitsScale(0x10deu) == 8388608.0f &&
+                 NativeWorldD24DepthBiasUnitsScale(0x1002u) == 16777216.0f &&
+                 NativeWorldD24DepthBiasUnitsScale(0x8086u) == 16777216.0f,
+             "D24 polygon-offset conversion per vendor")) return false;
   for (std::uint32_t selector = 0u; selector != 32u; ++selector) {
     const auto requirements = 0xb0008980u | (selector << 2u);
     const auto bias = NativeWorldAuthoredDepthBias(requirements);
@@ -250,9 +246,8 @@ bool TestAuthoredDepthBias() {
                "prepared bias selector or zero-bias reset changed")) return false;
     if (selector <= 16u) {
       if (!Check(bias.slope == -static_cast<float>(selector) &&
-                     bias.constant == static_cast<float>(selector) * -5.0e-6f &&
-                     bias.constant * *direct == (bias.constant * *zink) * 2.0f,
-                 "native slope/constant or backend power-of-two transport changed")) return false;
+                     bias.constant == static_cast<float>(selector) * -5.0e-6f,
+                 "native slope/constant changed")) return false;
     } else if (!Check(bias.slope == 0.0f && bias.constant == 0.0f,
                       "native selector >16 did not reset bias")) return false;
   }

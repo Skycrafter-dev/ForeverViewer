@@ -3,6 +3,7 @@
 // What a water capture's passes (Renderer::DrawWaterCapture) need of the
 // frame Renderer::Draw draws: its state and the helpers Draw defines.
 
+#include "app/viewer/frame/plane_range.h"
 #include "app/viewer/function_ref.h"
 #include "app/viewer/native_special_shader_queue.h"
 #include "app/viewer/renderer.h"
@@ -23,14 +24,8 @@ class DrawProfile;
 struct Renderer::WaterCaptureFrame {
     using Instance = forevervalidator::experimental::PhysicsSandboxRenderInstance;
     using Instances = std::vector<const Instance *>;
-    // Planes an instance's box is tested against (a range of them).
-    struct Planes {
-        const glm::vec4 *first = nullptr, *last = nullptr;
-        template <typename Container>
-        Planes(const Container &planes) : first(planes.data()), last(planes.data() + planes.size()) {}
-        const glm::vec4 *begin() const { return first; }
-        const glm::vec4 *end() const { return last; }
-    };
+    // Planes an instance's box is tested against.
+    using Planes = PlaneRange;
 
     // The frame's state the captures read and change.
     WaterPassState &pass;
@@ -53,8 +48,6 @@ struct Renderer::WaterCaptureFrame {
     std::uint32_t activeVehicleLod;
     const bool &mainSceneColorPass;
     const bool &useMainMipLevels;
-    bool nativeMainRasterSupported;
-    bool nativeWaterPassesSupported;
     bool worldGpuCulling;
     bool disableCaptureCulling;
     bool amortizeWaterCaptures;

@@ -177,8 +177,9 @@ constexpr bool NativeVehicleParticleSpriteUsesAuthoredOrigin(
     return renderKind == 0u;
 }
 
+// Every render kind turns its sprites by the particle's angle.
 constexpr float NativeVehicleParticleSpriteRotation(
-        std::uint32_t renderKind, float angle) {
+        std::uint32_t /*renderKind*/, float angle) {
     return angle;
 }
 

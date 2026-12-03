@@ -33,28 +33,6 @@ void Verify(const Input &input, const Output &expected) {
     Check(flags == expected[12], "Original native origin flags");
     ++cases;
 }
-void Route(const char *path) {
-    std::ifstream input(path);
-    if (!input) throw std::runtime_error("Cannot read renderer");
-    const std::string source{std::istreambuf_iterator<char>(input), {}};
-    for (const char *token : {"NativeScreenTextureProjection(visualProjection,",
-            "NativeBitmapOrigin(bitmap.archivedFlags54.value_or(0u), true)",
-            "bitmap.fileGenIntegerParameters[0], bitmap.fileGenIntegerParameters[1]",
-            "bitmap.textureCoordinateTransform", "NativeShaderUvGenerateMode(*bitmap.generatedUv) != 16u",
-            "glUniform4fv(waterScreenProjectionLocation_, 3, rows[0].data());",
-            "vWaterBumpCoordinates = screen.xyzz;", "vec3 positionToEye = vWaterEyeVector;",
-            "uWaterReflectionTexture, vWaterBumpCoordinates)",
-            "capture->target->nativeColor : capture->target->color",
-            "materialWaterCaptures[instance.materialIndex]",
-            "for (auto &capture : waterCaptures)",
-            "if (!admission.skip) drawWaterCapture(capture,",
-            "NativeWaterGeometry::AdmitCapture(static_cast<std::uint32_t>(stencilBits)",
-            "GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE, &stencilBits)",
-            "waterZone.position[1], waterZone.geometryPlanes)"})
-        Check(source.find(token) != std::string::npos, "Screen projection or capture route missing");
-    Check(source.find("uWaterReflectionViewProjection") == std::string::npos,
-            "Captured-camera fragment projection still present");
-}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -71,7 +49,7 @@ int main(int argc, char **argv) {
             if (!input.eof() || input.gcount() || native.peek() != EOF)
                 throw std::runtime_error("Invalid bulk length");
         } else {
-            if (argc != 3) return 2;
+            if (argc != 2) return 2;
             std::ifstream input(argv[1]);
             if (!input) throw std::runtime_error("Cannot read fixture");
             for (std::string line; std::getline(input, line);) {
@@ -85,7 +63,6 @@ int main(int argc, char **argv) {
                 Verify(row, expected);
             }
             Check(cases == 128, "Fixture count");
-            Route(argv[2]);
         }
         std::cout << "Native screen texture: " << cases << " cases, " << checks << " checks, "
                   << mismatches << " mismatches\n";

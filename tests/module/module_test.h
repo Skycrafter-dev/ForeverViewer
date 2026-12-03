@@ -59,12 +59,14 @@ constexpr float ShowroomCar[3] = {528.0f, 9.0f, 528.0f};
 fvr_blocks_desc ShowroomDesc();
 fvr::Scene LoadShowroom(const fvr::Context &context);
 fvr_vehicle ShowroomCarPose();
+// (Its camera stays valid until the next call on this thread.)
 fvr_view ShowroomView(int frame, const fvr_vehicle *car);
 
 // A corpus map's path (CORPUS/maps/STEM.Challenge.Gbx), "" when absent.
 std::string CorpusMap(const Options &options, const std::string &stem);
 // The car at the map's start and a camera behind and above it.
 fvr_vehicle StartCar(const fvr_scene_info &info);
+// (Its camera stays valid until the next call on this thread.)
 fvr_view StartView(const fvr_scene_info &info, const fvr_vehicle *car, double seconds);
 
 // Frames: RGB, top-down rows.

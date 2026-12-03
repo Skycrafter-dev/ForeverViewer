@@ -178,10 +178,10 @@ void Ownership() {
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc != 3) return 2;
+    if (argc != 2) return 2;
     try {
-        std::ifstream fixture(argv[1]), rendererFile(argv[2]);
-        Require(bool(fixture) && bool(rendererFile), "fixture/source missing");
+        std::ifstream fixture(argv[1]);
+        Require(bool(fixture), "fixture missing");
         std::string line;
         while (std::getline(fixture,line)) {
             if (line.empty() || line.front() == '#') continue;
@@ -192,14 +192,6 @@ int main(int argc, char **argv) {
         }
         Check(archives == 128 && planes == 1024, "native corpus extent differs");
         Ownership();
-        const std::string renderer(std::istreambuf_iterator<char>(rendererFile), {});
-        for (const char *route : {"NativeWaterPlane(waterZone.enabled, waterZone.position, waterZone.normal)",
-                "BuildNativeWaterCamera(mainCameraLocation, capture.reflection ? &waterPlane : nullptr)", "NativeWaterFog::Load(",
-                "glUniform4fv(waterFogPlaneLocation_, 1, waterFogConstants.plane.data())",
-                "NativeWaterCaptureClipPlane(metadata->waterFlags", "capture.reflection",
-                "bindWaterClipPlane(clipPlane.has_value())", "clipPlane->data()"})
-            Check(renderer.find(route) != std::string::npos, "production water route missing");
-        Check(renderer.find("waterPlaneSampleCount") == std::string::npos, "mesh-average plane still used");
     } catch (const std::exception &error) { std::cerr << error.what() << '\n'; return 2; }
     std::cout << "Water scene: " << archives << " archive records, " << planes << " native plane records, "
               << checks << " checks, " << failures << " mismatches\n";

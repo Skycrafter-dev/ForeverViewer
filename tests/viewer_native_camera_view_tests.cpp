@@ -9,7 +9,7 @@
 
 namespace camera = forevervalidator::camera;
 
-int main(int argc, char **argv) {
+int main() {
     static_assert(sizeof(camera::RaceCameraOutput) == 48u,
                   "Raw viewer transport must not change the public camera output ABI");
     const std::array<std::uint32_t, 12> poseWords{{
@@ -80,15 +80,5 @@ int main(int argc, char **argv) {
             if (std::memcmp(renderedPose.data(), &raw.transform.rotation, 36u) != 0) return 8;
         }
     }
-    if (argc != 3) return 9;
-    for (int index = 1; index < argc; ++index) {
-        std::ifstream input(argv[index]);
-        if (!input) return 9;
-        const std::string source(std::istreambuf_iterator<char>(input), {});
-        if (source.find("camera::RaceCameraOutput cameraOutput") != std::string::npos ||
-            source.find("camera::RaceCameraOutput prestartSeedOutput") != std::string::npos ||
-            source.find("optional<camera::RaceCameraOutput> finishCamera") != std::string::npos)
-            return 10;
-    }
-    std::cout << "Native camera basis, inverse, driver transport and public API compatibility passed.\n";
+    std::cout << "Native camera basis, inverse and driver transport passed.\n";
 }

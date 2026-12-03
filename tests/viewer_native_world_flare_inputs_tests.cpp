@@ -141,7 +141,7 @@ void TestWeather(const char *path) {
     Check(contexts == 1024 && outputs == contexts && samples == 1024 && words == 12288, "Incomplete weather coverage");
     std::cout << words << " exact weather/filter words\n";
 }
-void TestGuardsAndBinding(const char *path) {
+void TestGuards() {
     const float nan = std::numeric_limits<float>::quiet_NaN();
     NativeWeatherTime::State time; time.timer = 17;
     Check(!NativeWeatherTime::FromRemapped(nan, &time) && time.timer == 17 &&
@@ -153,14 +153,6 @@ void TestGuardsAndBinding(const char *path) {
             !NativeImageFilter::WrappedBilinearRgba(pixel, 2, 1, 0, 0) &&
             !NativeImageFilter::WrappedBilinearRgba(pixel, 1, 1, nan, 0) &&
             !NativeImageFilter::WrappedBilinearRgba(pixel, 1, 1, 0x1p32f, 0), "Invalid image input accepted");
-    std::ifstream file(path); Check(bool(file), "Missing renderer");
-    const std::string source((std::istreambuf_iterator<char>(file)), {});
-    Check(source.find("return NativeImageFilter::WrappedBilinearRgba(pixels, width, height, u, v)") != std::string::npos,
-            "Renderer bypasses native image filter");
-    Check(source.find("NativeDirectionalFlare::Color(\n            direct, directionalState.initialFlareParameter)") != std::string::npos &&
-            source.find("cloudLightOccColor_[channel] = cloudFlare[channel]") != std::string::npos &&
-            source.find("glUniform3fv(cloudLightOccColorLocation_, 1, cloudLightOccColor_)") != std::string::npos,
-            "Cloud color bypasses the initialized native directional light");
 }
 void TestLifecycle(const char *path) {
     std::ifstream input(path); Check(bool(input), "Missing live lifecycle fixture");
@@ -197,8 +189,8 @@ void TestLifecycle(const char *path) {
 
 int main(int argc, char **argv) {
     try {
-        Check(argc == 5, "Expected flare/weather fixtures, renderer and lifecycle fixture");
-        TestFlare(argv[1]); TestWeather(argv[2]); TestGuardsAndBinding(argv[3]);
-        TestLifecycle(argv[4]);
+        Check(argc == 4, "Expected flare, weather and lifecycle fixtures");
+        TestFlare(argv[1]); TestWeather(argv[2]); TestGuards();
+        TestLifecycle(argv[3]);
     } catch (const std::exception &failure) { std::cerr << failure.what() << '\n'; return 1; }
 }

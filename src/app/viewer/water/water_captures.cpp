@@ -1,0 +1,325 @@
+#include "app/viewer/frame/frame_camera.h"
+#include "app/viewer/frame/frame_context.h"
+#include "app/viewer/frame/instance_poses.h"
+#include "app/viewer/native_camera_projection.h"
+#include "app/viewer/native_packed_geometry.h"
+#include "app/viewer/native_texture_post.h"
+#include "app/viewer/native_water_camera.h"
+#include "app/viewer/native_water_coordinates.h"
+#include "app/viewer/native_water_multisample_target.h"
+#include "app/viewer/native_water_row_copy.h"
+#include "app/viewer/native_water_targets.h"
+#include "app/viewer/renderer_internals.h"
+#include "app/viewer/renderer_shared.h"
+#include "app/viewer/renderer_water_capture.h"
+#include "app/viewer/world_light_binding.h"
+#include "engine/rendering/native_shader_projection.h"
+#include "engine/rendering/native_water_geometry.h"
+#include "engine/rendering/plug_bitmap.h"
+#include "engine/rendering/plug_bitmap_render.h"
+#include "engine/resources/plug_file_img.h"
+
+#include <glm/gtc/type_ptr.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+
+namespace foreverviewer {
+
+namespace sandbox = forevervalidator::experimental;
+
+// Makes the mips of the captures published since the last flush, the chains
+// of several captures side by side (Gpu::GenerateMipmaps), before anything
+// reads them.
+void Renderer::FlushWaterMips() {
+    if (pendingWaterMips_.empty()) return;
+    gpu_->GenerateMipmaps(pendingWaterMips_.data(), pendingWaterMips_.size());
+    pendingWaterMips_.clear();
+}
+
+// A drawn capture into the textures the materials sample: resolved or
+// copied row-flipped to the native layout, post-processed as its bitmap
+// asks, and queued for its mips. (`topOrigin`: the capture drew with the
+// top-left origin into its multisample target.)
+void Renderer::PublishWaterCapture(WaterCapture &capture, bool topOrigin) {
+    auto &target = *capture.target;
+    if (topOrigin) {
+        if (!waterResolve_ || !ResolveNativeWaterMultisampleTarget(*gpu_, target.multisample,
+                target.nativeColor, *waterResolve_)) waterResolveState_ = 2u;
+    } else {
+        CopyNativeWaterTextureRows(*gpu_, gpu_->ImageOf(target.color),
+                gpu_->ImageOf(target.nativeColor), target.width, target.height);
+    }
+    const auto *bitmap = capture.bitmap;
+    const auto *render = bitmap ? bitmap->RenderPayload() : nullptr;
+    const auto flags = render ? render->NativeFlags() : std::array<std::uint32_t, 2>{};
+    const bool postProcess = (flags[1] & 0xffu) != 0u || ((flags[0] >> 14u) & 0xffu) > 1u;
+    if (postProcess) {
+        if (!waterTexturePost_) waterTexturePost_ = std::make_unique<NativeTexturePost>(*gpu_);
+        const auto *waterRender = dynamic_cast<const CPlugBitmapRenderWater *>(render);
+        const auto originFlags = NativePlanarTextureOriginFlags(bitmap->NativeFlags()[2], flags[0],
+                waterRender ? waterRender->WaterFlags() : 0u);
+        waterTexturePost_->Apply(target.nativeColor, target.width,
+                target.height, flags, (originFlags & 0x400u) != 0u);
+    }
+    if (topOrigin || postProcess) {
+        CopyNativeWaterTextureRows(*gpu_, gpu_->ImageOf(target.nativeColor),
+                gpu_->ImageOf(target.color), target.width, target.height);
+    }
+    pendingWaterMips_.push_back(target.color);
+    pendingWaterMips_.push_back(target.nativeColor);
+}
+
+// Background lists may draw after the opaque world where it left the target
+// as cleared, marked by a zero stencil (see the main pass); this then writes
+// the cleared depth back there, leaving the state as it found it.
+void Renderer::ResetUncoveredDepth(vk::DrawState &ds) {
+    const auto saved = ds.Save();
+    ds.DepthTest(true);
+    ds.DepthCompare(VK_COMPARE_OP_ALWAYS);
+    ds.DepthWrite(true);
+    ds.CullEnable(false);
+    // The triangle writes no clip distance.
+    ds.ClipPlaneEnable(0, false);
+    ds.ColorMask(false, false, false, false);
+    ds.UseProgram(depthResetProgram_.get());
+    ds.Vertices() = skyVertexInput_;
+    ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    ds.Draw(3u);
+    ds.Restore(saved);
+}
+
+// Draws the frame's water captures (those the water admits, each once per
+// bitmap) into their targets, then binds the scene target again with the
+// captures' sampler address modes.
+void Renderer::DrawWaterCaptures(vk::DrawState &ds, const FrameContext &frame, std::deque<WaterCapture> &waterCaptures,
+                                 WaterCaptureFrame &waterCaptureFrame) {
+    gpu_->SetTarget(TextureTarget(*gpu_, sceneColorTexture_, sceneDepthTexture_));
+    const std::int32_t stencilBits =
+            (vk::FormatAspect(gpu_->ImageOf(sceneDepthTexture_).Desc().format) & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u
+            ? 8 : 0;
+    // Water materials outside the water list draw in captures too, and
+    // then sample the captures published before them, mips included.
+    const auto readsCaptures = [&](const auto &list) {
+        return std::any_of(list.begin(), list.end(), [&](const sandbox::PhysicsSandboxRenderInstance *instance) {
+            return instance->materialIndex < scene_->materials.size() &&
+                    scene_->materials[instance->materialIndex].water;
+        });
+    };
+    bool capturesReadCaptures = false;
+    if (captureCullEntries_.size() != scene_->instances.size()) {
+        using Entry = NativeWaterCaptureCullEntry;
+        captureCullEntries_.assign(scene_->instances.size(), Entry{});
+        captureCullMips_.clear();
+        captureVehicleParts_.clear();
+        for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
+            const auto &instance = scene_->instances[index];
+            Entry &entry = captureCullEntries_[index];
+            const bool materialValid = instance.materialIndex < scene_->materials.size();
+            entry.material = instance.materialIndex;
+            entry.visibleId = instance.visibleId;
+            entry.lod = instance.lodLevel;
+            if (instance.visible && instance.meshIndex < meshes_.size() && materialValid &&
+                materialDrawFacts_[instance.materialIndex].raceColorDrawable) entry.flags |= Entry::Eligible;
+            if (instance.dynamicVehicle) entry.flags |= Entry::Vehicle;
+            entry.mipFirst = static_cast<std::uint32_t>(captureCullMips_.size());
+            for (const auto &binding : instance.mipBindings)
+                captureCullMips_.push_back({binding.selectorIndex, binding.level});
+            entry.mipCount = static_cast<std::uint32_t>(captureCullMips_.size()) - entry.mipFirst;
+            // outsideFrustumPlanes' instances (captures never cull deformed fences).
+            const int materialMode = instance.materialIndex < materialModes_.size()
+                    ? materialModes_[instance.materialIndex] : -1;
+            if (index < staticLightInteractions_.size() && staticLightInteractions_[index].valid &&
+                instance.meshIndex < scene_->meshes.size() && !scene_->meshes[instance.meshIndex].sprite &&
+                materialMode != 37 && materialMode != 22) {
+                entry.flags |= Entry::Cullable;
+                entry.center = staticLightInteractions_[index].boundsCenter;
+                entry.half = staticLightInteractions_[index].boundsHalfExtent;
+            } else if (instance.dynamicVehicle && instance.meshIndex < scene_->meshes.size() &&
+                       !scene_->meshes[instance.meshIndex].sprite && materialMode != 37 && materialMode != 22 &&
+                       materialMode != 26 &&
+                       !(materialMode == 6 && scene_->meshes[instance.meshIndex].indices.size() == 25812u)) {
+                // Its mesh bounds as static instances' (BuildStaticLightInteractions),
+                // moved with the part each frame. Not the rear lights (26)
+                // nor the main body (nativeMainVehicleBody): their draws
+                // leave depth compare and polygon offset state to the
+                // draws after them.
+                const auto &mesh = scene_->meshes[instance.meshIndex];
+                captureVehicleParts_.push_back({static_cast<std::uint32_t>(index),
+                        {(mesh.boundsMin.x + mesh.boundsMax.x) * 0.5f, (mesh.boundsMin.y + mesh.boundsMax.y) * 0.5f,
+                         (mesh.boundsMin.z + mesh.boundsMax.z) * 0.5f, (mesh.boundsMax.x - mesh.boundsMin.x) * 0.5f,
+                         (mesh.boundsMax.y - mesh.boundsMin.y) * 0.5f, (mesh.boundsMax.z - mesh.boundsMin.z) * 0.5f}});
+            }
+            if (materialValid) {
+                const auto &material = scene_->materials[instance.materialIndex];
+                const auto requirements = materialPreparedShaderRequirements_[instance.materialIndex].value_or(
+                        material.effectiveShaderRequirementFlags.value_or(material.shaderRequirementFlags));
+                if (NativeShaderProjection::IgnoresUserClipPlanes(requirements)) entry.flags |= Entry::IgnoresClip;
+                if (instance.renderLayer != sandbox::PhysicsSandboxRenderLayer::Background &&
+                    (material.shaderRequirementFlags & 0x40000u) != 0u) entry.flags |= Entry::FogSkips;
+            }
+        }
+        captureCullShaderVisibleIds_.resize(scene_->materials.size());
+        for (std::size_t material = 0u; material < scene_->materials.size(); ++material)
+            captureCullShaderVisibleIds_[material] = scene_->materials[material].shaderVisibleId;
+    }
+    for (const ClassifiedLists::List *list : std::initializer_list<const ClassifiedLists::List *>{&classifiedLists_.backgroundOpaque, &classifiedLists_.backgroundTransparent, &classifiedLists_.backgroundAdditive,
+             &classifiedLists_.backgroundAlphaAdditive, &drawFrameLists_.vehicleOpaque, &drawFrameLists_.vehicleDistance, &drawFrameLists_.vehicleAdditive, &drawFrameLists_.vehicleAlphaAdditive,
+             &drawFrameLists_.clouds}) {
+        capturesReadCaptures = capturesReadCaptures || readsCaptures(*list);
+    }
+    for (const auto &entry : drawFrameLists_.worldSpecial412) {
+        const auto &instance = scene_->instances[entry.instanceIndex];
+        capturesReadCaptures = capturesReadCaptures || (instance.materialIndex < scene_->materials.size() &&
+                scene_->materials[instance.materialIndex].water);
+    }
+    for (const std::uint32_t sprite : lowQualitySpriteInstances_) {
+        const auto &instance = scene_->instances[sprite];
+        capturesReadCaptures = capturesReadCaptures || (instance.materialIndex < scene_->materials.size() &&
+                scene_->materials[instance.materialIndex].water);
+    }
+    // The vehicle parts' boxes in this frame, so that the captures' plane
+    // tests leave out the parts wholly outside them as other instances.
+    for (const auto &[index, local] : captureVehicleParts_) {
+        const auto &instance = scene_->instances[index];
+        if (instance.meshIndex < meshes_.size() && meshes_[instance.meshIndex].spritePositionStream) continue;
+        if (index < worldPackedPositionOffsets_.size() &&
+            worldPackedPositionOffsets_[index] != NativePackedWorldPositions::Missing) continue;
+        const glm::mat4 model = frame.poses.Model(instance);
+        const glm::vec3 center = glm::vec3(model * glm::vec4(local[0], local[1], local[2], 1.0f));
+        const glm::mat3 rotation(model);
+        const glm::vec3 half = glm::mat3(glm::abs(rotation[0]), glm::abs(rotation[1]), glm::abs(rotation[2])) *
+                glm::vec3(local[3], local[4], local[5]);
+        auto &entry = captureCullEntries_[index];
+        entry.center = {center.x, center.y, center.z};
+        entry.half = {half.x, half.y, half.z};
+        entry.flags |= NativeWaterCaptureCullEntry::Cullable;
+    }
+    for (auto &capture : waterCaptures) {
+        if (capture.standIn != 0u || capture.target->width == 0 || capture.target->height == 0) continue;
+        if (capturesReadCaptures) FlushWaterMips();
+        // Admission is per bitmap, before binding its capture target.
+        const auto admission = NativeWaterGeometry::AdmitCapture(static_cast<std::uint32_t>(stencilBits),
+                capture.metadata->waterFlags.value_or(0u), false, scene_->water.has_value(),
+                frame.waterZone.enabled != 0u, waterGeometry_,
+                {frame.camera.nativePose[9], frame.camera.nativePose[10], frame.camera.nativePose[11]},
+                frame.waterZone.position[1], frame.waterZone.geometryPlanes);
+        if (!admission.skip) DrawWaterCapture(waterCaptureFrame, capture, static_cast<std::uint32_t>(stencilBits));
+    }
+    FlushWaterMips();
+    gpu_->SetTarget(TextureTarget(*gpu_, sceneColorTexture_, sceneDepthTexture_));
+    ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(frame.width), static_cast<float>(frame.height));
+    ds.UseProgram(program_.get());
+    ds.Set(inverseViewportSlot_, 1.0f / static_cast<float>(frame.width), 1.0f / static_cast<float>(frame.height));
+    ds.SetMatrix4(viewProjectionSlot_, glm::value_ptr(frame.camera.viewProjection), 1, false);
+    ds.SetFloats(cameraPositionSlot_, glm::value_ptr(frame.camera.position), 3u, 1);
+    ds.Set(clipEnabledSlot_, false);
+    ds.DepthTest(true);
+    ds.DepthWrite(true);
+    ds.CullEnable(true);
+    ds.CullFace(VK_CULL_MODE_BACK_BIT);
+    constexpr VkSamplerAddressMode waterAddresses[]{
+            VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER};
+    for (const auto &capture : waterCaptures) {
+        if (capture.standIn != 0u) continue;
+        const auto &bitmap = *capture.metadata;
+        const auto address = NativeWorldSamplerAddress(bitmap.archivedSamplerFlags, bitmap.archivedFlags4c);
+        for (const auto texture : {capture.target->color, capture.target->nativeColor}) {
+            gpu_->Sampling(texture).addressU = waterAddresses[address[0]];
+            gpu_->Sampling(texture).addressV = waterAddresses[address[1]];
+        }
+    }
+}
+
+// The water materials' native render targets sized to the frame's viewport
+// (InstallScene requires them before any retained resource is admitted).
+void Renderer::PrepareWaterTargets(int width, int height) {
+    if (nativeWorldResources_ &&
+            (waterTargetViewportWidth_ != width || waterTargetViewportHeight_ != height)) {
+        auto resources = nativeWorldResources_->Enter();
+        std::unordered_set<CPlugBitmap *> prepared;
+        for (const auto &targets : materialNativeWaterTargets_) {
+            for (auto *bitmap : targets) {
+                if (bitmap != nullptr && prepared.insert(bitmap).second) {
+                    // InstallScene requires a decoded SystemConfig before any
+                    // retained resources are admitted. This is not WaterReflection.
+                    bitmap->PrepareWaterRenderTarget(static_cast<u32>(width), static_cast<u32>(height), true);
+                }
+            }
+        }
+        waterTargetViewportWidth_ = width;
+        waterTargetViewportHeight_ = height;
+    }
+}
+
+// The frame's water captures, one per capture target (a stand-in per
+// reflection with FOREVERVIEWER_WATER_STAND_IN), each material's reflection
+// and refraction slots pointing at theirs. False when a target cannot be
+// made: the frame is then not drawn.
+bool Renderer::CollectWaterCaptures(const FrameCamera &camera, const std::array<float, 4> &waterPlane,
+                                    std::deque<WaterCapture> &waterCaptures,
+                                    std::vector<std::array<WaterCapture *, 2>> &materialWaterCaptures) {
+    std::unordered_map<const void *, std::size_t> captureIdentities;
+    if (!waterTargets_) waterTargets_ = std::make_unique<NativeWaterTargets>(*gpu_);
+    for (std::size_t materialIndex = 0; materialIndex < scene_->materials.size(); ++materialIndex) {
+        const auto &material = scene_->materials[materialIndex];
+        if (!material.water) continue;
+        for (const auto &metadata : material.bitmaps) {
+            if (!metadata.waterFrustum) continue;
+            const unsigned slot = metadata.samplerName == "Refrac" ? 1u : 0u;
+            if (slot == 0u && metadata.samplerName != "Reflect" && metadata.samplerName != "RenderEnv") continue;
+            auto *bitmap = materialNativeWaterTargets_[materialIndex][slot];
+            const bool reflectionSlot = bitmap ? (metadata.waterFlags.value_or(0u) & 2u) != 0u : slot == 0u;
+            // FOREVERVIEWER_WATER_STAND_IN=1 (for measurements) leaves the
+            // reflection capture out: water samples its clear colour.
+            static const bool reflectionStandIn = CACHED_GETENV("FOREVERVIEWER_WATER_STAND_IN") != nullptr;
+            const bool standIn = reflectionSlot && reflectionStandIn;
+            NativeWaterTarget *target = standIn ? nullptr : &waterTargets_->Get(bitmap, slot);
+            const auto inserted = captureIdentities.emplace(
+                    standIn ? static_cast<const void *>(&metadata) : static_cast<const void *>(target),
+                    waterCaptures.size());
+            if (inserted.second) waterCaptures.emplace_back();
+            // Missing retained identities keep the previous pair and its
+            // last-material metadata, rather than allocating per material.
+            if (inserted.second || bitmap == nullptr) {
+                auto &capture = waterCaptures[inserted.first->second];
+                capture.metadata = &metadata;
+                capture.bitmap = bitmap;
+                capture.target = target;
+                capture.standIn = standIn ? WaterReflectionStandIn(metadata.waterClearColor.value_or(0u)) : 0u;
+                capture.reflection = reflectionSlot;
+                capture.fogTextureIndex = materialWaterFogTextureIndices_[materialIndex];
+                const auto *image = bitmap ? bitmap->Image() : nullptr;
+                const int targetWidth = image ? static_cast<int>(image->Width()) : requestedWaterTargetWidth_;
+                const int targetHeight = image ? static_cast<int>(image->Height()) : requestedWaterTargetHeight_;
+                if (!standIn && targetWidth > 0 && targetHeight > 0 && !capture.target->Ensure(targetWidth, targetHeight))
+                    return false;
+                // RenderWater +176 is constructor state, not archived.
+                capture.frustum = NativeWaterCaptureFrustum(camera.frustum, camera.frustum, camera.nativePose,
+                        metadata.waterFlags.value_or(0u), metadata.waterWaveStep.value_or(0.0f), 0.0f);
+                capture.nativeProjection = NativeFrustumMath::Projection(false, capture.frustum, true, 1u);
+                capture.projection = NativeCameraOpenGlProjection(capture.nativeProjection);
+                capture.camera = BuildNativeWaterCamera(camera.nativePose, capture.reflection ? &waterPlane : nullptr);
+                capture.view = glm::make_mat4(NativeWaterCameraOpenGlView(capture.camera).data());
+                capture.viewProjection = capture.projection * capture.view;
+                capture.coordinates = NativeWaterDirectionProjection(capture.camera, capture.frustum,
+                        metadata.waterFlags.value_or(0u));
+            }
+            materialWaterCaptures[materialIndex][slot] = &waterCaptures[inserted.first->second];
+        }
+    }
+    return true;
+}
+
+}  // namespace foreverviewer

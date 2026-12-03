@@ -230,8 +230,6 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
     const std::uint32_t activeVehicleLod = frame.activeVehicleLod;
     const bool mainSceneColorPass = frame.mainSceneColorPass;
     const bool useMainMipLevels = frame.useMainMipLevels;
-    const bool nativeMainRasterSupported = frame.nativeMainRasterSupported;
-    const bool nativeWaterPassesSupported = frame.nativeWaterPassesSupported;
     const bool worldGpuCulling = frame.worldGpuCulling;
     const bool disableCaptureCulling = frame.disableCaptureCulling;
     const bool amortizeWaterCaptures = frame.amortizeWaterCaptures;
@@ -308,7 +306,7 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
                                         const std::optional<std::array<float, 4>> &clipPlane) {
         std::optional<std::vector<std::uint32_t>> levels;
         const auto *render = capture.bitmap ? capture.bitmap->RenderPayload() : nullptr;
-        if (nativeWaterPassesSupported && render && worldMipRuntime_ && forcedMipLevel == nullptr &&
+        if (render && worldMipRuntime_ && forcedMipLevel == nullptr &&
                 NativeWaterGeometry::CaptureForcesLowMip(render->NativeFlags()[0])) {
             const NativeWorldFrustum frustum{false, capture.frustum};
             const auto planes = NativeWorldFrustumPlanes(frustum, &captureCamera.world);
@@ -334,7 +332,7 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
             {mainCameraLocation[9], mainCameraLocation[10], mainCameraLocation[11]},
             waterZone.position[1], waterZone.geometryPlanes);
     const auto copyPasses = NativeWaterGeometry::CapturePasses(
-            copyAdmission, nativeWaterPassesSupported && capture.bitmap != nullptr);
+            copyAdmission, capture.bitmap != nullptr);
     const bool basePassesOnly = std::all_of(copyPasses.begin(), copyPasses.end(),
             [](const auto &pass) { return pass.stencil == UINT32_MAX; });
     if (waterCaptureCopies && !environmentCapture && capture.bitmap != nullptr && basePassesOnly) {
@@ -477,8 +475,7 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
     waterCaptureHeight = target.height;
     const auto sampleFlags = capture.bitmap != nullptr
             ? capture.bitmap->NativeFlags()[2] : 0u;
-    const auto samples = nativeMainRasterSupported
-            ? NativeWaterSampleCount(sampleFlags, waterResolveState_, waterSupportedSamples_) : 0u;
+    const auto samples = NativeWaterSampleCount(sampleFlags, waterResolveState_, waterSupportedSamples_);
     auto &multisample = target.multisample;
     if (!EnsureNativeWaterMultisampleTarget(*gpu_, multisample,
             waterCaptureWidth, waterCaptureHeight, samples)) return;
@@ -976,7 +973,7 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
             waterZone.position[1], waterZone.geometryPlanes);
     // Keep the existing base-plane path on platforms without retained
     // shader identities or the GLSL/raster support needed for StdShader9.
-    const bool nativeWaterPasses = nativeWaterPassesSupported && capture.bitmap != nullptr;
+    const bool nativeWaterPasses = capture.bitmap != nullptr;
     for (const auto pass : NativeWaterGeometry::CapturePasses(admission, nativeWaterPasses)) {
         if (pass.stencil == UINT32_MAX) {
             drawPlanarScene(capture.camera, capture.view, baseViewProjection,

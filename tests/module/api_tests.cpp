@@ -639,7 +639,7 @@ fvr_file_provider DiskProvider(DiskFiles *files) {
             if (key.compare(0u, prefix.size(), prefix) != 0) continue;
             const std::string relative = std::filesystem::relative(path, self.roots[area]).generic_string();
             std::error_code error;
-            const fvr_file_info info{relative.c_str(), std::filesystem::file_size(path, error), Stamp(path)};
+            const fvr_file_info info{sizeof(fvr_file_info), relative.c_str(), std::filesystem::file_size(path, error), Stamp(path)};
             add(sink, &info);
         }
     };

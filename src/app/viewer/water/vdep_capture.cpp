@@ -1,0 +1,94 @@
+#include "app/viewer/frame/frame_context.h"
+#include "app/viewer/renderer_internals.h"
+#include "app/viewer/renderer_resident_window.h"
+#include "app/viewer/renderer_shared.h"
+#include "app/viewer/standalone_lightmap_baker.h"
+#include "app/viewer/vdep_fence.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string_view>
+#include <utility>
+
+namespace foreverviewer {
+
+namespace sandbox = forevervalidator::experimental;
+
+// The VDep capture (the depth the vehicle and water materials read the world
+// through): the world opaque instances its visible filters keep, drawn from
+// their recordings into the VDep target, then its gutter passes.
+void Renderer::RecordVdepCapture(vk::DrawState &ds, const FrameContext &frame, ResidentWindowFrame &residentFrame,
+                                 const std::array<glm::vec4, 6> &sceneFrustumPlanes, bool disableVdepCulling) {
+    gpu_->SetTarget(TextureTarget(*gpu_, vdepColorTexture_, vdepDepthTexture_));
+    // The window's commands written by the GPU, before its pass.
+    if (gpu_->CurrentPass() == nullptr && gpu_->GetDevice().Capabilities().bufferDeviceAddress) {
+        if (!residentVdepCommands_) residentVdepCommands_ = std::make_unique<vk::ResidentCommands>(*gpu_);
+        residentVdepCommands_->Reserve();
+    }
+    ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(vdepTargetWidth_), static_cast<float>(vdepTargetHeight_));
+    ds.UseProgram(program_.get());
+    ds.Set(inverseViewportSlot_, 1.0f / static_cast<float>(vdepTargetWidth_), 1.0f / static_cast<float>(vdepTargetHeight_));
+    ds.Scissor(false);
+    ds.ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    ds.ClearDepthStencil(true, 1.0f);
+    ds.BlendEnable(false);
+    ds.DepthTest(true);
+    ds.DepthWrite(true);
+    frame.pass.vdepCapture = true;
+    // The instances the capture's filters keep are the window's master
+    // list, drawn from its recordings (as the main window), those the
+    // camera may see (FOREVERVIEWER_NO_VDEP_CULLING: all).
+    const std::array<std::uint64_t, 5> key{classifiedGeneration_, vdepVisibleFilters_[0], vdepVisibleFilters_[1],
+                                           vdepVisibleFilters_[2], vdepVisibleFilters_[3]};
+    if (key != vdepMasterKey_) {
+        vdepMaster_.clear();
+        for (const auto *instance : classifiedLists_.worldOpaque) {
+            if (foreverviewer::NativeVDepInstanceVisible(vdepVisibleFilters_, instance->visibleId,
+                                                         instance->shaderVisibleId)) vdepMaster_.push_back(instance);
+        }
+        vdepMasterKey_ = key;
+        ++vdepMasterVersion_;
+    }
+    // (Its test is a box's alone: the GPU's, as the main window's.)
+    const auto vdepVisible = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
+        return disableVdepCulling || !OutsideFrustumPlanes(frame, &instance, false, sceneFrustumPlanes);
+    };
+    const auto vdepBoxed = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
+        const std::size_t index = static_cast<std::size_t>(&instance - scene_->instances.data());
+        return !disableVdepCulling && index < instanceFrustumBoxes_.size() &&
+                instanceFrustumBoxes_[index].kind == InstanceFrustumBox::Box;
+    };
+    DrawResidentMain(residentFrame, residentVdep_, MainState(), vdepMasterVersion_, residentVdepCommands_.get(), true, vdepMaster_,
+                     vdepVisible, [](const sandbox::PhysicsSandboxRenderInstance &) { return true; }, vdepBoxed,
+                     false, &sceneFrustumPlanes, nullptr, nullptr);
+    frame.pass.vdepCapture = false;
+    if (vdepGutterPassCount_ != 0u) {
+        const bool cullEnabled = ds.CullEnabled();
+        ds.CullEnable(false);
+        ds.DepthTest(false);
+        ds.DepthWrite(false);
+        ds.UseProgram(vdepGutterProgram_.get());
+        ds.Vertices() = skyVertexInput_;
+        ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+        for (unsigned int pass = 0u; pass < vdepGutterPassCount_; ++pass) {
+            gpu_->SetTarget(TextureTarget(*gpu_, vdepGutterTexture_, vdepDepthTexture_));
+            ds.SetTexture(vdepGutterSourceSlot_, vdepColorTexture_);
+            ds.Draw(3u);
+            std::swap(vdepColorTexture_, vdepGutterTexture_);
+        }
+        if (cullEnabled) ds.CullEnable(true);
+        ds.DepthTest(true);
+        ds.DepthWrite(true);
+    }
+    gpu_->SetTarget(TextureTarget(*gpu_, sceneColorTexture_, sceneDepthTexture_));
+    ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(frame.width), static_cast<float>(frame.height));
+    ds.UseProgram(program_.get());
+    ds.Set(inverseViewportSlot_, 1.0f / static_cast<float>(frame.width), 1.0f / static_cast<float>(frame.height));
+}
+
+}  // namespace foreverviewer

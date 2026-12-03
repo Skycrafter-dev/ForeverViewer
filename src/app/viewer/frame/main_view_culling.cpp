@@ -1,0 +1,248 @@
+#include "app/viewer/frame/main_view_culling.h"
+
+#include "app/viewer/frame/frame_camera.h"
+#include "app/viewer/frame/frame_context.h"
+#include "app/viewer/frame/frame_scheduler.h"
+#include "app/viewer/frame/mip_selection.h"
+#include "app/viewer/native_cloud_visibility.h"
+#include "app/viewer/native_visual_projection.h"
+#include "app/viewer/renderer_internals.h"
+#include "app/viewer/renderer_shared.h"
+#include "app/viewer/vdep_fence.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+
+namespace foreverviewer {
+
+namespace sandbox = forevervalidator::experimental;
+
+// Starts the frame's main-view culling: its switches, the plane cull
+// scene's verdicts and, unless lazy, every high-MIP branch's test.
+void Renderer::PrepareMainViewCulling(MainViewCulling &culling, const FrameContext &frame,
+                                      const FrameScheduler &scheduler, bool lazyBranches) {
+    culling.disableScene = CACHED_GETENV("FOREVERVIEWER_NO_SCENE_CULLING") != nullptr;
+    culling.disableFence = CACHED_GETENV("FOREVERVIEWER_NO_FENCE_CULLING") != nullptr;
+    culling.worldPlaneVisibility = worldPlaneCullScene_
+            ? NativeWorldPlaneVisibility(*worldPlaneCullScene_, frame.camera.worldPlanes)
+            : std::vector<std::uint8_t>{};
+    culling.viewPose = NativeVisualViewPose(frame.camera.view);
+    // With the resident window's GPU tests (which test the branches), the
+    // CPU tests a branch only when asked (an instance's chain of branches,
+    // each tested once); else every branch, each instance of the rejected
+    // ones marked.
+    culling.lazyBranches = lazyBranches;
+    culling.highMipBranchRejected.assign(lazyBranches ? 0u : scene_->instances.size(), 0u);
+    culling.branchKnown = std::vector<std::atomic<std::uint8_t>>(lazyBranches ? scene_->highMipBranches.size() : 0u);
+    if (!culling.lazyBranches) {
+        std::vector<std::uint8_t> mainBranchRejected(scene_->highMipBranches.size(), 0u);
+        scheduler.Chunks(scene_->highMipBranches.size(), 128u, [&](std::size_t, std::size_t firstBranch,
+                                                                 std::size_t lastBranch) {
+            for (std::size_t branchIndex = firstBranch; branchIndex < lastBranch; ++branchIndex) {
+                const auto &branch = scene_->highMipBranches[branchIndex];
+                const std::size_t first = branch.firstInstanceIndex;
+                if (first > scene_->instances.size() ||
+                    branch.instanceCount > scene_->instances.size() - first) continue;
+                mainBranchRejected[branchIndex] = MainBranchRejected(culling, frame, branchIndex) ? 1u : 0u;
+            }
+        });
+        MarkRejectedBranches(mainBranchRejected, culling.highMipBranchRejected);
+    }
+    // Each instance's result, once tested (0 untested, 1 kept, 2 rejected);
+    // workers test the main opaque list (drawVisibleAfter).
+    culling.worldRejection = std::vector<std::atomic<std::uint8_t>>(scene_->instances.size());
+}
+
+// A valid high-MIP branch rejected by the camera (RenderTree's test of
+// its box through its parent's model-view).
+bool Renderer::MainBranchRejected(const MainViewCulling &culling, const FrameContext &frame,
+                                  std::size_t branchIndex) const {
+    const BranchPoses &range = branchPoseRanges_[branchIndex];
+    const NativeCloudVisibility::Box box{
+            range.box[0], range.box[1], range.box[2], range.box[3], range.box[4], range.box[5]};
+    const auto *pose = branchPoses_.data() + range.first;
+    // Decided in binary64 when clearly so (see MainBranchFilterMode()).
+    const int filter = MainBranchFilterMode();
+    std::optional<bool> filtered;
+    if (filter != 0) {
+        filtered = NativeCloudVisibility::FilteredRejected(pose, range.count, culling.viewPose, box,
+                                                           NativeWorldFrustum{false, frame.camera.frustum});
+        if (filtered && filter == 1) return *filtered;
+    }
+    auto parentView = NativeVisualTransform::Compose(pose[0], culling.viewPose);
+    for (std::uint32_t local = 1u; local < range.count; ++local) {
+        parentView = NativeVisualTransform::Compose(pose[local], parentView);
+    }
+    const bool rejected = !NativeCloudVisibility::Intersects(
+            NativeWorldFrustum{false, frame.camera.frustum}, NativeCloudVisibility::Transform(box, parentView));
+    if (filter == 2) {
+        static std::atomic<long> tests{0}, decided{0};
+        const long count = ++tests;
+        if (filtered) {
+            ++decided;
+            if (*filtered != rejected) {
+                std::fprintf(stderr, "branch filter: branch %zu decided %d, exact %d\n", branchIndex, *filtered, rejected);
+                std::abort();
+            }
+        }
+        if (count % 1000000 == 0) {
+            std::fprintf(stderr, "branch filter: %ld tests, %ld decided, 0 differ\n", count, decided.load());
+        }
+    }
+    return rejected;
+}
+
+bool Renderer::MainInRejectedBranch(MainViewCulling &culling, const FrameContext &frame, std::size_t scene) const {
+    if (!culling.lazyBranches) return culling.highMipBranchRejected[scene] != 0u;
+    // Outermost first: a rejected branch spares testing those it holds.
+    std::array<std::uint32_t, 64> chain;
+    std::size_t depth = 0u;
+    for (std::uint32_t branch = instanceBranch_[scene]; branch != ~0u; branch = branchParent_[branch]) {
+        if (depth == chain.size()) {
+            // (Deeper than kept: the rest innermost first.)
+            std::atomic<std::uint8_t> &known = culling.branchKnown[branch];
+            std::uint8_t value = known.load(std::memory_order_relaxed);
+            if (value == 0u) {
+                value = MainBranchRejected(culling, frame, branch) ? 2u : 1u;
+                known.store(value, std::memory_order_relaxed);
+            }
+            if (value == 2u) return true;
+            continue;
+        }
+        chain[depth++] = branch;
+    }
+    while (depth-- > 0u) {
+        std::atomic<std::uint8_t> &known = culling.branchKnown[chain[depth]];
+        std::uint8_t value = known.load(std::memory_order_relaxed);
+        if (value == 0u) {
+            value = MainBranchRejected(culling, frame, chain[depth]) ? 2u : 1u;
+            known.store(value, std::memory_order_relaxed);
+        }
+        if (value == 2u) return true;
+    }
+    return false;
+}
+
+bool Renderer::MainWorldGeometryTest(MainViewCulling &culling, const FrameContext &frame,
+                                     const sandbox::PhysicsSandboxRenderInstance &instance) const {
+    if (instance.dynamicVehicle || instance.dynamicCloud ||
+        instance.renderLayer != sandbox::PhysicsSandboxRenderLayer::World) return false;
+    if (culling.worldPlaneVisibility.size() == scene_->instances.size() &&
+        culling.worldPlaneVisibility[&instance - scene_->instances.data()] == 0u) return true;
+    if (instance.staticVisionCorpus &&
+        MainInRejectedBranch(culling, frame, static_cast<std::size_t>(&instance - scene_->instances.data()))) return true;
+    if (instance.highMipLeaf && instance.staticVisionCorpus) {
+        const auto &leaf = *instance.highMipLeaf;
+        const NativeCloudVisibility::Box box{
+                leaf.boundsCenter.x, leaf.boundsCenter.y, leaf.boundsCenter.z,
+                leaf.boundsHalfExtents.x, leaf.boundsHalfExtents.y, leaf.boundsHalfExtents.z};
+        const auto parentPose = NativeVisualWorldPose(ToMatrix(leaf.parentTransform));
+        // (Decided in binary64 when clearly so, as the branches.)
+        if (const auto rejected = NativeCloudVisibility::FilteredRejected(
+                    &parentPose, 1u, culling.viewPose, box, NativeWorldFrustum{false, frame.camera.frustum});
+            rejected && MainBranchFilterMode() == 1) {
+            return *rejected;
+        }
+        const auto parentView = NativeVisualTransform::Compose(parentPose, NativeVisualViewPose(frame.camera.view));
+        // RenderStaticGridTree -> RenderTree: test the retained tree box
+        // through the parent camera pose, not the flattened visual pose.
+        return !NativeCloudVisibility::Intersects(NativeWorldFrustum{false, frame.camera.frustum},
+                NativeCloudVisibility::Transform(box, parentView));
+    }
+    return false;
+}
+
+bool Renderer::MainWorldGeometryRejected(MainViewCulling &culling, const FrameContext &frame,
+                                         const sandbox::PhysicsSandboxRenderInstance &instance) const {
+    std::atomic<std::uint8_t> &known = culling.worldRejection[&instance - scene_->instances.data()];
+    std::uint8_t value = known.load(std::memory_order_relaxed);
+    if (value == 0u) {
+        value = MainWorldGeometryTest(culling, frame, instance) ? 2u : 1u;
+        known.store(value, std::memory_order_relaxed);
+    }
+    return value == 2u;
+}
+
+// True when an instance's conservative world box lies wholly outside one
+// of the planes, so drawing it would rasterize nothing.
+bool Renderer::OutsideFrustumPlanes(const FrameContext &frame, const sandbox::PhysicsSandboxRenderInstance *instance,
+                                    bool cullDeformedFence, PlaneRange planes) const {
+    const std::size_t index = static_cast<std::size_t>(
+            instance - scene_->instances.data());
+    // The packed box (BuildInstanceFrustumBoxes): sprites, morphs and
+    // instances without bounds are never culled here.
+    if (index >= instanceFrustumBoxes_.size()) return false;
+    const InstanceFrustumBox &box = instanceFrustumBoxes_[index];
+    if (box.kind == InstanceFrustumBox::Never ||
+        (box.kind == InstanceFrustumBox::Fence && !cullDeformedFence)) {
+        return false;
+    }
+    glm::vec3 center(box.center[0], box.center[1], box.center[2]);
+    glm::vec3 half(box.half[0], box.half[1], box.half[2]);
+    if (box.kind == InstanceFrustumBox::Fence) {
+        const auto &mesh = scene_->meshes[instance->meshIndex];
+        const glm::mat4 model = ToMatrix(instance->worldTransform);
+        const glm::vec3 localEye = glm::vec3(
+                glm::inverse(model) * glm::vec4(frame.camera.position, 1.0f));
+        const float maximumDepth = NativeVDepMipMaximum(
+                instance->lodFarDistance,
+                frame.mips.projectionFactor);
+        float minimumX = std::numeric_limits<float>::max();
+        float maximumX = std::numeric_limits<float>::lowest();
+        const auto testZ = [&](float z) {
+            const float depth = std::abs(z - localEye.z);
+            const float radius = depth > maximumDepth
+                    ? 0.0f : depth * 0.5f;
+            for (float x : {mesh.boundsMin.x, mesh.boundsMax.x}) {
+                const float deformedX = localEye.x +
+                        std::clamp(x - localEye.x, -radius, radius);
+                minimumX = std::min(minimumX, deformedX);
+                maximumX = std::max(maximumX, deformedX);
+            }
+        };
+        testZ(mesh.boundsMin.z);
+        testZ(mesh.boundsMax.z);
+        for (float z : {localEye.z, localEye.z - maximumDepth,
+                        localEye.z + maximumDepth}) {
+            if (z >= mesh.boundsMin.z && z <= mesh.boundsMax.z) {
+                testZ(z);
+            }
+        }
+        if (mesh.boundsMin.z < localEye.z - maximumDepth ||
+            mesh.boundsMax.z > localEye.z + maximumDepth) {
+            minimumX = std::min(minimumX, localEye.x);
+            maximumX = std::max(maximumX, localEye.x);
+        }
+        const glm::vec3 localMinimum(minimumX, mesh.boundsMin.y,
+                                     mesh.boundsMin.z - 0.4f);
+        const glm::vec3 localMaximum(maximumX, mesh.boundsMax.y,
+                                     mesh.boundsMax.z + 0.4f);
+        const glm::vec3 localCenter =
+                (localMinimum + localMaximum) * 0.5f;
+        const glm::vec3 localHalf =
+                (localMaximum - localMinimum) * 0.5f;
+        center = glm::vec3(model * glm::vec4(localCenter, 1.0f));
+        const glm::mat3 rotation(model);
+        half = glm::mat3(glm::abs(rotation[0]),
+                         glm::abs(rotation[1]),
+                         glm::abs(rotation[2])) * localHalf;
+    }
+    for (const glm::vec4 &plane : planes) {
+        const glm::vec3 normal(plane);
+        if (glm::dot(normal, center) + plane.w +
+                    glm::dot(glm::abs(normal), half) < -0.5f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace foreverviewer

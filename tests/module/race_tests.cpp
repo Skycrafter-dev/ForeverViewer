@@ -19,12 +19,12 @@ constexpr std::uint32_t Width = 320u, Height = 180u;
 constexpr double ClockMs[] = {0.0, 2600.0, 3300.0, 4100.0, 4800.0, 5600.0};
 
 std::vector<fvr_control_event> Controls() {
-    return {{0, FVR_CONTROL_ACCELERATE, 1},
-            {600, FVR_CONTROL_STEER, -40000},
-            {1300, FVR_CONTROL_STEER, 30000},
-            {1700, FVR_CONTROL_BRAKE, 1},
-            {1900, FVR_CONTROL_BRAKE, 0},
-            {2000, FVR_CONTROL_STEER, 0}};
+    return {{sizeof(fvr_control_event), 0, FVR_CONTROL_ACCELERATE, 1},
+            {sizeof(fvr_control_event), 600, FVR_CONTROL_STEER, -40000},
+            {sizeof(fvr_control_event), 1300, FVR_CONTROL_STEER, 30000},
+            {sizeof(fvr_control_event), 1700, FVR_CONTROL_BRAKE, 1},
+            {sizeof(fvr_control_event), 1900, FVR_CONTROL_BRAKE, 0},
+            {sizeof(fvr_control_event), 2000, FVR_CONTROL_STEER, 0}};
 }
 
 std::uint32_t Ticks(double clockMs) { return clockMs <= 2600.0 ? 0u : static_cast<std::uint32_t>((clockMs - 2600.0) / 10.0); }

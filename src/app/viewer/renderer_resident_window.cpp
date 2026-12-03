@@ -1,3 +1,4 @@
+#include "app/viewer/frame/sub_visual_animation.h"
 #include "app/viewer/renderer.h"
 #include "app/viewer/instance_derived_values.h"
 #include "app/viewer/renderer_resident_window.h"
@@ -269,7 +270,6 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
     const glm::vec3 &position = frame.position;
     const auto &cameraFrustum = frame.cameraFrustum;
     const float mipProjectionFactor = frame.mipProjectionFactor;
-    const float uptimeSeconds = frame.uptimeSeconds;
     const float cloudPhase = frame.cloudPhase;
     const float nativeFogStart = frame.nativeFogStart, nativeFogEnd = frame.nativeFogEnd;
     const glm::mat3 &specularLightRotation = frame.specularLightRotation;
@@ -292,7 +292,8 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
     const auto &raceDrawEligible = frame.raceDrawEligible;
     const auto &raceDrawEligibleAnyLevel = frame.raceDrawEligibleAnyLevel;
     const auto &drawNeedsFrameThread = frame.drawNeedsFrameThread;
-    const auto &hotOf = frame.hotOf;
+    const InstanceVisibility &visibility = frame.visibility;
+    const float subVisualTimeSeconds = frame.subVisualTimeSeconds;
     const auto &evaluateInstanceDynamics = frame.evaluateInstanceDynamics;
     const auto &applyInstanceDynamics = frame.applyInstanceDynamics;
     const auto &applyRecordDynamics = frame.applyRecordDynamics;
@@ -301,7 +302,6 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
     const auto &drawInstances = frame.drawInstances;
     const auto &countResidentPacketChange = frame.countResidentPacketChange;
     const auto &capturePacket = frame.capturePacket;
-    const auto &subVisualAt = frame.subVisualAt;
     const bool residentCounted = residentCountSet >= 0 ? residentCountSet == 1
             : gpu_->GetDevice().Capabilities().residentCountedDraws;
     const auto dt0 = std::chrono::steady_clock::now();
@@ -335,9 +335,9 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
     }
     // (With the GPU's tests: the instances that may draw at all, and the
     // bits of those the CPU tests.)
-    if (resident.hotVersion != instanceHotVersion_) {
+    if (resident.hotVersion != instanceTable_.Version()) {
         // (Its tests' tables are made of the instances' hot facts.)
-        resident.hotVersion = instanceHotVersion_;
+        resident.hotVersion = instanceTable_.Version();
         if (resident.tests) {
             auto held = std::shared_ptr<vk::Arena>(std::move(resident.tests));
             gpu_->Vulkan().Retire([held] {});
@@ -563,7 +563,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
             const auto &instance = *master[index];
             const std::size_t scene = static_cast<std::size_t>(&instance - scene_->instances.data());
             if (raceDrawEligibleAnyLevel(instance)) resident.mayEver[index] = 2u;
-            const InstanceHot *hot = hotOf(instance);
+            const InstanceHot *hot = visibility.Entry(instance);
             const std::size_t box = scene;
             const bool fence = box < instanceFrustumBoxes_.size() &&
                     instanceFrustumBoxes_[box].kind == InstanceFrustumBox::Fence;
@@ -640,7 +640,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
             entry[2] = hot->mipFirst;
             entry[3] = hot->mipCount;
         }
-        const std::size_t mipWords = std::max<std::size_t>(instanceHotMips_.size(), 1u) * 2u;
+        const std::size_t mipWords = std::max<std::size_t>(instanceTable_.AllMips().size(), 1u) * 2u;
         if (items.empty()) items.assign(8u, 0u);
         if (itemPoses.empty()) itemPoses.assign(12u, 0u);
         std::vector<std::uint32_t> parents = residentGpuItems ? branchParent_ : std::vector<std::uint32_t>{};
@@ -655,8 +655,8 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         const vk::RingSpan entrySpan = resident.tests->Allocate(entries.size() * 4u, 16u);
         std::memcpy(entrySpan.data, entries.data(), entries.size() * 4u);
         const vk::RingSpan mipSpan = resident.tests->Allocate(mipWords * 4u, 16u);
-        for (std::size_t mip = 0u; mip < instanceHotMips_.size(); ++mip) {
-            const std::uint32_t pair[2] = {instanceHotMips_[mip].selector, instanceHotMips_[mip].level};
+        for (std::size_t mip = 0u; mip < instanceTable_.AllMips().size(); ++mip) {
+            const std::uint32_t pair[2] = {instanceTable_.AllMips()[mip].selector, instanceTable_.AllMips()[mip].level};
             std::memcpy(mipSpan.data + mip * 8u, pair, 8u);
         }
         const auto put = [&](const std::vector<std::uint32_t> &words) {
@@ -1224,7 +1224,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                     if (shown++ < 8) {
                         const auto &instance = *master[index];
                         const std::size_t scene = sceneOf(index);
-                        const InstanceHot *hot = hotOf(instance);
+                        const InstanceHot *hot = visibility.Entry(instance);
                         std::fprintf(stderr, "resident verify: entry %zu (scene %zu): GPU tests %u, CPU %u "
                                              "(now: eligible %d visible %d hot %d vehicle %d cloud %d layer %d static %d "
                                              "leaf %d planes %d branch %d box kind %d)\n", index,
@@ -1671,7 +1671,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                     const auto &sub = resident.subVisualKeys[key];
                     std::uint32_t frame = 0u;
                     float weight = 0.0f;
-                    subVisualAt(sub[0], sub[1], static_cast<std::uint32_t>(sub[2]), frame, weight);
+                    SubVisualAt(subVisualTimeSeconds, sub[0], sub[1], static_cast<std::uint32_t>(sub[2]), frame, weight);
                     words[subVisualBase + 2u * key] = frame * static_cast<std::uint32_t>(sub[3]);
                     floats[subVisualBase + 2u * key + 1u] = weight;
                 }
@@ -2510,6 +2510,38 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         }
         profile->Count("bundle runs", bundleRuns);
         profile->Count("bundle recordings", bundleRecordings);
+    }
+}
+
+// A window (DrawResidentWindow); its failure (a lost device apart) noted
+// and its visible instances drawn by their packets instead.
+void Renderer::DrawResidentMain(ResidentWindowFrame &frame, ResidentMain &resident, vk::DrawState &main,
+                                std::uint64_t masterVersion, vk::ResidentCommands *commands, bool testsOnGpu,
+                                const std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> &master,
+                                InstanceTest visible, InstanceTest visibleButBox, InstanceTest boxed, bool fencesCulled,
+                                const std::array<glm::vec4, 6u> *planes, const std::vector<std::uint8_t> *planeVisibility,
+                                const std::vector<std::uint8_t> *branchRejected,
+                                const std::vector<std::uint32_t> *order) {
+    try {
+        DrawResidentWindow(frame, resident, main, masterVersion, commands, testsOnGpu, master, visible,
+                           visibleButBox, boxed, fencesCulled, planes, planeVisibility, branchRejected, order);
+    } catch (const vk::DeviceLost &) {
+        throw;
+    } catch (const std::exception &failure) {
+        std::fprintf(stderr, "resident: %s\n", failure.what());
+        NoteResidentFailure(failure.what());
+        main.RecordInto(nullptr);
+        drawFrameLists_.visibleInstances.clear();
+        if (order != nullptr) {
+            for (const std::uint32_t at : *order) {
+                if (visible(*master[at]) && frame.visibility.DrawEligible(*master[at])) drawFrameLists_.visibleInstances.push_back(master[at]);
+            }
+        } else {
+            for (const auto *instance : master) {
+                if (visible(*instance) && frame.visibility.DrawEligible(*instance)) drawFrameLists_.visibleInstances.push_back(instance);
+            }
+        }
+        frame.drawInstances(drawFrameLists_.visibleInstances);
     }
 }
 

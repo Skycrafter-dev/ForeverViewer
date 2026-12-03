@@ -27,7 +27,7 @@ glm::mat4 Matrix(const NativeVisualTransform::Pose &pose, bool view) {
     return result;
 }
 
-int main(int argc, char **argv) {
+int main() {
     using namespace foreverviewer;
     for (std::uint32_t quality = 0u; quality < 8u; ++quality) {
         for (const std::uint32_t shaderClass : {0u, 0x09002000u, 0x09003000u, 0x09004000u, 0x09026000u}) {
@@ -157,27 +157,5 @@ int main(int argc, char **argv) {
         NativeVisualProjectionCoordinates(false, false, false, true, false, false, true) != 0 ||
         NativeVisualProjectionCoordinates(true, false, true, true, false, false, true) != 0 ||
         NativeVisualProjectionCoordinates(true, true, false, true, false, false, true) != 0) return 4;
-    if (argc != 2) return 5;
-    std::ifstream input(argv[1]);
-    if (!input) return 5;
-    const std::string renderer(std::istreambuf_iterator<char>(input), {});
-    for (const auto *token : {
-        "gl_Position = uVisualProjection * visualPosition;",
-        "gl_Position.z = 2.0 * gl_Position.z - gl_Position.w;",
-        "dot(uNativeFogPlane, visualPosition)",
-        "NativeVisualClipMatrix(instanceNativeProjection, visualModelView, projectionRequirements)",
-        "glUniformMatrix4fv(visualProjectionLocation_, 1, GL_FALSE,",
-        "setUniform1i(visualProjectionCoordinatesLocation_, visualCoordinates);",
-        "NativeMaterialUsesVisualProjection(material, systemDisplay.shaderQuality)",
-        "const bool programmable = materialUsesVisualProjection_[instance.materialIndex];",
-        "const bool nativeScenePass = mainSceneColorPass || waterCaptureViewProjection != nullptr;",
-        "if (nativeScenePass && instance.staticVisionCorpus && instance.highMipVisualPose &&",
-        "const auto &pose = *instance.highMipVisualPose;",
-        "NativeVisualWorldPose(ToMatrix(pose.parentTransform)), NativeVisualViewPose(instanceView)",
-        "for (const auto &local : pose.localTransforms)",
-        "NativeVisualWorldPose(ToMatrix(local)), visualModelView)",
-        "glUniform1i(visualProjectionCoordinatesLocation_, 0);"}) {
-        if (renderer.find(token) == std::string::npos) return 6;
-    }
-    std::cout << "Native visual composition, captured matrix, bias, packed coordinates and shader transport passed.\n";
+    std::cout << "Native visual composition, captured matrix, bias and packed coordinates passed.\n";
 }

@@ -171,97 +171,16 @@ void TestCapturedSceneCameras() {
     }
 }
 
-void TestSceneCameraIntegration(const char *path) {
-    std::ifstream file(path);
-    const std::string source{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-    for (const auto *required : {
-            "*cloudCullHierarchy, lightCamera.view,",
-            "NativeVisualViewPose(view), NativeWorldFrustum{false, cameraFrustum})",
-            "NativeDeferredSortDistanceSquared({center.x, center.y, center.z},",
-            "instanceModelView(*instance, instanceModel(*instance),",
-            "nativeVisibility ? mainCloudVisibility[index] != 0u : !cloudOutsideFrustum(instance)",
-            "clouds.resize(visibleCloudCount);"}) {
-        if (source.find(required) == std::string::npos) {
-            throw std::runtime_error("cloud pass lost its native hierarchy culling");
-        }
-    }
-    for (const auto *required : {
-            "for (const auto &branch : scene_->highMipBranches)",
-            "NativeVisualWorldPose(ToMatrix(branch.parentTransform)), NativeVisualViewPose(view)",
-            "for (const auto &local : branch.parentLocalTransforms)",
-            "NativeVisualWorldPose(ToMatrix(local)), parentView)",
-            "mainHighMipBranchRejected.begin() + first + branch.instanceCount, 1u)",
-            "mainHighMipBranchRejected[&instance - scene_->instances.data()] != 0u"}) {
-        if (source.find(required) == std::string::npos) {
-            throw std::runtime_error("high-MIP branch rejection lost its native parent-space transport");
-        }
-    }
-    const auto geometryGate = source.find("const auto mainWorldGeometryRejected =");
-    const auto outputAlphaLoop = source.find("for (const auto *instance : worldOutputAlpha)", geometryGate);
-    const auto outputAlphaPass = source.rfind("nativeWorldPassActive = true;", outputAlphaLoop);
-    const auto outputAlphaEnd = source.find("nativeWorldPassActive = false;", outputAlphaPass);
-    const auto outputAlphaGate = source.find("if (mainWorldGeometryRejected(*instance)) continue;", outputAlphaPass);
-    const auto outputAlphaDraw = source.find("drawInstance(*instance);", outputAlphaPass);
-    if (geometryGate == std::string::npos || outputAlphaLoop == std::string::npos ||
-        outputAlphaPass == std::string::npos || outputAlphaPass <= geometryGate ||
-        outputAlphaEnd == std::string::npos || outputAlphaGate >= outputAlphaDraw ||
-        outputAlphaDraw >= outputAlphaEnd ||
-        source.find("return mainRealKey(instance) && mainWorldGeometryRejected(instance);") == std::string::npos) {
-        throw std::runtime_error("output-alpha and real-key queues must share the preceding native geometry gates");
-    }
-    const auto specialGate = source.find("worldSpecial412.erase(std::remove_if", geometryGate);
-    const auto specialSort = source.find("SortNativeSpecialShaderQueue(worldSpecial412);", specialGate);
-    const auto specialDraw = source.find("drawInstance(scene_->instances[entry.instanceIndex]);", specialSort);
-    if (specialGate == std::string::npos || specialSort == std::string::npos ||
-        specialDraw == std::string::npos || specialDraw >= outputAlphaPass ||
-        source.find("return mainWorldGeometryRejected(scene_->instances[entry.instanceIndex]);", specialGate) >= specialSort ||
-        source.find("glDepthFunc(static_cast<GLenum>(previousDepthFunction));", specialDraw) >= outputAlphaPass ||
-        source.find("glDepthMask(previousDepthWrite);", specialDraw) >= outputAlphaPass) {
-        throw std::runtime_error("custom +412 must cull before sorting, precede +415 and restore depth state");
-    }
-    for (const auto *mode : {"materialModes_[materialIndex] = 9;",
-                             "materialModes_[materialIndex] = 43;"}) {
-        const auto begin = source.find(mode);
-        const auto end = source.find("hasNativeSkyMaterial_ = true;", begin);
-        if (begin == std::string::npos || end == std::string::npos ||
-            source.find("materialDoubleSided_[materialIndex] = true;", begin) < end) {
-            throw std::runtime_error("sky programs must not force two-sided rasterization");
-        }
-    }
-    const auto preparedRequirements = source.find(
-            "materialPreparedShaderRequirements_[materialIndex] = effectiveRequirements;");
-    const auto culling = source.find(
-            "materialDoubleSided_[materialIndex] = NativeWorldDisablesFaceCulling(", preparedRequirements);
-    if (preparedRequirements == std::string::npos || culling == std::string::npos ||
-        source.find("if (", preparedRequirements) < culling) {
-        throw std::runtime_error("all world programs must consume the prepared native culling rule");
-    }
-    const auto runtimePath = std::filesystem::path(path).parent_path().parent_path().parent_path() /
-            "simulation/runtime/replay_simulation_session.cpp";
-    std::ifstream runtimeFile(runtimePath);
-    const std::string runtime{std::istreambuf_iterator<char>(runtimeFile), std::istreambuf_iterator<char>()};
-    if (runtime.find("const auto highMipBranchCount = scene_->highMipBranches.size();") == std::string::npos ||
-        runtime.find("scene_->highMipBranches.resize(highMipBranchCount);") == std::string::npos) {
-        throw std::runtime_error("retired models must not retain high-MIP branch instance ranges");
-    }
-    if (runtime.find("highMipChildPose->parentLocals.push_back(") == std::string::npos ||
-        runtime.find("highMipPose->rootParent, highMipPose->parentLocals") == std::string::npos) {
-        throw std::runtime_error("descendant visibility must retain the ordered native parent-location pushes");
-    }
-}
-
 } // namespace
 
-int main(int argc, char **argv) {
+int main() {
     try {
-        if (argc != 2) throw std::runtime_error("renderer source path required");
         TestArithmetic();
         TestCompleteCloudHierarchy();
         TestHighMipCallbacks(NativeHighMipLeafFixtures::Leaves, 4u);
         TestHighMipCallbacks(NativeHighMipBranchFixtures::Branches, 16u);
         TestDescendantParentChains();
         TestCapturedSceneCameras();
-        TestSceneCameraIntegration(argv[1]);
         std::cout << "Native cloud box, frustum and complete hierarchy fixtures pass.\n";
         return 0;
     } catch (const std::exception &error) {

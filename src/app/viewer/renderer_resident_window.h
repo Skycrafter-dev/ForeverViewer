@@ -3,6 +3,7 @@
 // What a resident window (Renderer::DrawResidentWindow) needs of the frame
 // Renderer::Draw draws: its values and the helpers Draw defines.
 
+#include "app/viewer/frame/instance_visibility.h"
 #include "app/viewer/draw_profile.h"
 #include "app/viewer/function_ref.h"
 #include "app/viewer/renderer.h"
@@ -64,7 +65,7 @@ struct Renderer::ResidentWindowFrame {
     FunctionRef<bool(const Instance &)> raceDrawEligible;
     FunctionRef<bool(const Instance &)> raceDrawEligibleAnyLevel;
     FunctionRef<bool(const Instance &)> drawNeedsFrameThread;
-    FunctionRef<const InstanceHot *(const Instance &)> hotOf;
+    const InstanceVisibility &visibility;
     FunctionRef<bool(const WorldPacket &, WorldDynamicValues &)> evaluateInstanceDynamics;
     FunctionRef<void(vk::DrawState &, const WorldDynamicValues &)> applyInstanceDynamics;
     FunctionRef<void(vk::RecordWriter &, const WorldDynamicValues &)> applyRecordDynamics;
@@ -73,7 +74,8 @@ struct Renderer::ResidentWindowFrame {
     FunctionRef<void(const Instances &)> drawInstances;
     FunctionRef<void(const WorldPacket &)> countResidentPacketChange;
     FunctionRef<void(WorldPacket &, const Instance &, vk::DrawState &)> capturePacket;
-    FunctionRef<void(float, float, std::uint32_t, std::uint32_t &, float &)> subVisualAt;
+    // The CFuncPlug clock animated sub-visuals read.
+    float subVisualTimeSeconds;
 };
 
 }  // namespace foreverviewer

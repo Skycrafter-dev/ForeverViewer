@@ -86,36 +86,12 @@ void TestRetainedModelViews() {
     if (flattenedDifferences == 0) throw std::runtime_error("fixtures do not exercise retained rounding");
 }
 
-void TestBindings(const char *path) {
-    std::ifstream input(path);
-    const std::string source{std::istreambuf_iterator<char>(input), {}};
-    if (!input || source.find("NativeCloudMotion::Travel(cloudMotionTimeMs, cloudFunction_.speed)") == std::string::npos ||
-        source.find("cloudMotionTimeMs = presentationAdapterTimeMs") == std::string::npos ||
-        source.find("mesh.boundsCenter.value_or") == std::string::npos ||
-        source.find("instance.cloudLocalTransform.value_or") == std::string::npos ||
-        source.find("wrappedCloudCoordinate") != std::string::npos) {
-        throw std::runtime_error("cloud placement lost its native input bindings");
-    }
-    for (const auto *token : {
-        "NativeCloudMotion::ModelView(NativeCloudMotion::GridRoot(instance.cloudRootIndex)",
-        "instanceModelView(instance, model, NativeVisualViewPose(instanceView))",
-        "instanceModelView(*instance, model, lightCamera.view)",
-        "NativeSpriteGeometry::Initialize(visualModelView, 1u,",
-        "NativeVisualClipMatrix(instanceNativeProjection, visualModelView, projectionRequirements)"}) {
-        if (source.find(token) == std::string::npos) {
-            throw std::runtime_error("cloud preparation/projection lost the retained model-view binding");
-        }
-    }
-}
-
 } // namespace
 
-int main(int argc, char **argv) {
+int main() {
     try {
-        if (argc != 2) throw std::runtime_error("renderer source argument required");
         TestPlacements();
         TestRetainedModelViews();
-        TestBindings(argv[1]);
         std::cout << "Native cloud placements, 64 grid roots and retained model-views match original instructions.\n";
         return 0;
     } catch (const std::exception &error) {

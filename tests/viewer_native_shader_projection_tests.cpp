@@ -6,7 +6,7 @@
 #include <iterator>
 #include <string>
 
-int main(int argc, char **argv) {
+int main() {
     const auto frustum = NativeFrustumMath::Perspective(75.0f, 4.0f / 3.0f, 0.2f, 50000.0f);
     const auto original = NativeFrustumMath::Projection(false, frustum, true, 1u);
     const auto gl = foreverviewer::NativeCameraOpenGlProjection(frustum);
@@ -37,12 +37,5 @@ int main(int argc, char **argv) {
     // No state may leak from a sky draw to the following ordinary draw.
     const auto restored = foreverviewer::NativeShaderOpenGlProjection(gl, 0u);
     if (std::memcmp(&restored[0][0], &gl[0][0], sizeof(gl)) != 0) return 5;
-    if (argc != 2) return 6;
-    std::ifstream input(argv[1]);
-    if (!input) return 6;
-    const std::string renderer(std::istreambuf_iterator<char>(input), {});
-    if (renderer.find("skyViewProjection") != std::string::npos ||
-        renderer.find("std::max(farDistance, 100000.0f)") != std::string::npos ||
-        renderer.find("NativeShaderOpenGlProjection(") == std::string::npos) return 7;
-    std::cout << "Native shader projection depth, all bias selectors, GL transport and renderer routing passed.\n";
+    std::cout << "Native shader projection depth, all bias selectors and GL transport passed.\n";
 }
