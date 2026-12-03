@@ -9401,8 +9401,11 @@ bool Renderer::UploadScene(
         }
         if (specular != nullptr && fresnel != nullptr &&
             reflection != nullptr &&
-            material.shaderPath ==
-                    "Island\\Media\\Shader\\IslandWindowsMipPC3.Shader.Gbx") {
+            (material.shaderPath ==
+                    "Island\\Media\\Shader\\IslandWindowsMipPC3.Shader.Gbx" ||
+             // The night mood's shader runs the same IslandWindows programs.
+             material.shaderPath ==
+                    "Island\\Media\\Shader\\IslandWindowsMipNightPC3.Shader.Gbx")) {
             materialModes_[materialIndex] = 55;
         }
         if (color != nullptr && color->generatedUv == 0x000f9004u &&
