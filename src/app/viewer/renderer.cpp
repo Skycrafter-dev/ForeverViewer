@@ -1533,7 +1533,7 @@ void Renderer::DrawVehicle(
         const sandbox::PhysicsSandboxStateView &state,
         const float *) {
     vk::DrawState &ds = MainState();
-    ds.Set(visualProjectionCoordinatesSlot_, 0);
+    ds.Set(worldProgram_.visualProjectionCoordinatesSlot, 0);
     const auto &car = state.car;
     const glm::quat rotation(car.rotationW, car.rotationX,
                              car.rotationY, car.rotationZ);
@@ -1543,35 +1543,35 @@ void Renderer::DrawVehicle(
     model *= glm::mat4_cast(rotation);
     model = glm::scale(model, glm::vec3(0.95f, 0.42f, 1.85f));
     const glm::vec4 tint(0.82f, 0.08f, 0.04f, 1.0f);
-    ds.SetMatrix4(modelSlot_, glm::value_ptr(model), 1, false);
-    ds.Set(spriteSlot_, false);
-    ds.Set(spritePreparedSlot_, false);
-    ds.SetFloats(tintSlot_, glm::value_ptr(tint), 4u, 1);
-    ds.Set(useAlphaSlot_, false);
-    ds.Set(debugInstanceSlot_, false);
-    ds.Set(receivesShadowsSlot_, worldShadowMapsEnabled_ && directionalLightCastsShadows_ &&
+    ds.SetMatrix4(worldProgram_.modelSlot, glm::value_ptr(model), 1, false);
+    ds.Set(worldProgram_.spriteSlot, false);
+    ds.Set(worldProgram_.spritePreparedSlot, false);
+    ds.SetFloats(worldProgram_.tintSlot, glm::value_ptr(tint), 4u, 1);
+    ds.Set(worldProgram_.useAlphaSlot, false);
+    ds.Set(worldProgram_.debugInstanceSlot, false);
+    ds.Set(worldProgram_.receivesShadowsSlot, worldShadowMapsEnabled_ && directionalLightCastsShadows_ &&
                         !lowSunWithoutWorldShadows_ ? true : false);
-    ds.Set(hasNormalTextureSlot_, false);
-    ds.Set(hasSpecularTextureSlot_, false);
-    ds.Set(hasSelfIllumTextureSlot_, false);
-    ds.Set(hasLightingTextureSlot_, false);
-    ds.Set(generatedLightingSlot_, false);
+    ds.Set(worldProgram_.hasNormalTextureSlot, false);
+    ds.Set(worldProgram_.hasSpecularTextureSlot, false);
+    ds.Set(worldProgram_.hasSelfIllumTextureSlot, false);
+    ds.Set(worldProgram_.hasLightingTextureSlot, false);
+    ds.Set(worldProgram_.generatedLightingSlot, false);
     const std::array<float, 4> defaultPreLightMapping{
             1.0f, 1.0f, 0.0f, 0.0f};
-    ds.SetFloats(preLightScaleOffsetSlot_, defaultPreLightMapping.data(), 4u, 1);
-    ds.Set(hasPreLightMappingSlot_, false);
-    ds.Set(preLightUvIndexSlot_, 0);
-    ds.Set(hasCloudTextureSlot_, false);
-    ds.Set(materialModeSlot_, 0);
-    ds.Set(nativeWarpLightingSlot_, false);
-    ds.Set(nativeStartLogoSlot_, false);
-    ds.Set(nativeRoadGridSlot_, false);
-    ds.Set(nativeWarpMaterialSlot_, false);
-    ds.Set(vehicleMaterialSlot_, false);
-    ds.Set(hasFresnelTextureSlot_, false);
-    ds.Set(hasEnvironmentTextureSlot_, false);
-    ds.Set(localLightCountSlot_, 0);
-    ds.Set(hasTextureSlot_, false);
+    ds.SetFloats(worldProgram_.preLightScaleOffsetSlot, defaultPreLightMapping.data(), 4u, 1);
+    ds.Set(worldProgram_.hasPreLightMappingSlot, false);
+    ds.Set(worldProgram_.preLightUvIndexSlot, 0);
+    ds.Set(worldProgram_.hasCloudTextureSlot, false);
+    ds.Set(worldProgram_.materialModeSlot, 0);
+    ds.Set(worldProgram_.nativeWarpLightingSlot, false);
+    ds.Set(worldProgram_.nativeStartLogoSlot, false);
+    ds.Set(worldProgram_.nativeRoadGridSlot, false);
+    ds.Set(worldProgram_.nativeWarpMaterialSlot, false);
+    ds.Set(worldProgram_.vehicleMaterialSlot, false);
+    ds.Set(worldProgram_.hasFresnelTextureSlot, false);
+    ds.Set(worldProgram_.hasEnvironmentTextureSlot, false);
+    ds.Set(worldProgram_.localLightCountSlot, 0);
+    ds.Set(worldProgram_.hasTextureSlot, false);
     ds.Vertices() = vehicleVertexInput_;
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     ds.DrawIndexed(36u);
@@ -1905,7 +1905,7 @@ void Renderer::DestroyGpuResources() {
     vehicleSkinTexture_ = 0u;
     gpu_->DestroyTexture(ghostVehicleSkinTexture_);
     ghostVehicleSkinTexture_ = 0u;
-    skyProgram_.reset();
+    skyProgram_.program.reset();
     for (vk::TextureId texture : unitedFontTextures_) gpu_->DestroyTexture(texture);
     unitedFontTextures_.clear();
     gpu_->DestroyTexture(ledFontTexture_);
@@ -1934,12 +1934,12 @@ void Renderer::DestroyGpuResources() {
     goldMedalTexture_ = 0u;
     authorMedalTexture_ = 0u;
     avatarTexture_ = 0u;
-    hudProgram_.reset();
+    hudProgram_.program.reset();
     gpu_->DestroyTexture(hemiNormalTexture_);
     hemiNormalTexture_ = 0u;
     gpu_->DestroyTexture(hemiSpecTexture_);
     hemiSpecTexture_ = 0u;
-    hemiProgram_.reset();
+    hemiProgram_.program.reset();
     for (vk::TextureId *texture : {&deferredRandomTexture_, &deferredDepthTexture_, &deferredNormalTexture_,
                                    &deferredDepthStencil_, &deferredShadowTextures_[0], &deferredShadowTextures_[1],
                                    &deferredDepthTopTexture_, &deferredNormalTopTexture_}) {
@@ -1947,7 +1947,7 @@ void Renderer::DestroyGpuResources() {
         *texture = 0u;
     }
     deferredEffects_.reset();
-    deferredFlipProgram_.reset();
+    worldProgram_.deferredFlipProgram.reset();
     if (deferredQuadBuffer_ != 0u) gpu_->DestroyBuffer(deferredQuadBuffer_);
     deferredQuadBuffer_ = 0u;
     gpu_->DestroyTexture(lightFromMapDepthTexture_);
@@ -1959,12 +1959,12 @@ void Renderer::DestroyGpuResources() {
     lightFromMapColorTexture_ = 0u;
     gpu_->DestroyTexture(lightFromMapMipTexture_);
     lightFromMapMipTexture_ = 0u;
-    lightFromMapMipProgram_.reset();
-    lightFromMapProgram_.reset();
+    lightFromMapProgram_.mipProgram.reset();
+    lightFromMapProgram_.program.reset();
     gpu_->DestroyTexture(cloudLightOccTexture_);
     cloudLightOccTexture_ = 0u;
-    cloudLightOccCopyProgram_.reset();
-    cloudLightOccProgram_.reset();
+    cloudLightOccProgram_.copyProgram.reset();
+    cloudLightOccProgram_.program.reset();
     for (vk::TextureId texture : shadowDepthTextures_) gpu_->DestroyTexture(texture);
     shadowDepthTextures_.fill(0u);
     lightFromMapColorsPending_ = false;
@@ -1974,31 +1974,31 @@ void Renderer::DestroyGpuResources() {
     for (const auto &standIn : waterReflectionStandIns_) gpu_->DestroyTexture(standIn.second);
     waterReflectionStandIns_.clear();
     shadowStaticKey_.clear();
-    shadowProgram_.reset();
-    shadowOpaqueProgram_.reset();
-    shadowSpriteProgram_.reset();
-    shadowOpaqueSpriteProgram_.reset();
+    shadowPrograms_.program.reset();
+    shadowPrograms_.opaqueProgram.reset();
+    shadowPrograms_.spriteProgram.reset();
+    shadowPrograms_.opaqueSpriteProgram.reset();
     gpu_->DestroyTexture(vehicleShadowScratchTexture_);
     vehicleShadowScratchTexture_ = 0u;
     gpu_->DestroyTexture(vehicleShadowDistanceRampTexture_);
     vehicleShadowDistanceRampTexture_ = 0u;
     for (vk::TextureId texture : vehicleShadowTextures_) gpu_->DestroyTexture(texture);
     vehicleShadowTextures_.fill(0u);
-    vehicleShadowReceiverProgram_.reset();
-    vehicleShadowBlurProgram_.reset();
-    vehicleShadowCasterProgram_.reset();
+    vehicleShadowPrograms_.receiverProgram.reset();
+    vehicleShadowPrograms_.blurProgram.reset();
+    vehicleShadowPrograms_.casterProgram.reset();
     gpu_->DestroyTexture(vehicleProjectorTexture_);
     vehicleProjectorTexture_ = 0u;
     gpu_->DestroyTexture(headlightTexture_);
     headlightTexture_ = 0u;
-    vehicleProjectorProgram_.reset();
+    vehicleProjectorProgram_.program.reset();
     gpu_->DestroyBuffer(vehicleFlareVertexBuffer_);
     vehicleFlareVertexBuffer_ = 0u;
-    vehicleFlareProgram_.reset();
-    vehicleFlareOcclusionProgram_.reset();
+    vehicleFlareProgram_.program.reset();
+    vehicleFlareProgram_.occlusionProgram.reset();
     gpu_->DestroyBuffer(vehicleParticleVertexBuffer_);
     vehicleParticleVertexBuffer_ = 0u;
-    vehicleParticleProgram_.reset();
+    vehicleParticleProgram_.program.reset();
     vehicleParticles_.clear();
     vehicleParticlePriorPreparedParticles_.clear();
     vehicleParticlePriorPreparedPresentationTimeMs_.reset();
@@ -2030,7 +2030,7 @@ void Renderer::DestroyGpuResources() {
     gpu_->DestroyTexture(vdepDepthTexture_);
     gpu_->DestroyTexture(vdepColorTexture_);
     gpu_->DestroyTexture(vdepGutterTexture_);
-    vdepGutterProgram_.reset();
+    vdepGutterProgram_.program.reset();
     depthResetProgram_.reset();
     racePath_.Release();
     raceHolograms_.Release();
@@ -2039,25 +2039,25 @@ void Renderer::DestroyGpuResources() {
     vdepGutterTexture_ = 0u;
     vdepTargetWidth_ = 0;
     vdepTargetHeight_ = 0;
-    postProgram_.reset();
-    depthBlurProgram_.reset();
+    postProgram_.program.reset();
+    postProgram_.depthBlurProgram.reset();
     gpu_->DestroyTexture(fogTexture_);
     fogTexture_ = 0u;
-    fogProgram_.reset();
+    fogProgram_.program.reset();
     for (vk::TextureId texture : bloomTextures_) gpu_->DestroyTexture(texture);
     bloomTextures_[0] = 0u;
     bloomTextures_[1] = 0u;
-    bloomProgram_.reset();
+    postProgram_.bloomProgram.reset();
     gpu_->DestroyTexture(colorsTexture_);
     colorsTexture_ = 0u;
-    colorsProgram_.reset();
+    postProgram_.colorsProgram.reset();
     colorsTilePixels_.clear();
     colorsTileWidth_ = 0u;
     colorsTileHeight_ = 0u;
     gpu_->DestroyBuffer(vehicleIndexBuffer_);
     gpu_->DestroyBuffer(vehicleVertexBuffer_);
-    if (residentVariant_.valid()) residentVariant_.wait();
-    program_.reset();
+    if (worldProgram_.residentVariant.valid()) worldProgram_.residentVariant.wait();
+    worldProgram_.program.reset();
 }
 
 } // namespace foreverviewer

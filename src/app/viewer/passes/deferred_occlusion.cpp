@@ -118,9 +118,9 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
         ds.DepthWrite(false);
         ds.BlendEnable(false);
         ds.CullEnable(false);
-        ds.UseProgram(deferredFlipProgram_.get());
+        ds.UseProgram(worldProgram_.deferredFlipProgram.get());
         vk::SamplerDesc point = gpu_->Sampling(source);
-        ds.SetTexture(deferredFlipSourceSlot_, source, point);
+        ds.SetTexture(worldProgram_.deferredFlipSourceSlot, source, point);
         ds.Draw(3u);
     };
     flipInto(deferredDepthTopTexture_, deferredDepthTexture_);
@@ -262,7 +262,7 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
     gpu_->SetTarget(sceneTarget);
     main.RestoreFrom(*occluderStart_, deferredSaved);
     vk::SamplerDesc maskSampler = gpu_->Sampling(deferredShadowTextures_[0]);
-    ds.SetTexture(deferredMaskSlot_, deferredShadowTextures_[0], maskSampler);
+    ds.SetTexture(worldProgram_.deferredMaskSlot, deferredShadowTextures_[0], maskSampler);
     deferredMaskReady_ = true;
 }
 

@@ -31,8 +31,8 @@ void Renderer::RecordVdepCapture(vk::DrawState &ds, const FrameContext &frame, R
         residentVdepCommands_->Reserve();
     }
     ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(vdepTargetWidth_), static_cast<float>(vdepTargetHeight_));
-    ds.UseProgram(program_.get());
-    ds.Set(inverseViewportSlot_, 1.0f / static_cast<float>(vdepTargetWidth_), 1.0f / static_cast<float>(vdepTargetHeight_));
+    ds.UseProgram(worldProgram_.program.get());
+    ds.Set(worldProgram_.inverseViewportSlot, 1.0f / static_cast<float>(vdepTargetWidth_), 1.0f / static_cast<float>(vdepTargetHeight_));
     ds.Scissor(false);
     ds.ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     ds.ClearDepthStencil(true, 1.0f);
@@ -72,12 +72,12 @@ void Renderer::RecordVdepCapture(vk::DrawState &ds, const FrameContext &frame, R
         ds.CullEnable(false);
         ds.DepthTest(false);
         ds.DepthWrite(false);
-        ds.UseProgram(vdepGutterProgram_.get());
+        ds.UseProgram(vdepGutterProgram_.program.get());
         ds.Vertices() = skyVertexInput_;
         ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
         for (unsigned int pass = 0u; pass < vdepGutterPassCount_; ++pass) {
             gpu_->SetTarget(TextureTarget(*gpu_, vdepGutterTexture_, vdepDepthTexture_));
-            ds.SetTexture(vdepGutterSourceSlot_, vdepColorTexture_);
+            ds.SetTexture(vdepGutterProgram_.sourceSlot, vdepColorTexture_);
             ds.Draw(3u);
             std::swap(vdepColorTexture_, vdepGutterTexture_);
         }
@@ -87,8 +87,8 @@ void Renderer::RecordVdepCapture(vk::DrawState &ds, const FrameContext &frame, R
     }
     gpu_->SetTarget(TextureTarget(*gpu_, sceneColorTexture_, sceneDepthTexture_));
     ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(frame.width), static_cast<float>(frame.height));
-    ds.UseProgram(program_.get());
-    ds.Set(inverseViewportSlot_, 1.0f / static_cast<float>(frame.width), 1.0f / static_cast<float>(frame.height));
+    ds.UseProgram(worldProgram_.program.get());
+    ds.Set(worldProgram_.inverseViewportSlot, 1.0f / static_cast<float>(frame.width), 1.0f / static_cast<float>(frame.height));
 }
 
 }  // namespace foreverviewer

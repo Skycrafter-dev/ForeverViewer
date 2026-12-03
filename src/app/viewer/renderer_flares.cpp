@@ -300,9 +300,9 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
         // position, moved toward the camera by GxLightPoint::FlareZBias.
         // Its four-query wheel consumes completed results without stalling,
         // except when all four slots are still in flight.
-        ds.UseProgram(vehicleFlareOcclusionProgram_.get());
-        ds.SetMatrix4(vehicleFlareOcclusionViewProjectionSlot_, glm::value_ptr(context.camera.projection), 1, false);
-        ds.Set(vehicleFlareOcclusionInverseViewportSlot_, 1.0f / static_cast<float>(context.width), 1.0f / static_cast<float>(context.height));
+        ds.UseProgram(vehicleFlareProgram_.occlusionProgram.get());
+        ds.SetMatrix4(vehicleFlareProgram_.occlusionViewProjectionSlot, glm::value_ptr(context.camera.projection), 1, false);
+        ds.Set(vehicleFlareProgram_.occlusionInverseViewportSlot, 1.0f / static_cast<float>(context.width), 1.0f / static_cast<float>(context.height));
         ds.Vertices() = vehicleFlareOcclusionVertexInput_;
         ds.Topology(VK_PRIMITIVE_TOPOLOGY_POINT_LIST);
         // The guarded native RenderDoc group-35 point draws use depth test
@@ -469,8 +469,8 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
                     // transform before the shader applies Projection.
                     const glm::vec3 queryViewPosition = transformFlarePosition(
                             sceneFlare ? context.camera.view : context.vehicleCamera.view, queryPosition);
-                    ds.SetFloats(vehicleFlareOcclusionPositionSlot_, glm::value_ptr(queryViewPosition), 3u, 1);
-                    ds.SetMatrix4(vehicleFlareOcclusionViewProjectionSlot_, glm::value_ptr(
+                    ds.SetFloats(vehicleFlareProgram_.occlusionPositionSlot, glm::value_ptr(queryViewPosition), 3u, 1);
+                    ds.SetMatrix4(vehicleFlareProgram_.occlusionViewProjectionSlot, glm::value_ptr(
                                     sceneFlare ? context.camera.projection : context.vehicleCamera.projection), 1, false);
                     if (CACHED_GETENV("FOREVERVIEWER_FLARE_DIAGNOSTICS") != nullptr) {
                         std::fprintf(stderr,
@@ -534,7 +534,7 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
         }
         if (directionalFlareEnabled_) {
             VehicleFlareState &flare = directionalFlareState_;
-            ds.SetMatrix4(vehicleFlareOcclusionViewProjectionSlot_, glm::value_ptr(frame.values.flareViewProjection), 1, false);
+            ds.SetMatrix4(vehicleFlareProgram_.occlusionViewProjectionSlot, glm::value_ptr(frame.values.flareViewProjection), 1, false);
             VehicleFlareOcclusionQueryWheel &queryWheel = flare.queryWheel;
             prepareFlareQueryIssue(&flare);
             const glm::vec4 clip = frame.values.flareViewProjection *
@@ -553,8 +553,8 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
             if (inFrustum) {
                 const glm::vec3 queryViewPosition = transformFlarePosition(
                         context.camera.view, directionalOcclusionPosition);
-                ds.SetFloats(vehicleFlareOcclusionPositionSlot_, glm::value_ptr(queryViewPosition), 3u, 1);
-                ds.SetMatrix4(vehicleFlareOcclusionViewProjectionSlot_, glm::value_ptr(context.camera.projection), 1, false);
+                ds.SetFloats(vehicleFlareProgram_.occlusionPositionSlot, glm::value_ptr(queryViewPosition), 3u, 1);
+                ds.SetMatrix4(vehicleFlareProgram_.occlusionViewProjectionSlot, glm::value_ptr(context.camera.projection), 1, false);
                 const std::uint32_t issue = queryWheel.issueIndex;
                 issueFlareQuery(flare, issue);
                 NativeVehicleFlareQueryMarkIssued(&queryWheel);
@@ -596,14 +596,14 @@ void Renderer::DrawFlares(const FlareFrame &frame) {
         if (!frame.values.flaresActive) {
             return;
         }
-        ds.UseProgram(vehicleFlareProgram_.get());
-        ds.Set(directionalBodySlot_, false);
-        ds.SetMatrix4(vehicleFlareViewProjectionSlot_, glm::value_ptr(frame.values.flareViewProjection), 1, false);
-        ds.SetFloats(vehicleFlareCameraRightSlot_, glm::value_ptr(frame.values.flareCameraRight), 3u, 1);
-        ds.SetFloats(vehicleFlareCameraUpSlot_, glm::value_ptr(frame.values.flareCameraUp), 3u, 1);
-        ds.Set(vehicleFlareInverseViewportSlot_, 1.0f / static_cast<float>(context.width), 1.0f / static_cast<float>(context.height));
-        ds.SetTexture(vehicleFlareLightOccTextureSlot_, cloudLightOccTexture_);
-        ds.Set(vehicleFlareUseLightOccSlot_, false);
+        ds.UseProgram(vehicleFlareProgram_.program.get());
+        ds.Set(vehicleFlareProgram_.directionalBodySlot, false);
+        ds.SetMatrix4(vehicleFlareProgram_.viewProjectionSlot, glm::value_ptr(frame.values.flareViewProjection), 1, false);
+        ds.SetFloats(vehicleFlareProgram_.cameraRightSlot, glm::value_ptr(frame.values.flareCameraRight), 3u, 1);
+        ds.SetFloats(vehicleFlareProgram_.cameraUpSlot, glm::value_ptr(frame.values.flareCameraUp), 3u, 1);
+        ds.Set(vehicleFlareProgram_.inverseViewportSlot, 1.0f / static_cast<float>(context.width), 1.0f / static_cast<float>(context.height));
+        ds.SetTexture(vehicleFlareProgram_.lightOccTextureSlot, cloudLightOccTexture_);
+        ds.Set(vehicleFlareProgram_.useLightOccSlot, false);
         ds.DepthTest(false);
         // Lens flares are camera-facing sprites. Do not inherit the final
         // solid material's cull state from the scene pass.
@@ -637,7 +637,7 @@ void Renderer::DrawFlares(const FlareFrame &frame) {
                     ? vehicleFlareTexture_
                     : (!light.flareBitmapPath.empty()
                                ? sunFlareTexture_ : defaultFlareTexture_);
-            ds.SetTexture(vehicleFlareTextureSlot_, flareTexture);
+            ds.SetTexture(vehicleFlareProgram_.textureSlot, flareTexture);
             const glm::vec3 storedPosition{
                     light.position.x, light.position.y, light.position.z};
             const glm::vec3 localWorldPosition = light.dynamicVehicle
@@ -669,7 +669,7 @@ void Renderer::DrawFlares(const FlareFrame &frame) {
                 // the 127/255 value observed in the native flare draw.
                 const glm::vec3 color = glm::floor(unclampedColor * 255.0f) /
                         255.0f;
-                ds.SetFloats(vehicleFlareColorSlot_, glm::value_ptr(color), 3u, 1);
+                ds.SetFloats(vehicleFlareProgram_.colorSlot, glm::value_ptr(color), 3u, 1);
                 const glm::vec3 &worldPosition =
                         NativeVehicleFlarePaintOwnerForIndex(
                                 light.dynamicVehicle, context.poses.Ghost().present,
@@ -730,9 +730,9 @@ void Renderer::DrawFlares(const FlareFrame &frame) {
                         continue;
                     }
                 }
-                ds.SetMatrix4(vehicleFlareViewProjectionSlot_, glm::value_ptr(lightViewProjection), 1, false);
-                ds.SetFloats(vehicleFlareCameraRightSlot_, glm::value_ptr(lightCameraRight), 3u, 1);
-                ds.SetFloats(vehicleFlareCameraUpSlot_, glm::value_ptr(lightCameraUp), 3u, 1);
+                ds.SetMatrix4(vehicleFlareProgram_.viewProjectionSlot, glm::value_ptr(lightViewProjection), 1, false);
+                ds.SetFloats(vehicleFlareProgram_.cameraRightSlot, glm::value_ptr(lightCameraRight), 3u, 1);
+                ds.SetFloats(vehicleFlareProgram_.cameraUpSlot, glm::value_ptr(lightCameraUp), 3u, 1);
                 if (CACHED_GETENV("FOREVERVIEWER_FLARE_DIAGNOSTICS") !=
                             nullptr) {
                     const glm::vec4 flareClip = lightViewProjection *
@@ -753,31 +753,31 @@ void Renderer::DrawFlares(const FlareFrame &frame) {
                                  color.g, color.b, light.flareSize,
                                  flareTexture);
                 }
-                ds.Set(vehicleFlareCenterSizeSlot_, worldPosition.x, worldPosition.y, worldPosition.z, light.flareSize);
+                ds.Set(vehicleFlareProgram_.centerSizeSlot, worldPosition.x, worldPosition.y, worldPosition.z, light.flareSize);
                 ds.Draw(6u);
             }
         }
         if (directionalFlareEnabled_ && directionalFlareState_.visibleIntensity > 0.0f) {
-            ds.Set(vehicleFlareUseLightOccSlot_, frame.cloudLightOccReady ? true : false);
-            ds.SetMatrix4(vehicleFlareViewProjectionSlot_, glm::value_ptr(frame.values.flareViewProjection), 1, false);
-            ds.SetFloats(vehicleFlareCameraRightSlot_, glm::value_ptr(frame.values.flareCameraRight), 3u, 1);
-            ds.SetFloats(vehicleFlareCameraUpSlot_, glm::value_ptr(frame.values.flareCameraUp), 3u, 1);
+            ds.Set(vehicleFlareProgram_.useLightOccSlot, frame.cloudLightOccReady ? true : false);
+            ds.SetMatrix4(vehicleFlareProgram_.viewProjectionSlot, glm::value_ptr(frame.values.flareViewProjection), 1, false);
+            ds.SetFloats(vehicleFlareProgram_.cameraRightSlot, glm::value_ptr(frame.values.flareCameraRight), 3u, 1);
+            ds.SetFloats(vehicleFlareProgram_.cameraUpSlot, glm::value_ptr(frame.values.flareCameraUp), 3u, 1);
             // CFuncWeather chunk 0x0503400c serializes 18 degrees for the
             // sun and 2.25 degrees for the moon. LensFlaresFindVisible turns
             // that half-angle into a camera-facing quad at 0.95 * FarZ.
             const float flareSize = std::tan(glm::radians(directionalFlareHalfAngle_)) *
                     frame.values.directionalDistance;
-            ds.SetTexture(vehicleFlareTextureSlot_, sunFlareTexture_);
-            ds.Set(vehicleFlareCenterSizeSlot_, frame.values.directionalSourcePosition.x, frame.values.directionalSourcePosition.y, frame.values.directionalSourcePosition.z, flareSize);
+            ds.SetTexture(vehicleFlareProgram_.textureSlot, sunFlareTexture_);
+            ds.Set(vehicleFlareProgram_.centerSizeSlot, frame.values.directionalSourcePosition.x, frame.values.directionalSourcePosition.y, frame.values.directionalSourcePosition.z, flareSize);
             const auto packedColor = NativeDirectionalFlarePackedColor(
                     {sunColor_[0], sunColor_[1], sunColor_[2]},
                     directionalFlareParameter_,
                     directionalFlareState_.visibleIntensity);
             const glm::vec3 color{
                     packedColor[0], packedColor[1], packedColor[2]};
-            ds.SetFloats(vehicleFlareColorSlot_, glm::value_ptr(color), 3u, 1);
+            ds.SetFloats(vehicleFlareProgram_.colorSlot, glm::value_ptr(color), 3u, 1);
             ds.Draw(6u);
-            ds.Set(vehicleFlareUseLightOccSlot_, false);
+            ds.Set(vehicleFlareProgram_.useLightOccSlot, false);
         }
         ds.DepthTest(true);
         ds.DepthWrite(true);

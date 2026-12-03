@@ -554,6 +554,9 @@ if(FOREVERVIEWER_BUILD_RENDERER)
         lamp_reflection.vert LampReflectionVertexShader
         lamp_reflection.frag LampReflectionFragmentShader
     )
+    # world.frag's pieces (#pragma fv_include, see cmake/embed_text.cmake).
+    file(GLOB fv_world_shader_pieces CONFIGURE_DEPENDS
+         "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/shaders/world/*.glsl")
     list(LENGTH fv_embedded_shaders fv_embedded_count)
     math(EXPR fv_embedded_last "${fv_embedded_count} - 1")
     foreach(index RANGE 0 ${fv_embedded_last} 2)
@@ -567,6 +570,7 @@ if(FOREVERVIEWER_BUILD_RENDERER)
                 "-DOUTPUT=${fv_world_shaders}/${header}.h" "-DSYMBOL=${symbol}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_text.cmake"
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/viewer/shaders/${file}"
+                    ${fv_world_shader_pieces}
                     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_text.cmake"
             VERBATIM)
         target_sources(foreverviewer_render PRIVATE "${fv_world_shaders}/${header}.h")

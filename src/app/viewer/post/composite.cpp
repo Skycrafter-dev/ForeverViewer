@@ -25,12 +25,12 @@ void Renderer::DrawFinalComposite(vk::DrawState &ds, const FrameContext &frame, 
     ds.DepthTest(false);
     ds.CullEnable(false);
     ds.BlendEnable(false);
-    ds.UseProgram(postProgram_.get());
-    ds.SetTexture(postSceneTextureSlot_, sceneFx.colorsComposite ? colorsTexture_ : sceneFx.texture);
-    ds.SetTexture(postDepthTextureSlot_, sceneDepthTexture_);
-    ds.Set(postTexelSizeSlot_, 1.0f / frame.width, 1.0f / frame.height);
-    ds.Set(postNearFarSlot_, frame.camera.nearDistance, frame.camera.farDistance);
-    ds.Set(postEffectsEnabledSlot_, false);
+    ds.UseProgram(postProgram_.program.get());
+    ds.SetTexture(postProgram_.sceneTextureSlot, sceneFx.colorsComposite ? colorsTexture_ : sceneFx.texture);
+    ds.SetTexture(postProgram_.depthTextureSlot, sceneDepthTexture_);
+    ds.Set(postProgram_.texelSizeSlot, 1.0f / frame.width, 1.0f / frame.height);
+    ds.Set(postProgram_.nearFarSlot, frame.camera.nearDistance, frame.camera.farDistance);
+    ds.Set(postProgram_.effectsEnabledSlot, false);
     ds.Vertices() = skyVertexInput_;
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     ds.Draw(3u);

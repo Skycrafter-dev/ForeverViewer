@@ -48,14 +48,14 @@ void Renderer::SetWorldFrameUniforms(vk::DrawState &ds, const forevervalidator::
         ds.DepthTest(false);
         ds.DepthWrite(false);
         ds.BlendEnable(false);
-        ds.UseProgram(skyProgram_.get());
-        ds.Set(skyWaterEnvironmentSlot_, false);
-        ds.SetTexture(skyTextureSlot_, skyTexture_);
-        ds.SetTexture(skyColorTextureSlot_, skyColorTexture_);
-        ds.Set(skyHasColorTextureSlot_, skyHasColorTexture_ ? true : false);
-        ds.SetFloats(skyCloudsMinFallbackSlot_, skyCloudsMin_, 3u, 1);
-        ds.SetFloats(skyCloudsMaxFallbackSlot_, skyCloudsMax_, 3u, 1);
-        ds.SetMatrix4(skyInverseViewProjectionSlot_, glm::value_ptr(inverseViewProjection), 1, false);
+        ds.UseProgram(skyProgram_.program.get());
+        ds.Set(skyProgram_.waterEnvironmentSlot, false);
+        ds.SetTexture(skyProgram_.textureSlot, skyTexture_);
+        ds.SetTexture(skyProgram_.colorTextureSlot, skyColorTexture_);
+        ds.Set(skyProgram_.hasColorTextureSlot, skyHasColorTexture_ ? true : false);
+        ds.SetFloats(skyProgram_.cloudsMinFallbackSlot, skyCloudsMin_, 3u, 1);
+        ds.SetFloats(skyProgram_.cloudsMaxFallbackSlot, skyCloudsMax_, 3u, 1);
+        ds.SetMatrix4(skyProgram_.inverseViewProjectionSlot, glm::value_ptr(inverseViewProjection), 1, false);
         ds.Vertices() = skyVertexInput_;
         ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
         ds.Draw(3u);
@@ -63,48 +63,48 @@ void Renderer::SetWorldFrameUniforms(vk::DrawState &ds, const forevervalidator::
         ds.DepthTest(true);
     }
 
-    ds.UseProgram(program_.get());
-    ds.SetFloats(grassUvRowsSlot_, NativeStadiumGrassUvRows.data(), 4u, 8);
-    ds.Set(inverseViewportSlot_, 1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height));
-    ds.Set(viewportOriginXScaleSlot_, 63.0f / 64.0f);
-    ds.Set(viewportOriginYScaleSlot_, 63.0f / 64.0f);
-    ds.SetMatrix4(viewProjectionSlot_, glm::value_ptr(frameCamera.viewProjection), 1, false);
-    ds.SetFloats(cameraPositionSlot_, glm::value_ptr(frameCamera.position), 3u, 1);
-    ds.Set(clipEnabledSlot_, false);
+    ds.UseProgram(worldProgram_.program.get());
+    ds.SetFloats(worldProgram_.grassUvRowsSlot, NativeStadiumGrassUvRows.data(), 4u, 8);
+    ds.Set(worldProgram_.inverseViewportSlot, 1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height));
+    ds.Set(worldProgram_.viewportOriginXScaleSlot, 63.0f / 64.0f);
+    ds.Set(worldProgram_.viewportOriginYScaleSlot, 63.0f / 64.0f);
+    ds.SetMatrix4(worldProgram_.viewProjectionSlot, glm::value_ptr(frameCamera.viewProjection), 1, false);
+    ds.SetFloats(worldProgram_.cameraPositionSlot, glm::value_ptr(frameCamera.position), 3u, 1);
+    ds.Set(worldProgram_.clipEnabledSlot, false);
     // GPU_LoadCstFloats case 112 copies the current viewport adapter time,
     // independent of wall-clock uptime and the CFuncPlug animation clock.
-    ds.Set(waterTimeSlot_, NativeGpuTimeSeconds(frameTimes.presentationAdapterTimeMs));
-    ds.Set(foamTimeSlot_, frameTimes.animationClockOverride
+    ds.Set(worldProgram_.waterTimeSlot, NativeGpuTimeSeconds(frameTimes.presentationAdapterTimeMs));
+    ds.Set(worldProgram_.foamTimeSlot, frameTimes.animationClockOverride
             ? static_cast<float>(SceneAnimationElapsedSeconds(
                       frameTimes.preciseUptimeSeconds, scenePrestartDurationMs_))
             : frameTimes.uptimeSeconds);
     // The Alpine and Island light signs' Anim layers (20-second CFuncPlug).
-    ds.Set(alpineSignsPhaseSlot_, NativeFunctionShaderUv::TimePhase(shaderFunctionAdapterTimeMs_, 20.0f));
-    ds.SetFloats(sunDirectionSlot_, sunDirection_, 3u, 1);
-    ds.SetFloats(lightGenScaleTransSlot_, lightGenScaleTrans_, 4u, 1);
-    ds.Set(packedPreLightSlot_, false);
-    ds.SetFloats(sunColorSlot_, sunColor_, 3u, 1);
-    ds.SetFloats(doubleSidedLightColorSlot_, doubleSidedLightColor_, 3u, 1);
-    ds.SetFloats(ambientColorSlot_, ambientColor_, 3u, 1);
+    ds.Set(worldProgram_.alpineSignsPhaseSlot, NativeFunctionShaderUv::TimePhase(shaderFunctionAdapterTimeMs_, 20.0f));
+    ds.SetFloats(worldProgram_.sunDirectionSlot, sunDirection_, 3u, 1);
+    ds.SetFloats(worldProgram_.lightGenScaleTransSlot, lightGenScaleTrans_, 4u, 1);
+    ds.Set(worldProgram_.packedPreLightSlot, false);
+    ds.SetFloats(worldProgram_.sunColorSlot, sunColor_, 3u, 1);
+    ds.SetFloats(worldProgram_.doubleSidedLightColorSlot, doubleSidedLightColor_, 3u, 1);
+    ds.SetFloats(worldProgram_.ambientColorSlot, ambientColor_, 3u, 1);
     const auto vertexPrelightScaleTrans = NativeVertexPrelightScaleTrans(
             scene_->collectionPrelightRange);
-    ds.SetFloats(vertexPrelightScaleTransSlot_, vertexPrelightScaleTrans.data(), 2u, 1);
-    ds.Set(hasGeneratedPrelightSlot_, 0);
-    ds.Set(nativeBaseDiffusePrelightSlot_, 0);
-    ds.Set(nativeTwoSidedDiffusePrelightSlot_, 0);
-    ds.Set(worldSpacePrelightSlot_, 0);
-    ds.Set(hasPackedWorldPositionSlot_, 0);
-    ds.Set(nativeUnitVectorCompressionSlot_, 0);
-    ds.Set(nativeVertexSpecularSlot_, 0);
-    ds.Set(selfIllumCSpecLSlot_, 0);
-    ds.Set(soilWithoutOcclusionSlot_, 0);
-    ds.Set(nativeTunnelReflectionSlot_, 0);
-    ds.Set(nativeBayEyeSlot_, 0);
-    ds.Set(skipFakeSpecTextureSlot_, 0);
-    ds.Set(worldSpecularSamplerSkipsSlot_, 0, 0, 0, 0);
-    ds.Set(nativePixelSpecularSlot_, 0);
-    ds.Set(useTransTreeMipSlot_, 0);
-    ds.Set(transTreeMipAlphaSlot_, 1.0f);
+    ds.SetFloats(worldProgram_.vertexPrelightScaleTransSlot, vertexPrelightScaleTrans.data(), 2u, 1);
+    ds.Set(worldProgram_.hasGeneratedPrelightSlot, 0);
+    ds.Set(worldProgram_.nativeBaseDiffusePrelightSlot, 0);
+    ds.Set(worldProgram_.nativeTwoSidedDiffusePrelightSlot, 0);
+    ds.Set(worldProgram_.worldSpacePrelightSlot, 0);
+    ds.Set(worldProgram_.hasPackedWorldPositionSlot, 0);
+    ds.Set(worldProgram_.nativeUnitVectorCompressionSlot, 0);
+    ds.Set(worldProgram_.nativeVertexSpecularSlot, 0);
+    ds.Set(worldProgram_.selfIllumCSpecLSlot, 0);
+    ds.Set(worldProgram_.soilWithoutOcclusionSlot, 0);
+    ds.Set(worldProgram_.nativeTunnelReflectionSlot, 0);
+    ds.Set(worldProgram_.nativeBayEyeSlot, 0);
+    ds.Set(worldProgram_.skipFakeSpecTextureSlot, 0);
+    ds.Set(worldProgram_.worldSpecularSamplerSkipsSlot, 0, 0, 0, 0);
+    ds.Set(worldProgram_.nativePixelSpecularSlot, 0);
+    ds.Set(worldProgram_.useTransTreeMipSlot, 0);
+    ds.Set(worldProgram_.transTreeMipAlphaSlot, 1.0f);
     // The roulette's tick delta is unsigned race time: during the countdown
     // it wraps (-1710 ms gives 586, the orange sample).
     // FOREVERVIEWER_ROULETTE_SPAWN_MS (measurements): the vehicle's spawn time
@@ -124,23 +124,23 @@ void Renderer::SetWorldFrameUniforms(vk::DrawState &ds, const forevervalidator::
             : roulettePhase < 0.8571428656578064f
             ? glm::vec3(255.0f, 49.0f, 0.0f) / 255.0f
             : glm::vec3(255.0f, 230.0f, 88.0f) / 255.0f;
-    ds.SetFloats(turboRouletteRgbSlot_, glm::value_ptr(turboRouletteRgb), 3u, 1);
+    ds.SetFloats(worldProgram_.turboRouletteRgbSlot, glm::value_ptr(turboRouletteRgb), 3u, 1);
     // Start lights: red until a second before the start, amber for the last
     // second, green from the start on.
-    ds.Set(trafficLightPhaseSlot_, state.racePresentationTimeMs < -1000 ? 0.0f
+    ds.Set(worldProgram_.trafficLightPhaseSlot, state.racePresentationTimeMs < -1000 ? 0.0f
             : state.racePresentationTimeMs < 0 ? 1.0f / 3.0f : 2.0f / 3.0f);
-    ds.Set(vehicleRgbLightFromMapSlot_, vehicleRgbLightFromMap_ ? true : false);
-    ds.SetFloats(vehicleLightFromMapAdMappingSlot_, vehicleLightFromMapAdMapping_, 4u, 1);
-    ds.SetFloats(vehicleHemiPositionSlot_, glm::value_ptr(vehicleFrame.hemiPosition), 3u, 1);
-    ds.SetMatrix4(vehicleWorldToLocalSlot_, glm::value_ptr(vehicleFrame.worldToLocal), 1, false);
-    ds.SetFloats(lightFromMapCenterHalfSlot_, glm::value_ptr(lightFromMapCamera.centerHalf), 4u, 1);
-    ds.Set(hasLightFromMapSlot_, vehicleReadsLightFromMap ? true : false);
-    ds.Set(lightFromMapTextureSlot_, 6);
+    ds.Set(worldProgram_.vehicleRgbLightFromMapSlot, vehicleRgbLightFromMap_ ? true : false);
+    ds.SetFloats(worldProgram_.vehicleLightFromMapAdMappingSlot, vehicleLightFromMapAdMapping_, 4u, 1);
+    ds.SetFloats(worldProgram_.vehicleHemiPositionSlot, glm::value_ptr(vehicleFrame.hemiPosition), 3u, 1);
+    ds.SetMatrix4(worldProgram_.vehicleWorldToLocalSlot, glm::value_ptr(vehicleFrame.worldToLocal), 1, false);
+    ds.SetFloats(worldProgram_.lightFromMapCenterHalfSlot, glm::value_ptr(lightFromMapCamera.centerHalf), 4u, 1);
+    ds.Set(worldProgram_.hasLightFromMapSlot, vehicleReadsLightFromMap ? true : false);
+    ds.Set(worldProgram_.lightFromMapTextureSlot, 6);
     // CDx9ShaderKeeper load IDs 197/198 expand the vehicle's scalar load 197
     // to (value, 0, 0, 1). The PC3 vehicle shader uses x as the DirtMarks
     // blend intensity and y as the replacement gloss.
-    ds.Set(vehicleDirtIntensityGlossSlot_, state.car.dirtIntensity, 0.0f);
-    ds.Set(vehicleGlassPassSlot_, 1);
+    ds.Set(worldProgram_.vehicleDirtIntensityGlossSlot, state.car.dirtIntensity, 0.0f);
+    ds.Set(worldProgram_.vehicleGlassPassSlot, 1);
 }
 
 // The scene pass's frame values: the clouds' shadow phase, the hemisphere
@@ -166,17 +166,17 @@ SceneFrameValues Renderer::SetSceneFrameUniforms(vk::DrawState &ds, const FrameC
         cloudPhase = std::fmod(std::strtof(forcedPhase, nullptr), 1.0f);
         if (cloudPhase < 0.0f) cloudPhase += 1.0f;
     }
-    ds.Set(cloudPhaseSlot_, cloudPhase);
+    ds.Set(worldProgram_.cloudPhaseSlot, cloudPhase);
     // D3D packs the HLSL row-vector matrix transposed in the constant rows.
     // The captured cF0..cF2 values therefore numerically match this GLSL
     // column-vector multiplication without another transpose.
-    ds.SetMatrix3(worldToHemiSlot_, glm::value_ptr(worldToHemi), 1, false);
-    ds.SetFloats(cameraRightSlot_, glm::value_ptr(frameCamera.right), 3u, 1);
-    ds.SetFloats(cameraUpSlot_, glm::value_ptr(frameCamera.up), 3u, 1);
-    ds.SetMatrix4(lightViewProjectionsSlot_, glm::value_ptr(shadowCascades.textureProjections[0]), static_cast<std::int32_t>(ShadowCascadeCount), false);
-    ds.SetFloats(shadowSplitWeightsSlot_, glm::value_ptr(shadowCascades.splitWeights[0]), 2u, static_cast<std::int32_t>(shadowCascades.splitWeights.size()));
-    ds.Set(shadowFirstSplitSlot_, shadowCascades.firstSplit);
-    ds.SetFloats(cameraForwardSlot_, glm::value_ptr(frameCamera.forward), 3u, 1);
+    ds.SetMatrix3(worldProgram_.worldToHemiSlot, glm::value_ptr(worldToHemi), 1, false);
+    ds.SetFloats(worldProgram_.cameraRightSlot, glm::value_ptr(frameCamera.right), 3u, 1);
+    ds.SetFloats(worldProgram_.cameraUpSlot, glm::value_ptr(frameCamera.up), 3u, 1);
+    ds.SetMatrix4(worldProgram_.lightViewProjectionsSlot, glm::value_ptr(shadowCascades.textureProjections[0]), static_cast<std::int32_t>(ShadowCascadeCount), false);
+    ds.SetFloats(worldProgram_.shadowSplitWeightsSlot, glm::value_ptr(shadowCascades.splitWeights[0]), 2u, static_cast<std::int32_t>(shadowCascades.splitWeights.size()));
+    ds.Set(worldProgram_.shadowFirstSplitSlot, shadowCascades.firstSplit);
+    ds.SetFloats(worldProgram_.cameraForwardSlot, glm::value_ptr(frameCamera.forward), 3u, 1);
     // (The fog's state, which the water captures change while they draw.)
     FogState &fogState = values.fog;
     if (scene_->fog.has_value()) {
@@ -197,19 +197,19 @@ SceneFrameValues Renderer::SetSceneFrameUniforms(vk::DrawState &ds, const FrameC
                                    scene_->fog->color.z})
             : std::array<float, 3>{};
     if (fogState.enabled) {
-        ds.SetFloats(nativeFogColorSlot_, fogState.packedColor.data(), 3u, 1);
+        ds.SetFloats(worldProgram_.nativeFogColorSlot, fogState.packedColor.data(), 3u, 1);
     }
     static_assert(ShadowCascadeCount == WorldTextureUnits::ShadowCount);
     for (std::size_t cascade = 0u; cascade < ShadowCascadeCount; ++cascade) {
-        ds.SetTexture(shadowTexturesSlot_, shadowDepthTextures_[cascade], static_cast<std::uint32_t>(cascade));
+        ds.SetTexture(worldProgram_.shadowTexturesSlot, shadowDepthTextures_[cascade], static_cast<std::uint32_t>(cascade));
     }
-    ds.SetTexture(backgroundDepthTextureSlot_, backgroundDepthTexture_);
+    ds.SetTexture(worldProgram_.backgroundDepthTextureSlot, backgroundDepthTexture_);
     deferredMaskReady_ = false;
-    ds.SetTexture(deferredMaskSlot_, WaterReflectionStandIn(0xffffffffu));
-    ds.SetFloats(ambientOccMidGraySlot_, moodAmbientSettings_.parameters.midGray.data(), 3u, 1);
-    ds.SetTexture(headlightTextureSlot_, headlightTexture_ != 0u ? headlightTexture_ : WaterReflectionStandIn(0xff000000u));
-    ds.Set(headlightPassSlot_, false);
-    ds.Set(backgroundDepthReadySlot_, false);
+    ds.SetTexture(worldProgram_.deferredMaskSlot, WaterReflectionStandIn(0xffffffffu));
+    ds.SetFloats(worldProgram_.ambientOccMidGraySlot, moodAmbientSettings_.parameters.midGray.data(), 3u, 1);
+    ds.SetTexture(worldProgram_.headlightTextureSlot, headlightTexture_ != 0u ? headlightTexture_ : WaterReflectionStandIn(0xff000000u));
+    ds.Set(worldProgram_.headlightPassSlot, false);
+    ds.Set(worldProgram_.backgroundDepthReadySlot, false);
     return values;
 }
 

@@ -24,26 +24,26 @@ namespace foreverviewer {
 
 
 bool Renderer::BuildLightFromMapProgram(std::string *error) {
-    lightFromMapProgram_ = BuildGlslProgram(*gpu_, LightFromMapVertexShader, LightFromMapFragmentShader, "light from map", error);
-    if (!lightFromMapProgram_) return false;
-    lightFromMapModelSlot_ = lightFromMapProgram_->Uniform("uModel");
-    lightFromMapWorldToLocalSlot_ = lightFromMapProgram_->Uniform("uVehicleWorldToLocal");
-    lightFromMapCameraCenterHalfSlot_ = lightFromMapProgram_->Uniform("uCameraCenterHalf");
-    lightFromMapCameraDepthCenterHalfSlot_ = lightFromMapProgram_->Uniform("uCameraDepthCenterHalf");
-    lightFromMapCameraToWhiteSlot_ = lightFromMapProgram_->Uniform("uCameraToWhite");
-    lightFromMapSubVisualWeightSlot_ = lightFromMapProgram_->Uniform("uSubVisualWeight");
-    lightFromMapPreLightScaleOffsetSlot_ = lightFromMapProgram_->Uniform("uPreLightScaleOffset");
-    lightFromMapPreLightUvIndexSlot_ = lightFromMapProgram_->Uniform("uPreLightUvIndex");
-    lightFromMapPreLightTextureSlot_ = lightFromMapProgram_->Uniform("uPreLightTexture");
-    lightFromMapPackedPreLightSlot_ = lightFromMapProgram_->Uniform("uPackedPreLightAD");
-    lightFromMapLightGenScaleTransSlot_ = lightFromMapProgram_->Uniform("uLightGenScaleTrans");
-    lightFromMapRasterOffsetSlot_ = lightFromMapProgram_->Uniform("uRasterOffset");
+    lightFromMapProgram_.program = BuildGlslProgram(*gpu_, LightFromMapVertexShader, LightFromMapFragmentShader, "light from map", error);
+    if (!lightFromMapProgram_.program) return false;
+    lightFromMapProgram_.modelSlot = lightFromMapProgram_.program->Uniform("uModel");
+    lightFromMapProgram_.worldToLocalSlot = lightFromMapProgram_.program->Uniform("uVehicleWorldToLocal");
+    lightFromMapProgram_.cameraCenterHalfSlot = lightFromMapProgram_.program->Uniform("uCameraCenterHalf");
+    lightFromMapProgram_.cameraDepthCenterHalfSlot = lightFromMapProgram_.program->Uniform("uCameraDepthCenterHalf");
+    lightFromMapProgram_.cameraToWhiteSlot = lightFromMapProgram_.program->Uniform("uCameraToWhite");
+    lightFromMapProgram_.subVisualWeightSlot = lightFromMapProgram_.program->Uniform("uSubVisualWeight");
+    lightFromMapProgram_.preLightScaleOffsetSlot = lightFromMapProgram_.program->Uniform("uPreLightScaleOffset");
+    lightFromMapProgram_.preLightUvIndexSlot = lightFromMapProgram_.program->Uniform("uPreLightUvIndex");
+    lightFromMapProgram_.preLightTextureSlot = lightFromMapProgram_.program->Uniform("uPreLightTexture");
+    lightFromMapProgram_.packedPreLightSlot = lightFromMapProgram_.program->Uniform("uPackedPreLightAD");
+    lightFromMapProgram_.lightGenScaleTransSlot = lightFromMapProgram_.program->Uniform("uLightGenScaleTrans");
+    lightFromMapProgram_.rasterOffsetSlot = lightFromMapProgram_.program->Uniform("uRasterOffset");
 
-    lightFromMapMipProgram_ = BuildGlslProgram(*gpu_, PostVertexShader, LightFromMapMipFragmentShader,
+    lightFromMapProgram_.mipProgram = BuildGlslProgram(*gpu_, PostVertexShader, LightFromMapMipFragmentShader,
                                                "light from map mip", error);
-    if (!lightFromMapMipProgram_) return false;
-    lightFromMapMipTextureSlot_ = lightFromMapMipProgram_->Uniform("uTexture");
-    lightFromMapMipSourceLevelSlot_ = lightFromMapMipProgram_->Uniform("uSourceLevel");
+    if (!lightFromMapProgram_.mipProgram) return false;
+    lightFromMapProgram_.mipTextureSlot = lightFromMapProgram_.mipProgram->Uniform("uTexture");
+    lightFromMapProgram_.mipSourceLevelSlot = lightFromMapProgram_.mipProgram->Uniform("uSourceLevel");
     lightFromMapMipVertexInput_.Clear();
 
     constexpr std::uint32_t AtlasSize = VehicleLightFromMapAtlasSize;
@@ -169,12 +169,12 @@ void Renderer::RenderLightFromMap(vk::DrawState &ds, DrawProfile *const profile,
     const std::int32_t lightFromMapTileSize = static_cast<std::int32_t>(
             128u / frame.lightFromMapAtlasGrid);
     ds.Viewport(static_cast<float>(0), static_cast<float>(128 - lightFromMapTileSize), static_cast<float>(lightFromMapTileSize), static_cast<float>(lightFromMapTileSize));
-    ds.UseProgram(lightFromMapProgram_.get());
-    ds.SetMatrix4(lightFromMapWorldToLocalSlot_, glm::value_ptr(sampleVehicleWorldToLocal), 1, false);
-    ds.SetFloats(lightFromMapCameraCenterHalfSlot_, glm::value_ptr(frame.lightFromMap.centerHalf), 4u, 1);
-    ds.SetFloats(lightFromMapCameraDepthCenterHalfSlot_, glm::value_ptr(frame.lightFromMap.depthCenterHalf), 2u, 1);
-    ds.SetFloats(lightFromMapCameraToWhiteSlot_, glm::value_ptr(frame.lightFromMap.cameraToWhite), 2u, 1);
-    ds.SetFloats(lightFromMapLightGenScaleTransSlot_, lightGenScaleTrans_, 4u, 1);
+    ds.UseProgram(lightFromMapProgram_.program.get());
+    ds.SetMatrix4(lightFromMapProgram_.worldToLocalSlot, glm::value_ptr(sampleVehicleWorldToLocal), 1, false);
+    ds.SetFloats(lightFromMapProgram_.cameraCenterHalfSlot, glm::value_ptr(frame.lightFromMap.centerHalf), 4u, 1);
+    ds.SetFloats(lightFromMapProgram_.cameraDepthCenterHalfSlot, glm::value_ptr(frame.lightFromMap.depthCenterHalf), 2u, 1);
+    ds.SetFloats(lightFromMapProgram_.cameraToWhiteSlot, glm::value_ptr(frame.lightFromMap.cameraToWhite), 2u, 1);
+    ds.SetFloats(lightFromMapProgram_.lightGenScaleTransSlot, lightGenScaleTrans_, 4u, 1);
     // DXVK submits (0.5, 128.5, 64, -64). The viewer's positive-height
     // GL viewport therefore needs the opposite half-pixel sign on Y.
     const auto nativeLightFromMapRasterOffset =
@@ -183,7 +183,7 @@ void Renderer::RenderLightFromMap(vk::DrawState &ds, DrawProfile *const profile,
     const glm::vec2 lightFromMapRasterOffset{
             nativeLightFromMapRasterOffset[0],
             nativeLightFromMapRasterOffset[1]};
-    ds.SetFloats(lightFromMapRasterOffsetSlot_, glm::value_ptr(lightFromMapRasterOffset), 2u, 1);
+    ds.SetFloats(lightFromMapProgram_.rasterOffsetSlot, glm::value_ptr(lightFromMapRasterOffset), 2u, 1);
     ds.BlendEnable(false);
     // The native generator uses D3DCULL_CCW. The mesh upload preserves
     // that front-face winding, so the corresponding OpenGL state culls
@@ -400,20 +400,20 @@ void Renderer::RenderLightFromMap(vk::DrawState &ds, DrawProfile *const profile,
                         material.sourcePath.c_str());
             }
         }
-        ds.SetMatrix4(lightFromMapModelSlot_, glm::value_ptr(model), 1, false);
+        ds.SetMatrix4(lightFromMapProgram_.modelSlot, glm::value_ptr(model), 1, false);
         const std::array<float, 4> &capturePreLightMapping =
                 generatedPreLight ? preLightMapping : identityPreLight;
-        ds.SetFloats(lightFromMapPreLightScaleOffsetSlot_, capturePreLightMapping.data(), 4u, 1);
-        ds.Set(lightFromMapPreLightUvIndexSlot_, generatedPreLight ? preLightUvIndex : 1);
-        ds.SetTexture(lightFromMapPreLightTextureSlot_,
+        ds.SetFloats(lightFromMapProgram_.preLightScaleOffsetSlot, capturePreLightMapping.data(), 4u, 1);
+        ds.Set(lightFromMapProgram_.preLightUvIndexSlot, generatedPreLight ? preLightUvIndex : 1);
+        ds.SetTexture(lightFromMapProgram_.preLightTextureSlot,
                       generatedPreLight
                       ? lightMapTexture_
                       : textures_[static_cast<std::size_t>(
                                 archivedPreLightIndex)].name);
-        ds.Set(lightFromMapPackedPreLightSlot_, generatedPreLight && lightMapTexturePackedAd_
+        ds.Set(lightFromMapProgram_.packedPreLightSlot, generatedPreLight && lightMapTexturePackedAd_
                         ? true : false);
         UseMeshInput(ds, mesh, frame.spriteFrame);
-        DrawMeshElements(mesh, instance.materialIndex, lightFromMapSubVisualWeightSlot_,
+        DrawMeshElements(mesh, instance.materialIndex, lightFromMapProgram_.subVisualWeightSlot,
                          frame.subVisualTimeSeconds);
     }
     if (diagnoseLightFromMap) {
@@ -444,8 +444,8 @@ void Renderer::RenderLightFromMap(vk::DrawState &ds, DrawProfile *const profile,
     }
     // Generated mipmaps do not match DXVK's byte rounding. Reduce each
     // stored level explicitly, then copy it into the sampled atlas chain.
-    ds.UseProgram(lightFromMapMipProgram_.get());
-    ds.SetTexture(lightFromMapMipTextureSlot_, lightFromMapColorTexture_);
+    ds.UseProgram(lightFromMapProgram_.mipProgram.get());
+    ds.SetTexture(lightFromMapProgram_.mipTextureSlot, lightFromMapColorTexture_);
     ds.Vertices() = lightFromMapMipVertexInput_;
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     ds.DepthTest(false);
@@ -460,7 +460,7 @@ void Renderer::RenderLightFromMap(vk::DrawState &ds, DrawProfile *const profile,
         gpu_->SetTarget(TextureTarget(*gpu_, lightFromMapMipTexture_, 0u,
                                       static_cast<std::uint32_t>(destinationLevel - 1)));
         ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(destinationSize), static_cast<float>(destinationSize));
-        ds.Set(lightFromMapMipSourceLevelSlot_, destinationLevel - 1);
+        ds.Set(lightFromMapProgram_.mipSourceLevelSlot, destinationLevel - 1);
         ds.Draw(3u);
         gpu_->CopyImage(gpu_->ImageOf(lightFromMapMipTexture_), static_cast<std::uint32_t>(destinationLevel - 1),
                         0u, 0, 0, gpu_->ImageOf(lightFromMapColorTexture_),

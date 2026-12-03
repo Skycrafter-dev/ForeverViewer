@@ -99,10 +99,10 @@ glm::mat3 Renderer::RenderVehicleHemisphere(vk::DrawState &ds, const forevervali
         hemiLightDirections[hemiLightCount] = direction;
         ++hemiLightCount;
     }
-    ds.Set(hemiLightCountSlot_, static_cast<std::int32_t>(hemiLightCount));
+    ds.Set(worldProgram_.hemiLightCountSlot, static_cast<std::int32_t>(hemiLightCount));
     if (hemiLightCount != 0u) {
-        ds.SetFloats(hemiLightColorAttenuationSlot_, glm::value_ptr(hemiLightColors[0]), 4u, static_cast<std::int32_t>(hemiLightCount));
-        ds.SetFloats(hemiLightDirectionSlot_, glm::value_ptr(hemiLightDirections[0]), 3u, static_cast<std::int32_t>(hemiLightCount));
+        ds.SetFloats(worldProgram_.hemiLightColorAttenuationSlot, glm::value_ptr(hemiLightColors[0]), 4u, static_cast<std::int32_t>(hemiLightCount));
+        ds.SetFloats(worldProgram_.hemiLightDirectionSlot, glm::value_ptr(hemiLightDirections[0]), 3u, static_cast<std::int32_t>(hemiLightCount));
     }
     // TexRender_Hemisphere builds this basis with SetDOVandUpV from the
     // camera-to-corpus direction, transposes it, and uses the resulting rows
@@ -145,10 +145,10 @@ glm::mat3 Renderer::RenderVehicleHemisphere(vk::DrawState &ds, const forevervali
     ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(HemiTargetSize), static_cast<float>(HemiTargetSize));
     ds.Scissor(false);
     ds.ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-    ds.UseProgram(hemiProgram_.get());
-    ds.Set(hemiPassInverseTargetSizeSlot_, 1.0f / static_cast<float>(HemiTargetSize));
-    ds.SetTexture(hemiNormalTextureSlot_, hemiNormalTexture_);
-    ds.SetMatrix3(hemiPassWorldToHemiSlot_, glm::value_ptr(worldToHemi), 1, false);
+    ds.UseProgram(hemiProgram_.program.get());
+    ds.Set(hemiProgram_.passInverseTargetSizeSlot, 1.0f / static_cast<float>(HemiTargetSize));
+    ds.SetTexture(hemiProgram_.normalTextureSlot, hemiNormalTexture_);
+    ds.SetMatrix3(hemiProgram_.passWorldToHemiSlot, glm::value_ptr(worldToHemi), 1, false);
     // The first hemisphere bitmap's parameters, the scene's own: found
     // once per scene.
     if (hemiParametersScene_ != scene_.get() || hemiParametersMaterials_ != scene_->materials.size()) {
@@ -172,8 +172,8 @@ glm::mat3 Renderer::RenderVehicleHemisphere(vk::DrawState &ds, const forevervali
     }
     const float hemiDiffuseExponent = hemiParameters_[0];
     const float hemiAlphaExponent = hemiParameters_[1];
-    ds.Set(hemiPassDiffuseExponentSlot_, hemiDiffuseExponent);
-    ds.Set(hemiPassAlphaExponentSlot_, hemiAlphaExponent);
+    ds.Set(hemiProgram_.passDiffuseExponentSlot, hemiDiffuseExponent);
+    ds.Set(hemiProgram_.passAlphaExponentSlot, hemiAlphaExponent);
     ds.DepthTest(false);
     ds.DepthWrite(false);
     ds.CullEnable(false);
@@ -190,8 +190,8 @@ glm::mat3 Renderer::RenderVehicleHemisphere(vk::DrawState &ds, const forevervali
         const glm::vec4 packedColor = glm::floor(glm::clamp(
                 colorAttenuation, glm::vec4(0.0f), glm::vec4(1.0f)) *
                 255.0f) / 255.0f;
-        ds.SetFloats(hemiPassColorAttenuationSlot_, glm::value_ptr(packedColor), 4u, 1);
-        ds.SetFloats(hemiPassDirectionSlot_, glm::value_ptr(direction), 3u, 1);
+        ds.SetFloats(hemiProgram_.passColorAttenuationSlot, glm::value_ptr(packedColor), 4u, 1);
+        ds.SetFloats(hemiProgram_.passDirectionSlot, glm::value_ptr(direction), 3u, 1);
         // Layout 1's first corpus occupies the lower-left half-sized atlas
         // rect. The render target capture and load-ID constants confirm the
         // native 128-square viewport in the 256-square HemiSpec bitmap.
@@ -256,7 +256,7 @@ glm::mat3 Renderer::RenderVehicleHemisphere(vk::DrawState &ds, const forevervali
     ds.CullEnable(true);
     ds.CullFace(VK_CULL_MODE_BACK_BIT);
     ds.BlendFunc(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
-    ds.UseProgram(program_.get());
+    ds.UseProgram(worldProgram_.program.get());
     return worldToHemi;
 }
 

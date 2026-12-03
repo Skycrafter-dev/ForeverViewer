@@ -577,9 +577,9 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
         ds.DepthTest(true);
         ds.DepthWrite(true);
         ds.DepthCompare(VK_COMPARE_OP_LESS);
-        ds.UseProgram(vehicleShadowCasterProgram_.get());
-        ds.SetMatrix4(vehicleShadowCasterViewProjectionSlot_, glm::value_ptr(shadow.projector), 1, false);
-        ds.SetFloats(vehicleShadowCasterFactorSlot_, glm::value_ptr(shadow.factor), 3u, 1);
+        ds.UseProgram(vehicleShadowPrograms_.casterProgram.get());
+        ds.SetMatrix4(vehicleShadowPrograms_.casterViewProjectionSlot, glm::value_ptr(shadow.projector), 1, false);
+        ds.SetFloats(vehicleShadowPrograms_.casterFactorSlot, glm::value_ptr(shadow.factor), 3u, 1);
         // The first vehicle's casting instances, found once per scene.
         if (vehicleShadowCastersScene_ != scene_.get() || vehicleShadowCastersCount_ != scene_->instances.size()) {
             vehicleShadowCasters_.clear();
@@ -593,8 +593,8 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
             vehicleShadowCastersScene_ = scene_.get();
         }
         ModelDraws casterDraws;
-        casterDraws.modelLocation = vehicleShadowCasterModelSlot_;
-        casterDraws.weightLocation = vehicleShadowCasterSubVisualWeightSlot_;
+        casterDraws.modelLocation = vehicleShadowPrograms_.casterModelSlot;
+        casterDraws.weightLocation = vehicleShadowPrograms_.casterSubVisualWeightSlot;
         for (const std::uint32_t index : vehicleShadowCasters_) {
             const auto &instance = scene_->instances[index];
             if (!instance.visible ||
@@ -606,17 +606,17 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
                           frame.subVisualTimeSeconds);
         }
         ds.DepthTest(false);
-        ds.UseProgram(vehicleShadowBlurProgram_.get());
+        ds.UseProgram(vehicleShadowPrograms_.blurProgram.get());
         ds.Vertices() = vehicleShadowVertexInput_;
         ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
         gpu_->SetTarget(TextureTarget(*gpu_, vehicleShadowScratchTexture_));
         ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(ShadowSize), static_cast<float>(ShadowSize));
-        ds.SetTexture(vehicleShadowBlurTextureSlot_, vehicleShadowTextures_[shadowIndex]);
-        ds.Set(vehicleShadowBlurDirectionSlot_, 1.0f / static_cast<float>(ShadowSize), 0.0f);
+        ds.SetTexture(vehicleShadowPrograms_.blurTextureSlot, vehicleShadowTextures_[shadowIndex]);
+        ds.Set(vehicleShadowPrograms_.blurDirectionSlot, 1.0f / static_cast<float>(ShadowSize), 0.0f);
         ds.Draw(3u);
         gpu_->SetTarget(TextureTarget(*gpu_, vehicleShadowTextures_[shadowIndex], vehicleShadowDepthTexture_));
-        ds.SetTexture(vehicleShadowBlurTextureSlot_, vehicleShadowScratchTexture_);
-        ds.Set(vehicleShadowBlurDirectionSlot_, 0.0f, 1.0f / static_cast<float>(ShadowSize));
+        ds.SetTexture(vehicleShadowPrograms_.blurTextureSlot, vehicleShadowScratchTexture_);
+        ds.Set(vehicleShadowPrograms_.blurDirectionSlot, 0.0f, 1.0f / static_cast<float>(ShadowSize));
         ds.Draw(3u);
         if (const char *capturePath = CACHED_GETENV(
                     "FOREVERVIEWER_LIVE_SHADOW_CAPTURE")) {
@@ -708,16 +708,16 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
         ds.CullFace(VK_CULL_MODE_BACK_BIT);
         ds.BlendEnable(true);
         ds.BlendFunc(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO);
-        ds.UseProgram(vehicleShadowReceiverProgram_.get());
+        ds.UseProgram(vehicleShadowPrograms_.receiverProgram.get());
         const glm::mat4 &groundEffectViewProjection =
                 NativeVehicleGroundEffectCameraSample(
                         context.camera.viewProjection,
                         context.raceVehicleCamera != nullptr
                                 ? &context.vehicleCamera.viewProjection
                                 : nullptr);
-        ds.SetMatrix4(vehicleShadowReceiverViewProjectionSlot_, glm::value_ptr(groundEffectViewProjection), 1, false);
-        ds.Set(vehicleShadowReceiverInverseViewportSlot_, 1.0f / static_cast<float>(context.width), 1.0f / static_cast<float>(context.height));
-        ds.SetTexture(vehicleShadowReceiverDistanceRampTextureSlot_, vehicleShadowDistanceRampTexture_);
+        ds.SetMatrix4(vehicleShadowPrograms_.receiverViewProjectionSlot, glm::value_ptr(groundEffectViewProjection), 1, false);
+        ds.Set(vehicleShadowPrograms_.receiverInverseViewportSlot, 1.0f / static_cast<float>(context.width), 1.0f / static_cast<float>(context.height));
+        ds.SetTexture(vehicleShadowPrograms_.receiverDistanceRampTextureSlot, vehicleShadowDistanceRampTexture_);
         if (receiverWorldBoxes_.size() != scene_->instances.size() ||
             receiverWorldBoxesScene_ != scene_.get()) {
             receiverWorldBoxes_.assign(scene_->instances.size(), NativeShadowBox{});
@@ -888,21 +888,21 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
         if (context.profile != nullptr) context.profile->Count("receiver candidates", static_cast<long>(candidates.size()));
         for (std::size_t shadowIndex = 0u;
              shadowIndex < frame.liveVehicleShadows.size(); ++shadowIndex) {
-            ds.SetMatrix4(vehicleShadowReceiverProjectorSlot_, glm::value_ptr(
+            ds.SetMatrix4(vehicleShadowPrograms_.receiverProjectorSlot, glm::value_ptr(
                                        frame.liveVehicleShadows[shadowIndex].projector), 1, false);
-            ds.SetFloats(vehicleShadowReceiverLightDirectionSlot_, glm::value_ptr(frame.liveVehicleShadows[shadowIndex].
+            ds.SetFloats(vehicleShadowPrograms_.receiverLightDirectionSlot, glm::value_ptr(frame.liveVehicleShadows[shadowIndex].
                                                 lightDirection), 3u, 1);
-            ds.SetFloats(vehicleShadowReceiverDistanceFadePlaneSlot_, glm::value_ptr(frame.liveVehicleShadows[shadowIndex].
+            ds.SetFloats(vehicleShadowPrograms_.receiverDistanceFadePlaneSlot, glm::value_ptr(frame.liveVehicleShadows[shadowIndex].
                                                 distanceFadePlane), 4u, 1);
-            ds.Set(vehicleShadowReceiverSurfaceAttenuationSlot_, frame.liveVehicleShadows[shadowIndex].surfaceAttenuation
+            ds.Set(vehicleShadowPrograms_.receiverSurfaceAttenuationSlot, frame.liveVehicleShadows[shadowIndex].surfaceAttenuation
                             ? true : false);
-            ds.SetFloats(vehicleShadowReceiverBoundsMinimumSlot_, glm::value_ptr(frame.liveVehicleShadows[shadowIndex].
+            ds.SetFloats(vehicleShadowPrograms_.receiverBoundsMinimumSlot, glm::value_ptr(frame.liveVehicleShadows[shadowIndex].
                                                 boundsMinimum), 3u, 1);
-            ds.SetFloats(vehicleShadowReceiverBoundsMaximumSlot_, glm::value_ptr(frame.liveVehicleShadows[shadowIndex].
+            ds.SetFloats(vehicleShadowPrograms_.receiverBoundsMaximumSlot, glm::value_ptr(frame.liveVehicleShadows[shadowIndex].
                                                 boundsMaximum), 3u, 1);
-            ds.Set(vehicleShadowReceiverClipVolumeSlot_, frame.liveVehicleShadows[shadowIndex].clipVolume
+            ds.Set(vehicleShadowPrograms_.receiverClipVolumeSlot, frame.liveVehicleShadows[shadowIndex].clipVolume
                                 ? true : false);
-            ds.SetTexture(vehicleShadowReceiverTextureSlot_, vehicleShadowTextures_[shadowIndex]);
+            ds.SetTexture(vehicleShadowPrograms_.receiverTextureSlot, vehicleShadowTextures_[shadowIndex]);
             // The receivers in order, each through its slot (see
             // VehicleShadowReceiverVertexShader); consecutive receivers with
             // the same vertex input draw as one indirect draw, which keeps
@@ -945,7 +945,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
             const vk::RingSpan slotSpan = ds.Stream(slotWords.data(), slotWords.size() * sizeof(std::uint32_t));
             const vk::RingSpan commandSpan =
                     ds.Stream(commands.data(), commands.size() * sizeof(VkDrawIndexedIndirectCommand));
-            ds.StorageBuffer(static_cast<std::uint32_t>(vehicleShadowReceiverSlotsBinding_), slotSpan.buffer,
+            ds.StorageBuffer(static_cast<std::uint32_t>(vehicleShadowPrograms_.receiverSlotsBinding), slotSpan.buffer,
                              slotSpan.offset);
             ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
             for (std::size_t first = 0u; first < count;) {
@@ -969,7 +969,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
         ds.BlendEnable(false);
         if (!reuseSceneDepth) ds.DepthTest(true);
         ds.DepthWrite(true);
-        ds.UseProgram(program_.get());
+        ds.UseProgram(worldProgram_.program.get());
         endReceiverDepthOffset(receiverOffset);
     }
     ds.BlendEnable(false);
@@ -1019,22 +1019,22 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                                       projector->frustumCenter.y),
                             glm::vec2(projector->frustumHalfExtents.x,
                                       projector->frustumHalfExtents.y));
-            ds.UseProgram(vehicleProjectorProgram_.get());
+            ds.UseProgram(vehicleProjectorProgram_.program.get());
             const glm::mat4 &groundEffectViewProjection =
                     NativeVehicleContactShadowSample(
                             context.camera.viewProjection,
                             context.raceVehicleCamera != nullptr
                                     ? &context.vehicleCamera.viewProjection
                                     : nullptr);
-            ds.SetMatrix4(vehicleProjectorViewProjectionSlot_, glm::value_ptr(
+            ds.SetMatrix4(vehicleProjectorProgram_.viewProjectionSlot, glm::value_ptr(
                                        groundEffectViewProjection), 1, false);
-            ds.Set(vehicleProjectorViewportOffsetSlot_, NativeVehicleCommonViewportOriginScale / context.width, -NativeVehicleCommonViewportOriginScale / context.height);
-            ds.SetMatrix4(vehicleProjectorWorldToLocalSlot_, glm::value_ptr(projectorWorldToLocal), 1, false);
-            ds.SetFloats(vehicleProjectorCenterHalfSlot_, glm::value_ptr(centerHalf), 4u, 1);
-            ds.SetFloats(vehicleProjectorDepthCenterHalfSlot_, glm::value_ptr(depthCenterHalf), 2u, 1);
-            ds.SetFloats(vehicleProjectorDepthScaleOffsetSlot_, glm::value_ptr(depthScaleOffset), 2u, 1);
-            ds.SetFloats(vehicleProjectorUvScaleOffsetSlot_, glm::value_ptr(projectorUvScaleOffset), 4u, 1);
-            ds.SetTexture(vehicleProjectorTextureSlot_, vehicleProjectorTexture_);
+            ds.Set(vehicleProjectorProgram_.viewportOffsetSlot, NativeVehicleCommonViewportOriginScale / context.width, -NativeVehicleCommonViewportOriginScale / context.height);
+            ds.SetMatrix4(vehicleProjectorProgram_.worldToLocalSlot, glm::value_ptr(projectorWorldToLocal), 1, false);
+            ds.SetFloats(vehicleProjectorProgram_.centerHalfSlot, glm::value_ptr(centerHalf), 4u, 1);
+            ds.SetFloats(vehicleProjectorProgram_.depthCenterHalfSlot, glm::value_ptr(depthCenterHalf), 2u, 1);
+            ds.SetFloats(vehicleProjectorProgram_.depthScaleOffsetSlot, glm::value_ptr(depthScaleOffset), 2u, 1);
+            ds.SetFloats(vehicleProjectorProgram_.uvScaleOffsetSlot, glm::value_ptr(projectorUvScaleOffset), 4u, 1);
+            ds.SetTexture(vehicleProjectorProgram_.textureSlot, vehicleProjectorTexture_);
             ds.BlendEnable(true);
             // GxLightFrustum archives one of the four native projector
             // blend pairs in flags bits 7..10.
@@ -1161,8 +1161,8 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                 ds.ScissorBox((*projectorScissor)[0], (*projectorScissor)[1], (*projectorScissor)[2], (*projectorScissor)[3]);
             }
             ModelDraws projectorDraws;
-            projectorDraws.modelLocation = vehicleProjectorModelSlot_;
-            projectorDraws.weightLocation = vehicleProjectorSubVisualWeightSlot_;
+            projectorDraws.modelLocation = vehicleProjectorProgram_.modelSlot;
+            projectorDraws.weightLocation = vehicleProjectorProgram_.subVisualWeightSlot;
             for (std::size_t candidate = 0u; candidate < projectorCandidates.size(); ++candidate) {
                 if (projectorReceives[candidate] == 0u) continue;
                 const sandbox::PhysicsSandboxRenderInstance *instance = classifiedLists_.worldOpaque[projectorCandidates[candidate]];
@@ -1226,7 +1226,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
             ds.DepthWrite(true);
             ds.BlendEnable(false);
             ds.BlendFunc(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
-            ds.UseProgram(program_.get());
+            ds.UseProgram(worldProgram_.program.get());
         }
     }
 }

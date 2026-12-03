@@ -28,14 +28,14 @@ void Renderer::DrawDirectionalBody(vk::DrawState &ds, const FrameContext &frame)
                     std::abs(frame.camera.projection[1][1]) * radius / clip.w, directionalBodyHalfAngle_);
         const bool cull = ds.CullEnabled();
         const VkCompareOp depthFunction = ds.DepthCompareOp();
-        ds.UseProgram(vehicleFlareProgram_.get());
-        ds.Set(directionalBodySlot_, true);
-        ds.Set(directionalBodyCenterHalfSlot_, clip.x / clip.w, clip.y / clip.w, std::abs(frame.camera.projection[0][0]) * radius / clip.w, std::abs(frame.camera.projection[1][1]) * radius / clip.w);
-        ds.Set(directionalBodyDepthSlot_, clip.z / clip.w);
-        ds.Set(vehicleFlareInverseViewportSlot_, 1.0f / frame.width, 1.0f / frame.height);
-        ds.Set(vehicleFlareUseLightOccSlot_, false);
-        ds.SetTexture(vehicleFlareTextureSlot_, moonFlareTexture_);
-        ds.Set(vehicleFlareColorSlot_, 1.0f, 1.0f, 1.0f);
+        ds.UseProgram(vehicleFlareProgram_.program.get());
+        ds.Set(vehicleFlareProgram_.directionalBodySlot, true);
+        ds.Set(vehicleFlareProgram_.directionalBodyCenterHalfSlot, clip.x / clip.w, clip.y / clip.w, std::abs(frame.camera.projection[0][0]) * radius / clip.w, std::abs(frame.camera.projection[1][1]) * radius / clip.w);
+        ds.Set(vehicleFlareProgram_.directionalBodyDepthSlot, clip.z / clip.w);
+        ds.Set(vehicleFlareProgram_.inverseViewportSlot, 1.0f / frame.width, 1.0f / frame.height);
+        ds.Set(vehicleFlareProgram_.useLightOccSlot, false);
+        ds.SetTexture(vehicleFlareProgram_.textureSlot, moonFlareTexture_);
+        ds.Set(vehicleFlareProgram_.colorSlot, 1.0f, 1.0f, 1.0f);
         ds.DepthTest(true);
         ds.DepthCompare(VK_COMPARE_OP_LESS_OR_EQUAL);
         ds.DepthWrite(false);
@@ -45,12 +45,12 @@ void Renderer::DrawDirectionalBody(vk::DrawState &ds, const FrameContext &frame)
         ds.Vertices() = vehicleFlareVertexInput_;
         ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
         ds.Draw(6u);
-        ds.Set(directionalBodySlot_, false);
+        ds.Set(vehicleFlareProgram_.directionalBodySlot, false);
         ds.BlendEnable(false);
         ds.DepthWrite(true);
         ds.DepthCompare(depthFunction);
         if (cull) ds.CullEnable(true);
-        ds.UseProgram(program_.get());
+        ds.UseProgram(worldProgram_.program.get());
     }
 }
 

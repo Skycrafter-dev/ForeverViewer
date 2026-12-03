@@ -253,38 +253,38 @@ template <typename Target>
 void Renderer::ApplyInstanceDynamics(Target &ds, const WorldDynamicValues &values) const {
     using V = WorldDynamicValues;
     const std::uint32_t set = values.set;
-    if ((set & V::ViewProjection) != 0u) ds.SetMatrix4(viewProjectionSlot_, values.viewProjection.data(), 1, false);
-    if ((set & V::VisualProjection) != 0u) ds.SetMatrix4(visualProjectionSlot_, values.visualProjection.data(), 1, false);
-    if ((set & V::WaterScreenProjection) != 0u) ds.SetFloats(waterScreenProjectionSlot_, values.waterScreenProjection.data(), 4u, 3);
-    if ((set & V::FogPlane) != 0u) ds.SetFloats(nativeFogPlaneSlot_, values.fogPlane.data(), 4u, 1);
-    if ((set & V::CameraPosition) != 0u) ds.SetFloats(cameraPositionSlot_, values.cameraPosition.data(), 3u, 1);
-    if ((set & V::TerrainUvRows) != 0u) ds.SetFloats(terrainUvRowsSlot_, values.terrainUvRows.data(), 4u, 8);
-    if ((set & V::BayEye) != 0u) ds.SetFloats(bayEyeInVisualSlot_, values.bayEye.data(), 3u, 1);
-    if ((set & V::TunnelEye) != 0u) ds.SetFloats(tunnelEyeVisualSlot_, values.tunnelEye.data(), 3u, 1);
-    if ((set & V::WaterEye) != 0u) ds.SetFloats(waterEyeInVisualSlot_, values.waterEye.data(), 3u, 1);
+    if ((set & V::ViewProjection) != 0u) ds.SetMatrix4(worldProgram_.viewProjectionSlot, values.viewProjection.data(), 1, false);
+    if ((set & V::VisualProjection) != 0u) ds.SetMatrix4(worldProgram_.visualProjectionSlot, values.visualProjection.data(), 1, false);
+    if ((set & V::WaterScreenProjection) != 0u) ds.SetFloats(worldProgram_.waterScreenProjectionSlot, values.waterScreenProjection.data(), 4u, 3);
+    if ((set & V::FogPlane) != 0u) ds.SetFloats(worldProgram_.nativeFogPlaneSlot, values.fogPlane.data(), 4u, 1);
+    if ((set & V::CameraPosition) != 0u) ds.SetFloats(worldProgram_.cameraPositionSlot, values.cameraPosition.data(), 3u, 1);
+    if ((set & V::TerrainUvRows) != 0u) ds.SetFloats(worldProgram_.terrainUvRowsSlot, values.terrainUvRows.data(), 4u, 8);
+    if ((set & V::BayEye) != 0u) ds.SetFloats(worldProgram_.bayEyeInVisualSlot, values.bayEye.data(), 3u, 1);
+    if ((set & V::TunnelEye) != 0u) ds.SetFloats(worldProgram_.tunnelEyeVisualSlot, values.tunnelEye.data(), 3u, 1);
+    if ((set & V::WaterEye) != 0u) ds.SetFloats(worldProgram_.waterEyeInVisualSlot, values.waterEye.data(), 3u, 1);
     if ((set & V::Specular) != 0u) {
-        ds.SetFloats(specularEyeVisualSlot_, values.specularEye.data(), 3u, 1);
-        ds.SetFloats(specularLightDirectionVisualSlot_, values.specularLightDirection.data(), 3u, 1);
-        ds.SetMatrix3(specularVisualToLightSlot_, values.specularVisualToLight.data(), 1, false);
+        ds.SetFloats(worldProgram_.specularEyeVisualSlot, values.specularEye.data(), 3u, 1);
+        ds.SetFloats(worldProgram_.specularLightDirectionVisualSlot, values.specularLightDirection.data(), 3u, 1);
+        ds.SetMatrix3(worldProgram_.specularVisualToLightSlot, values.specularVisualToLight.data(), 1, false);
     }
-    if ((set & V::VDepViewProjection) != 0u) ds.SetMatrix4(vdepViewProjectionSlot_, values.vdepViewProjection.data(), 1, false);
-    if ((set & V::CloudUvRows) != 0u) ds.SetFloats(cloudUvRowsSlot_, values.cloudUvRows.data(), 4u, 2);
+    if ((set & V::VDepViewProjection) != 0u) ds.SetMatrix4(worldProgram_.vdepViewProjectionSlot, values.vdepViewProjection.data(), 1, false);
+    if ((set & V::CloudUvRows) != 0u) ds.SetFloats(worldProgram_.cloudUvRowsSlot, values.cloudUvRows.data(), 4u, 2);
     if ((set & V::CloudLightOccProjection) != 0u) {
-        ds.SetMatrix4(cloudLightOccProjectionSlot_, values.cloudLightOccProjection.data(), 1,
+        ds.SetMatrix4(worldProgram_.cloudLightOccProjectionSlot, values.cloudLightOccProjection.data(), 1,
                       values.cloudLightOccTransposed);
     }
-    if ((set & V::CloudPhase) != 0u) ds.Set(cloudPhaseSlot_, values.cloudPhase);
+    if ((set & V::CloudPhase) != 0u) ds.Set(worldProgram_.cloudPhaseSlot, values.cloudPhase);
     if ((set & V::WaterReflectionProjection) != 0u) {
-        ds.SetFloats(waterReflectionProjectionSlot_, values.waterReflectionProjection.data(), 4u, 3);
+        ds.SetFloats(worldProgram_.waterReflectionProjectionSlot, values.waterReflectionProjection.data(), 4u, 3);
     }
     if ((set & V::WaterRefractionProjection) != 0u) {
-        ds.SetFloats(waterRefractionProjectionSlot_, values.waterRefractionProjection.data(), 4u, 3);
+        ds.SetFloats(worldProgram_.waterRefractionProjectionSlot, values.waterRefractionProjection.data(), 4u, 3);
     }
-    if ((set & V::MaterialAnimation) != 0u) ds.SetFloats(materialAnimationSlot_, values.materialAnimation.data(), 2u, 1);
-    if ((set & V::SubVisual) != 0u) ds.Set(subVisualWeightSlot_, values.subVisualWeight);
-    if ((set & V::SlotEye) != 0u) ds.SetFloats(vdepEyeVisualSlot_, values.slotEye.data(), 3u, 1);
-    if ((set & V::VDepTreeMipMaxZ) != 0u) ds.Set(vdepTreeMipMaxZSlot_, values.vdepTreeMipMaxZ);
-    if ((set & V::TreeMipAlpha) != 0u) ds.Set(transTreeMipAlphaSlot_, values.treeMipAlpha);
+    if ((set & V::MaterialAnimation) != 0u) ds.SetFloats(worldProgram_.materialAnimationSlot, values.materialAnimation.data(), 2u, 1);
+    if ((set & V::SubVisual) != 0u) ds.Set(worldProgram_.subVisualWeightSlot, values.subVisualWeight);
+    if ((set & V::SlotEye) != 0u) ds.SetFloats(worldProgram_.vdepEyeVisualSlot, values.slotEye.data(), 3u, 1);
+    if ((set & V::VDepTreeMipMaxZ) != 0u) ds.Set(worldProgram_.vdepTreeMipMaxZSlot, values.vdepTreeMipMaxZ);
+    if ((set & V::TreeMipAlpha) != 0u) ds.Set(worldProgram_.transTreeMipAlphaSlot, values.treeMipAlpha);
 }
 template void Renderer::ApplyInstanceDynamics(vk::DrawState &, const WorldDynamicValues &) const;
 template void Renderer::ApplyInstanceDynamics(vk::RecordWriter &, const WorldDynamicValues &) const;
@@ -371,11 +371,11 @@ std::vector<WorldPacket> *Renderer::WindowPackets(const FrameContext &frame,
 // The per-instance streams' storage blocks, which draws of the shared
 // geometry read (uStreamPull) while the window draws.
 void Renderer::BindStreams(vk::DrawState &state, bool bind) {
-    if (drawDataBindings_[1] < 0 || drawDataBindings_[2] < 0) return;
+    if (worldProgram_.drawDataBindings[1] < 0 || worldProgram_.drawDataBindings[2] < 0) return;
     streamBlocksBound = bind;
-    state.StorageBuffer(static_cast<std::uint32_t>(drawDataBindings_[1]),
+    state.StorageBuffer(static_cast<std::uint32_t>(worldProgram_.drawDataBindings[1]),
                         bind ? gpu_->Handle(worldVertexPrelightBuffer_) : VkBuffer{VK_NULL_HANDLE});
-    state.StorageBuffer(static_cast<std::uint32_t>(drawDataBindings_[2]),
+    state.StorageBuffer(static_cast<std::uint32_t>(worldProgram_.drawDataBindings[2]),
                         bind ? gpu_->Handle(worldPackedPositionBuffer_) : VkBuffer{VK_NULL_HANDLE});
 }
 
@@ -557,7 +557,7 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
                         }
                         ds.Replay(captureDraw, [&](vk::DrawState &state) {
                             ApplyInstanceDynamics(state, values);
-                            ApplyWorldCullBounds(state, replayCull, program_.get());
+                            ApplyWorldCullBounds(state, replayCull, worldProgram_.program.get());
                         }, (values.set & WorldDynamicValues::SubVisual) != 0u ? values.subVisualOffset : 0);
                     }
                     ++replayed;

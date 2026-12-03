@@ -60,30 +60,30 @@ namespace foreverviewer {
 
 
 bool Renderer::BuildCloudLightOccProgram(std::string *error) {
-    cloudLightOccProgram_ = BuildGlslProgram(*gpu_, CloudLightOccVertexShader, CloudLightOccFragmentShader,
+    cloudLightOccProgram_.program = BuildGlslProgram(*gpu_, CloudLightOccVertexShader, CloudLightOccFragmentShader,
                                              "cloud light occlusion", error);
-    if (!cloudLightOccProgram_) return false;
-    cloudLightOccCopyProgram_ = BuildGlslProgram(*gpu_, PostVertexShader, CloudLightOccCopyFragmentShader,
+    if (!cloudLightOccProgram_.program) return false;
+    cloudLightOccProgram_.copyProgram = BuildGlslProgram(*gpu_, PostVertexShader, CloudLightOccCopyFragmentShader,
                                                  "cloud light occlusion copy", error);
-    if (!cloudLightOccCopyProgram_) return false;
-    cloudLightOccModelSlot_ = cloudLightOccProgram_->Uniform("uModel");
-    cloudLightOccSpritePreparedSlot_ = cloudLightOccProgram_->Uniform("uSpritePrepared");
-    cloudLightOccSpriteExpandSlot_ = cloudLightOccProgram_->Uniform("uSpriteExpand");
-    cloudLightOccSpriteAxesSlot_ = cloudLightOccProgram_->Uniform("uSpriteAxes");
-    cloudLightOccVisualProjectionSlot_ = cloudLightOccProgram_->Uniform("uVisualProjection");
-    cloudLightOccInverseViewportSlot_ = cloudLightOccProgram_->Uniform("uInverseViewport");
-    cloudLightOccCameraPositionSlot_ = cloudLightOccProgram_->Uniform("uCameraPosition");
-    cloudLightOccCameraRightSlot_ = cloudLightOccProgram_->Uniform("uCameraRight");
-    cloudLightOccCameraUpSlot_ = cloudLightOccProgram_->Uniform("uCameraUp");
-    cloudLightOccRightSlot_ = cloudLightOccProgram_->Uniform("uLightRight");
-    cloudLightOccUpSlot_ = cloudLightOccProgram_->Uniform("uLightUp");
-    cloudLightOccForwardSlot_ = cloudLightOccProgram_->Uniform("uLightForward");
-    cloudLightOccCotHalfFovSlot_ = cloudLightOccProgram_->Uniform("uCotHalfFov");
-    cloudLightOccUnderBlendSlot_ = cloudLightOccProgram_->Uniform("uUnderBlend");
-    cloudLightOccFadeBoundsMinimumSlot_ = cloudLightOccProgram_->Uniform("uFadeBoundsMinimum");
-    cloudLightOccFadeBoundsInverseExtentSlot_ = cloudLightOccProgram_->Uniform("uFadeBoundsInverseExtent");
-    cloudLightOccAtlasTextureSlot_ = cloudLightOccProgram_->Uniform("uAtlasTexture");
-    cloudLightOccCopyTextureSlot_ = cloudLightOccCopyProgram_->Uniform("uTexture");
+    if (!cloudLightOccProgram_.copyProgram) return false;
+    cloudLightOccProgram_.modelSlot = cloudLightOccProgram_.program->Uniform("uModel");
+    cloudLightOccProgram_.spritePreparedSlot = cloudLightOccProgram_.program->Uniform("uSpritePrepared");
+    cloudLightOccProgram_.spriteExpandSlot = cloudLightOccProgram_.program->Uniform("uSpriteExpand");
+    cloudLightOccProgram_.spriteAxesSlot = cloudLightOccProgram_.program->Uniform("uSpriteAxes");
+    cloudLightOccProgram_.visualProjectionSlot = cloudLightOccProgram_.program->Uniform("uVisualProjection");
+    cloudLightOccProgram_.inverseViewportSlot = cloudLightOccProgram_.program->Uniform("uInverseViewport");
+    cloudLightOccProgram_.cameraPositionSlot = cloudLightOccProgram_.program->Uniform("uCameraPosition");
+    cloudLightOccProgram_.cameraRightSlot = cloudLightOccProgram_.program->Uniform("uCameraRight");
+    cloudLightOccProgram_.cameraUpSlot = cloudLightOccProgram_.program->Uniform("uCameraUp");
+    cloudLightOccProgram_.rightSlot = cloudLightOccProgram_.program->Uniform("uLightRight");
+    cloudLightOccProgram_.upSlot = cloudLightOccProgram_.program->Uniform("uLightUp");
+    cloudLightOccProgram_.forwardSlot = cloudLightOccProgram_.program->Uniform("uLightForward");
+    cloudLightOccProgram_.cotHalfFovSlot = cloudLightOccProgram_.program->Uniform("uCotHalfFov");
+    cloudLightOccProgram_.underBlendSlot = cloudLightOccProgram_.program->Uniform("uUnderBlend");
+    cloudLightOccProgram_.fadeBoundsMinimumSlot = cloudLightOccProgram_.program->Uniform("uFadeBoundsMinimum");
+    cloudLightOccProgram_.fadeBoundsInverseExtentSlot = cloudLightOccProgram_.program->Uniform("uFadeBoundsInverseExtent");
+    cloudLightOccProgram_.atlasTextureSlot = cloudLightOccProgram_.program->Uniform("uAtlasTexture");
+    cloudLightOccProgram_.copyTextureSlot = cloudLightOccProgram_.copyProgram->Uniform("uTexture");
     vk::ImageDesc target;
     target.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
     target.width = target.height = static_cast<std::uint32_t>(cloudLightOccTargetSize_);
@@ -111,21 +111,21 @@ bool Renderer::BuildCloudLightOccProgram(std::string *error) {
 }
 
 bool Renderer::BuildFogProgram(std::string *error) {
-    fogProgram_ = BuildGlslProgram(*gpu_, PostVertexShader, FogFragmentShader, "fog", error);
-    if (!fogProgram_) return false;
-    fogSceneTextureSlot_ = fogProgram_->Uniform("uSceneTexture");
-    fogDepthTextureSlot_ = fogProgram_->Uniform("uDepthTexture");
-    fogNearFarSlot_ = fogProgram_->Uniform("uNearFar");
-    fogRangeDensitySlot_ = fogProgram_->Uniform("uRangeDensity");
-    fogColorSlot_ = fogProgram_->Uniform("uFogColor");
-    fogModeSlot_ = fogProgram_->Uniform("uFogMode");
+    fogProgram_.program = BuildGlslProgram(*gpu_, PostVertexShader, FogFragmentShader, "fog", error);
+    if (!fogProgram_.program) return false;
+    fogProgram_.sceneTextureSlot = fogProgram_.program->Uniform("uSceneTexture");
+    fogProgram_.depthTextureSlot = fogProgram_.program->Uniform("uDepthTexture");
+    fogProgram_.nearFarSlot = fogProgram_.program->Uniform("uNearFar");
+    fogProgram_.rangeDensitySlot = fogProgram_.program->Uniform("uRangeDensity");
+    fogProgram_.colorSlot = fogProgram_.program->Uniform("uFogColor");
+    fogProgram_.modeSlot = fogProgram_.program->Uniform("uFogMode");
     return true;
 }
 
 bool Renderer::BuildVDepGutterProgram(std::string *error) {
-    vdepGutterProgram_ = BuildGlslProgram(*gpu_, PostVertexShader, VDepGutterFragmentShader, "vdep gutter", error);
-    if (!vdepGutterProgram_) return false;
-    vdepGutterSourceSlot_ = vdepGutterProgram_->Uniform("uSource");
+    vdepGutterProgram_.program = BuildGlslProgram(*gpu_, PostVertexShader, VDepGutterFragmentShader, "vdep gutter", error);
+    if (!vdepGutterProgram_.program) return false;
+    vdepGutterProgram_.sourceSlot = vdepGutterProgram_.program->Uniform("uSource");
     return true;
 }
 
@@ -364,206 +364,206 @@ bool Renderer::BuildProgram(std::string *error) {
         race.residentFrame = {"uLightViewProjections", "uVehicleHemiPosition", "uVehicleWorldToLocal", "uWorldToHemi",
                               "uCameraUp", "uCameraRight", "uCameraForward", "uFoamTime", "uAlpineSignsPhase"};
     }
-    if (residentVariant_.valid()) residentVariant_.wait();
-    program_ = vk::Program::Build(gpu_->GetDevice(), race, error);
-    if (!program_) return false;
+    if (worldProgram_.residentVariant.valid()) worldProgram_.residentVariant.wait();
+    worldProgram_.program = vk::Program::Build(gpu_->GetDevice(), race, error);
+    if (!worldProgram_.program) return false;
     // Resident windows' variant, compiled ahead on its own thread (its first
     // recording would wait for it).
-    residentVariant_ = std::async(std::launch::async, [program = program_.get()] { program->Resident(); });
+    worldProgram_.residentVariant = std::async(std::launch::async, [program = worldProgram_.program.get()] { program->Resident(); });
     // The local lights are read below uLocalLightCount, every entry of which
     // each draw sets (resident windows then leave the rest as they are).
-    program_->SetCountBounded({"uLocalLightColorInvRadius2", "uLocalLightPositionInvCosRange",
+    worldProgram_.program->SetCountBounded({"uLocalLightColorInvRadius2", "uLocalLightPositionInvCosRange",
                                "uLocalLightDirectionCosOuter", "uLocalLightIsSpot", "uLocalLightFalloff"});
-    viewProjectionSlot_ = program_->Uniform("uViewProjection");
-    visualProjectionSlot_ = program_->Uniform("uVisualProjection");
-    visualProjectionCoordinatesSlot_ = program_->Uniform("uVisualProjectionCoordinates");
-    nativeRasterSlot_ = program_->Uniform("uNativeRaster");
-    nativeDiffuseRowsSlot_ = program_->Uniform("uNativeDiffuseRows");
-    inverseViewportSlot_ = program_->Uniform("uInverseViewport");
-    viewportOriginXScaleSlot_ = program_->Uniform("uViewportOriginXScale");
-    viewportOriginYScaleSlot_ = program_->Uniform("uViewportOriginYScale");
-    modelSlot_ = program_->Uniform("uModel");
-    tintSlot_ = program_->Uniform("uTint");
-    textureSlot_ = program_->Uniform("uTexture");
-    hasTextureSlot_ = program_->Uniform("uHasTexture");
-    useAlphaSlot_ = program_->Uniform("uUseAlpha");
-    alphaCompareSlot_ = program_->Uniform("uAlphaCompare");
-    alphaReferenceSlot_ = program_->Uniform("uAlphaReference");
-    debugInstanceSlot_ = program_->Uniform("uDebugInstance");
-    noDiscardSlot_ = program_->Uniform("uNoDiscard");
-    debugInstanceColorSlot_ = program_->Uniform("uDebugInstanceColor");
-    ghostOverlaySlot_ = program_->Uniform("uGhostOverlay");
-    normalTextureSlot_ = program_->Uniform("uNormalTexture");
-    hasNormalTextureSlot_ = program_->Uniform("uHasNormalTexture");
-    specularTextureSlot_ = program_->Uniform("uSpecularTexture");
-    hasSpecularTextureSlot_ = program_->Uniform("uHasSpecularTexture");
-    selfIllumTextureSlot_ = program_->Uniform("uSelfIllumTexture");
-    hasSelfIllumTextureSlot_ = program_->Uniform("uHasSelfIllumTexture");
-    lightingTextureSlot_ = program_->Uniform("uLightingTexture");
-    hasLightingTextureSlot_ = program_->Uniform("uHasLightingTexture");
-    generatedLightingSlot_ = program_->Uniform("uGeneratedLighting");
-    preLightScaleOffsetSlot_ = program_->Uniform("uPreLightScaleOffset");
-    hasPreLightMappingSlot_ = program_->Uniform("uHasPreLightMapping");
-    preLightUvIndexSlot_ = program_->Uniform("uPreLightUvIndex");
-    grassUvRowsSlot_ = program_->Uniform("uGrassUvRows[0]");
-    nativeTerrainUvSlot_ = program_->Uniform("uNativeTerrainUv");
-    terrainUvRowsSlot_ = program_->Uniform("uTerrainUvRows[0]");
-    grassLightingScaleSlot_ = program_->Uniform("uGrassLightingScale");
-    cloudPhaseSlot_ = program_->Uniform("uCloudPhase");
-    cloudUvRowsSlot_ = program_->Uniform("uCloudUvRows");
-    useNativeCloudUvSlot_ = program_->Uniform("uUseNativeCloudUv");
-    vehicleWorldToLocalSlot_ = program_->Uniform("uVehicleWorldToLocal");
-    lightFromMapCenterHalfSlot_ = program_->Uniform("uLightFromMapCenterHalf");
-    lightFromMapTextureSlot_ = lightingTextureSlot_;
-    hasLightFromMapSlot_ = program_->Uniform("uHasLightFromMap");
-    cloudTextureSlot_ = program_->Uniform("uCloudTexture");
-    skipCloudTextureSlot_ = program_->Uniform("uSkipCloudTexture");
-    hasCloudTextureSlot_ = program_->Uniform("uHasCloudTexture");
-    cloudBBoxScaleSlot_ = program_->Uniform("uCloudBBoxScale");
-    cloudBBoxOffsetSlot_ = program_->Uniform("uCloudBBoxOffset");
-    cloudLightOccProjectionSlot_ = program_->Uniform("uCloudLightOccProjection");
-    cloudLightOccLocalSlot_ = program_->Uniform("uCloudLightOccLocal");
-    cloudLightOccColorSlot_ = program_->Uniform("uCloudLightOccColor");
-    materialModeSlot_ = program_->Uniform("uMaterialMode");
-    vertexColorIsPrelightSlot_ = program_->Uniform("uVertexColorIsPrelight");
-    nativeWarpLightingSlot_ = program_->Uniform("uNativeWarpLighting");
-    nativeWarpScreenShadowSlot_ = program_->Uniform("uNativeWarpScreenShadow");
-    worldTextureAnisotropicSlot_ = program_->Uniform("uWorldTextureAnisotropic");
-    nativeStartLogoSlot_ = program_->Uniform("uNativeStartLogo");
-    nativeRoadGridSlot_ = program_->Uniform("uNativeRoadGrid");
-    nativeWarpMaterialSlot_ = program_->Uniform("uNativeWarpMaterial");
-    nativeFogEnabledSlot_ = program_->Uniform("uNativeFogEnabled");
-    nativeWorldFogEnabledSlot_ = program_->Uniform("uNativeWorldFogEnabled");
-    nativeFogColorSlot_ = program_->Uniform("uNativeFogColor");
-    nativeFogPlaneSlot_ = program_->Uniform("uNativeFogPlane");
-    backgroundDepthTextureSlot_ = program_->Uniform("uBackgroundDepthTexture");
-    backgroundDepthReadySlot_ = program_->Uniform("uBackgroundDepthReady");
-    subVisualWeightSlot_ = program_->Uniform("uSubVisualWeight");
-    materialDebugModeSlot_ = program_->Uniform("uMaterialDebugMode");
-    blend2TextureSlot_ = program_->Uniform("uBlend2Texture");
-    blendMaskTextureSlot_ = program_->Uniform("uBlendMaskTexture");
-    stripeTextureSlot_ = program_->Uniform("uStripeTexture");
-    occlusionTextureSlot_ = program_->Uniform("uOcclusionTexture");
-    preLightTextureSlot_ = program_->Uniform("uPreLightTexture");
-    maskTextureSlot_ = program_->Uniform("uMaskTexture");
-    dirtTextureSlot_ = program_->Uniform("uDirtTexture");
-    hasDirtTextureSlot_ = program_->Uniform("uHasDirtTexture");
-    translucentTextureSlot_ = program_->Uniform("uTranslucentTexture");
-    hasTranslucentTextureSlot_ = program_->Uniform("uHasTranslucentTexture");
-    vehicleGlassPassSlot_ = program_->Uniform("uVehicleGlassPass");
-    vehicleHemiPositionSlot_ = program_->Uniform("uVehicleHemiPosition");
-    vehicleDirtIntensityGlossSlot_ = program_->Uniform("uVehicleDirtIntensityGloss");
-    fresnelTextureSlot_ = program_->Uniform("uFresnelTexture");
-    hasFresnelTextureSlot_ = program_->Uniform("uHasFresnelTexture");
-    environmentTextureSlot_ = program_->Uniform("uEnvironmentTexture");
-    paraSphereTextureSlot_ = program_->Uniform("uParaSphereTexture");
-    bayGridOffsetSlot_ = program_->Uniform("uBayGridOffset");
-    nativeBayEyeSlot_ = program_->Uniform("uNativeBayEye");
-    bayEyeInVisualSlot_ = program_->Uniform("uBayEyeInVisual");
-    bayVisualToWorldSlot_ = program_->Uniform("uBayVisualToWorld");
-    bayInvGridSizeSlot_ = program_->Uniform("uBayInvGridSize");
-    baySphereScaleSlot_ = program_->Uniform("uBaySphereScale");
-    hasEnvironmentTextureSlot_ = program_->Uniform("uHasEnvironmentTexture");
-    environmentStrengthSlot_ = program_->Uniform("uEnvironmentStrength");
-    ambientCubeTextureSlot_ = program_->Uniform("uAmbientCubeTexture");
-    skyHorizonTextureSlot_ = program_->Uniform("uSkyHorizonTexture");
-    skyCloudsMinSlot_ = program_->Uniform("uSkyCloudsMin");
-    skyCloudsMaxSlot_ = program_->Uniform("uSkyCloudsMax");
-    skyGradientUSlot_ = program_->Uniform("uSkyGradientU");
-    skyGradientVSlot_ = program_->Uniform("uSkyGradientV");
-    nativeFixedSkyColorSlot_ = program_->Uniform("uNativeFixedSkyColor");
-    fixedSkyColorSlot_ = program_->Uniform("uFixedSkyColor");
-    cameraPositionSlot_ = program_->Uniform("uCameraPosition");
-    headlightPassSlot_ = program_->Uniform("uHeadlightPass");
-    headlightProjectionSlot_ = program_->Uniform("uHeadlightProjection");
-    headlightPositionSlot_ = program_->Uniform("uHeadlightPosition");
-    headlightColorSlot_ = program_->Uniform("uHeadlightColor");
-    headlightTextureSlot_ = program_->Uniform("uHeadlightTexture");
-    sunDirectionSlot_ = program_->Uniform("uSunDirection");
-    sunColorSlot_ = program_->Uniform("uSunColor");
-    lightGenScaleTransSlot_ = program_->Uniform("uLightGenScaleTrans");
-    packedPreLightSlot_ = program_->Uniform("uPackedPreLightAD");
-    ambientColorSlot_ = program_->Uniform("uAmbientColor");
-    vertexPrelightScaleTransSlot_ = program_->Uniform("uVertexPrelightScaleTrans");
-    hasGeneratedPrelightSlot_ = program_->Uniform("uHasGeneratedPrelight");
-    nativeBaseDiffusePrelightSlot_ = program_->Uniform("uNativeBaseDiffusePrelight");
-    nativeTwoSidedDiffusePrelightSlot_ = program_->Uniform("uNativeTwoSidedDiffusePrelight");
-    doubleSidedLightColorSlot_ = program_->Uniform("uDoubleSidedLightColor");
-    worldSpacePrelightSlot_ = program_->Uniform("uWorldSpacePrelight");
-    hasPackedWorldPositionSlot_ = program_->Uniform("uHasPackedWorldPosition");
-    streamPullSlot_ = program_->Uniform("uStreamPull");
-    nativeVertexSpecularSlot_ = program_->Uniform("uNativeVertexSpecular");
-    nativeTunnelReflectionSlot_ = program_->Uniform("uNativeTunnelReflection");
-    skipFakeSpecTextureSlot_ = program_->Uniform("uSkipFakeSpecTexture");
-    worldSpecularSamplerSkipsSlot_ = program_->Uniform("uWorldSpecularSamplerSkips");
-    tunnelEyeVisualSlot_ = program_->Uniform("uTunnelEyeVisual");
-    tunnelReflectionRowsSlot_ = program_->Uniform("uTunnelReflectionRows");
-    nativePixelSpecularSlot_ = program_->Uniform("uNativePixelSpecular");
-    specularLightDirectionVisualSlot_ = program_->Uniform("uSpecularLightDirectionVisual");
-    worldSpaceSpecularSlot_ = program_->Uniform("uWorldSpaceSpecular");
-    specularEyeVisualSlot_ = program_->Uniform("uSpecularEyeVisual");
-    specularVisualToLightSlot_ = program_->Uniform("uSpecularVisualToLight");
-    useTransTreeMipSlot_ = program_->Uniform("uUseTransTreeMip");
-    transTreeMipAlphaSlot_ = program_->Uniform("uTransTreeMipAlpha");
-    materialAmbientColorSlot_ = program_->Uniform("uMaterialAmbientColor");
-    materialEmissiveColorSlot_ = program_->Uniform("uMaterialEmissiveColor");
-    turboRouletteRgbSlot_ = program_->Uniform("uTurboRouletteRgb");
-    trafficLightPhaseSlot_ = program_->Uniform("uTrafficLightPhase");
-    selfIllumCSpecLSlot_ = program_->Uniform("uSelfIllumCSpecL");
-    soilWithoutOcclusionSlot_ = program_->Uniform("uSoilWithoutOcclusion");
-    alpineSignsPhaseSlot_ = program_->Uniform("uAlpineSignsPhase");
-    materialAnimationSlot_ = program_->Uniform("uMaterialAnimation");
-    vehicleRgbLightFromMapSlot_ = program_->Uniform("uVehicleRgbLightFromMap");
-    vehicleLightFromMapAdMappingSlot_ = program_->Uniform("uVehicleLightFromMapScaleAdTransDa");
-    vehicleMaterialSlot_ = program_->Uniform("uVehicleMaterial");
-    localLightCountSlot_ = program_->Uniform("uLocalLightCount");
-    localLightColorInvRadius2Slot_ = program_->Uniform("uLocalLightColorInvRadius2");
-    localLightPositionInvCosRangeSlot_ = program_->Uniform("uLocalLightPositionInvCosRange");
-    localLightDirectionCosOuterSlot_ = program_->Uniform("uLocalLightDirectionCosOuter");
-    localLightIsSpotSlot_ = program_->Uniform("uLocalLightIsSpot");
-    localLightFalloffSlot_ = program_->Uniform("uLocalLightFalloff");
-    hemiLightCountSlot_ = program_->Uniform("uHemiLightCount");
-    hemiLightColorAttenuationSlot_ = program_->Uniform("uHemiLightColorAttenuation");
-    hemiLightDirectionSlot_ = program_->Uniform("uHemiLightDirection");
-    hemiSpecTextureSlot_ = program_->Uniform("uHemiSpecTexture");
-    cubeInvHemiTextureSlot_ = program_->Uniform("uCubeInvHemiTexture");
-    hasNormalizationCubeSlot_ = program_->Uniform("uHasNormalizationCube");
-    hasHemiSpecSlot_ = program_->Uniform("uHasHemiSpec");
-    worldToHemiSlot_ = program_->Uniform("uWorldToHemi");
-    spriteSlot_ = program_->Uniform("uSprite");
-    nativeUnitVectorCompressionSlot_ = program_->Uniform("uNativeUnitVectorCompression");
-    spritePreparedSlot_ = program_->Uniform("uSpritePrepared");
-    spriteExpandSlot_ = program_->Uniform("uSpriteExpand");
-    spriteAxesSlot_ = program_->Uniform("uSpriteAxes");
-    spriteCornerColorsSlot_ = program_->Uniform("uSpriteCornerColors");
-    spriteAtlasGridSlot_ = program_->Uniform("uSpriteAtlasGrid");
-    spriteUseAtlasSlot_ = program_->Uniform("uSpriteUseAtlas");
-    spriteSunDirectionSlot_ = program_->Uniform("uSpriteSunDirection");
-    cameraRightSlot_ = program_->Uniform("uCameraRight");
-    cameraUpSlot_ = program_->Uniform("uCameraUp");
-    lightViewProjectionsSlot_ = program_->Uniform("uLightViewProjections");
-    shadowTexturesSlot_ = program_->Uniform("uShadowTextures");
-    shadowSplitWeightsSlot_ = program_->Uniform("uShadowSplitWeights");
-    shadowFirstSplitSlot_ = program_->Uniform("uShadowFirstSplit");
-    cameraForwardSlot_ = program_->Uniform("uCameraForward");
-    receivesShadowsSlot_ = program_->Uniform("uReceivesShadows");
-    clipPlaneSlot_ = program_->Uniform("uClipPlane");
-    clipEnabledSlot_ = program_->Uniform("uClipEnabled");
-    ignoreUserClipPlanesSlot_ = program_->Uniform("uIgnoreUserClipPlanes");
-    waterReflectionTextureSlot_ = program_->Uniform("uWaterReflectionTexture");
-    waterRefractionTextureSlot_ = program_->Uniform("uWaterRefractionTexture");
-    waterReflectionProjectionSlot_ = program_->Uniform("uWaterReflectionProjection");
-    waterScreenProjectionSlot_ = program_->Uniform("uWaterScreenProjection");
-    waterRefractionProjectionSlot_ = program_->Uniform("uWaterRefractionProjection");
-    waterTimeSlot_ = program_->Uniform("uWaterTime");
-    foamTimeSlot_ = program_->Uniform("uFoamTime");
-    waterParametersSlot_ = program_->Uniform("uWaterParameters");
-    nativeWaterEyeSlot_ = program_->Uniform("uNativeWaterEye");
-    waterEyeInVisualSlot_ = program_->Uniform("uWaterEyeInVisual");
-    waterVisualToWorldSlot_ = program_->Uniform("uWaterVisualToWorld");
-    waterWorldXSlot_ = program_->Uniform("uWaterWorldX");
-    waterWorldZSlot_ = program_->Uniform("uWaterWorldZ");
-    waterFogPassSlot_ = program_->Uniform("uWaterFogPass");
+    worldProgram_.viewProjectionSlot = worldProgram_.program->Uniform("uViewProjection");
+    worldProgram_.visualProjectionSlot = worldProgram_.program->Uniform("uVisualProjection");
+    worldProgram_.visualProjectionCoordinatesSlot = worldProgram_.program->Uniform("uVisualProjectionCoordinates");
+    worldProgram_.nativeRasterSlot = worldProgram_.program->Uniform("uNativeRaster");
+    worldProgram_.nativeDiffuseRowsSlot = worldProgram_.program->Uniform("uNativeDiffuseRows");
+    worldProgram_.inverseViewportSlot = worldProgram_.program->Uniform("uInverseViewport");
+    worldProgram_.viewportOriginXScaleSlot = worldProgram_.program->Uniform("uViewportOriginXScale");
+    worldProgram_.viewportOriginYScaleSlot = worldProgram_.program->Uniform("uViewportOriginYScale");
+    worldProgram_.modelSlot = worldProgram_.program->Uniform("uModel");
+    worldProgram_.tintSlot = worldProgram_.program->Uniform("uTint");
+    worldProgram_.textureSlot = worldProgram_.program->Uniform("uTexture");
+    worldProgram_.hasTextureSlot = worldProgram_.program->Uniform("uHasTexture");
+    worldProgram_.useAlphaSlot = worldProgram_.program->Uniform("uUseAlpha");
+    worldProgram_.alphaCompareSlot = worldProgram_.program->Uniform("uAlphaCompare");
+    worldProgram_.alphaReferenceSlot = worldProgram_.program->Uniform("uAlphaReference");
+    worldProgram_.debugInstanceSlot = worldProgram_.program->Uniform("uDebugInstance");
+    worldProgram_.noDiscardSlot = worldProgram_.program->Uniform("uNoDiscard");
+    worldProgram_.debugInstanceColorSlot = worldProgram_.program->Uniform("uDebugInstanceColor");
+    worldProgram_.ghostOverlaySlot = worldProgram_.program->Uniform("uGhostOverlay");
+    worldProgram_.normalTextureSlot = worldProgram_.program->Uniform("uNormalTexture");
+    worldProgram_.hasNormalTextureSlot = worldProgram_.program->Uniform("uHasNormalTexture");
+    worldProgram_.specularTextureSlot = worldProgram_.program->Uniform("uSpecularTexture");
+    worldProgram_.hasSpecularTextureSlot = worldProgram_.program->Uniform("uHasSpecularTexture");
+    worldProgram_.selfIllumTextureSlot = worldProgram_.program->Uniform("uSelfIllumTexture");
+    worldProgram_.hasSelfIllumTextureSlot = worldProgram_.program->Uniform("uHasSelfIllumTexture");
+    worldProgram_.lightingTextureSlot = worldProgram_.program->Uniform("uLightingTexture");
+    worldProgram_.hasLightingTextureSlot = worldProgram_.program->Uniform("uHasLightingTexture");
+    worldProgram_.generatedLightingSlot = worldProgram_.program->Uniform("uGeneratedLighting");
+    worldProgram_.preLightScaleOffsetSlot = worldProgram_.program->Uniform("uPreLightScaleOffset");
+    worldProgram_.hasPreLightMappingSlot = worldProgram_.program->Uniform("uHasPreLightMapping");
+    worldProgram_.preLightUvIndexSlot = worldProgram_.program->Uniform("uPreLightUvIndex");
+    worldProgram_.grassUvRowsSlot = worldProgram_.program->Uniform("uGrassUvRows[0]");
+    worldProgram_.nativeTerrainUvSlot = worldProgram_.program->Uniform("uNativeTerrainUv");
+    worldProgram_.terrainUvRowsSlot = worldProgram_.program->Uniform("uTerrainUvRows[0]");
+    worldProgram_.grassLightingScaleSlot = worldProgram_.program->Uniform("uGrassLightingScale");
+    worldProgram_.cloudPhaseSlot = worldProgram_.program->Uniform("uCloudPhase");
+    worldProgram_.cloudUvRowsSlot = worldProgram_.program->Uniform("uCloudUvRows");
+    worldProgram_.useNativeCloudUvSlot = worldProgram_.program->Uniform("uUseNativeCloudUv");
+    worldProgram_.vehicleWorldToLocalSlot = worldProgram_.program->Uniform("uVehicleWorldToLocal");
+    worldProgram_.lightFromMapCenterHalfSlot = worldProgram_.program->Uniform("uLightFromMapCenterHalf");
+    worldProgram_.lightFromMapTextureSlot = worldProgram_.lightingTextureSlot;
+    worldProgram_.hasLightFromMapSlot = worldProgram_.program->Uniform("uHasLightFromMap");
+    worldProgram_.cloudTextureSlot = worldProgram_.program->Uniform("uCloudTexture");
+    worldProgram_.skipCloudTextureSlot = worldProgram_.program->Uniform("uSkipCloudTexture");
+    worldProgram_.hasCloudTextureSlot = worldProgram_.program->Uniform("uHasCloudTexture");
+    worldProgram_.cloudBBoxScaleSlot = worldProgram_.program->Uniform("uCloudBBoxScale");
+    worldProgram_.cloudBBoxOffsetSlot = worldProgram_.program->Uniform("uCloudBBoxOffset");
+    worldProgram_.cloudLightOccProjectionSlot = worldProgram_.program->Uniform("uCloudLightOccProjection");
+    worldProgram_.cloudLightOccLocalSlot = worldProgram_.program->Uniform("uCloudLightOccLocal");
+    worldProgram_.cloudLightOccColorSlot = worldProgram_.program->Uniform("uCloudLightOccColor");
+    worldProgram_.materialModeSlot = worldProgram_.program->Uniform("uMaterialMode");
+    worldProgram_.vertexColorIsPrelightSlot = worldProgram_.program->Uniform("uVertexColorIsPrelight");
+    worldProgram_.nativeWarpLightingSlot = worldProgram_.program->Uniform("uNativeWarpLighting");
+    worldProgram_.nativeWarpScreenShadowSlot = worldProgram_.program->Uniform("uNativeWarpScreenShadow");
+    worldProgram_.worldTextureAnisotropicSlot = worldProgram_.program->Uniform("uWorldTextureAnisotropic");
+    worldProgram_.nativeStartLogoSlot = worldProgram_.program->Uniform("uNativeStartLogo");
+    worldProgram_.nativeRoadGridSlot = worldProgram_.program->Uniform("uNativeRoadGrid");
+    worldProgram_.nativeWarpMaterialSlot = worldProgram_.program->Uniform("uNativeWarpMaterial");
+    worldProgram_.nativeFogEnabledSlot = worldProgram_.program->Uniform("uNativeFogEnabled");
+    worldProgram_.nativeWorldFogEnabledSlot = worldProgram_.program->Uniform("uNativeWorldFogEnabled");
+    worldProgram_.nativeFogColorSlot = worldProgram_.program->Uniform("uNativeFogColor");
+    worldProgram_.nativeFogPlaneSlot = worldProgram_.program->Uniform("uNativeFogPlane");
+    worldProgram_.backgroundDepthTextureSlot = worldProgram_.program->Uniform("uBackgroundDepthTexture");
+    worldProgram_.backgroundDepthReadySlot = worldProgram_.program->Uniform("uBackgroundDepthReady");
+    worldProgram_.subVisualWeightSlot = worldProgram_.program->Uniform("uSubVisualWeight");
+    worldProgram_.materialDebugModeSlot = worldProgram_.program->Uniform("uMaterialDebugMode");
+    worldProgram_.blend2TextureSlot = worldProgram_.program->Uniform("uBlend2Texture");
+    worldProgram_.blendMaskTextureSlot = worldProgram_.program->Uniform("uBlendMaskTexture");
+    worldProgram_.stripeTextureSlot = worldProgram_.program->Uniform("uStripeTexture");
+    worldProgram_.occlusionTextureSlot = worldProgram_.program->Uniform("uOcclusionTexture");
+    worldProgram_.preLightTextureSlot = worldProgram_.program->Uniform("uPreLightTexture");
+    worldProgram_.maskTextureSlot = worldProgram_.program->Uniform("uMaskTexture");
+    worldProgram_.dirtTextureSlot = worldProgram_.program->Uniform("uDirtTexture");
+    worldProgram_.hasDirtTextureSlot = worldProgram_.program->Uniform("uHasDirtTexture");
+    worldProgram_.translucentTextureSlot = worldProgram_.program->Uniform("uTranslucentTexture");
+    worldProgram_.hasTranslucentTextureSlot = worldProgram_.program->Uniform("uHasTranslucentTexture");
+    worldProgram_.vehicleGlassPassSlot = worldProgram_.program->Uniform("uVehicleGlassPass");
+    worldProgram_.vehicleHemiPositionSlot = worldProgram_.program->Uniform("uVehicleHemiPosition");
+    worldProgram_.vehicleDirtIntensityGlossSlot = worldProgram_.program->Uniform("uVehicleDirtIntensityGloss");
+    worldProgram_.fresnelTextureSlot = worldProgram_.program->Uniform("uFresnelTexture");
+    worldProgram_.hasFresnelTextureSlot = worldProgram_.program->Uniform("uHasFresnelTexture");
+    worldProgram_.environmentTextureSlot = worldProgram_.program->Uniform("uEnvironmentTexture");
+    worldProgram_.paraSphereTextureSlot = worldProgram_.program->Uniform("uParaSphereTexture");
+    worldProgram_.bayGridOffsetSlot = worldProgram_.program->Uniform("uBayGridOffset");
+    worldProgram_.nativeBayEyeSlot = worldProgram_.program->Uniform("uNativeBayEye");
+    worldProgram_.bayEyeInVisualSlot = worldProgram_.program->Uniform("uBayEyeInVisual");
+    worldProgram_.bayVisualToWorldSlot = worldProgram_.program->Uniform("uBayVisualToWorld");
+    worldProgram_.bayInvGridSizeSlot = worldProgram_.program->Uniform("uBayInvGridSize");
+    worldProgram_.baySphereScaleSlot = worldProgram_.program->Uniform("uBaySphereScale");
+    worldProgram_.hasEnvironmentTextureSlot = worldProgram_.program->Uniform("uHasEnvironmentTexture");
+    worldProgram_.environmentStrengthSlot = worldProgram_.program->Uniform("uEnvironmentStrength");
+    worldProgram_.ambientCubeTextureSlot = worldProgram_.program->Uniform("uAmbientCubeTexture");
+    worldProgram_.skyHorizonTextureSlot = worldProgram_.program->Uniform("uSkyHorizonTexture");
+    worldProgram_.skyCloudsMinSlot = worldProgram_.program->Uniform("uSkyCloudsMin");
+    worldProgram_.skyCloudsMaxSlot = worldProgram_.program->Uniform("uSkyCloudsMax");
+    worldProgram_.skyGradientUSlot = worldProgram_.program->Uniform("uSkyGradientU");
+    worldProgram_.skyGradientVSlot = worldProgram_.program->Uniform("uSkyGradientV");
+    worldProgram_.nativeFixedSkyColorSlot = worldProgram_.program->Uniform("uNativeFixedSkyColor");
+    worldProgram_.fixedSkyColorSlot = worldProgram_.program->Uniform("uFixedSkyColor");
+    worldProgram_.cameraPositionSlot = worldProgram_.program->Uniform("uCameraPosition");
+    worldProgram_.headlightPassSlot = worldProgram_.program->Uniform("uHeadlightPass");
+    worldProgram_.headlightProjectionSlot = worldProgram_.program->Uniform("uHeadlightProjection");
+    worldProgram_.headlightPositionSlot = worldProgram_.program->Uniform("uHeadlightPosition");
+    worldProgram_.headlightColorSlot = worldProgram_.program->Uniform("uHeadlightColor");
+    worldProgram_.headlightTextureSlot = worldProgram_.program->Uniform("uHeadlightTexture");
+    worldProgram_.sunDirectionSlot = worldProgram_.program->Uniform("uSunDirection");
+    worldProgram_.sunColorSlot = worldProgram_.program->Uniform("uSunColor");
+    worldProgram_.lightGenScaleTransSlot = worldProgram_.program->Uniform("uLightGenScaleTrans");
+    worldProgram_.packedPreLightSlot = worldProgram_.program->Uniform("uPackedPreLightAD");
+    worldProgram_.ambientColorSlot = worldProgram_.program->Uniform("uAmbientColor");
+    worldProgram_.vertexPrelightScaleTransSlot = worldProgram_.program->Uniform("uVertexPrelightScaleTrans");
+    worldProgram_.hasGeneratedPrelightSlot = worldProgram_.program->Uniform("uHasGeneratedPrelight");
+    worldProgram_.nativeBaseDiffusePrelightSlot = worldProgram_.program->Uniform("uNativeBaseDiffusePrelight");
+    worldProgram_.nativeTwoSidedDiffusePrelightSlot = worldProgram_.program->Uniform("uNativeTwoSidedDiffusePrelight");
+    worldProgram_.doubleSidedLightColorSlot = worldProgram_.program->Uniform("uDoubleSidedLightColor");
+    worldProgram_.worldSpacePrelightSlot = worldProgram_.program->Uniform("uWorldSpacePrelight");
+    worldProgram_.hasPackedWorldPositionSlot = worldProgram_.program->Uniform("uHasPackedWorldPosition");
+    worldProgram_.streamPullSlot = worldProgram_.program->Uniform("uStreamPull");
+    worldProgram_.nativeVertexSpecularSlot = worldProgram_.program->Uniform("uNativeVertexSpecular");
+    worldProgram_.nativeTunnelReflectionSlot = worldProgram_.program->Uniform("uNativeTunnelReflection");
+    worldProgram_.skipFakeSpecTextureSlot = worldProgram_.program->Uniform("uSkipFakeSpecTexture");
+    worldProgram_.worldSpecularSamplerSkipsSlot = worldProgram_.program->Uniform("uWorldSpecularSamplerSkips");
+    worldProgram_.tunnelEyeVisualSlot = worldProgram_.program->Uniform("uTunnelEyeVisual");
+    worldProgram_.tunnelReflectionRowsSlot = worldProgram_.program->Uniform("uTunnelReflectionRows");
+    worldProgram_.nativePixelSpecularSlot = worldProgram_.program->Uniform("uNativePixelSpecular");
+    worldProgram_.specularLightDirectionVisualSlot = worldProgram_.program->Uniform("uSpecularLightDirectionVisual");
+    worldProgram_.worldSpaceSpecularSlot = worldProgram_.program->Uniform("uWorldSpaceSpecular");
+    worldProgram_.specularEyeVisualSlot = worldProgram_.program->Uniform("uSpecularEyeVisual");
+    worldProgram_.specularVisualToLightSlot = worldProgram_.program->Uniform("uSpecularVisualToLight");
+    worldProgram_.useTransTreeMipSlot = worldProgram_.program->Uniform("uUseTransTreeMip");
+    worldProgram_.transTreeMipAlphaSlot = worldProgram_.program->Uniform("uTransTreeMipAlpha");
+    worldProgram_.materialAmbientColorSlot = worldProgram_.program->Uniform("uMaterialAmbientColor");
+    worldProgram_.materialEmissiveColorSlot = worldProgram_.program->Uniform("uMaterialEmissiveColor");
+    worldProgram_.turboRouletteRgbSlot = worldProgram_.program->Uniform("uTurboRouletteRgb");
+    worldProgram_.trafficLightPhaseSlot = worldProgram_.program->Uniform("uTrafficLightPhase");
+    worldProgram_.selfIllumCSpecLSlot = worldProgram_.program->Uniform("uSelfIllumCSpecL");
+    worldProgram_.soilWithoutOcclusionSlot = worldProgram_.program->Uniform("uSoilWithoutOcclusion");
+    worldProgram_.alpineSignsPhaseSlot = worldProgram_.program->Uniform("uAlpineSignsPhase");
+    worldProgram_.materialAnimationSlot = worldProgram_.program->Uniform("uMaterialAnimation");
+    worldProgram_.vehicleRgbLightFromMapSlot = worldProgram_.program->Uniform("uVehicleRgbLightFromMap");
+    worldProgram_.vehicleLightFromMapAdMappingSlot = worldProgram_.program->Uniform("uVehicleLightFromMapScaleAdTransDa");
+    worldProgram_.vehicleMaterialSlot = worldProgram_.program->Uniform("uVehicleMaterial");
+    worldProgram_.localLightCountSlot = worldProgram_.program->Uniform("uLocalLightCount");
+    worldProgram_.localLightColorInvRadius2Slot = worldProgram_.program->Uniform("uLocalLightColorInvRadius2");
+    worldProgram_.localLightPositionInvCosRangeSlot = worldProgram_.program->Uniform("uLocalLightPositionInvCosRange");
+    worldProgram_.localLightDirectionCosOuterSlot = worldProgram_.program->Uniform("uLocalLightDirectionCosOuter");
+    worldProgram_.localLightIsSpotSlot = worldProgram_.program->Uniform("uLocalLightIsSpot");
+    worldProgram_.localLightFalloffSlot = worldProgram_.program->Uniform("uLocalLightFalloff");
+    worldProgram_.hemiLightCountSlot = worldProgram_.program->Uniform("uHemiLightCount");
+    worldProgram_.hemiLightColorAttenuationSlot = worldProgram_.program->Uniform("uHemiLightColorAttenuation");
+    worldProgram_.hemiLightDirectionSlot = worldProgram_.program->Uniform("uHemiLightDirection");
+    worldProgram_.hemiSpecTextureSlot = worldProgram_.program->Uniform("uHemiSpecTexture");
+    worldProgram_.cubeInvHemiTextureSlot = worldProgram_.program->Uniform("uCubeInvHemiTexture");
+    worldProgram_.hasNormalizationCubeSlot = worldProgram_.program->Uniform("uHasNormalizationCube");
+    worldProgram_.hasHemiSpecSlot = worldProgram_.program->Uniform("uHasHemiSpec");
+    worldProgram_.worldToHemiSlot = worldProgram_.program->Uniform("uWorldToHemi");
+    worldProgram_.spriteSlot = worldProgram_.program->Uniform("uSprite");
+    worldProgram_.nativeUnitVectorCompressionSlot = worldProgram_.program->Uniform("uNativeUnitVectorCompression");
+    worldProgram_.spritePreparedSlot = worldProgram_.program->Uniform("uSpritePrepared");
+    worldProgram_.spriteExpandSlot = worldProgram_.program->Uniform("uSpriteExpand");
+    worldProgram_.spriteAxesSlot = worldProgram_.program->Uniform("uSpriteAxes");
+    worldProgram_.spriteCornerColorsSlot = worldProgram_.program->Uniform("uSpriteCornerColors");
+    worldProgram_.spriteAtlasGridSlot = worldProgram_.program->Uniform("uSpriteAtlasGrid");
+    worldProgram_.spriteUseAtlasSlot = worldProgram_.program->Uniform("uSpriteUseAtlas");
+    worldProgram_.spriteSunDirectionSlot = worldProgram_.program->Uniform("uSpriteSunDirection");
+    worldProgram_.cameraRightSlot = worldProgram_.program->Uniform("uCameraRight");
+    worldProgram_.cameraUpSlot = worldProgram_.program->Uniform("uCameraUp");
+    worldProgram_.lightViewProjectionsSlot = worldProgram_.program->Uniform("uLightViewProjections");
+    worldProgram_.shadowTexturesSlot = worldProgram_.program->Uniform("uShadowTextures");
+    worldProgram_.shadowSplitWeightsSlot = worldProgram_.program->Uniform("uShadowSplitWeights");
+    worldProgram_.shadowFirstSplitSlot = worldProgram_.program->Uniform("uShadowFirstSplit");
+    worldProgram_.cameraForwardSlot = worldProgram_.program->Uniform("uCameraForward");
+    worldProgram_.receivesShadowsSlot = worldProgram_.program->Uniform("uReceivesShadows");
+    worldProgram_.clipPlaneSlot = worldProgram_.program->Uniform("uClipPlane");
+    worldProgram_.clipEnabledSlot = worldProgram_.program->Uniform("uClipEnabled");
+    worldProgram_.ignoreUserClipPlanesSlot = worldProgram_.program->Uniform("uIgnoreUserClipPlanes");
+    worldProgram_.waterReflectionTextureSlot = worldProgram_.program->Uniform("uWaterReflectionTexture");
+    worldProgram_.waterRefractionTextureSlot = worldProgram_.program->Uniform("uWaterRefractionTexture");
+    worldProgram_.waterReflectionProjectionSlot = worldProgram_.program->Uniform("uWaterReflectionProjection");
+    worldProgram_.waterScreenProjectionSlot = worldProgram_.program->Uniform("uWaterScreenProjection");
+    worldProgram_.waterRefractionProjectionSlot = worldProgram_.program->Uniform("uWaterRefractionProjection");
+    worldProgram_.waterTimeSlot = worldProgram_.program->Uniform("uWaterTime");
+    worldProgram_.foamTimeSlot = worldProgram_.program->Uniform("uFoamTime");
+    worldProgram_.waterParametersSlot = worldProgram_.program->Uniform("uWaterParameters");
+    worldProgram_.nativeWaterEyeSlot = worldProgram_.program->Uniform("uNativeWaterEye");
+    worldProgram_.waterEyeInVisualSlot = worldProgram_.program->Uniform("uWaterEyeInVisual");
+    worldProgram_.waterVisualToWorldSlot = worldProgram_.program->Uniform("uWaterVisualToWorld");
+    worldProgram_.waterWorldXSlot = worldProgram_.program->Uniform("uWaterWorldX");
+    worldProgram_.waterWorldZSlot = worldProgram_.program->Uniform("uWaterWorldZ");
+    worldProgram_.waterFogPassSlot = worldProgram_.program->Uniform("uWaterFogPass");
     // world.frag discards only under uDebugInstance, uWaterFogPass, uSprite,
     // material modes 22 and 23, or an alpha test (uAlphaCompare != 6: 6 is
     // ALWAYS, whose test passes NaN too); tests/world_occluder_rule_tests.cpp
@@ -571,32 +571,32 @@ bool Renderer::BuildProgram(std::string *error) {
     // depth tests: with a discard in the shader NVIDIA shades many more
     // hidden fragments.
     noDiscardFlag_ = {};
-    noDiscardFlag_.program = program_.get();
-    noDiscardFlag_.target = noDiscardSlot_;
-    noDiscardFlag_.terms = {{alphaCompareSlot_, 6, true}, {debugInstanceSlot_, 0, true}, {waterFogPassSlot_, 0, true},
-                            {spriteSlot_, 0, true}, {materialModeSlot_, 22, false}, {materialModeSlot_, 23, false}};
+    noDiscardFlag_.program = worldProgram_.program.get();
+    noDiscardFlag_.target = worldProgram_.noDiscardSlot;
+    noDiscardFlag_.terms = {{worldProgram_.alphaCompareSlot, 6, true}, {worldProgram_.debugInstanceSlot, 0, true}, {worldProgram_.waterFogPassSlot, 0, true},
+                            {worldProgram_.spriteSlot, 0, true}, {worldProgram_.materialModeSlot, 22, false}, {worldProgram_.materialModeSlot, 23, false}};
     gpu_->Derive(&noDiscardFlag_);
     // Without discards (uNoDiscard) world.frag writes nothing but colour.
     occluderRule_ = {};
-    occluderRule_.program = program_.get();
-    occluderRule_.terms = {{noDiscardSlot_, 1, true}};
-    deferredPrepassSlot_ = program_->Uniform("uDeferredPrepass");
-    deferredMaskSlot_ = program_->Uniform("uDeferredMask");
-    deferredOcclusionSlot_ = program_->Uniform("uDeferredOcclusion");
-    shadowBaseOnlySlot_ = program_->Uniform("uShadowBaseOnly");
-    ambientOccMidGraySlot_ = program_->Uniform("uAmbientOccMidGray");
+    occluderRule_.program = worldProgram_.program.get();
+    occluderRule_.terms = {{worldProgram_.noDiscardSlot, 1, true}};
+    worldProgram_.deferredPrepassSlot = worldProgram_.program->Uniform("uDeferredPrepass");
+    worldProgram_.deferredMaskSlot = worldProgram_.program->Uniform("uDeferredMask");
+    worldProgram_.deferredOcclusionSlot = worldProgram_.program->Uniform("uDeferredOcclusion");
+    worldProgram_.shadowBaseOnlySlot = worldProgram_.program->Uniform("uShadowBaseOnly");
+    worldProgram_.ambientOccMidGraySlot = worldProgram_.program->Uniform("uAmbientOccMidGray");
     // Only with the specialized race program: the pre-pass selects its
     // outputs by pipeline (FOREVERVIEWER_SPECIALIZE=0 leaves it off).
     // FOREVERVIEWER_DEFERRED=0 leaves it out (measurements).
     deferredImageSpace_ = (CACHED_GETENV("FOREVERVIEWER_DEFERRED") == nullptr ||
                            std::strcmp(CACHED_GETENV("FOREVERVIEWER_DEFERRED"), "0") != 0) &&
-            std::any_of(program_->Specializations().begin(), program_->Specializations().end(),
-                        [&](const vk::Specialization &s) { return s.offset == deferredPrepassSlot_.offset; });
+            std::any_of(worldProgram_.program->Specializations().begin(), worldProgram_.program->Specializations().end(),
+                        [&](const vk::Specialization &s) { return s.offset == worldProgram_.deferredPrepassSlot.offset; });
     deferredDepthRule_ = {};
-    deferredDepthRule_.program = program_.get();
-    deferredDepthRule_.forced = deferredPrepassSlot_;
+    deferredDepthRule_.program = worldProgram_.program.get();
+    deferredDepthRule_.forced = worldProgram_.deferredPrepassSlot;
     deferredDepthRule_.forcedValue = 1u;
-    if (deferredImageSpace_ && !deferredFlipProgram_) {
+    if (deferredImageSpace_ && !worldProgram_.deferredFlipProgram) {
         // Row-reversing copy (the pre-pass targets are stored bottom row first).
         static const char *const flipFragment = R"glsl(
 #version 330 core
@@ -607,9 +607,9 @@ void main() {
     fragColor = texelFetch(uSource, ivec2(gl_FragCoord.x, size.y - 1 - int(gl_FragCoord.y)), 0);
 }
 )glsl";
-        deferredFlipProgram_ = BuildGlslProgram(*gpu_, PostVertexShader, flipFragment, "deferred flip", error);
-        if (!deferredFlipProgram_) return false;
-        deferredFlipSourceSlot_ = deferredFlipProgram_->Uniform("uSource");
+        worldProgram_.deferredFlipProgram = BuildGlslProgram(*gpu_, PostVertexShader, flipFragment, "deferred flip", error);
+        if (!worldProgram_.deferredFlipProgram) return false;
+        worldProgram_.deferredFlipSourceSlot = worldProgram_.deferredFlipProgram->Uniform("uSource");
         // The native image-space quad: visual X mirrored, texture V up.
         constexpr std::array<float, 30> quad{{
                 1.0f, -1.0f, 0.0f, 0.0f, 0.0f,   -1.0f, -1.0f, 0.0f, 1.0f, 0.0f,   -1.0f, 1.0f, 0.0f, 1.0f, 1.0f,
@@ -631,42 +631,42 @@ void main() {
         sampling.addressU = sampling.addressV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
         sampling.mipmaps = false;
     }
-    waterFogTextureSlot_ = program_->Uniform("uWaterFogTexture");
-    waterFogPlaneSlot_ = program_->Uniform("uWaterFogPlane");
-    waterFogFractionPlaneSlot_ = program_->Uniform("uWaterFogFractionPlane");
-    waterFogDepthSlot_ = program_->Uniform("uWaterFogDepth");
-    waterFogTiledSlot_ = program_->Uniform("uWaterFogTiled");
-    waterFogHasAlphaSlot_ = program_->Uniform("uWaterFogHasAlpha");
-    waterFogDayTimeSlot_ = program_->Uniform("uWaterFogDayTime");
-    vdepTextureSlot_ = program_->Uniform("uVDepTexture");
+    worldProgram_.waterFogTextureSlot = worldProgram_.program->Uniform("uWaterFogTexture");
+    worldProgram_.waterFogPlaneSlot = worldProgram_.program->Uniform("uWaterFogPlane");
+    worldProgram_.waterFogFractionPlaneSlot = worldProgram_.program->Uniform("uWaterFogFractionPlane");
+    worldProgram_.waterFogDepthSlot = worldProgram_.program->Uniform("uWaterFogDepth");
+    worldProgram_.waterFogTiledSlot = worldProgram_.program->Uniform("uWaterFogTiled");
+    worldProgram_.waterFogHasAlphaSlot = worldProgram_.program->Uniform("uWaterFogHasAlpha");
+    worldProgram_.waterFogDayTimeSlot = worldProgram_.program->Uniform("uWaterFogDayTime");
+    worldProgram_.vdepTextureSlot = worldProgram_.program->Uniform("uVDepTexture");
     worldSamplerUnits_ = {
-            {textureSlot_, 0u}, {normalTextureSlot_, 2u}, {specularTextureSlot_, 3u},
-            {selfIllumTextureSlot_, 4u}, {environmentTextureSlot_, 5u, true}, {lightingTextureSlot_, 6u},
-            {fresnelTextureSlot_, 7u}, {cloudTextureSlot_, 8u}, {dirtTextureSlot_, 9u}, {blend2TextureSlot_, 9u},
-            {translucentTextureSlot_, 10u}, {blendMaskTextureSlot_, 10u}, {stripeTextureSlot_, 11u},
-            {occlusionTextureSlot_, 12u}, {preLightTextureSlot_, 13u}, {maskTextureSlot_, 14u},
-            {ambientCubeTextureSlot_, 15u, true}, {cubeInvHemiTextureSlot_, 16u, true}, {hemiSpecTextureSlot_, 17u},
-            {skyHorizonTextureSlot_, 18u}, {waterReflectionTextureSlot_, 19u}, {waterRefractionTextureSlot_, 20u},
-            {vdepTextureSlot_, 21u}, {paraSphereTextureSlot_, 22u, true}};
+            {worldProgram_.textureSlot, 0u}, {worldProgram_.normalTextureSlot, 2u}, {worldProgram_.specularTextureSlot, 3u},
+            {worldProgram_.selfIllumTextureSlot, 4u}, {worldProgram_.environmentTextureSlot, 5u, true}, {worldProgram_.lightingTextureSlot, 6u},
+            {worldProgram_.fresnelTextureSlot, 7u}, {worldProgram_.cloudTextureSlot, 8u}, {worldProgram_.dirtTextureSlot, 9u}, {worldProgram_.blend2TextureSlot, 9u},
+            {worldProgram_.translucentTextureSlot, 10u}, {worldProgram_.blendMaskTextureSlot, 10u}, {worldProgram_.stripeTextureSlot, 11u},
+            {worldProgram_.occlusionTextureSlot, 12u}, {worldProgram_.preLightTextureSlot, 13u}, {worldProgram_.maskTextureSlot, 14u},
+            {worldProgram_.ambientCubeTextureSlot, 15u, true}, {worldProgram_.cubeInvHemiTextureSlot, 16u, true}, {worldProgram_.hemiSpecTextureSlot, 17u},
+            {worldProgram_.skyHorizonTextureSlot, 18u}, {worldProgram_.waterReflectionTextureSlot, 19u}, {worldProgram_.waterRefractionTextureSlot, 20u},
+            {worldProgram_.vdepTextureSlot, 21u}, {worldProgram_.paraSphereTextureSlot, 22u, true}};
     static_assert(WorldTextureUnitCount == WorldTextureUnits::ShadowFirst);
-    drawDataBindings_ = {program_->BlockBinding("FvDrawData"), program_->BlockBinding("FvPrelight"),
-                         program_->BlockBinding("FvPacked"), program_->BlockBinding("FvLights")};
-    vdepEyeVisualSlot_ = program_->Uniform("uVDepEyeVisual");
-    vdepTreeMipMaxZSlot_ = program_->Uniform("uVDepTreeMipMaxZ");
-    vdepViewProjectionSlot_ = program_->Uniform("uVDepViewProjection");
+    worldProgram_.drawDataBindings = {worldProgram_.program->BlockBinding("FvDrawData"), worldProgram_.program->BlockBinding("FvPrelight"),
+                         worldProgram_.program->BlockBinding("FvPacked"), worldProgram_.program->BlockBinding("FvLights")};
+    worldProgram_.vdepEyeVisualSlot = worldProgram_.program->Uniform("uVDepEyeVisual");
+    worldProgram_.vdepTreeMipMaxZSlot = worldProgram_.program->Uniform("uVDepTreeMipMaxZ");
+    worldProgram_.vdepViewProjectionSlot = worldProgram_.program->Uniform("uVDepViewProjection");
     return true;
 }
 
 bool Renderer::BuildHemiProgram(std::string *error) {
-    hemiProgram_ = BuildGlslProgram(*gpu_, HemiVertexShader, HemiFragmentShader, "hemi", error);
-    if (!hemiProgram_) return false;
-    hemiNormalTextureSlot_ = hemiProgram_->Uniform("uNormalTexture");
-    hemiPassColorAttenuationSlot_ = hemiProgram_->Uniform("uColorAttenuation");
-    hemiPassDirectionSlot_ = hemiProgram_->Uniform("uDirection");
-    hemiPassWorldToHemiSlot_ = hemiProgram_->Uniform("uWorldToHemi");
-    hemiPassDiffuseExponentSlot_ = hemiProgram_->Uniform("uDiffuseExponent");
-    hemiPassAlphaExponentSlot_ = hemiProgram_->Uniform("uAlphaExponent");
-    hemiPassInverseTargetSizeSlot_ = hemiProgram_->Uniform("uInverseTargetSize");
+    hemiProgram_.program = BuildGlslProgram(*gpu_, HemiVertexShader, HemiFragmentShader, "hemi", error);
+    if (!hemiProgram_.program) return false;
+    hemiProgram_.normalTextureSlot = hemiProgram_.program->Uniform("uNormalTexture");
+    hemiProgram_.passColorAttenuationSlot = hemiProgram_.program->Uniform("uColorAttenuation");
+    hemiProgram_.passDirectionSlot = hemiProgram_.program->Uniform("uDirection");
+    hemiProgram_.passWorldToHemiSlot = hemiProgram_.program->Uniform("uWorldToHemi");
+    hemiProgram_.passDiffuseExponentSlot = hemiProgram_.program->Uniform("uDiffuseExponent");
+    hemiProgram_.passAlphaExponentSlot = hemiProgram_.program->Uniform("uAlphaExponent");
+    hemiProgram_.passInverseTargetSizeSlot = hemiProgram_.program->Uniform("uInverseTargetSize");
 
     // CPlugFileGen::GenHemiReflec(256, 256), recovered directly from the
     // standard bitmap constructor used by TexRender_Hemisphere's PC3 pass.
@@ -731,16 +731,16 @@ bool Renderer::BuildHemiProgram(std::string *error) {
 }
 
 bool Renderer::BuildSkyProgram(std::string *error) {
-    skyProgram_ = BuildGlslProgram(*gpu_, SkyVertexShader, SkyFragmentShader, "sky", error);
-    if (!skyProgram_) return false;
-    skyInverseViewProjectionSlot_ = skyProgram_->Uniform("uInverseViewProjection");
-    skyTextureSlot_ = skyProgram_->Uniform("uSkyTexture");
-    skyWaterEnvironmentSlot_ = skyProgram_->Uniform("uWaterEnvironment");
-    skyEnvironmentTextureSlot_ = skyProgram_->Uniform("uEnvironmentTexture");
-    skyColorTextureSlot_ = skyProgram_->Uniform("uSkyColorTexture");
-    skyHasColorTextureSlot_ = skyProgram_->Uniform("uHasSkyColorTexture");
-    skyCloudsMinFallbackSlot_ = skyProgram_->Uniform("uSkyCloudsMin");
-    skyCloudsMaxFallbackSlot_ = skyProgram_->Uniform("uSkyCloudsMax");
+    skyProgram_.program = BuildGlslProgram(*gpu_, SkyVertexShader, SkyFragmentShader, "sky", error);
+    if (!skyProgram_.program) return false;
+    skyProgram_.inverseViewProjectionSlot = skyProgram_.program->Uniform("uInverseViewProjection");
+    skyProgram_.textureSlot = skyProgram_.program->Uniform("uSkyTexture");
+    skyProgram_.waterEnvironmentSlot = skyProgram_.program->Uniform("uWaterEnvironment");
+    skyProgram_.environmentTextureSlot = skyProgram_.program->Uniform("uEnvironmentTexture");
+    skyProgram_.colorTextureSlot = skyProgram_.program->Uniform("uSkyColorTexture");
+    skyProgram_.hasColorTextureSlot = skyProgram_.program->Uniform("uHasSkyColorTexture");
+    skyProgram_.cloudsMinFallbackSlot = skyProgram_.program->Uniform("uSkyCloudsMin");
+    skyProgram_.cloudsMaxFallbackSlot = skyProgram_.program->Uniform("uSkyCloudsMax");
     skyVertexInput_.Clear();
     return true;
 }
@@ -750,11 +750,11 @@ namespace {
 }  // namespace
 
 bool Renderer::BuildLampReflectionProgram(std::string *error) {
-    lampReflectionProgram_ = BuildGlslProgram(*gpu_, LampReflectionVertexShader, LampReflectionFragmentShader,
+    lampReflectionProgram_.program = BuildGlslProgram(*gpu_, LampReflectionVertexShader, LampReflectionFragmentShader,
                                               "lamp reflection", error);
-    if (!lampReflectionProgram_) return false;
-    lampReflectionViewProjectionSlot_ = lampReflectionProgram_->Uniform("uViewProjection");
-    lampReflectionTextureSlot_ = lampReflectionProgram_->Uniform("uTexture");
+    if (!lampReflectionProgram_.program) return false;
+    lampReflectionProgram_.viewProjectionSlot = lampReflectionProgram_.program->Uniform("uViewProjection");
+    lampReflectionProgram_.textureSlot = lampReflectionProgram_.program->Uniform("uTexture");
     vk::VertexInputState &input = lampReflectionVertexInput_;
     input.Clear();
     constexpr std::uint32_t stride = 10u * sizeof(float);
@@ -778,46 +778,46 @@ bool Renderer::BuildShadowProgram(std::string *error) {
         return vertexSource;
     };
     const std::string vertexSource = shadowVertexSource(false);
-    shadowProgram_ = BuildGlslProgram(*gpu_, vertexSource, ShadowFragmentShader, "shadow", error);
-    if (!shadowProgram_) return false;
+    shadowPrograms_.program = BuildGlslProgram(*gpu_, vertexSource, ShadowFragmentShader, "shadow", error);
+    if (!shadowPrograms_.program) return false;
     // FOREVERVIEWER_NO_SHADOW_OPAQUE_PROGRAM draws every caster through
     // the alpha-tested program.
     if (std::getenv("FOREVERVIEWER_NO_SHADOW_OPAQUE_PROGRAM") == nullptr) {
-        shadowOpaqueProgram_ = BuildGlslProgram(*gpu_, vertexSource, ShadowOpaqueFragmentShader, "shadow opaque",
+        shadowPrograms_.opaqueProgram = BuildGlslProgram(*gpu_, vertexSource, ShadowOpaqueFragmentShader, "shadow opaque",
                                                 error);
-        if (!shadowOpaqueProgram_) return false;
-        shadowOpaqueSpriteProgram_ = BuildGlslProgram(*gpu_, shadowVertexSource(true), ShadowOpaqueFragmentShader,
+        if (!shadowPrograms_.opaqueProgram) return false;
+        shadowPrograms_.opaqueSpriteProgram = BuildGlslProgram(*gpu_, shadowVertexSource(true), ShadowOpaqueFragmentShader,
                                                       "shadow opaque sprite", error);
-        if (!shadowOpaqueSpriteProgram_) return false;
+        if (!shadowPrograms_.opaqueSpriteProgram) return false;
     }
-    shadowSpriteProgram_ = BuildGlslProgram(*gpu_, shadowVertexSource(true), ShadowFragmentShader,
+    shadowPrograms_.spriteProgram = BuildGlslProgram(*gpu_, shadowVertexSource(true), ShadowFragmentShader,
                                             "shadow sprite", error);
-    if (!shadowSpriteProgram_) return false;
-    shadowLightViewProjectionSlot_ = shadowProgram_->Uniform("uLightViewProjection");
-    shadowTextureSlot_ = shadowProgram_->Uniform("uTexture");
-    shadowAlphaCompareSlot_ = shadowProgram_->Uniform("uAlphaCompare");
-    shadowAlphaReferenceSlot_ = shadowProgram_->Uniform("uAlphaReference");
+    if (!shadowPrograms_.spriteProgram) return false;
+    shadowPrograms_.lightViewProjectionSlot = shadowPrograms_.program->Uniform("uLightViewProjection");
+    shadowPrograms_.textureSlot = shadowPrograms_.program->Uniform("uTexture");
+    shadowPrograms_.alphaCompareSlot = shadowPrograms_.program->Uniform("uAlphaCompare");
+    shadowPrograms_.alphaReferenceSlot = shadowPrograms_.program->Uniform("uAlphaReference");
     // The variants share the alpha-tested program's constant slots and
     // storage bindings, which the shadow pass sets once for whichever
     // variant draws.
-    shadowBlockBindings_ = {shadowProgram_->BlockBinding("FvDrawData"), shadowProgram_->BlockBinding("FvPacked")};
+    shadowPrograms_.blockBindings = {shadowPrograms_.program->BlockBinding("FvDrawData"), shadowPrograms_.program->BlockBinding("FvPacked")};
     for (const vk::Program *program :
-         {shadowOpaqueProgram_.get(), shadowSpriteProgram_.get(), shadowOpaqueSpriteProgram_.get()}) {
+         {shadowPrograms_.opaqueProgram.get(), shadowPrograms_.spriteProgram.get(), shadowPrograms_.opaqueSpriteProgram.get()}) {
         if (program == nullptr) continue;
-        const bool fragmentShared = program == shadowOpaqueProgram_.get() ||
-                program == shadowOpaqueSpriteProgram_.get() ||
-                (program->Uniform("uTexture").offset == shadowTextureSlot_.offset &&
-                 program->Uniform("uAlphaCompare").offset == shadowAlphaCompareSlot_.offset &&
-                 program->Uniform("uAlphaReference").offset == shadowAlphaReferenceSlot_.offset);
-        if (program->Uniform("uLightViewProjection").offset != shadowLightViewProjectionSlot_.offset ||
+        const bool fragmentShared = program == shadowPrograms_.opaqueProgram.get() ||
+                program == shadowPrograms_.opaqueSpriteProgram.get() ||
+                (program->Uniform("uTexture").offset == shadowPrograms_.textureSlot.offset &&
+                 program->Uniform("uAlphaCompare").offset == shadowPrograms_.alphaCompareSlot.offset &&
+                 program->Uniform("uAlphaReference").offset == shadowPrograms_.alphaReferenceSlot.offset);
+        if (program->Uniform("uLightViewProjection").offset != shadowPrograms_.lightViewProjectionSlot.offset ||
             !fragmentShared ||
-            program->BlockBinding("FvDrawData") != shadowBlockBindings_[0] ||
-            program->BlockBinding("FvPacked") != shadowBlockBindings_[1]) {
+            program->BlockBinding("FvDrawData") != shadowPrograms_.blockBindings[0] ||
+            program->BlockBinding("FvPacked") != shadowPrograms_.blockBindings[1]) {
             if (error != nullptr) *error = "shadow caster programs disagree on their constants or bindings";
             return false;
         }
     }
-    for (const int binding : shadowBlockBindings_) {
+    for (const int binding : shadowPrograms_.blockBindings) {
         if (binding < 0) {
             if (error != nullptr) *error = "shadow caster program lacks a storage block";
             return false;
@@ -889,39 +889,39 @@ static bool HasDrawDataModel(const vk::Program &program) {
 }
 
 bool Renderer::BuildVehicleShadowProgram(std::string *error) {
-    vehicleShadowCasterProgram_ = BuildGlslProgram(*gpu_, VehicleShadowCasterVertexShader,
+    vehicleShadowPrograms_.casterProgram = BuildGlslProgram(*gpu_, VehicleShadowCasterVertexShader,
                                                    VehicleShadowCasterFragmentShader, "vehicle shadow caster", error);
-    if (!vehicleShadowCasterProgram_) return false;
-    vehicleShadowBlurProgram_ = BuildGlslProgram(*gpu_, VehicleShadowBlurVertexShader,
+    if (!vehicleShadowPrograms_.casterProgram) return false;
+    vehicleShadowPrograms_.blurProgram = BuildGlslProgram(*gpu_, VehicleShadowBlurVertexShader,
                                                  VehicleShadowBlurFragmentShader, "vehicle shadow blur", error);
-    if (!vehicleShadowBlurProgram_) return false;
+    if (!vehicleShadowPrograms_.blurProgram) return false;
     // Receivers take their values from per-draw slots.
-    vehicleShadowReceiverProgram_ = BuildGlslProgram(*gpu_, VehicleShadowReceiverVertexShader,
+    vehicleShadowPrograms_.receiverProgram = BuildGlslProgram(*gpu_, VehicleShadowReceiverVertexShader,
                                                      VehicleShadowReceiverFragmentShader, "vehicle shadow receiver",
                                                      error);
-    if (!vehicleShadowReceiverProgram_) return false;
-    vehicleShadowReceiverSlotsBinding_ = vehicleShadowReceiverProgram_->BlockBinding("FvDrawData");
-    if (vehicleShadowReceiverSlotsBinding_ < 0) {
+    if (!vehicleShadowPrograms_.receiverProgram) return false;
+    vehicleShadowPrograms_.receiverSlotsBinding = vehicleShadowPrograms_.receiverProgram->BlockBinding("FvDrawData");
+    if (vehicleShadowPrograms_.receiverSlotsBinding < 0) {
         if (error != nullptr) *error = "vehicle shadow receiver program lacks its slots block";
         return false;
     }
-    vehicleShadowCasterModelSlot_ = vehicleShadowCasterProgram_->Uniform("uModel");
-    vehicleShadowCasterViewProjectionSlot_ = vehicleShadowCasterProgram_->Uniform("uProjector");
-    vehicleShadowCasterFactorSlot_ = vehicleShadowCasterProgram_->Uniform("uFactor");
-    vehicleShadowCasterSubVisualWeightSlot_ = vehicleShadowCasterProgram_->Uniform("uSubVisualWeight");
-    vehicleShadowBlurTextureSlot_ = vehicleShadowBlurProgram_->Uniform("uTexture");
-    vehicleShadowBlurDirectionSlot_ = vehicleShadowBlurProgram_->Uniform("uDirection");
-    vehicleShadowReceiverViewProjectionSlot_ = vehicleShadowReceiverProgram_->Uniform("uViewProjection");
-    vehicleShadowReceiverInverseViewportSlot_ = vehicleShadowReceiverProgram_->Uniform("uInverseViewport");
-    vehicleShadowReceiverProjectorSlot_ = vehicleShadowReceiverProgram_->Uniform("uProjector");
-    vehicleShadowReceiverLightDirectionSlot_ = vehicleShadowReceiverProgram_->Uniform("uLightDirection");
-    vehicleShadowReceiverDistanceFadePlaneSlot_ = vehicleShadowReceiverProgram_->Uniform("uDistanceFadePlane");
-    vehicleShadowReceiverSurfaceAttenuationSlot_ = vehicleShadowReceiverProgram_->Uniform("uSurfaceAttenuation");
-    vehicleShadowReceiverTextureSlot_ = vehicleShadowReceiverProgram_->Uniform("uTexture");
-    vehicleShadowReceiverDistanceRampTextureSlot_ = vehicleShadowReceiverProgram_->Uniform("uDistanceRampTexture");
-    vehicleShadowReceiverBoundsMinimumSlot_ = vehicleShadowReceiverProgram_->Uniform("uBoundsMinimum");
-    vehicleShadowReceiverBoundsMaximumSlot_ = vehicleShadowReceiverProgram_->Uniform("uBoundsMaximum");
-    vehicleShadowReceiverClipVolumeSlot_ = vehicleShadowReceiverProgram_->Uniform("uClipVolume");
+    vehicleShadowPrograms_.casterModelSlot = vehicleShadowPrograms_.casterProgram->Uniform("uModel");
+    vehicleShadowPrograms_.casterViewProjectionSlot = vehicleShadowPrograms_.casterProgram->Uniform("uProjector");
+    vehicleShadowPrograms_.casterFactorSlot = vehicleShadowPrograms_.casterProgram->Uniform("uFactor");
+    vehicleShadowPrograms_.casterSubVisualWeightSlot = vehicleShadowPrograms_.casterProgram->Uniform("uSubVisualWeight");
+    vehicleShadowPrograms_.blurTextureSlot = vehicleShadowPrograms_.blurProgram->Uniform("uTexture");
+    vehicleShadowPrograms_.blurDirectionSlot = vehicleShadowPrograms_.blurProgram->Uniform("uDirection");
+    vehicleShadowPrograms_.receiverViewProjectionSlot = vehicleShadowPrograms_.receiverProgram->Uniform("uViewProjection");
+    vehicleShadowPrograms_.receiverInverseViewportSlot = vehicleShadowPrograms_.receiverProgram->Uniform("uInverseViewport");
+    vehicleShadowPrograms_.receiverProjectorSlot = vehicleShadowPrograms_.receiverProgram->Uniform("uProjector");
+    vehicleShadowPrograms_.receiverLightDirectionSlot = vehicleShadowPrograms_.receiverProgram->Uniform("uLightDirection");
+    vehicleShadowPrograms_.receiverDistanceFadePlaneSlot = vehicleShadowPrograms_.receiverProgram->Uniform("uDistanceFadePlane");
+    vehicleShadowPrograms_.receiverSurfaceAttenuationSlot = vehicleShadowPrograms_.receiverProgram->Uniform("uSurfaceAttenuation");
+    vehicleShadowPrograms_.receiverTextureSlot = vehicleShadowPrograms_.receiverProgram->Uniform("uTexture");
+    vehicleShadowPrograms_.receiverDistanceRampTextureSlot = vehicleShadowPrograms_.receiverProgram->Uniform("uDistanceRampTexture");
+    vehicleShadowPrograms_.receiverBoundsMinimumSlot = vehicleShadowPrograms_.receiverProgram->Uniform("uBoundsMinimum");
+    vehicleShadowPrograms_.receiverBoundsMaximumSlot = vehicleShadowPrograms_.receiverProgram->Uniform("uBoundsMaximum");
+    vehicleShadowPrograms_.receiverClipVolumeSlot = vehicleShadowPrograms_.receiverProgram->Uniform("uClipVolume");
 
     constexpr std::uint32_t Size = NativeDirectionalVehicleShadowTextureSize;
     vehicleShadowVertexInput_.Clear();
@@ -962,41 +962,41 @@ bool Renderer::BuildVehicleShadowProgram(std::string *error) {
 
 bool Renderer::BuildVehicleProjectorProgram(std::string *error) {
     // Batched receivers take uModel from per-draw slots.
-    projectorDrawData_ = DrawDataSupported();
-    const std::string vertexSource = projectorDrawData_
+    vehicleProjectorProgram_.projectorDrawData = DrawDataSupported();
+    const std::string vertexSource = vehicleProjectorProgram_.projectorDrawData
             ? WithDrawDataModel(VehicleProjectorVertexShader) : VehicleProjectorVertexShader;
-    vehicleProjectorProgram_ = BuildGlslProgram(*gpu_, vertexSource, VehicleProjectorFragmentShader,
+    vehicleProjectorProgram_.program = BuildGlslProgram(*gpu_, vertexSource, VehicleProjectorFragmentShader,
                                                 "vehicle projector", error);
-    if (!vehicleProjectorProgram_) return false;
-    if (projectorDrawData_) projectorDrawData_ = HasDrawDataModel(*vehicleProjectorProgram_);
-    vehicleProjectorViewProjectionSlot_ = vehicleProjectorProgram_->Uniform("uViewProjection");
-    vehicleProjectorViewportOffsetSlot_ = vehicleProjectorProgram_->Uniform("uViewportOffset");
-    vehicleProjectorModelSlot_ = vehicleProjectorProgram_->Uniform("uModel");
-    vehicleProjectorWorldToLocalSlot_ = vehicleProjectorProgram_->Uniform("uProjectorWorldToLocal");
-    vehicleProjectorCenterHalfSlot_ = vehicleProjectorProgram_->Uniform("uFrustumCenterHalf");
-    vehicleProjectorDepthCenterHalfSlot_ = vehicleProjectorProgram_->Uniform("uFrustumDepthCenterHalf");
-    vehicleProjectorDepthScaleOffsetSlot_ = vehicleProjectorProgram_->Uniform("uProjectorDepthScaleOffset");
-    vehicleProjectorUvScaleOffsetSlot_ = vehicleProjectorProgram_->Uniform("uProjectorUvScaleOffset");
-    vehicleProjectorTextureSlot_ = vehicleProjectorProgram_->Uniform("uTexture");
-    vehicleProjectorSubVisualWeightSlot_ = vehicleProjectorProgram_->Uniform("uSubVisualWeight");
+    if (!vehicleProjectorProgram_.program) return false;
+    if (vehicleProjectorProgram_.projectorDrawData) vehicleProjectorProgram_.projectorDrawData = HasDrawDataModel(*vehicleProjectorProgram_.program);
+    vehicleProjectorProgram_.viewProjectionSlot = vehicleProjectorProgram_.program->Uniform("uViewProjection");
+    vehicleProjectorProgram_.viewportOffsetSlot = vehicleProjectorProgram_.program->Uniform("uViewportOffset");
+    vehicleProjectorProgram_.modelSlot = vehicleProjectorProgram_.program->Uniform("uModel");
+    vehicleProjectorProgram_.worldToLocalSlot = vehicleProjectorProgram_.program->Uniform("uProjectorWorldToLocal");
+    vehicleProjectorProgram_.centerHalfSlot = vehicleProjectorProgram_.program->Uniform("uFrustumCenterHalf");
+    vehicleProjectorProgram_.depthCenterHalfSlot = vehicleProjectorProgram_.program->Uniform("uFrustumDepthCenterHalf");
+    vehicleProjectorProgram_.depthScaleOffsetSlot = vehicleProjectorProgram_.program->Uniform("uProjectorDepthScaleOffset");
+    vehicleProjectorProgram_.uvScaleOffsetSlot = vehicleProjectorProgram_.program->Uniform("uProjectorUvScaleOffset");
+    vehicleProjectorProgram_.textureSlot = vehicleProjectorProgram_.program->Uniform("uTexture");
+    vehicleProjectorProgram_.subVisualWeightSlot = vehicleProjectorProgram_.program->Uniform("uSubVisualWeight");
     return true;
 }
 
 bool Renderer::BuildVehicleFlareProgram(std::string *error) {
-    vehicleFlareProgram_ = BuildGlslProgram(*gpu_, VehicleFlareVertexShader, VehicleFlareFragmentShader, "vehicle flare", error);
-    if (!vehicleFlareProgram_) return false;
-    vehicleFlareViewProjectionSlot_ = vehicleFlareProgram_->Uniform("uViewProjection");
-    vehicleFlareCenterSizeSlot_ = vehicleFlareProgram_->Uniform("uCenterSize");
-    vehicleFlareCameraRightSlot_ = vehicleFlareProgram_->Uniform("uCameraRight");
-    vehicleFlareCameraUpSlot_ = vehicleFlareProgram_->Uniform("uCameraUp");
-    vehicleFlareInverseViewportSlot_ = vehicleFlareProgram_->Uniform("uInverseViewport");
-    vehicleFlareColorSlot_ = vehicleFlareProgram_->Uniform("uColor");
-    vehicleFlareTextureSlot_ = vehicleFlareProgram_->Uniform("uTexture");
-    vehicleFlareLightOccTextureSlot_ = vehicleFlareProgram_->Uniform("uLightOccTexture");
-    vehicleFlareUseLightOccSlot_ = vehicleFlareProgram_->Uniform("uUseLightOcc");
-    directionalBodySlot_ = vehicleFlareProgram_->Uniform("uDirectionalBody");
-    directionalBodyCenterHalfSlot_ = vehicleFlareProgram_->Uniform("uBodyCenterHalf");
-    directionalBodyDepthSlot_ = vehicleFlareProgram_->Uniform("uBodyDepth");
+    vehicleFlareProgram_.program = BuildGlslProgram(*gpu_, VehicleFlareVertexShader, VehicleFlareFragmentShader, "vehicle flare", error);
+    if (!vehicleFlareProgram_.program) return false;
+    vehicleFlareProgram_.viewProjectionSlot = vehicleFlareProgram_.program->Uniform("uViewProjection");
+    vehicleFlareProgram_.centerSizeSlot = vehicleFlareProgram_.program->Uniform("uCenterSize");
+    vehicleFlareProgram_.cameraRightSlot = vehicleFlareProgram_.program->Uniform("uCameraRight");
+    vehicleFlareProgram_.cameraUpSlot = vehicleFlareProgram_.program->Uniform("uCameraUp");
+    vehicleFlareProgram_.inverseViewportSlot = vehicleFlareProgram_.program->Uniform("uInverseViewport");
+    vehicleFlareProgram_.colorSlot = vehicleFlareProgram_.program->Uniform("uColor");
+    vehicleFlareProgram_.textureSlot = vehicleFlareProgram_.program->Uniform("uTexture");
+    vehicleFlareProgram_.lightOccTextureSlot = vehicleFlareProgram_.program->Uniform("uLightOccTexture");
+    vehicleFlareProgram_.useLightOccSlot = vehicleFlareProgram_.program->Uniform("uUseLightOcc");
+    vehicleFlareProgram_.directionalBodySlot = vehicleFlareProgram_.program->Uniform("uDirectionalBody");
+    vehicleFlareProgram_.directionalBodyCenterHalfSlot = vehicleFlareProgram_.program->Uniform("uBodyCenterHalf");
+    vehicleFlareProgram_.directionalBodyDepthSlot = vehicleFlareProgram_.program->Uniform("uBodyDepth");
     constexpr std::array<float, 24> vertices{{
             -1.0f, -1.0f, 0.0f, 1.0f,
              1.0f, -1.0f, 1.0f, 1.0f,
@@ -1012,52 +1012,52 @@ bool Renderer::BuildVehicleFlareProgram(std::string *error) {
     vehicleFlareVertexInput_.Attribute(0u, 0u, VK_FORMAT_R32G32_SFLOAT, 0u);
     vehicleFlareVertexInput_.Attribute(1u, 0u, VK_FORMAT_R32G32_SFLOAT, 2u * sizeof(float));
 
-    vehicleFlareOcclusionProgram_ = BuildGlslProgram(*gpu_, VehicleFlareOcclusionVertexShader,
+    vehicleFlareProgram_.occlusionProgram = BuildGlslProgram(*gpu_, VehicleFlareOcclusionVertexShader,
                                                      VehicleFlareOcclusionFragmentShader, "vehicle flare occlusion",
                                                      error);
-    if (!vehicleFlareOcclusionProgram_) return false;
-    vehicleFlareOcclusionViewProjectionSlot_ = vehicleFlareOcclusionProgram_->Uniform("uViewProjection");
-    vehicleFlareOcclusionPositionSlot_ = vehicleFlareOcclusionProgram_->Uniform("uPosition");
-    vehicleFlareOcclusionInverseViewportSlot_ = vehicleFlareOcclusionProgram_->Uniform("uInverseViewport");
+    if (!vehicleFlareProgram_.occlusionProgram) return false;
+    vehicleFlareProgram_.occlusionViewProjectionSlot = vehicleFlareProgram_.occlusionProgram->Uniform("uViewProjection");
+    vehicleFlareProgram_.occlusionPositionSlot = vehicleFlareProgram_.occlusionProgram->Uniform("uPosition");
+    vehicleFlareProgram_.occlusionInverseViewportSlot = vehicleFlareProgram_.occlusionProgram->Uniform("uInverseViewport");
     vehicleFlareOcclusionVertexInput_.Clear();
     return true;
 }
 
 bool Renderer::BuildPostProgram(std::string *error) {
-    postProgram_ = BuildGlslProgram(*gpu_, PostVertexShader, PostFragmentShader, "post", error);
-    if (!postProgram_) return false;
-    postSceneTextureSlot_ = postProgram_->Uniform("uSceneTexture");
-    postDepthTextureSlot_ = postProgram_->Uniform("uDepthBlurTexture");
-    postTexelSizeSlot_ = postProgram_->Uniform("uTexelSize");
-    postNearFarSlot_ = postProgram_->Uniform("uNearFar");
-    postFocusScaleSlot_ = postProgram_->Uniform("uFocusScale");
-    postMaximumCocSlot_ = postProgram_->Uniform("uMaximumCoc");
-    postEffectsEnabledSlot_ = postProgram_->Uniform("uPostEffectsEnabled");
+    postProgram_.program = BuildGlslProgram(*gpu_, PostVertexShader, PostFragmentShader, "post", error);
+    if (!postProgram_.program) return false;
+    postProgram_.sceneTextureSlot = postProgram_.program->Uniform("uSceneTexture");
+    postProgram_.depthTextureSlot = postProgram_.program->Uniform("uDepthBlurTexture");
+    postProgram_.texelSizeSlot = postProgram_.program->Uniform("uTexelSize");
+    postProgram_.nearFarSlot = postProgram_.program->Uniform("uNearFar");
+    postProgram_.focusScaleSlot = postProgram_.program->Uniform("uFocusScale");
+    postProgram_.maximumCocSlot = postProgram_.program->Uniform("uMaximumCoc");
+    postProgram_.effectsEnabledSlot = postProgram_.program->Uniform("uPostEffectsEnabled");
 
-    depthBlurProgram_ = BuildGlslProgram(*gpu_, PostVertexShader, DepthBlurFragmentShader, "depth blur", error);
-    if (!depthBlurProgram_) return false;
-    depthBlurDepthTextureSlot_ = depthBlurProgram_->Uniform("uDepthTexture");
-    depthBlurNearFarSlot_ = depthBlurProgram_->Uniform("uNearFar");
-    depthBlurFocusScaleSlot_ = depthBlurProgram_->Uniform("uFocusScale");
+    postProgram_.depthBlurProgram = BuildGlslProgram(*gpu_, PostVertexShader, DepthBlurFragmentShader, "depth blur", error);
+    if (!postProgram_.depthBlurProgram) return false;
+    postProgram_.depthBlurDepthTextureSlot = postProgram_.depthBlurProgram->Uniform("uDepthTexture");
+    postProgram_.depthBlurNearFarSlot = postProgram_.depthBlurProgram->Uniform("uNearFar");
+    postProgram_.depthBlurFocusScaleSlot = postProgram_.depthBlurProgram->Uniform("uFocusScale");
 
-    bloomProgram_ = BuildGlslProgram(*gpu_, PostVertexShader, BloomFragmentShader, "bloom", error);
-    if (!bloomProgram_) return false;
-    bloomSourceTextureSlot_ = bloomProgram_->Uniform("uSourceTexture");
-    bloomTexelSizeSlot_ = bloomProgram_->Uniform("uTexelSize");
-    bloomExtractSlot_ = bloomProgram_->Uniform("uExtract");
-    bloomHorizontalSlot_ = bloomProgram_->Uniform("uHorizontal");
+    postProgram_.bloomProgram = BuildGlslProgram(*gpu_, PostVertexShader, BloomFragmentShader, "bloom", error);
+    if (!postProgram_.bloomProgram) return false;
+    postProgram_.bloomSourceTextureSlot = postProgram_.bloomProgram->Uniform("uSourceTexture");
+    postProgram_.bloomTexelSizeSlot = postProgram_.bloomProgram->Uniform("uTexelSize");
+    postProgram_.bloomExtractSlot = postProgram_.bloomProgram->Uniform("uExtract");
+    postProgram_.bloomHorizontalSlot = postProgram_.bloomProgram->Uniform("uHorizontal");
 
-    colorsProgram_ = BuildGlslProgram(*gpu_, PostVertexShader, ColorsFragmentShader, "colors", error);
-    if (!colorsProgram_) return false;
-    colorsSceneTextureSlot_ = colorsProgram_->Uniform("uSceneTexture");
-    colorsBloomTextureSlot_ = colorsProgram_->Uniform("uBloomTexture");
-    colorsDepthTextureSlot_ = colorsProgram_->Uniform("uDepthTexture");
-    colorsNearFarSlot_ = colorsProgram_->Uniform("uNearFar");
-    colorsDepthRangeSlot_ = colorsProgram_->Uniform("uDepthRange");
-    colorsContrastSlot_ = colorsProgram_->Uniform("uContrastPower");
-    colorsContrastFarSlot_ = colorsProgram_->Uniform("uContrastPowerZFar");
-    colorsLinearRowsSlot_ = colorsProgram_->Uniform("uLinearRows[0]");
-    colorsLinearFarRowsSlot_ = colorsProgram_->Uniform("uLinearRowsZFar[0]");
+    postProgram_.colorsProgram = BuildGlslProgram(*gpu_, PostVertexShader, ColorsFragmentShader, "colors", error);
+    if (!postProgram_.colorsProgram) return false;
+    postProgram_.colorsSceneTextureSlot = postProgram_.colorsProgram->Uniform("uSceneTexture");
+    postProgram_.colorsBloomTextureSlot = postProgram_.colorsProgram->Uniform("uBloomTexture");
+    postProgram_.colorsDepthTextureSlot = postProgram_.colorsProgram->Uniform("uDepthTexture");
+    postProgram_.colorsNearFarSlot = postProgram_.colorsProgram->Uniform("uNearFar");
+    postProgram_.colorsDepthRangeSlot = postProgram_.colorsProgram->Uniform("uDepthRange");
+    postProgram_.colorsContrastSlot = postProgram_.colorsProgram->Uniform("uContrastPower");
+    postProgram_.colorsContrastFarSlot = postProgram_.colorsProgram->Uniform("uContrastPowerZFar");
+    postProgram_.colorsLinearRowsSlot = postProgram_.colorsProgram->Uniform("uLinearRows[0]");
+    postProgram_.colorsLinearFarRowsSlot = postProgram_.colorsProgram->Uniform("uLinearRowsZFar[0]");
     // Frame targets are made by EnsureFrameTargets and EnsureVDepTarget.
     vk::ProgramSources resolve;
     resolve.name = "water resolve";

@@ -88,32 +88,32 @@ void Renderer::SetVehicleParticleLightFromMapColors(
 }
 
 bool Renderer::BuildVehicleParticleProgram(std::string *error) {
-    vehicleParticleProgram_ = BuildGlslProgram(*gpu_, VehicleParticleVertexShader, VehicleParticleFragmentShader,
+    vehicleParticleProgram_.program = BuildGlslProgram(*gpu_, VehicleParticleVertexShader, VehicleParticleFragmentShader,
                                                "vehicle particles", error);
-    if (!vehicleParticleProgram_) return false;
-    vehicleParticleViewProjectionSlot_ = vehicleParticleProgram_->Uniform("uViewProjection");
-    vehicleParticleNativeRasterSlot_ = vehicleParticleProgram_->Uniform("uNativeRaster");
-    vehicleParticleAlphaCompareSlot_ = vehicleParticleProgram_->Uniform("uAlphaCompare");
-    vehicleParticleAlphaReferenceSlot_ = vehicleParticleProgram_->Uniform("uAlphaReference");
-    vehicleParticleStageOpsSlot_ = vehicleParticleProgram_->Uniform("uStageOps");
-    vehicleParticleStageResultSlot_ = vehicleParticleProgram_->Uniform("uStageResult");
-    vehicleParticleStageGeneratedSlot_ = vehicleParticleProgram_->Uniform("uStageGenerated");
-    vehicleParticleStageUvRowsSlot_ = vehicleParticleProgram_->Uniform("uStageUvRows");
-    vehicleParticleStageTexturesSlot_ = vehicleParticleProgram_->Uniform("uStageTextures");
-    vehicleParticleStageHasTextureSlot_ = vehicleParticleProgram_->Uniform("uStageHasTexture");
-    vehicleParticleStageD3dIsotropicLodSlot_ = vehicleParticleProgram_->Uniform("uStageD3dIsotropicLod");
-    vehicleParticleStageLodBiasSlot_ = vehicleParticleProgram_->Uniform("uStageLodBias");
-    vehicleParticleStageCountSlot_ = vehicleParticleProgram_->Uniform("uStageCount");
-    vehicleParticleTextureFactorSlot_ = vehicleParticleProgram_->Uniform("uTextureFactor");
-    vehicleParticleInverseViewportSlot_ = vehicleParticleProgram_->Uniform("uInverseViewport");
-    vehicleParticleEyePositionSlot_ = vehicleParticleProgram_->Uniform("uEyePosition");
-    vehicleParticleCameraBackSlot_ = vehicleParticleProgram_->Uniform("uCameraBack");
-    vehicleParticleTextureSlot_ = vehicleParticleProgram_->Uniform("uTexture");
-    vehicleParticleHasTextureSlot_ = vehicleParticleProgram_->Uniform("uHasTexture");
-    vehicleParticleD3dIsotropicLodSlot_ = vehicleParticleProgram_->Uniform("uD3dIsotropicLod");
-    vehicleParticleFixedFogSlot_ = vehicleParticleProgram_->Uniform("uFixedFog");
-    vehicleParticleFixedFogEndSlot_ = vehicleParticleProgram_->Uniform("uFixedFogEnd");
-    vehicleParticleFogColorSlot_ = vehicleParticleProgram_->Uniform("uFogColor");
+    if (!vehicleParticleProgram_.program) return false;
+    vehicleParticleProgram_.viewProjectionSlot = vehicleParticleProgram_.program->Uniform("uViewProjection");
+    vehicleParticleProgram_.nativeRasterSlot = vehicleParticleProgram_.program->Uniform("uNativeRaster");
+    vehicleParticleProgram_.alphaCompareSlot = vehicleParticleProgram_.program->Uniform("uAlphaCompare");
+    vehicleParticleProgram_.alphaReferenceSlot = vehicleParticleProgram_.program->Uniform("uAlphaReference");
+    vehicleParticleProgram_.stageOpsSlot = vehicleParticleProgram_.program->Uniform("uStageOps");
+    vehicleParticleProgram_.stageResultSlot = vehicleParticleProgram_.program->Uniform("uStageResult");
+    vehicleParticleProgram_.stageGeneratedSlot = vehicleParticleProgram_.program->Uniform("uStageGenerated");
+    vehicleParticleProgram_.stageUvRowsSlot = vehicleParticleProgram_.program->Uniform("uStageUvRows");
+    vehicleParticleProgram_.stageTexturesSlot = vehicleParticleProgram_.program->Uniform("uStageTextures");
+    vehicleParticleProgram_.stageHasTextureSlot = vehicleParticleProgram_.program->Uniform("uStageHasTexture");
+    vehicleParticleProgram_.stageD3dIsotropicLodSlot = vehicleParticleProgram_.program->Uniform("uStageD3dIsotropicLod");
+    vehicleParticleProgram_.stageLodBiasSlot = vehicleParticleProgram_.program->Uniform("uStageLodBias");
+    vehicleParticleProgram_.stageCountSlot = vehicleParticleProgram_.program->Uniform("uStageCount");
+    vehicleParticleProgram_.textureFactorSlot = vehicleParticleProgram_.program->Uniform("uTextureFactor");
+    vehicleParticleProgram_.inverseViewportSlot = vehicleParticleProgram_.program->Uniform("uInverseViewport");
+    vehicleParticleProgram_.eyePositionSlot = vehicleParticleProgram_.program->Uniform("uEyePosition");
+    vehicleParticleProgram_.cameraBackSlot = vehicleParticleProgram_.program->Uniform("uCameraBack");
+    vehicleParticleProgram_.textureSlot = vehicleParticleProgram_.program->Uniform("uTexture");
+    vehicleParticleProgram_.hasTextureSlot = vehicleParticleProgram_.program->Uniform("uHasTexture");
+    vehicleParticleProgram_.d3dIsotropicLodSlot = vehicleParticleProgram_.program->Uniform("uD3dIsotropicLod");
+    vehicleParticleProgram_.fixedFogSlot = vehicleParticleProgram_.program->Uniform("uFixedFog");
+    vehicleParticleProgram_.fixedFogEndSlot = vehicleParticleProgram_.program->Uniform("uFixedFogEnd");
+    vehicleParticleProgram_.fogColorSlot = vehicleParticleProgram_.program->Uniform("uFogColor");
     vk::SamplerDesc clamp;
     clamp.addressU = clamp.addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
     clamp.border = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -220,29 +220,29 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
     const glm::vec3 sortEye = glm::make_vec3(cameraPositionData);
     vk::DrawState &ds = MainState();
     const ParticlePassScope particlePassScope(ds);
-    ds.UseProgram(vehicleParticleProgram_.get());
+    ds.UseProgram(vehicleParticleProgram_.program.get());
     const bool nativeParticleRaster = true;
     auto particleProjection = glm::make_mat4(viewProjectionData);
     if (nativeParticleRaster)
         for (std::size_t column = 0; column < 4; ++column)
             particleProjection[column][2] = .5f *
                     (particleProjection[column][2] + particleProjection[column][3]);
-    ds.SetMatrix4(vehicleParticleViewProjectionSlot_, glm::value_ptr(particleProjection), 1, false);
-    ds.Set(vehicleParticleNativeRasterSlot_, nativeParticleRaster);
+    ds.SetMatrix4(vehicleParticleProgram_.viewProjectionSlot, glm::value_ptr(particleProjection), 1, false);
+    ds.Set(vehicleParticleProgram_.nativeRasterSlot, nativeParticleRaster);
     const auto viewport = ds.CurrentViewport();
     const std::int32_t particleViewport[4]{static_cast<std::int32_t>(viewport.x), static_cast<std::int32_t>(viewport.y),
                                            static_cast<std::int32_t>(viewport.width),
                                            static_cast<std::int32_t>(viewport.height)};
-    ds.Set(vehicleParticleInverseViewportSlot_, 1.0f / static_cast<float>(std::max(particleViewport[2], 1)), 1.0f / static_cast<float>(std::max(particleViewport[3], 1)));
-    ds.SetFloats(vehicleParticleEyePositionSlot_, cameraPositionData, 3u, 1);
+    ds.Set(vehicleParticleProgram_.inverseViewportSlot, 1.0f / static_cast<float>(std::max(particleViewport[2], 1)), 1.0f / static_cast<float>(std::max(particleViewport[3], 1)));
+    ds.SetFloats(vehicleParticleProgram_.eyePositionSlot, cameraPositionData, 3u, 1);
     const glm::vec3 cameraBack = -glm::normalize(glm::cross(
             glm::make_vec3(cameraRightData), glm::make_vec3(cameraUpData)));
-    ds.SetFloats(vehicleParticleCameraBackSlot_, glm::value_ptr(cameraBack), 3u, 1);
-    ds.Set(vehicleParticleFixedFogSlot_, fixedFog ? true
+    ds.SetFloats(vehicleParticleProgram_.cameraBackSlot, glm::value_ptr(cameraBack), 3u, 1);
+    ds.Set(vehicleParticleProgram_.fixedFogSlot, fixedFog ? true
                                                            : false);
-    ds.Set(vehicleParticleFixedFogEndSlot_, NativeVehicleParticleFixedFogEnd);
+    ds.Set(vehicleParticleProgram_.fixedFogEndSlot, NativeVehicleParticleFixedFogEnd);
     const glm::vec3 black(0.0f);
-    ds.SetFloats(vehicleParticleFogColorSlot_, fogColor != nullptr ? fogColor : glm::value_ptr(black), 3u, 1);
+    ds.SetFloats(vehicleParticleProgram_.fogColorSlot, fogColor != nullptr ? fogColor : glm::value_ptr(black), 3u, 1);
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     ds.BlendEnable(true);
     ds.BlendFunc(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
@@ -314,11 +314,11 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
                 static_cast<std::size_t>(textureIndex) < textures_.size();
         const auto address = textureAddresses[materialIndex];
         const vk::TextureId particleTexture = hasTexture ? textures_[static_cast<std::size_t>(textureIndex)].name : 0u;
-        if (!hasTexture || !address.clampU) ds.SetTexture(vehicleParticleTextureSlot_, particleTexture);
-        else ds.SetTexture(vehicleParticleTextureSlot_, particleTexture,
+        if (!hasTexture || !address.clampU) ds.SetTexture(vehicleParticleProgram_.textureSlot, particleTexture);
+        else ds.SetTexture(vehicleParticleProgram_.textureSlot, particleTexture,
                            address.clampV ? vehicleParticleClampSampler_ : vehicleParticleLineSampler_);
-        ds.Set(vehicleParticleHasTextureSlot_, hasTexture ? true : false);
-        ds.Set(vehicleParticleD3dIsotropicLodSlot_, hasTexture && address.d3dIsotropicLod
+        ds.Set(vehicleParticleProgram_.hasTextureSlot, hasTexture ? true : false);
+        ds.Set(vehicleParticleProgram_.d3dIsotropicLodSlot, hasTexture && address.d3dIsotropicLod
                             ? true : false);
         const vk::RingSpan particleVertices = ds.Stream(vertices.data(), vertices.size() * sizeof(VehicleParticleVertex));
         ds.Vertices() = vehicleParticleVertexInput_;
@@ -429,9 +429,9 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
                 ds.CullFace(((stateInput.passRenderState >> 8u) & 3u) == 1u ? VK_CULL_MODE_BACK_BIT
                                                                              : VK_CULL_MODE_FRONT_BIT);
             }
-            ds.Set(vehicleParticleAlphaCompareSlot_, passState.alphaTestEnabled ? passState.alpha.compare : 6);
-            ds.Set(vehicleParticleAlphaReferenceSlot_, passState.alpha.reference);
-            ds.Set(vehicleParticleFixedFogSlot_, fixedFog && (requirements & 0x2000u));
+            ds.Set(vehicleParticleProgram_.alphaCompareSlot, passState.alphaTestEnabled ? passState.alpha.compare : 6);
+            ds.Set(vehicleParticleProgram_.alphaReferenceSlot, passState.alpha.reference);
+            ds.Set(vehicleParticleProgram_.fixedFogSlot, fixedFog && (requirements & 0x2000u));
             bool drawn = false;
             if (material && !material->shaderPasses.empty() && particleAuthoredPasses_[materialIndex].empty())
                 std::fprintf(stderr,"particle missing authored pass material=%zu vertices=%zu\n",materialIndex,vertices.size());
@@ -518,12 +518,12 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
                             static_cast<std::int32_t>(stage->alpha), static_cast<std::int32_t>(stage->argument1),
                             static_cast<std::int32_t>(stage->argument2)};
                     const auto element = static_cast<std::uint32_t>(i);
-                    ds.SetInts(vehicleParticleStageOpsSlot_, ops.data(), 4u, 1u, element);
+                    ds.SetInts(vehicleParticleProgram_.stageOpsSlot, ops.data(), 4u, 1u, element);
                     const auto result = static_cast<std::int32_t>(stage->result);
-                    ds.SetInts(vehicleParticleStageResultSlot_, &result, 1u, 1u, element);
+                    ds.SetInts(vehicleParticleProgram_.stageResultSlot, &result, 1u, 1u, element);
                     const auto generator = application.generatedUv & 255u;
                     const std::int32_t generated = generator != 0u;
-                    ds.SetInts(vehicleParticleStageGeneratedSlot_, &generated, 1u, 1u, element);
+                    ds.SetInts(vehicleParticleProgram_.stageGeneratedSlot, &generated, 1u, 1u, element);
                     const auto definition = generator ? 152u : 149u;
                     NativeAuthoredWords rows[2]{};
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
@@ -571,23 +571,23 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
                         }
                         std::fputc('\n', stderr);
                     }
-                    ds.SetFloats(vehicleParticleStageUvRowsSlot_, reinterpret_cast<const float *>(rows), 4u, 2u,
+                    ds.SetFloats(vehicleParticleProgram_.stageUvRowsSlot, reinterpret_cast<const float *>(rows), 4u, 2u,
                                  element * 2u);
                     ParticleBitmapBinding binding;
                     for (std::size_t j = 0; j < material->bitmaps.size(); ++j)
                         if (material->bitmaps[j].shaderTextureApplyIndex == i) binding = particleBitmapBindings_[materialIndex][j];
-                    ds.SetTexture(vehicleParticleStageTexturesSlot_,
+                    ds.SetTexture(vehicleParticleProgram_.stageTexturesSlot,
                                   binding.texture >= 0 ? textures_[binding.texture].name : 0u, binding.sampler, element);
                     const std::int32_t hasTexture = binding.texture >= 0;
-                    ds.SetInts(vehicleParticleStageHasTextureSlot_, &hasTexture, 1u, 1u, element);
+                    ds.SetInts(vehicleParticleProgram_.stageHasTextureSlot, &hasTexture, 1u, 1u, element);
                     const std::int32_t isotropic = binding.d3dIsotropicLod;
-                    ds.SetInts(vehicleParticleStageD3dIsotropicLodSlot_, &isotropic, 1u, 1u, element);
-                    ds.SetFloats(vehicleParticleStageLodBiasSlot_, &binding.lodBias, 1u, 1u, element);
+                    ds.SetInts(vehicleParticleProgram_.stageD3dIsotropicLodSlot, &isotropic, 1u, 1u, element);
+                    ds.SetFloats(vehicleParticleProgram_.stageLodBiasSlot, &binding.lodBias, 1u, 1u, element);
                     ++count;
                 }
-                ds.Set(vehicleParticleStageCountSlot_, static_cast<std::int32_t>(count));
+                ds.Set(vehicleParticleProgram_.stageCountSlot, static_cast<std::int32_t>(count));
                 const auto factor = material ? material->shaderTextureOperationConstant : 0xffffffffu;
-                ds.Set(vehicleParticleTextureFactorSlot_, ((factor >> 16u) & 255u) / 255.0f, ((factor >> 8u) & 255u) / 255.0f, (factor & 255u) / 255.0f, (factor >> 24u) / 255.0f);
+                ds.Set(vehicleParticleProgram_.textureFactorSlot, ((factor >> 16u) & 255u) / 255.0f, ((factor >> 8u) & 255u) / 255.0f, (factor & 255u) / 255.0f, (factor >> 24u) / 255.0f);
                 if (stagesReady) {
                     NativeMainRasterScope raster(ds, nativeParticleRaster,
                             particleViewport[2], particleViewport[3]);
@@ -613,7 +613,7 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
     ds.DepthClamp(false);
     ds.BlendEquation(VK_BLEND_OP_ADD);
     ds.DepthWrite(true);
-    ds.UseProgram(program_.get());
+    ds.UseProgram(worldProgram_.program.get());
 }
 
 void Renderer::DrawVehicleParticles(

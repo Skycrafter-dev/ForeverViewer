@@ -1013,18 +1013,18 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                         const auto need = [&](std::uint32_t bit, const vk::Constant &slot, std::uint32_t bytes) {
                             if ((hot.set & bit) != 0u && inRecord(*records, slot, bytes) == ~0u) gpu = false;
                         };
-                        need(V::VisualProjection, visualProjectionSlot_, 64u);
-                        need(V::FogPlane, nativeFogPlaneSlot_, 16u);
-                        need(V::CloudUvRows, cloudUvRowsSlot_, 16u);
-                        need(V::MaterialAnimation, materialAnimationSlot_, 8u);
-                        need(V::CloudPhase, cloudPhaseSlot_, 4u);
-                        need(V::SlotEye, vdepEyeVisualSlot_, 12u);
-                        need(V::VDepTreeMipMaxZ, vdepTreeMipMaxZSlot_, 4u);
-                        need(V::SubVisual, subVisualWeightSlot_, 4u);
-                        need(V::Specular, specularEyeVisualSlot_, 12u);
-                        need(V::Specular, specularLightDirectionVisualSlot_, 12u);
-                        need(V::Specular, specularVisualToLightSlot_, 44u);
-                        need(V::TerrainUvRows, terrainUvRowsSlot_, 7u * terrainUvRowsSlot_.arrayStride + 16u);
+                        need(V::VisualProjection, worldProgram_.visualProjectionSlot, 64u);
+                        need(V::FogPlane, worldProgram_.nativeFogPlaneSlot, 16u);
+                        need(V::CloudUvRows, worldProgram_.cloudUvRowsSlot, 16u);
+                        need(V::MaterialAnimation, worldProgram_.materialAnimationSlot, 8u);
+                        need(V::CloudPhase, worldProgram_.cloudPhaseSlot, 4u);
+                        need(V::SlotEye, worldProgram_.vdepEyeVisualSlot, 12u);
+                        need(V::VDepTreeMipMaxZ, worldProgram_.vdepTreeMipMaxZSlot, 4u);
+                        need(V::SubVisual, worldProgram_.subVisualWeightSlot, 4u);
+                        need(V::Specular, worldProgram_.specularEyeVisualSlot, 12u);
+                        need(V::Specular, worldProgram_.specularLightDirectionVisualSlot, 12u);
+                        need(V::Specular, worldProgram_.specularVisualToLightSlot, 44u);
+                        need(V::TerrainUvRows, worldProgram_.terrainUvRowsSlot, 7u * worldProgram_.terrainUvRowsSlot.arrayStride + 16u);
                         const std::uint32_t spanIndex = recording.runs[recorded.run].span;
                         auto &owner = spanOwner[spanIndex];
                         const std::array<std::uint32_t, 3> mine = spanKeyOf(index);
@@ -1260,28 +1260,28 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         };
         using V = WorldDynamicValues;
         if ((values.set & V::CameraPosition) != 0u) {
-            block.SetFloats(cameraPositionSlot_, values.cameraPosition.data(), 3u, 1);
-            touch(cameraPositionSlot_, 12u);
+            block.SetFloats(worldProgram_.cameraPositionSlot, values.cameraPosition.data(), 3u, 1);
+            touch(worldProgram_.cameraPositionSlot, 12u);
         }
         if ((values.set & V::WaterReflectionProjection) != 0u) {
-            block.SetFloats(waterReflectionProjectionSlot_, values.waterReflection.data(), 4u, 3);
-            touch(waterReflectionProjectionSlot_, rows(waterReflectionProjectionSlot_, 3u));
+            block.SetFloats(worldProgram_.waterReflectionProjectionSlot, values.waterReflection.data(), 4u, 3);
+            touch(worldProgram_.waterReflectionProjectionSlot, rows(worldProgram_.waterReflectionProjectionSlot, 3u));
         }
         if ((values.set & V::WaterRefractionProjection) != 0u) {
-            block.SetFloats(waterRefractionProjectionSlot_, values.waterRefraction.data(), 4u, 3);
-            touch(waterRefractionProjectionSlot_, rows(waterRefractionProjectionSlot_, 3u));
+            block.SetFloats(worldProgram_.waterRefractionProjectionSlot, values.waterRefraction.data(), 4u, 3);
+            touch(worldProgram_.waterRefractionProjectionSlot, rows(worldProgram_.waterRefractionProjectionSlot, 3u));
         }
         if ((values.set & V::ViewProjection) != 0u) {
-            block.SetMatrix4(viewProjectionSlot_, values.viewProjection.data(), 1, false);
-            touch(viewProjectionSlot_, 3u * std::max(viewProjectionSlot_.matrixStride, 16u) + 16u);
+            block.SetMatrix4(worldProgram_.viewProjectionSlot, values.viewProjection.data(), 1, false);
+            touch(worldProgram_.viewProjectionSlot, 3u * std::max(worldProgram_.viewProjectionSlot.matrixStride, 16u) + 16u);
         }
         if ((values.set & V::TunnelEye) != 0u) {
-            block.SetFloats(tunnelEyeVisualSlot_, values.tunnelEye.data(), 3u, 1);
-            touch(tunnelEyeVisualSlot_, 12u);
+            block.SetFloats(worldProgram_.tunnelEyeVisualSlot, values.tunnelEye.data(), 3u, 1);
+            touch(worldProgram_.tunnelEyeVisualSlot, 12u);
         }
         if ((values.set & V::VDepViewProjection) != 0u) {
-            block.SetMatrix4(vdepViewProjectionSlot_, values.vdepViewProjection.data(), 1, false);
-            touch(vdepViewProjectionSlot_, 3u * std::max(vdepViewProjectionSlot_.matrixStride, 16u) + 16u);
+            block.SetMatrix4(worldProgram_.vdepViewProjectionSlot, values.vdepViewProjection.data(), 1, false);
+            touch(worldProgram_.vdepViewProjectionSlot, 3u * std::max(worldProgram_.vdepViewProjectionSlot.matrixStride, 16u) + 16u);
         }
     };
     const auto spanValuesOf = [](const WorldDynamicValues &values, ResidentSpanValues &out) {
@@ -2060,19 +2060,19 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                     }
                     return ~0u;
                 };
-                const std::uint32_t rows = inRecord(cloudUvRowsSlot_, 16u);
+                const std::uint32_t rows = inRecord(worldProgram_.cloudUvRowsSlot, 16u);
                 const std::uint32_t words[vk::ResidentCommands::ProgramTableWords] = {
-                        inRecord(visualProjectionSlot_, 64u), inRecord(nativeFogPlaneSlot_, 16u), rows,
-                        cloudUvRowsSlot_.arrayStride, inRecord(materialAnimationSlot_, 8u),
-                        inRecord(cloudPhaseSlot_, 4u), inRecord(vdepEyeVisualSlot_, 12u),
-                        inRecord(vdepTreeMipMaxZSlot_, 4u), inRecord(subVisualWeightSlot_, 4u),
-                        inRecord(specularEyeVisualSlot_, 12u), inRecord(terrainUvRowsSlot_, 16u),
-                        terrainUvRowsSlot_.arrayStride,
+                        inRecord(worldProgram_.visualProjectionSlot, 64u), inRecord(worldProgram_.nativeFogPlaneSlot, 16u), rows,
+                        worldProgram_.cloudUvRowsSlot.arrayStride, inRecord(worldProgram_.materialAnimationSlot, 8u),
+                        inRecord(worldProgram_.cloudPhaseSlot, 4u), inRecord(worldProgram_.vdepEyeVisualSlot, 12u),
+                        inRecord(worldProgram_.vdepTreeMipMaxZSlot, 4u), inRecord(worldProgram_.subVisualWeightSlot, 4u),
+                        inRecord(worldProgram_.specularEyeVisualSlot, 12u), inRecord(worldProgram_.terrainUvRowsSlot, 16u),
+                        worldProgram_.terrainUvRowsSlot.arrayStride,
                         // The block values' offsets in its constant block (as writeSpanValues).
-                        blockOffset(cameraPositionSlot_), blockOffset(waterReflectionProjectionSlot_),
-                        waterReflectionProjectionSlot_.arrayStride, blockOffset(waterRefractionProjectionSlot_),
-                        waterRefractionProjectionSlot_.arrayStride, blockOffset(viewProjectionSlot_),
-                        blockOffset(tunnelEyeVisualSlot_), blockOffset(vdepViewProjectionSlot_), ~0u, ~0u, ~0u, ~0u,
+                        blockOffset(worldProgram_.cameraPositionSlot), blockOffset(worldProgram_.waterReflectionProjectionSlot),
+                        worldProgram_.waterReflectionProjectionSlot.arrayStride, blockOffset(worldProgram_.waterRefractionProjectionSlot),
+                        worldProgram_.waterRefractionProjectionSlot.arrayStride, blockOffset(worldProgram_.viewProjectionSlot),
+                        blockOffset(worldProgram_.tunnelEyeVisualSlot), blockOffset(worldProgram_.vdepViewProjectionSlot), ~0u, ~0u, ~0u, ~0u,
                         0u, 0u, 0u, 0u, 0u, ~0u, ~0u, ~0u};
                 programWords.insert(programWords.end(), std::begin(words), std::end(words));
                 // The window's start values this frame, and the words

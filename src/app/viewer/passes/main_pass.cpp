@@ -341,7 +341,7 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
         ds.DepthTest(false);
         ds.DepthWrite(true);
         ds.DepthCompare(VK_COMPARE_OP_LESS);
-        ds.UseProgram(vehicleShadowBlurProgram_.get());
+        ds.UseProgram(vehicleShadowPrograms_.blurProgram.get());
         ds.Vertices() = vehicleShadowVertexInput_;
         ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
         ds.Viewport(0.0f, 0.0f, static_cast<float>(ShadowSize), static_cast<float>(ShadowSize));
@@ -455,7 +455,7 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
     gpu_->CopyImage(gpu_->ImageOf(sceneDepthTexture_), 0u, 0u, 0, 0, gpu_->ImageOf(backgroundDepthTexture_), 0u, 0u,
                     0, 0, static_cast<std::uint32_t>(frame.width), static_cast<std::uint32_t>(frame.height),
                     VK_IMAGE_ASPECT_DEPTH_BIT);
-    ds.Set(backgroundDepthReadySlot_, true);
+    ds.Set(worldProgram_.backgroundDepthReadySlot, true);
     ds.BlendEnable(true);
     ds.BlendFunc(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
     // The native real-key queue mixes world providers, vehicle and clouds.

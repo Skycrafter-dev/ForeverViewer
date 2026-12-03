@@ -57,22 +57,22 @@ SceneFxOutput Renderer::DrawSceneFx(vk::DrawState &ds, const FrameContext &frame
                 1e-5f);
         gpu_->SetTarget(TextureTarget(*gpu_, depthBlurTexture_));
         ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(frame.width), static_cast<float>(frame.height));
-        ds.UseProgram(depthBlurProgram_.get());
-        ds.SetTexture(depthBlurDepthTextureSlot_, sceneDepthTexture_);
-        ds.Set(depthBlurNearFarSlot_, frame.camera.nearDistance, frame.camera.farDistance);
-        ds.Set(depthBlurFocusScaleSlot_, focusDistance, focalScale);
+        ds.UseProgram(postProgram_.depthBlurProgram.get());
+        ds.SetTexture(postProgram_.depthBlurDepthTextureSlot, sceneDepthTexture_);
+        ds.Set(postProgram_.depthBlurNearFarSlot, frame.camera.nearDistance, frame.camera.farDistance);
+        ds.Set(postProgram_.depthBlurFocusScaleSlot, focusDistance, focalScale);
         ds.Draw(3u);
 
         gpu_->SetTarget(TextureTarget(*gpu_, depthOfFieldTexture_));
         ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(frame.width), static_cast<float>(frame.height));
-        ds.UseProgram(postProgram_.get());
+        ds.UseProgram(postProgram_.program.get());
         // CSceneFxDepthOfField::CreateShaders assigns filtering mode zero to
         // the MRT scene-color sampler as well as DepthBlur.
         vk::SamplerDesc pointScene = gpu_->Sampling(foggedSceneTexture);
         pointScene.minFilter = pointScene.magFilter = VK_FILTER_NEAREST;
-        ds.SetTexture(postSceneTextureSlot_, foggedSceneTexture, pointScene);
-        ds.SetTexture(postDepthTextureSlot_, depthBlurTexture_);
-        ds.Set(postTexelSizeSlot_, 1.0f / frame.width, 1.0f / frame.height);
+        ds.SetTexture(postProgram_.sceneTextureSlot, foggedSceneTexture, pointScene);
+        ds.SetTexture(postProgram_.depthTextureSlot, depthBlurTexture_);
+        ds.Set(postProgram_.texelSizeSlot, 1.0f / frame.width, 1.0f / frame.height);
         if (frame.diagnostics.diagnostics) {
             static bool loggedDepthOfFieldFrame = false;
             if (!loggedDepthOfFieldFrame) {
@@ -86,24 +86,24 @@ SceneFxOutput Renderer::DrawSceneFx(vk::DrawState &ds, const FrameContext &frame
                 loggedDepthOfFieldFrame = true;
             }
         }
-        ds.Set(postMaximumCocSlot_, depthOfFieldMaximumCoc_);
-        ds.Set(postEffectsEnabledSlot_, true);
+        ds.Set(postProgram_.maximumCocSlot, depthOfFieldMaximumCoc_);
+        ds.Set(postProgram_.effectsEnabledSlot, true);
         ds.Draw(3u);
         sceneFxTexture = depthOfFieldTexture_;
     }
     const bool runColorsComposite = postEffectsEnabled_ &&
             (renderBloom || renderColors);
     if (runColorsComposite) {
-        ds.UseProgram(bloomProgram_.get());
+        ds.UseProgram(postProgram_.bloomProgram.get());
         const auto bloomPass = [&](vk::TextureId source, vk::TextureId destination,
                                    bool extract, bool horizontal,
                                    float sourceWidth, float sourceHeight) {
             gpu_->SetTarget(TextureTarget(*gpu_, destination));
             ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(bloomTargetWidth_), static_cast<float>(bloomTargetHeight_));
-            ds.SetTexture(bloomSourceTextureSlot_, source);
-            ds.Set(bloomTexelSizeSlot_, 1.0f / sourceWidth, 1.0f / sourceHeight);
-            ds.Set(bloomExtractSlot_, extract ? true : false);
-            ds.Set(bloomHorizontalSlot_, horizontal ? true : false);
+            ds.SetTexture(postProgram_.bloomSourceTextureSlot, source);
+            ds.Set(postProgram_.bloomTexelSizeSlot, 1.0f / sourceWidth, 1.0f / sourceHeight);
+            ds.Set(postProgram_.bloomExtractSlot, extract ? true : false);
+            ds.Set(postProgram_.bloomHorizontalSlot, horizontal ? true : false);
             ds.Draw(3u);
         };
         if (renderBloom) {
@@ -186,16 +186,16 @@ SceneFxOutput Renderer::DrawSceneFx(vk::DrawState &ds, const FrameContext &frame
 
         gpu_->SetTarget(TextureTarget(*gpu_, colorsTexture_));
         ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(frame.width), static_cast<float>(frame.height));
-        ds.UseProgram(colorsProgram_.get());
-        ds.SetTexture(colorsSceneTextureSlot_, sceneFxTexture);
-        ds.SetTexture(colorsBloomTextureSlot_, bloomTextures_[0]);
-        ds.SetTexture(colorsDepthTextureSlot_, sceneDepthTexture_);
-        ds.Set(colorsNearFarSlot_, frame.camera.nearDistance, frame.camera.farDistance);
-        ds.Set(colorsDepthRangeSlot_, 100.0f, 1000.0f);
-        ds.SetFloats(colorsContrastSlot_, colorsValues.contrast.data(), 3u, 1);
-        ds.SetFloats(colorsContrastFarSlot_, colorsValues.contrast.data(), 3u, 1);
-        ds.SetFloats(colorsLinearRowsSlot_, colorsValues.linearRows.data(), 4u, 3);
-        ds.SetFloats(colorsLinearFarRowsSlot_, colorsValues.linearRows.data(), 4u, 3);
+        ds.UseProgram(postProgram_.colorsProgram.get());
+        ds.SetTexture(postProgram_.colorsSceneTextureSlot, sceneFxTexture);
+        ds.SetTexture(postProgram_.colorsBloomTextureSlot, bloomTextures_[0]);
+        ds.SetTexture(postProgram_.colorsDepthTextureSlot, sceneDepthTexture_);
+        ds.Set(postProgram_.colorsNearFarSlot, frame.camera.nearDistance, frame.camera.farDistance);
+        ds.Set(postProgram_.colorsDepthRangeSlot, 100.0f, 1000.0f);
+        ds.SetFloats(postProgram_.colorsContrastSlot, colorsValues.contrast.data(), 3u, 1);
+        ds.SetFloats(postProgram_.colorsContrastFarSlot, colorsValues.contrast.data(), 3u, 1);
+        ds.SetFloats(postProgram_.colorsLinearRowsSlot, colorsValues.linearRows.data(), 4u, 3);
+        ds.SetFloats(postProgram_.colorsLinearFarRowsSlot, colorsValues.linearRows.data(), 4u, 3);
         ds.Draw(3u);
     }
     return {sceneFxTexture, runColorsComposite};

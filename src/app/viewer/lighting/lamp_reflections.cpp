@@ -27,7 +27,7 @@ namespace sandbox = forevervalidator::experimental;
 // intensity * (1 - d^2 / D^2); additive by destination alpha, which only
 // the projector receivers' CSpecL programs write (LightReflect * gloss).
 void Renderer::ClearLampReflectionMask() {
-    if (!lampReflectionProgram_) return;
+    if (!lampReflectionProgram_.program) return;
     struct Vertex {
         glm::vec3 position;
         glm::vec4 color;
@@ -39,9 +39,9 @@ void Renderer::ClearLampReflectionMask() {
     vk::DrawState &ds = MainState();
     const auto saved = ds.Save();
     const glm::mat4 identity(1.0f);
-    ds.UseProgram(lampReflectionProgram_.get());
-    ds.SetMatrix4(lampReflectionViewProjectionSlot_, glm::value_ptr(identity), 1, false);
-    ds.SetTexture(lampReflectionTextureSlot_, defaultFlareTexture_);
+    ds.UseProgram(lampReflectionProgram_.program.get());
+    ds.SetMatrix4(lampReflectionProgram_.viewProjectionSlot, glm::value_ptr(identity), 1, false);
+    ds.SetTexture(lampReflectionProgram_.textureSlot, defaultFlareTexture_);
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     ds.ColorMask(false, false, false, true);
     ds.BlendEnable(true);
@@ -58,7 +58,7 @@ void Renderer::ClearLampReflectionMask() {
 
 void Renderer::DrawLampReflections(const glm::mat4 &viewProjection, const glm::vec3 &eye, const glm::vec3 &right,
                                    const glm::vec3 &up, const glm::vec3 &forward) {
-    if (!lampReflectionProgram_ || scene_ == nullptr) return;
+    if (!lampReflectionProgram_.program || scene_ == nullptr) return;
     struct Vertex {
         glm::vec3 position;
         glm::vec4 color;
@@ -129,9 +129,9 @@ void Renderer::DrawLampReflections(const glm::mat4 &viewProjection, const glm::v
     if (vertices.empty()) return;
     vk::DrawState &ds = MainState();
     const auto saved = ds.Save();
-    ds.UseProgram(lampReflectionProgram_.get());
-    ds.SetMatrix4(lampReflectionViewProjectionSlot_, glm::value_ptr(viewProjection), 1, false);
-    ds.SetTexture(lampReflectionTextureSlot_, defaultFlareTexture_);
+    ds.UseProgram(lampReflectionProgram_.program.get());
+    ds.SetMatrix4(lampReflectionProgram_.viewProjectionSlot, glm::value_ptr(viewProjection), 1, false);
+    ds.SetTexture(lampReflectionProgram_.textureSlot, defaultFlareTexture_);
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     ds.BlendEnable(true);
     ds.BlendFuncSeparate(VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE);

@@ -121,21 +121,21 @@ bool Renderer::CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext 
             }
             const glm::vec3 lightUp = glm::normalize(
                     glm::cross(lightRight, lightForward));
-            ds.UseProgram(cloudLightOccProgram_.get());
-            ds.Set(cloudLightOccInverseViewportSlot_, 1.0f / static_cast<float>(cloudLightOccTargetSize_), 1.0f / static_cast<float>(cloudLightOccTargetSize_));
-            ds.SetFloats(cloudLightOccCameraPositionSlot_, glm::value_ptr(frame.camera.position), 3u, 1);
+            ds.UseProgram(cloudLightOccProgram_.program.get());
+            ds.Set(cloudLightOccProgram_.inverseViewportSlot, 1.0f / static_cast<float>(cloudLightOccTargetSize_), 1.0f / static_cast<float>(cloudLightOccTargetSize_));
+            ds.SetFloats(cloudLightOccProgram_.cameraPositionSlot, glm::value_ptr(frame.camera.position), 3u, 1);
             // TexRender_LightOcc expands the point clouds with the light
             // camera's billboard basis, not the race camera's view basis.
-            ds.SetFloats(cloudLightOccCameraRightSlot_, glm::value_ptr(lightRight), 3u, 1);
-            ds.SetFloats(cloudLightOccCameraUpSlot_, glm::value_ptr(lightUp), 3u, 1);
-            ds.SetFloats(cloudLightOccRightSlot_, glm::value_ptr(lightRight), 3u, 1);
-            ds.SetFloats(cloudLightOccUpSlot_, glm::value_ptr(lightUp), 3u, 1);
-            ds.SetFloats(cloudLightOccForwardSlot_, glm::value_ptr(lightForward), 3u, 1);
-            ds.Set(cloudLightOccCotHalfFovSlot_, lightOccProjectionScales.producer);
-            ds.Set(cloudLightOccUnderBlendSlot_, lightOccParameters.underBlend);
+            ds.SetFloats(cloudLightOccProgram_.cameraRightSlot, glm::value_ptr(lightRight), 3u, 1);
+            ds.SetFloats(cloudLightOccProgram_.cameraUpSlot, glm::value_ptr(lightUp), 3u, 1);
+            ds.SetFloats(cloudLightOccProgram_.rightSlot, glm::value_ptr(lightRight), 3u, 1);
+            ds.SetFloats(cloudLightOccProgram_.upSlot, glm::value_ptr(lightUp), 3u, 1);
+            ds.SetFloats(cloudLightOccProgram_.forwardSlot, glm::value_ptr(lightForward), 3u, 1);
+            ds.Set(cloudLightOccProgram_.cotHalfFovSlot, lightOccProjectionScales.producer);
+            ds.Set(cloudLightOccProgram_.underBlendSlot, lightOccParameters.underBlend);
             // Native events 771..813 bind the same non-anisotropic sampler
             // resource 435 here as CloudsPC2 later uses for the atlas.
-            ds.SetTexture(cloudLightOccAtlasTextureSlot_, textures_[atlasIndex].name, cloudAtlasSampler_);
+            ds.SetTexture(cloudLightOccProgram_.atlasTextureSlot, textures_[atlasIndex].name, cloudAtlasSampler_);
             ds.BlendEnable(true);
             ds.BlendFunc(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
             ds.CullEnable(false);
@@ -314,22 +314,22 @@ bool Renderer::CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext 
                 const auto &sourceMesh = scene_->meshes[instance->meshIndex];
                 const glm::mat4 &model = draw.model;
                 const bool preparedSprite = mesh.spritePositionStream;
-                ds.Set(cloudLightOccSpritePreparedSlot_, preparedSprite);
-                ds.SetFloats(cloudLightOccFadeBoundsMinimumSlot_, glm::value_ptr(draw.fadeMinimum), 3u, 1);
-                ds.SetFloats(cloudLightOccFadeBoundsInverseExtentSlot_, glm::value_ptr(draw.inverseExtent), 3u, 1);
-                ds.SetMatrix4(cloudLightOccModelSlot_, glm::value_ptr(model), 1, false);
+                ds.Set(cloudLightOccProgram_.spritePreparedSlot, preparedSprite);
+                ds.SetFloats(cloudLightOccProgram_.fadeBoundsMinimumSlot, glm::value_ptr(draw.fadeMinimum), 3u, 1);
+                ds.SetFloats(cloudLightOccProgram_.fadeBoundsInverseExtentSlot, glm::value_ptr(draw.inverseExtent), 3u, 1);
+                ds.SetMatrix4(cloudLightOccProgram_.modelSlot, glm::value_ptr(model), 1, false);
                 // Sprites whose quads hold one point expand on the GPU.
                 const bool spriteExpand = preparedSprite && mesh.spriteShared;
-                ds.Set(cloudLightOccSpriteExpandSlot_, spriteExpand);
+                ds.Set(cloudLightOccProgram_.spriteExpandSlot, spriteExpand);
                 if (preparedSprite) {
                     const auto &modelView = draw.modelView;
                     // Native matrices are row-major; transpose only their GL upload.
-                    ds.SetMatrix4(cloudLightOccVisualProjectionSlot_, draw.clip.data(), 1, true);
+                    ds.SetMatrix4(cloudLightOccProgram_.visualProjectionSlot, draw.clip.data(), 1, true);
                     const auto axes = NativeSpriteGeometry::Initialize(modelView, 0x43u, 1u);
                     if (spriteExpand) {
                         const std::array<float, 8> spriteAxes{axes.height[0], axes.height[1], axes.height[2], 0.0f,
                                                               axes.width[0], axes.width[1], axes.width[2], 0.0f};
-                        ds.SetFloats(cloudLightOccSpriteAxesSlot_, spriteAxes.data(), 4u, 2);
+                        ds.SetFloats(cloudLightOccProgram_.spriteAxesSlot, spriteAxes.data(), 4u, 2);
                     }
                     std::vector<NativeSpriteGeometry::Vector> positions(spriteExpand ? 0u : sourceMesh.vertices.size());
                     constexpr std::array<unsigned, 4> PerimeterToNative{0u, 1u, 3u, 2u};
@@ -360,8 +360,8 @@ bool Renderer::CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext 
                 ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
                 ds.DrawIndexed(mesh.indexCount);
             }
-            ds.UseProgram(cloudLightOccCopyProgram_.get());
-            ds.SetTexture(cloudLightOccCopyTextureSlot_, textures_[maskIndex].name);
+            ds.UseProgram(cloudLightOccProgram_.copyProgram.get());
+            ds.SetTexture(cloudLightOccProgram_.copyTextureSlot, textures_[maskIndex].name);
             ds.Vertices() = cloudLightOccVertexInput_;
             ds.BlendEnable(true);
             ds.BlendFunc(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO);
@@ -420,12 +420,12 @@ bool Renderer::CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext 
             ds.DepthTest(true);
             ds.DepthWrite(true);
             ds.BlendEnable(false);
-            ds.UseProgram(program_.get());
-            ds.Set(inverseViewportSlot_, 1.0f / static_cast<float>(frame.width), 1.0f / static_cast<float>(frame.height));
-            ds.SetMatrix4(cloudLightOccProjectionSlot_, glm::value_ptr(frame.legacyCloudLightOccProjection), 1, false);
+            ds.UseProgram(worldProgram_.program.get());
+            ds.Set(worldProgram_.inverseViewportSlot, 1.0f / static_cast<float>(frame.width), 1.0f / static_cast<float>(frame.height));
+            ds.SetMatrix4(worldProgram_.cloudLightOccProjectionSlot, glm::value_ptr(frame.legacyCloudLightOccProjection), 1, false);
             // Constant 47 reads the active directional light's base RGB and
             // retained weather parameter, with factor 1 (009ba060).
-            ds.SetFloats(cloudLightOccColorSlot_, cloudLightOccColor_, 3u, 1);
+            ds.SetFloats(worldProgram_.cloudLightOccColorSlot, cloudLightOccColor_, 3u, 1);
         }
     }
     return cloudLightOccReady;

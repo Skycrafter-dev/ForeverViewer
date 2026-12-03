@@ -45,15 +45,15 @@ vk::TextureId Renderer::DrawParticlesAndFog(vk::DrawState &ds, const FrameContex
             }
             gpu_->SetTarget(fogTarget);
             ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(frame.width), static_cast<float>(frame.height));
-            ds.UseProgram(fogProgram_.get());
-            ds.SetTexture(fogSceneTextureSlot_, sceneColorTexture_);
-            ds.SetTexture(fogDepthTextureSlot_, sceneDepthTexture_);
-            ds.Set(fogNearFarSlot_, frame.camera.nearDistance, frame.camera.farDistance);
-            ds.Set(fogRangeDensitySlot_, fogStart, fogEnd, fogDensity);
-            ds.SetFloats(fogColorSlot_, frame.fog.packedColor.data(), 3u, 1);
+            ds.UseProgram(fogProgram_.program.get());
+            ds.SetTexture(fogProgram_.sceneTextureSlot, sceneColorTexture_);
+            ds.SetTexture(fogProgram_.depthTextureSlot, sceneDepthTexture_);
+            ds.Set(fogProgram_.nearFarSlot, frame.camera.nearDistance, frame.camera.farDistance);
+            ds.Set(fogProgram_.rangeDensitySlot, fogStart, fogEnd, fogDensity);
+            ds.SetFloats(fogProgram_.colorSlot, frame.fog.packedColor.data(), 3u, 1);
             // Linear world fog already ran before each RGBA8 material store.
             // Keep this copy boundary for the fog-disabled particle groups.
-            ds.Set(fogModeSlot_, frame.fog.worldEnabled ? 0 : fogMode);
+            ds.Set(fogProgram_.modeSlot, frame.fog.worldEnabled ? 0 : fogMode);
             ds.Draw(3u);
             foggedSceneTexture = fogTexture_;
             if (CACHED_GETENV("FOREVERVIEWER_FOG_DIAGNOSTICS") != nullptr) {

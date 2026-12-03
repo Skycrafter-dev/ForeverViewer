@@ -218,14 +218,14 @@ std::vector<u32> Utf8CodePoints(const std::string &text) {
 }  // namespace
 
 bool Renderer::BuildHudProgram(std::string *error) {
-    hudProgram_ = BuildGlslProgram(*gpu_, HudVertexShader, HudFragmentShader, "hud", error);
-    if (!hudProgram_) return false;
-    hudTextureSlot_ = hudProgram_->Uniform("uTexture");
-    hudHasTextureSlot_ = hudProgram_->Uniform("uHasTexture");
-    hudFontSupersampleSlot_ = hudProgram_->Uniform("uFontSupersample");
-    hudColorSlot_ = hudProgram_->Uniform("uColor");
-    hudSizeSlot_ = hudProgram_->Uniform("uSize");
-    hudRadiusSlot_ = hudProgram_->Uniform("uRadius");
+    hudProgram_.program = BuildGlslProgram(*gpu_, HudVertexShader, HudFragmentShader, "hud", error);
+    if (!hudProgram_.program) return false;
+    hudProgram_.textureSlot = hudProgram_.program->Uniform("uTexture");
+    hudProgram_.hasTextureSlot = hudProgram_.program->Uniform("uHasTexture");
+    hudProgram_.fontSupersampleSlot = hudProgram_.program->Uniform("uFontSupersample");
+    hudProgram_.colorSlot = hudProgram_.program->Uniform("uColor");
+    hudProgram_.sizeSlot = hudProgram_.program->Uniform("uSize");
+    hudProgram_.radiusSlot = hudProgram_.program->Uniform("uRadius");
     // HUD quads stream from the frame ring (see DrawHudQuad).
     hudVertexInput_.Clear();
     hudVertexInput_.Binding(0u, VK_NULL_HANDLE, 0u, sizeof(HudVertex));
@@ -304,15 +304,15 @@ void Renderer::DrawHudQuad(
     const vk::RingSpan stream = ds.Stream(vertices.data(), sizeof(vertices));
     ds.Vertices() = hudVertexInput_;
     ds.Vertices().Binding(0u, stream.buffer, stream.offset, sizeof(HudVertex));
-    ds.SetFloats(hudColorSlot_, color, 4u, 1);
-    ds.Set(hudSizeSlot_, width, height);
-    ds.Set(hudRadiusSlot_, radius);
-    ds.Set(hudHasTextureSlot_, texture != 0u ? true : false);
+    ds.SetFloats(hudProgram_.colorSlot, color, 4u, 1);
+    ds.Set(hudProgram_.sizeSlot, width, height);
+    ds.Set(hudProgram_.radiusSlot, radius);
+    ds.Set(hudProgram_.hasTextureSlot, texture != 0u ? true : false);
     const bool supersampleFont = texture == ledFontTexture_ ||
             std::find(unitedFontTextures_.begin(), unitedFontTextures_.end(),
                       texture) != unitedFontTextures_.end();
-    ds.Set(hudFontSupersampleSlot_, supersampleFont);
-    ds.SetTexture(hudTextureSlot_, texture);
+    ds.Set(hudProgram_.fontSupersampleSlot, supersampleFont);
+    ds.SetTexture(hudProgram_.textureSlot, texture);
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     ds.Draw(6u);
 }
@@ -838,7 +838,7 @@ void Renderer::SetTrackMusic(const assets::Provider &files, const std::string &c
 void Renderer::DrawHud(
         const sandbox::PhysicsSandboxStateView &state,
         int width, int height) {
-    if (!hudProgram_ || width <= 0 || height <= 0) {
+    if (!hudProgram_.program || width <= 0 || height <= 0) {
         return;
     }
     vk::DrawState &ds = MainState();
@@ -979,7 +979,7 @@ void Renderer::DrawHud(
     ds.CullEnable(false);
     ds.BlendEnable(true);
     ds.BlendFunc(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
-    ds.UseProgram(hudProgram_.get());
+    ds.UseProgram(hudProgram_.program.get());
 
     const float white[4]{1.0f, 1.0f, 1.0f, 1.0f};
 

@@ -202,11 +202,11 @@ void Renderer::ApplyShadowCasterState(vk::DrawState &ds, ShadowDrawState &shadow
     }
     const NativeAlphaState &alpha = casterMaterial.alpha;
     if (!shadowGl.opaqueProgram && shadowGl.alphaCompare != alpha.compare) {
-        ds.Set(shadowAlphaCompareSlot_, alpha.compare);
+        ds.Set(shadowPrograms_.alphaCompareSlot, alpha.compare);
         shadowGl.alphaCompare = alpha.compare;
     }
     if (!shadowGl.opaqueProgram && !SameShadowFloat(shadowGl.alphaReference, alpha.reference)) {
-        ds.Set(shadowAlphaReferenceSlot_, alpha.reference);
+        ds.Set(shadowPrograms_.alphaReferenceSlot, alpha.reference);
         shadowGl.alphaReference = alpha.reference;
     }
     const auto sameSampler = [](const std::optional<vk::SamplerDesc> &left,
@@ -217,9 +217,9 @@ void Renderer::ApplyShadowCasterState(vk::DrawState &ds, ShadowDrawState &shadow
         (shadowGl.texture != casterMaterial.texture || !shadowGl.sampler ||
          !sameSampler(*shadowGl.sampler, casterMaterial.sampler))) {
         if (casterMaterial.sampler) {
-            ds.SetTexture(shadowTextureSlot_, casterMaterial.texture, *casterMaterial.sampler);
+            ds.SetTexture(shadowPrograms_.textureSlot, casterMaterial.texture, *casterMaterial.sampler);
         } else {
-            ds.SetTexture(shadowTextureSlot_, casterMaterial.texture);
+            ds.SetTexture(shadowPrograms_.textureSlot, casterMaterial.texture);
         }
         shadowGl.texture = casterMaterial.texture;
         shadowGl.sampler = casterMaterial.sampler;
@@ -330,8 +330,8 @@ void Renderer::PrepareShadowCasters(ShadowCascadePass &pass, ShadowCasterSet &se
     // the caster before it.
     const auto sameDraw = [&](std::size_t index, std::size_t previousIndex) {
         const ShadowCaster &caster = *casters[index], &previous = *casters[previousIndex];
-        const bool opaque = shadowOpaqueProgram_ != nullptr && caster.opaque;
-        if (opaque != (shadowOpaqueProgram_ != nullptr && previous.opaque) ||
+        const bool opaque = shadowPrograms_.opaqueProgram != nullptr && caster.opaque;
+        if (opaque != (shadowPrograms_.opaqueProgram != nullptr && previous.opaque) ||
             caster.sprite != previous.sprite ||
             caster.cullDisabled != previous.cullDisabled) {
             return false;
@@ -395,13 +395,13 @@ void Renderer::PrepareShadowCasters(ShadowCascadePass &pass, ShadowCasterSet &se
 void Renderer::RecordShadowCasters(ShadowCascadePass &pass, const ShadowCasterSet &set) {
     const std::vector<const ShadowCaster *> &casters = set.casters;
     const auto useProgram = [&](vk::DrawState &ds, ShadowDrawState &shadowGl, bool opaque, bool sprite = false) {
-        const vk::Program *program = opaque ? (sprite ? shadowOpaqueSpriteProgram_.get() : shadowOpaqueProgram_.get())
-                : sprite ? shadowSpriteProgram_.get() : shadowProgram_.get();
+        const vk::Program *program = opaque ? (sprite ? shadowPrograms_.opaqueSpriteProgram.get() : shadowPrograms_.opaqueProgram.get())
+                : sprite ? shadowPrograms_.spriteProgram.get() : shadowPrograms_.program.get();
         ds.UseProgram(program);
-        ds.SetMatrix4(shadowLightViewProjectionSlot_, glm::value_ptr(set.lightViewProjection), 1, false);
-        ds.StorageBuffer(static_cast<std::uint32_t>(shadowBlockBindings_[0]), set.slotSpan.buffer,
+        ds.SetMatrix4(shadowPrograms_.lightViewProjectionSlot, glm::value_ptr(set.lightViewProjection), 1, false);
+        ds.StorageBuffer(static_cast<std::uint32_t>(shadowPrograms_.blockBindings[0]), set.slotSpan.buffer,
                          set.slotSpan.offset);
-        ds.StorageBuffer(static_cast<std::uint32_t>(shadowBlockBindings_[1]),
+        ds.StorageBuffer(static_cast<std::uint32_t>(shadowPrograms_.blockBindings[1]),
                          gpu_->Handle(worldPackedPositionBuffer_));
         shadowGl = {};
         shadowGl.opaqueProgram = opaque;
@@ -413,7 +413,7 @@ void Renderer::RecordShadowCasters(ShadowCascadePass &pass, const ShadowCasterSe
     for (const ShadowCasterSet::Run &run : set.runs) {
         const std::size_t first = run.firstCaster;
         const ShadowCaster &caster = *casters[first];
-        const bool opaque = shadowOpaqueProgram_ != nullptr && caster.opaque;
+        const bool opaque = shadowPrograms_.opaqueProgram != nullptr && caster.opaque;
         const bool sprite = caster.sprite;
         if (opaque != pass.shadowGl.opaqueProgram || sprite != pass.shadowGl.spriteProgram) {
             useProgram(pass.ds, pass.shadowGl, opaque, sprite);
@@ -437,7 +437,7 @@ void Renderer::RecordShadowCasters(ShadowCascadePass &pass, const ShadowCasterSe
             if (!caster->sprite) continue;
             ++sprites;
             if (!meshes_[caster->instance->meshIndex].spriteShared) ++pointSprites;
-            if (shadowOpaqueProgram_ != nullptr && caster->opaque) ++opaqueSprites;
+            if (shadowPrograms_.opaqueProgram != nullptr && caster->opaque) ++opaqueSprites;
         }
         pass.profile->Count("sprite casters", sprites);
         pass.profile->Count("points copies", pointSprites);
@@ -1581,7 +1581,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
 
 void Renderer::RecordShadowCascades(vk::DrawState &ds, DrawProfile *const profile, const OffSceneFrame &frame) {
     ShadowCascadePass pass{ds, profile, frame};
-    ds.UseProgram(shadowProgram_.get());
+    ds.UseProgram(shadowPrograms_.program.get());
     // Shadow_RenderCaster uses strict LESS for directional cascades.
     // Its clockwise native cull mode becomes FRONT after caster Y conversion.
     ds.CullFace(VK_CULL_MODE_FRONT_BIT);
@@ -1664,7 +1664,7 @@ void Renderer::RecordShadowCascades(vk::DrawState &ds, DrawProfile *const profil
                     ? shadowShader.doubleSided
                     : NativeDirectionalShadowDisablesFaceCulling(
                               scene_->materials[instance.materialIndex].shaderRequirementFlags);
-            const bool alphaTested = !(shadowOpaqueProgram_ != nullptr && material.alpha.compare == 6);
+            const bool alphaTested = !(shadowPrograms_.opaqueProgram != nullptr && material.alpha.compare == 6);
             std::uint32_t reference = 0u;
             if (alphaTested) std::memcpy(&reference, &material.alpha.reference, sizeof reference);
             keys.push_back({{std::uint64_t{alphaTested} << 63u | std::uint64_t{cullDisabled} << 62u |

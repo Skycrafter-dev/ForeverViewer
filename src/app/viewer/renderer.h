@@ -12,6 +12,7 @@
 #include "app/viewer/frame/pass_state.h"
 #include "app/viewer/shadows/shadow_cascades.h"
 #include "app/viewer/frame/plane_range.h"
+#include "app/viewer/draw/programs.h"
 #include "app/viewer/function_ref.h"
 #include "app/viewer/native_special_shader_queue.h"
 #include "app/viewer/native_world_resources.h"
@@ -595,11 +596,10 @@ private:
     vk::PassTarget PresentationTarget();
     // Ends a frame Draw began (windowed: shows it; headless: submits it).
     void FinishOwnFrame();
-    std::unique_ptr<vk::Program> program_;
-    // The race program's storage bindings: per-draw slots, prelight and
-    // packed position streams, lights (-1 where it has none).
-    std::array<int, 4> drawDataBindings_{-1, -1, -1, -1};
-    std::unique_ptr<vk::Program> skyProgram_;
+    // WorldProgram (draw/programs.h).
+    WorldProgram worldProgram_;
+    // SkyProgram (draw/programs.h).
+    SkyProgram skyProgram_;
     vk::VertexInputState skyVertexInput_;
     std::uint32_t skyTexture_ = 0u;
     std::uint32_t skyCeilingTexture_ = 0u;
@@ -615,7 +615,8 @@ private:
     std::uint32_t ambientCubeTexture_ = 0u;
     std::uint32_t vehicleSkinTexture_ = 0u;
     std::uint32_t ghostVehicleSkinTexture_ = 0u;
-    std::unique_ptr<vk::Program> hudProgram_;
+    // HudProgram (draw/programs.h).
+    HudProgram hudProgram_;
     vk::VertexInputState hudVertexInput_;
     std::vector<std::uint32_t> unitedFontTextures_;
     std::uint32_t ledFontTexture_ = 0u;
@@ -634,20 +635,14 @@ private:
     std::uint32_t goldMedalTexture_ = 0u;
     std::uint32_t authorMedalTexture_ = 0u;
     std::uint32_t avatarTexture_ = 0u;
-    std::unique_ptr<vk::Program> hemiProgram_;
+    // HemiProgram (draw/programs.h).
+    HemiProgram hemiProgram_;
     vk::VertexInputState hemiVertexInput_;
     std::uint32_t hemiSpecTexture_ = 0u;
     std::int32_t hemiSpecTargetSize_ = 32;
     std::uint32_t hemiNormalTexture_ = 0u;
-    std::unique_ptr<vk::Program> shadowProgram_;
-    std::unique_ptr<vk::Program> shadowOpaqueProgram_;
-    // The programs expanding prepared sprites' quads from their points
-    // (see ShadowVertexShader), alpha-tested and opaque.
-    std::unique_ptr<vk::Program> shadowSpriteProgram_;
-    std::unique_ptr<vk::Program> shadowOpaqueSpriteProgram_;
-    // The shadow programs' storage bindings: per-draw slots, packed
-    // positions.
-    std::array<int, 2> shadowBlockBindings_{-1, -1};
+    // ShadowPrograms (draw/programs.h).
+    ShadowPrograms shadowPrograms_;
     std::uint32_t baseWorldShadowMapSize_ = 4096u;
     std::array<std::uint32_t, ShadowCascadeCount> shadowDepthTextures_{};
     // A map that holds its clear and nothing drew to since (an inactive
@@ -753,7 +748,6 @@ private:
     // targets, world.frag's uDeferredPrepass forced to 1.
     bool deferredImageSpace_ = false;
     vk::DrawState::DepthOnlyRule deferredDepthRule_;
-    vk::Constant deferredPrepassSlot_;
     vk::TextureId deferredDepthTexture_ = 0u;      // R32F linear depth
     vk::TextureId deferredNormalTexture_ = 0u;     // A2B10G10R10 face normals
     vk::TextureId deferredDepthStencil_ = 0u;
@@ -762,8 +756,6 @@ private:
     // Top-row copies of the pre-pass targets (the native chain's storage).
     vk::TextureId deferredDepthTopTexture_ = 0u;
     vk::TextureId deferredNormalTopTexture_ = 0u;
-    std::unique_ptr<vk::Program> deferredFlipProgram_;
-    vk::Constant deferredFlipSourceSlot_;
     std::unique_ptr<class NativeDeferredEffectsRenderer> deferredEffects_;
     std::uint32_t deferredQuadBuffer_ = 0u;
     vk::VertexInputState deferredQuadInput_;
@@ -1288,17 +1280,14 @@ private:
     // (shadowBuiltCasters_), and the count shadowBaseOthers_ was made at.
     std::array<std::uint64_t, 2> shadowBuiltListGenerations_{};
     std::uint64_t shadowBaseOthersListGeneration_ = ~std::uint64_t(0);
-    std::unique_ptr<vk::Program> vehicleShadowCasterProgram_;
-    std::unique_ptr<vk::Program> vehicleShadowBlurProgram_;
-    std::unique_ptr<vk::Program> vehicleShadowReceiverProgram_;
-    // The receiver program's per-draw slots binding.
-    int vehicleShadowReceiverSlotsBinding_ = -1;
+    // VehicleShadowPrograms (draw/programs.h).
+    VehicleShadowPrograms vehicleShadowPrograms_;
     // Scratch: a vehicle shadow's receiver slots, draws and vertex inputs.
     std::vector<std::uint32_t> receiverSlotWords_;
     std::vector<VkDrawIndexedIndirectCommand> receiverCommands_;
     std::vector<std::uint32_t> receiverMeshes_;
-    // The projector program reads batched draws' uModel from per-draw slots.
-    bool projectorDrawData_ = false;
+    // VehicleProjectorProgram (draw/programs.h).
+    VehicleProjectorProgram vehicleProjectorProgram_;
     // The scene's vehicle shadow casters (the first vehicle's), by scene.
     std::vector<std::uint32_t> vehicleShadowCasters_;
     const void *vehicleShadowCastersScene_ = nullptr;
@@ -1319,54 +1308,45 @@ private:
     std::uint32_t directionalVehicleShadowLayerCount_ = 0u;
     bool positionalVehicleShadowProjectorsEnabled_ = false;
     bool vehicleContactShadowProjectorEnabled_ = false;
-    std::unique_ptr<vk::Program> lightFromMapProgram_;
-    // Lamps reflected on glossy receivers (DrawLampReflections): program,
-    // vertex layout and falloff texture.
-    std::unique_ptr<vk::Program> lampReflectionProgram_;
-    vk::Constant lampReflectionViewProjectionSlot_;
-    vk::Constant lampReflectionTextureSlot_;
+    // LightFromMapProgram (draw/programs.h).
+    LightFromMapProgram lightFromMapProgram_;
+    // LampReflectionProgram (draw/programs.h).
+    LampReflectionProgram lampReflectionProgram_;
     vk::VertexInputState lampReflectionVertexInput_;
-    std::unique_ptr<vk::Program> lightFromMapMipProgram_;
     vk::VertexInputState lightFromMapMipVertexInput_;
     std::uint32_t lightFromMapMipTexture_ = 0u;
     std::uint32_t lightFromMapColorTexture_ = 0u;
     std::uint32_t lightFromMapDepthTexture_ = 0u;
-    std::unique_ptr<vk::Program> cloudLightOccProgram_;
-    std::unique_ptr<vk::Program> cloudLightOccCopyProgram_;
+    // CloudLightOccProgram (draw/programs.h).
+    CloudLightOccProgram cloudLightOccProgram_;
     vk::VertexInputState cloudLightOccVertexInput_;
     std::uint32_t cloudLightOccTexture_ = 0u;
     vk::SamplerDesc cloudAtlasSampler_;
-    std::unique_ptr<vk::Program> vehicleProjectorProgram_;
     std::uint32_t vehicleProjectorTexture_ = 0u;
     // The headlight projector's bitmap (0: the scene has none), and whether
     // the draws now made are its pass.
     std::uint32_t headlightTexture_ = 0u;
     bool headlightPassActive_ = false;
-    std::unique_ptr<vk::Program> vehicleFlareProgram_;
+    // VehicleFlareProgram (draw/programs.h).
+    VehicleFlareProgram vehicleFlareProgram_;
     vk::VertexInputState vehicleFlareVertexInput_;
     std::uint32_t vehicleFlareVertexBuffer_ = 0u;
     std::uint32_t vehicleFlareTexture_ = 0u;
-    std::unique_ptr<vk::Program> vehicleFlareOcclusionProgram_;
     vk::VertexInputState vehicleFlareOcclusionVertexInput_;
-    std::unique_ptr<vk::Program> vehicleParticleProgram_;
-    vk::Constant vehicleParticleNativeRasterSlot_, vehicleParticleAlphaCompareSlot_,
-            vehicleParticleAlphaReferenceSlot_, vehicleParticleStageOpsSlot_, vehicleParticleStageResultSlot_,
-            vehicleParticleStageGeneratedSlot_, vehicleParticleStageUvRowsSlot_, vehicleParticleStageTexturesSlot_,
-            vehicleParticleStageHasTextureSlot_, vehicleParticleStageD3dIsotropicLodSlot_,
-            vehicleParticleStageLodBiasSlot_, vehicleParticleStageCountSlot_, vehicleParticleTextureFactorSlot_;
+    // VehicleParticleProgram (draw/programs.h).
+    VehicleParticleProgram vehicleParticleProgram_;
     vk::VertexInputState vehicleParticleVertexInput_;
     std::uint32_t vehicleParticleVertexBuffer_ = 0u;
     vk::SamplerDesc vehicleParticleClampSampler_;
     vk::SamplerDesc vehicleParticleLineSampler_;
-    std::unique_ptr<vk::Program> postProgram_;
-    std::unique_ptr<vk::Program> depthBlurProgram_;
+    // PostProgram (draw/programs.h).
+    PostProgram postProgram_;
     std::uint32_t depthBlurTexture_ = 0u;
     std::uint32_t depthOfFieldTexture_ = 0u;
-    std::unique_ptr<vk::Program> fogProgram_;
+    // FogProgram (draw/programs.h).
+    FogProgram fogProgram_;
     std::uint32_t fogTexture_ = 0u;
-    std::unique_ptr<vk::Program> bloomProgram_;
     std::uint32_t bloomTextures_[2]{0u, 0u};
-    std::unique_ptr<vk::Program> colorsProgram_;
     std::uint32_t colorsTexture_ = 0u;
     std::uint32_t sceneColorTexture_ = 0u;
     std::uint32_t sceneDepthTexture_ = 0u;
@@ -1380,8 +1360,8 @@ private:
     std::uint32_t vdepColorTexture_ = 0u;
     std::uint32_t vdepDepthTexture_ = 0u;
     std::uint32_t vdepGutterTexture_ = 0u;
-    std::unique_ptr<vk::Program> vdepGutterProgram_;
-    vk::Constant vdepGutterSourceSlot_;
+    // VDepGutterProgram (draw/programs.h).
+    VDepGutterProgram vdepGutterProgram_;
     // Writes the cleared depth over the whole target (where a stencil test
     // lets it): see the background lists in Draw.
     std::unique_ptr<vk::Program> depthResetProgram_;
@@ -1390,226 +1370,12 @@ private:
     std::optional<glm::mat4> lastFrameViewProjection_;
     glm::vec2 lastFrameSize_{0.0f};
     glm::vec3 lastFrameEye_{0.0f};
-    vk::Constant viewProjectionSlot_;
-    vk::Constant visualProjectionSlot_;
-    vk::Constant visualProjectionCoordinatesSlot_;
-    vk::Constant nativeRasterSlot_;
-    vk::Constant nativeDiffuseRowsSlot_;
-    vk::Constant inverseViewportSlot_;
-    vk::Constant viewportOriginXScaleSlot_;
-    vk::Constant viewportOriginYScaleSlot_;
-    vk::Constant modelSlot_;
-    vk::Constant tintSlot_;
-    vk::Constant textureSlot_;
-    vk::Constant hasTextureSlot_;
-    vk::Constant useAlphaSlot_;
-    vk::Constant alphaCompareSlot_;
-    vk::Constant alphaReferenceSlot_;
-    vk::Constant debugInstanceSlot_;
-    vk::Constant noDiscardSlot_;
-    vk::Constant debugInstanceColorSlot_;
-    vk::Constant ghostOverlaySlot_;
-    vk::Constant normalTextureSlot_;
-    vk::Constant hasNormalTextureSlot_;
-    vk::Constant specularTextureSlot_;
-    vk::Constant hasSpecularTextureSlot_;
-    vk::Constant selfIllumTextureSlot_;
-    vk::Constant hasSelfIllumTextureSlot_;
-    vk::Constant lightingTextureSlot_;
-    vk::Constant hasLightingTextureSlot_;
-    vk::Constant generatedLightingSlot_;
-    vk::Constant preLightScaleOffsetSlot_;
-    vk::Constant hasPreLightMappingSlot_;
-    vk::Constant preLightUvIndexSlot_;
-    vk::Constant grassUvRowsSlot_;
-    vk::Constant nativeTerrainUvSlot_;
-    vk::Constant terrainUvRowsSlot_;
-    vk::Constant grassLightingScaleSlot_;
-    vk::Constant cloudPhaseSlot_;
-    vk::Constant cloudUvRowsSlot_;
-    vk::Constant useNativeCloudUvSlot_;
-    vk::Constant vehicleWorldToLocalSlot_;
-    vk::Constant lightFromMapCenterHalfSlot_;
-    vk::Constant lightFromMapTextureSlot_;
-    vk::Constant hasLightFromMapSlot_;
-    vk::Constant cloudTextureSlot_;
-    vk::Constant skipCloudTextureSlot_;
-    vk::Constant hasCloudTextureSlot_;
-    vk::Constant cloudBBoxScaleSlot_;
-    vk::Constant cloudBBoxOffsetSlot_;
-    vk::Constant cloudLightOccProjectionSlot_;
-    vk::Constant cloudLightOccLocalSlot_;
-    vk::Constant cloudLightOccColorSlot_;
-    vk::Constant materialModeSlot_;
-    vk::Constant vertexColorIsPrelightSlot_;
-    vk::Constant nativeWarpLightingSlot_;
-    vk::Constant nativeWarpScreenShadowSlot_;
-    vk::Constant worldTextureAnisotropicSlot_;
-    vk::Constant nativeStartLogoSlot_;
-    vk::Constant nativeRoadGridSlot_;
-    vk::Constant nativeWarpMaterialSlot_;
-    vk::Constant nativeFogEnabledSlot_;
-    vk::Constant nativeWorldFogEnabledSlot_;
-    vk::Constant nativeFogColorSlot_;
-    vk::Constant nativeFogPlaneSlot_;
-    vk::Constant backgroundDepthTextureSlot_;
-    vk::Constant backgroundDepthReadySlot_;
-    vk::Constant subVisualWeightSlot_;
-    vk::Constant materialDebugModeSlot_;
-    vk::Constant blend2TextureSlot_;
-    vk::Constant blendMaskTextureSlot_;
-    vk::Constant stripeTextureSlot_;
-    vk::Constant occlusionTextureSlot_;
-    vk::Constant preLightTextureSlot_;
-    vk::Constant maskTextureSlot_;
-    vk::Constant dirtTextureSlot_;
-    vk::Constant hasDirtTextureSlot_;
-    vk::Constant translucentTextureSlot_;
-    vk::Constant hasTranslucentTextureSlot_;
-    vk::Constant vehicleGlassPassSlot_;
-    vk::Constant vehicleHemiPositionSlot_;
-    vk::Constant vehicleDirtIntensityGlossSlot_;
-    vk::Constant fresnelTextureSlot_;
-    vk::Constant hasFresnelTextureSlot_;
-    vk::Constant environmentTextureSlot_;
-    vk::Constant paraSphereTextureSlot_;
-    vk::Constant bayGridOffsetSlot_;
-    vk::Constant nativeBayEyeSlot_;
-    vk::Constant bayEyeInVisualSlot_;
-    vk::Constant bayVisualToWorldSlot_;
-    vk::Constant bayInvGridSizeSlot_;
-    vk::Constant baySphereScaleSlot_;
-    vk::Constant hasEnvironmentTextureSlot_;
-    vk::Constant environmentStrengthSlot_;
-    vk::Constant ambientCubeTextureSlot_;
-    vk::Constant skyHorizonTextureSlot_;
-    vk::Constant skyCloudsMinSlot_;
-    vk::Constant skyCloudsMaxSlot_;
-    vk::Constant skyGradientUSlot_;
-    vk::Constant skyGradientVSlot_;
-    vk::Constant nativeFixedSkyColorSlot_;
-    vk::Constant fixedSkyColorSlot_;
-    vk::Constant cameraPositionSlot_;
-    vk::Constant sunDirectionSlot_;
-    vk::Constant sunColorSlot_;
-    vk::Constant lightGenScaleTransSlot_;
-    vk::Constant packedPreLightSlot_;
-    vk::Constant ambientColorSlot_;
-    vk::Constant vertexPrelightScaleTransSlot_;
-    vk::Constant hasGeneratedPrelightSlot_;
-    vk::Constant worldSpacePrelightSlot_;
-    vk::Constant hasPackedWorldPositionSlot_;
-    vk::Constant streamPullSlot_;
-    vk::Constant nativeVertexSpecularSlot_;
-    vk::Constant nativeTunnelReflectionSlot_;
-    vk::Constant skipFakeSpecTextureSlot_;
-    vk::Constant worldSpecularSamplerSkipsSlot_;
-    vk::Constant tunnelEyeVisualSlot_;
-    vk::Constant tunnelReflectionRowsSlot_;
-    vk::Constant nativePixelSpecularSlot_;
-    vk::Constant specularLightDirectionVisualSlot_;
-    vk::Constant nativeBaseDiffusePrelightSlot_;
-    vk::Constant nativeTwoSidedDiffusePrelightSlot_;
-    vk::Constant doubleSidedLightColorSlot_;
-    vk::Constant worldSpaceSpecularSlot_;
-    vk::Constant specularEyeVisualSlot_;
-    vk::Constant specularVisualToLightSlot_;
-    vk::Constant useTransTreeMipSlot_;
-    vk::Constant transTreeMipAlphaSlot_;
-    vk::Constant materialAmbientColorSlot_;
-    vk::Constant materialEmissiveColorSlot_;
-    vk::Constant turboRouletteRgbSlot_;
-    vk::Constant trafficLightPhaseSlot_;
-    vk::Constant selfIllumCSpecLSlot_;
-    vk::Constant soilWithoutOcclusionSlot_;
     bool positionalVehicleShadowFaded_ = false;
     bool lowSunWithoutWorldShadows_ = false;
     // Which parts DrawVehicleShadows draws (see there).
     int vehicleShadowsPart_ = 0;
-    vk::Constant alpineSignsPhaseSlot_;
-    vk::Constant materialAnimationSlot_;
-    vk::Constant vehicleRgbLightFromMapSlot_;
-    vk::Constant vehicleLightFromMapAdMappingSlot_;
-    vk::Constant vehicleMaterialSlot_;
-    vk::Constant localLightCountSlot_;
-    vk::Constant localLightColorInvRadius2Slot_;
-    vk::Constant localLightPositionInvCosRangeSlot_;
-    vk::Constant localLightDirectionCosOuterSlot_;
-    vk::Constant localLightIsSpotSlot_;
-    vk::Constant localLightFalloffSlot_;
-    vk::Constant hemiLightCountSlot_;
-    vk::Constant hemiLightColorAttenuationSlot_;
-    vk::Constant hemiLightDirectionSlot_;
-    vk::Constant hemiSpecTextureSlot_;
-    vk::Constant cubeInvHemiTextureSlot_;
-    vk::Constant hasNormalizationCubeSlot_;
-    vk::Constant hasHemiSpecSlot_;
-    vk::Constant worldToHemiSlot_;
-    vk::Constant hemiNormalTextureSlot_;
-    vk::Constant hemiPassColorAttenuationSlot_;
-    vk::Constant hemiPassDirectionSlot_;
-    vk::Constant hemiPassWorldToHemiSlot_;
-    vk::Constant hemiPassDiffuseExponentSlot_;
-    vk::Constant hemiPassAlphaExponentSlot_;
-    vk::Constant hemiPassInverseTargetSizeSlot_;
-    vk::Constant spriteSlot_;
-    vk::Constant nativeUnitVectorCompressionSlot_;
-    vk::Constant spritePreparedSlot_;
-    vk::Constant spriteExpandSlot_;
-    vk::Constant spriteAxesSlot_;
-    vk::Constant spriteCornerColorsSlot_;
-    vk::Constant spriteAtlasGridSlot_;
-    vk::Constant spriteUseAtlasSlot_;
-    vk::Constant spriteSunDirectionSlot_;
-    vk::Constant cameraRightSlot_;
-    vk::Constant cameraUpSlot_;
-    vk::Constant skyInverseViewProjectionSlot_;
-    vk::Constant skyWaterEnvironmentSlot_;
-    vk::Constant skyEnvironmentTextureSlot_;
-    vk::Constant skyTextureSlot_;
-    vk::Constant skyColorTextureSlot_;
-    vk::Constant skyHasColorTextureSlot_;
-    vk::Constant skyCloudsMinFallbackSlot_;
-    vk::Constant skyCloudsMaxFallbackSlot_;
-    vk::Constant hudTextureSlot_;
-    vk::Constant hudHasTextureSlot_;
-    vk::Constant hudFontSupersampleSlot_;
-    vk::Constant hudColorSlot_;
-    vk::Constant hudSizeSlot_;
-    vk::Constant hudRadiusSlot_;
-    vk::Constant lightViewProjectionsSlot_;
-    vk::Constant shadowTexturesSlot_;
-    vk::Constant shadowSplitWeightsSlot_;
-    vk::Constant shadowFirstSplitSlot_;
     NativeDirectionalShadowBiasSettings directionalShadowBias_ =
             NativeDefaultDirectionalShadowBias({});
-    vk::Constant cameraForwardSlot_;
-    vk::Constant receivesShadowsSlot_;
-    vk::Constant clipPlaneSlot_;
-    vk::Constant clipEnabledSlot_;
-    vk::Constant ignoreUserClipPlanesSlot_;
-    vk::Constant waterReflectionTextureSlot_;
-    vk::Constant waterRefractionTextureSlot_;
-    vk::Constant waterReflectionProjectionSlot_;
-    vk::Constant waterScreenProjectionSlot_;
-    vk::Constant waterRefractionProjectionSlot_;
-    vk::Constant waterTimeSlot_;
-    vk::Constant foamTimeSlot_;
-    vk::Constant waterParametersSlot_;
-    vk::Constant nativeWaterEyeSlot_;
-    vk::Constant waterEyeInVisualSlot_;
-    vk::Constant waterVisualToWorldSlot_;
-    vk::Constant waterWorldXSlot_;
-    vk::Constant waterWorldZSlot_;
-    vk::Constant waterFogPassSlot_;
-    vk::Constant waterFogTextureSlot_;
-    vk::Constant waterFogPlaneSlot_;
-    vk::Constant waterFogFractionPlaneSlot_;
-    vk::Constant waterFogDepthSlot_;
-    vk::Constant waterFogTiledSlot_;
-    vk::Constant waterFogHasAlphaSlot_;
-    vk::Constant waterFogDayTimeSlot_;
-    vk::Constant vdepTextureSlot_;
     // The race program's per-draw samplers by the GL texture unit its
     // draws bind their textures to (units below the shadow maps').
     struct WorldSamplerUnit {
@@ -1619,133 +1385,7 @@ private:
     };
     static constexpr std::size_t WorldTextureUnitCount = 23u;
     std::vector<WorldSamplerUnit> worldSamplerUnits_;
-    vk::Constant vdepEyeVisualSlot_;
-    vk::Constant vdepTreeMipMaxZSlot_;
-    vk::Constant vdepViewProjectionSlot_;
-    vk::Constant shadowLightViewProjectionSlot_;
-    vk::Constant shadowTextureSlot_;
-    vk::Constant shadowAlphaCompareSlot_;
-    vk::Constant shadowAlphaReferenceSlot_;
-    vk::Constant vehicleShadowCasterModelSlot_;
-    vk::Constant vehicleShadowCasterViewProjectionSlot_;
-    vk::Constant vehicleShadowCasterFactorSlot_;
-    vk::Constant vehicleShadowCasterSubVisualWeightSlot_;
-    vk::Constant vehicleShadowBlurTextureSlot_;
-    vk::Constant vehicleShadowBlurDirectionSlot_;
-    vk::Constant vehicleShadowReceiverViewProjectionSlot_;
-    vk::Constant vehicleShadowReceiverInverseViewportSlot_;
-    vk::Constant vehicleShadowReceiverProjectorSlot_;
-    vk::Constant vehicleShadowReceiverLightDirectionSlot_;
-    vk::Constant vehicleShadowReceiverDistanceFadePlaneSlot_;
-    vk::Constant vehicleShadowReceiverSurfaceAttenuationSlot_;
-    vk::Constant vehicleShadowReceiverTextureSlot_;
-    vk::Constant vehicleShadowReceiverDistanceRampTextureSlot_;
-    vk::Constant vehicleShadowReceiverBoundsMinimumSlot_;
-    vk::Constant vehicleShadowReceiverBoundsMaximumSlot_;
-    vk::Constant vehicleShadowReceiverClipVolumeSlot_;
-    vk::Constant lightFromMapModelSlot_;
-    vk::Constant lightFromMapWorldToLocalSlot_;
-    vk::Constant lightFromMapCameraCenterHalfSlot_;
-    vk::Constant lightFromMapCameraDepthCenterHalfSlot_;
-    vk::Constant lightFromMapCameraToWhiteSlot_;
-    vk::Constant lightFromMapRasterOffsetSlot_;
-    vk::Constant lightFromMapSubVisualWeightSlot_;
-    vk::Constant lightFromMapPreLightScaleOffsetSlot_;
-    vk::Constant lightFromMapPreLightUvIndexSlot_;
-    vk::Constant lightFromMapPreLightTextureSlot_;
-    vk::Constant lightFromMapPackedPreLightSlot_;
-    vk::Constant lightFromMapLightGenScaleTransSlot_;
-    vk::Constant lightFromMapMipTextureSlot_;
-    vk::Constant lightFromMapMipSourceLevelSlot_;
-    vk::Constant cloudLightOccModelSlot_;
-    vk::Constant cloudLightOccSpritePreparedSlot_;
-    vk::Constant cloudLightOccSpriteExpandSlot_;
-    vk::Constant cloudLightOccSpriteAxesSlot_;
-    vk::Constant cloudLightOccVisualProjectionSlot_;
-    vk::Constant cloudLightOccInverseViewportSlot_;
-    vk::Constant cloudLightOccCameraPositionSlot_;
-    vk::Constant cloudLightOccCameraRightSlot_;
-    vk::Constant cloudLightOccCameraUpSlot_;
-    vk::Constant cloudLightOccRightSlot_;
-    vk::Constant cloudLightOccUpSlot_;
-    vk::Constant cloudLightOccForwardSlot_;
-    vk::Constant cloudLightOccCotHalfFovSlot_;
-    vk::Constant cloudLightOccUnderBlendSlot_;
-    vk::Constant cloudLightOccFadeBoundsMinimumSlot_;
-    vk::Constant cloudLightOccFadeBoundsInverseExtentSlot_;
-    vk::Constant cloudLightOccAtlasTextureSlot_;
-    vk::Constant cloudLightOccCopyTextureSlot_;
-    vk::Constant vehicleProjectorViewProjectionSlot_;
-    vk::Constant vehicleProjectorViewportOffsetSlot_;
-    vk::Constant vehicleProjectorModelSlot_;
-    vk::Constant vehicleProjectorWorldToLocalSlot_;
-    vk::Constant vehicleProjectorCenterHalfSlot_;
-    vk::Constant vehicleProjectorDepthCenterHalfSlot_;
-    vk::Constant vehicleProjectorDepthScaleOffsetSlot_;
-    vk::Constant vehicleProjectorUvScaleOffsetSlot_;
-    vk::Constant vehicleProjectorTextureSlot_;
-    // The vehicle headlight projector's world pass (see DrawHeadlightProjector).
-    vk::Constant headlightPassSlot_;
-    vk::Constant headlightProjectionSlot_;
-    vk::Constant headlightPositionSlot_;
-    vk::Constant headlightColorSlot_;
-    vk::Constant headlightTextureSlot_;
-    vk::Constant vehicleProjectorSubVisualWeightSlot_;
-    vk::Constant vehicleFlareViewProjectionSlot_;
-    vk::Constant vehicleFlareCenterSizeSlot_;
-    vk::Constant vehicleFlareCameraRightSlot_;
-    vk::Constant vehicleFlareCameraUpSlot_;
-    vk::Constant vehicleFlareInverseViewportSlot_;
-    vk::Constant vehicleFlareColorSlot_;
-    vk::Constant vehicleFlareTextureSlot_;
-    vk::Constant vehicleFlareLightOccTextureSlot_;
-    vk::Constant vehicleFlareUseLightOccSlot_;
-    vk::Constant directionalBodySlot_;
-    vk::Constant directionalBodyCenterHalfSlot_;
-    vk::Constant directionalBodyDepthSlot_;
-    vk::Constant vehicleFlareOcclusionViewProjectionSlot_;
-    vk::Constant vehicleFlareOcclusionPositionSlot_;
-    vk::Constant vehicleFlareOcclusionInverseViewportSlot_;
-    vk::Constant vehicleParticleViewProjectionSlot_;
-    vk::Constant vehicleParticleInverseViewportSlot_;
-    vk::Constant vehicleParticleEyePositionSlot_;
-    vk::Constant vehicleParticleCameraBackSlot_;
-    vk::Constant vehicleParticleTextureSlot_;
-    vk::Constant vehicleParticleHasTextureSlot_;
-    vk::Constant vehicleParticleD3dIsotropicLodSlot_;
-    vk::Constant vehicleParticleFixedFogSlot_;
-    vk::Constant vehicleParticleFixedFogEndSlot_;
-    vk::Constant vehicleParticleFogColorSlot_;
-    vk::Constant postSceneTextureSlot_;
     vk::Constant postBloomTextureSlot_;
-    vk::Constant postDepthTextureSlot_;
-    vk::Constant postTexelSizeSlot_;
-    vk::Constant postNearFarSlot_;
-    vk::Constant postFocusScaleSlot_;
-    vk::Constant postMaximumCocSlot_;
-    vk::Constant postEffectsEnabledSlot_;
-    vk::Constant depthBlurDepthTextureSlot_;
-    vk::Constant depthBlurNearFarSlot_;
-    vk::Constant depthBlurFocusScaleSlot_;
-    vk::Constant fogSceneTextureSlot_;
-    vk::Constant fogDepthTextureSlot_;
-    vk::Constant fogNearFarSlot_;
-    vk::Constant fogRangeDensitySlot_;
-    vk::Constant fogColorSlot_;
-    vk::Constant fogModeSlot_;
-    vk::Constant bloomSourceTextureSlot_;
-    vk::Constant bloomTexelSizeSlot_;
-    vk::Constant bloomExtractSlot_;
-    vk::Constant bloomHorizontalSlot_;
-    vk::Constant colorsSceneTextureSlot_;
-    vk::Constant colorsBloomTextureSlot_;
-    vk::Constant colorsDepthTextureSlot_;
-    vk::Constant colorsNearFarSlot_;
-    vk::Constant colorsDepthRangeSlot_;
-    vk::Constant colorsContrastSlot_;
-    vk::Constant colorsContrastFarSlot_;
-    vk::Constant colorsLinearRowsSlot_;
-    vk::Constant colorsLinearFarRowsSlot_;
     int frameTargetWidth_ = 0;
     int frameTargetHeight_ = 0;
     int bloomTargetWidth_ = 0;
@@ -2019,7 +1659,6 @@ private:
     // The material's pixel program reads the deferred occlusion
     // (GbxAmbientOccMidGray).
     std::vector<bool> materialAmbientOcclusion_;
-    vk::Constant deferredMaskSlot_, deferredOcclusionSlot_, ambientOccMidGraySlot_, shadowBaseOnlySlot_;
     // The light mask holds the main view's image-space chain this frame.
     bool deferredMaskReady_ = false;
     // The deferred pre-pass draws (authored native paths stand aside).
@@ -2414,7 +2053,6 @@ private:
     std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> captureTail_;
     // Counts captures and drops of the resident main window's packets.
     std::atomic<std::uint64_t> packetCaptures_{0u};
-    std::future<void> residentVariant_;
     // Water captures: per list and pass, the list's indices passing the
     // pass's fixed tests.
     const void *captureCandidatesScene_ = nullptr;

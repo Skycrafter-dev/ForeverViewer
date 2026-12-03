@@ -392,8 +392,8 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
             waterCaptureWidth = target.width;
             waterCaptureHeight = target.height;
             // The state a drawn capture leaves (see publishWaterCapture).
-            ds.UseProgram(program_.get());
-            ds.SetFloats(nativeFogColorSlot_, context.fog.packedColor.data(), 3u, 1);
+            ds.UseProgram(worldProgram_.program.get());
+            ds.SetFloats(worldProgram_.nativeFogColorSlot, context.fog.packedColor.data(), 3u, 1);
             if (context.profile != nullptr) context.profile->Count("kept captures");
             return;
         }
@@ -424,8 +424,8 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
             waterCaptureWidth = target.width;
             waterCaptureHeight = target.height;
             // The state a drawn capture leaves (see publishWaterCapture).
-            ds.UseProgram(program_.get());
-            ds.SetFloats(nativeFogColorSlot_, context.fog.packedColor.data(), 3u, 1);
+            ds.UseProgram(worldProgram_.program.get());
+            ds.SetFloats(worldProgram_.nativeFogColorSlot, context.fog.packedColor.data(), 3u, 1);
             if (context.profile != nullptr) context.profile->Count("copied captures");
             return;
         }
@@ -460,14 +460,14 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
     if (environmentCapture) {
         const auto rays = foreverviewer::NativeWaterEnvironmentProjection(
                 capture.projection, glm::make_mat4(NativeWaterCameraOpenGlWorld(capture.camera).data()));
-        ds.UseProgram(skyProgram_.get());
-        ds.Set(skyWaterEnvironmentSlot_, true);
-        ds.SetMatrix4(skyInverseViewProjectionSlot_, glm::value_ptr(rays), 1, false);
+        ds.UseProgram(skyProgram_.program.get());
+        ds.Set(skyProgram_.waterEnvironmentSlot, true);
+        ds.SetMatrix4(skyProgram_.inverseViewProjectionSlot, glm::value_ptr(rays), 1, false);
         vk::SamplerDesc environment = gpu_->Sampling(materialEnvironmentTexture_);
         environment.minFilter = VK_FILTER_LINEAR;
         environment.mipmaps = true;
         environment.mipmap = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-        ds.SetTexture(skyEnvironmentTextureSlot_, materialEnvironmentTexture_, environment);
+        ds.SetTexture(skyProgram_.environmentTextureSlot, materialEnvironmentTexture_, environment);
         ds.DepthTest(false);
         ds.CullEnable(false);
         ds.BlendEnable(false);
@@ -732,12 +732,12 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
             ds.StencilOperation(VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE);
             ds.ColorMask(pass.stencil != 0u, pass.stencil != 0u, pass.stencil != 0u, pass.stencil != 0u, 0u);
         }
-        ds.UseProgram(program_.get());
-        ds.SetFloats(nativeFogColorSlot_, context.fog.packedColor.data(), 3u, 1);
-        ds.Set(inverseViewportSlot_, 1.0f / static_cast<float>(waterCaptureWidth), 1.0f / static_cast<float>(waterCaptureHeight));
-        ds.SetMatrix4(viewProjectionSlot_, glm::value_ptr(captureViewProjection), 1, false);
-        ds.SetFloats(cameraPositionSlot_, glm::value_ptr(captureCameraPosition), 3u, 1);
-        ds.Set(waterFogPassSlot_, false);
+        ds.UseProgram(worldProgram_.program.get());
+        ds.SetFloats(worldProgram_.nativeFogColorSlot, context.fog.packedColor.data(), 3u, 1);
+        ds.Set(worldProgram_.inverseViewportSlot, 1.0f / static_cast<float>(waterCaptureWidth), 1.0f / static_cast<float>(waterCaptureHeight));
+        ds.SetMatrix4(worldProgram_.viewProjectionSlot, glm::value_ptr(captureViewProjection), 1, false);
+        ds.SetFloats(worldProgram_.cameraPositionSlot, glm::value_ptr(captureCameraPosition), 3u, 1);
+        ds.Set(worldProgram_.waterFogPassSlot, false);
         if (waterCaptureStencilMask) {
             // StdShader9 replaces only shaders whose prepared keeper contains
             // this exact target. It is double-sided and ignores user planes.
@@ -762,11 +762,11 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
             vk::SamplerDesc fogSampling = gpu_->Sampling(fog);
             fogSampling.addressU = addresses[address[0]];
             fogSampling.addressV = addresses[address[1]];
-            ds.SetTexture(waterFogTextureSlot_, fog, fogSampling);
-            ds.SetFloats(waterFogPlaneSlot_, waterFogConstants.plane.data(), 4u, 1);
-            ds.SetFloats(waterFogFractionPlaneSlot_, waterFogConstants.fractionPlane.data(), 4u, 1);
-            ds.SetFloats(waterFogDepthSlot_, waterFogConstants.depth.data(), 4u, 1);
-            ds.Set(waterFogDayTimeSlot_, waterFogDayTime_);
+            ds.SetTexture(worldProgram_.waterFogTextureSlot, fog, fogSampling);
+            ds.SetFloats(worldProgram_.waterFogPlaneSlot, waterFogConstants.plane.data(), 4u, 1);
+            ds.SetFloats(worldProgram_.waterFogFractionPlaneSlot, waterFogConstants.fractionPlane.data(), 4u, 1);
+            ds.SetFloats(worldProgram_.waterFogDepthSlot, waterFogConstants.depth.data(), 4u, 1);
+            ds.Set(worldProgram_.waterFogDayTimeSlot, waterFogDayTime_);
         }
         // Consecutive fog passes take the same state: their lists draw in
         // one window, in order.
@@ -778,7 +778,7 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
             for (const auto *list : lists) fogInstances.insert(fogInstances.end(), list->begin(), list->end());
             const auto &instances = fogInstances;
             waterFogPass = true;
-            ds.Set(waterFogPassSlot_, true);
+            ds.Set(worldProgram_.waterFogPassSlot, true);
             ds.BlendEnable(true);
             ds.BlendFunc(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
             ds.DepthWrite(true);
@@ -788,16 +788,16 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
             });
             ds.DepthCompare(previousDepthFunction);
             waterFogPass = false;
-            ds.Set(waterFogPassSlot_, false);
+            ds.Set(worldProgram_.waterFogPassSlot, false);
         };
         const auto bindWaterClipPlane = [&](bool enabled) {
             captureClipEnabled = enabled;
-            ds.Set(clipEnabledSlot_, enabled ? true : false);
+            ds.Set(worldProgram_.clipEnabledSlot, enabled ? true : false);
             if (enabled) ds.ClipPlaneEnable(0, true);
             else ds.ClipPlaneEnable(0, false);
         };
         if (clipPlane) {
-            ds.SetFloats(clipPlaneSlot_, clipPlane->data(), 4u, 1);
+            ds.SetFloats(worldProgram_.clipPlaneSlot, clipPlane->data(), 4u, 1);
         }
         const auto *waterBitmap = metadata;
         const auto drawCapturedBackground = [&]() {
@@ -903,7 +903,7 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
         // classified ones resident), every instance at LEQUAL.
         if (hasWaterFog) {
             waterFogPass = true;
-            ds.Set(waterFogPassSlot_, true);
+            ds.Set(worldProgram_.waterFogPassSlot, true);
             ds.BlendEnable(true);
             ds.BlendFunc(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
             ds.DepthWrite(true);
@@ -926,7 +926,7 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
             drawCapturedAfter(vehicleAlphaAdditive, lequal);
             ds.DepthCompare(previousDepthFunction);
             waterFogPass = false;
-            ds.Set(waterFogPassSlot_, false);
+            ds.Set(worldProgram_.waterFogPassSlot, false);
         }
         ds.BlendEnable(false);
         ds.DepthWrite(true);
@@ -990,8 +990,8 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
     context.fog.enabled = savedFogEnabled;
     context.fog.worldEnabled = savedWorldFogEnabled;
     context.fog.packedColor = savedFogColor;
-    ds.UseProgram(program_.get());
-    ds.SetFloats(nativeFogColorSlot_, context.fog.packedColor.data(), 3u, 1);
+    ds.UseProgram(worldProgram_.program.get());
+    ds.SetFloats(worldProgram_.nativeFogColorSlot, context.fog.packedColor.data(), 3u, 1);
 }
 
 }  // namespace foreverviewer

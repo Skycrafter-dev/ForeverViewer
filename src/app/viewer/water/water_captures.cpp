@@ -219,11 +219,11 @@ void Renderer::DrawWaterCaptures(vk::DrawState &ds, const FrameContext &frame, s
     FlushWaterMips();
     gpu_->SetTarget(TextureTarget(*gpu_, sceneColorTexture_, sceneDepthTexture_));
     ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(frame.width), static_cast<float>(frame.height));
-    ds.UseProgram(program_.get());
-    ds.Set(inverseViewportSlot_, 1.0f / static_cast<float>(frame.width), 1.0f / static_cast<float>(frame.height));
-    ds.SetMatrix4(viewProjectionSlot_, glm::value_ptr(frame.camera.viewProjection), 1, false);
-    ds.SetFloats(cameraPositionSlot_, glm::value_ptr(frame.camera.position), 3u, 1);
-    ds.Set(clipEnabledSlot_, false);
+    ds.UseProgram(worldProgram_.program.get());
+    ds.Set(worldProgram_.inverseViewportSlot, 1.0f / static_cast<float>(frame.width), 1.0f / static_cast<float>(frame.height));
+    ds.SetMatrix4(worldProgram_.viewProjectionSlot, glm::value_ptr(frame.camera.viewProjection), 1, false);
+    ds.SetFloats(worldProgram_.cameraPositionSlot, glm::value_ptr(frame.camera.position), 3u, 1);
+    ds.Set(worldProgram_.clipEnabledSlot, false);
     ds.DepthTest(true);
     ds.DepthWrite(true);
     ds.CullEnable(true);
