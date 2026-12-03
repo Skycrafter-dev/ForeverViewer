@@ -6298,10 +6298,19 @@ bool Renderer::UploadScene(
                DecodeTgaWrappedSample(
                        bytes, directionalState.imageSampleU, colorOut);
     };
-    // CMotionManagerWeathers reads these two images through the active
-    // GameSkin. The similarly named loose mood files color the volumetric
-    // cloud function and are not the SkyDayPC2 CloudsRgbMin/Max constants.
-    if (loadInstalledColorImage(
+    // CMotionManagerWeathers reads these two images through the DayTime
+    // GameSkin, which remaps them to the Day mood's CloudsMin/MaxColor
+    // day-cycle images whatever the map's mood (a track mod may replace
+    // them); the Sky images are the fallback. The map mood's own loose
+    // cloud color files are not used here.
+    const assets::GameFile dayMoodDirectory = moodRoot / "Day";
+    if (LoadTgaWrappedSample(dayMoodDirectory / "CloudsMinColor.tga",
+                             directionalState.imageSampleU, &skyCloudsMin) &&
+        LoadTgaWrappedSample(dayMoodDirectory / "CloudsMaxColor.tga",
+                             directionalState.imageSampleU, &skyCloudsMax)) {
+        std::copy(skyCloudsMin.begin(), skyCloudsMin.end(), skyCloudsMin_);
+        std::copy(skyCloudsMax.begin(), skyCloudsMax.end(), skyCloudsMax_);
+    } else if (loadInstalledColorImage(
                 "Sky\\Media\\Texture\\Image\\CloudsMinRGBCloudy.tga",
                 &skyCloudsMin) &&
         loadInstalledColorImage(
@@ -6309,6 +6318,12 @@ bool Renderer::UploadScene(
                 &skyCloudsMax)) {
         std::copy(skyCloudsMin.begin(), skyCloudsMin.end(), skyCloudsMin_);
         std::copy(skyCloudsMax.begin(), skyCloudsMax.end(), skyCloudsMax_);
+    }
+    if (CACHED_GETENV("FOREVERVIEWER_DIAGNOSTICS") != nullptr) {
+        std::fprintf(stderr, "sky clouds min=%g,%g,%g max=%g,%g,%g sample=%g\n",
+                     skyCloudsMin_[0], skyCloudsMin_[1], skyCloudsMin_[2],
+                     skyCloudsMax_[0], skyCloudsMax_[1], skyCloudsMax_[2],
+                     directionalState.imageSampleU);
     }
     const bool hasSkyPanorama = UploadDds(*gpu_, 
             moodDirectory / "SkyPanoramic.dds", true,
