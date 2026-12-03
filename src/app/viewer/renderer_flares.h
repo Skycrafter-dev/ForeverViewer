@@ -5,6 +5,7 @@
 // transparent lists) and their sprites (Renderer::DrawFlares, into the
 // scene's color or the fogged one).
 
+#include "app/viewer/frame/frame_context.h"
 #include "app/viewer/function_ref.h"
 #include "app/viewer/renderer.h"
 
@@ -17,40 +18,18 @@
 namespace foreverviewer {
 
 struct Renderer::FlareFrame {
-    using MipBindings = std::vector<forevervalidator::experimental::PhysicsSandboxRenderInstance::MipBinding>;
-
-    // The frame's values.
-    const glm::mat4 &view;
-    const glm::mat4 &vehicleView;
-    const glm::mat4 &projection;
-    const glm::mat4 &vehicleProjection;
-    const glm::mat4 &viewProjection;
-    const glm::mat4 &vehicleViewProjection;
-    const glm::vec3 &position;
-    const glm::vec3 &cameraRight;
-    const glm::vec3 &cameraUp;
-    const glm::vec3 &vehicleCameraPosition;
-    const glm::vec3 &vehicleCameraRight;
-    const glm::vec3 &vehicleCameraUp;
-    const forevervalidator::camera::RaceCameraOutput *vehicleCamera;
-    float farDistance;
-    float vehicleFarDistance;
-    float requestedFarDistance;
-    int width;
-    int height;
-    const forevervalidator::experimental::PhysicsSandboxStateView &state;
-    bool hasGhostPose;
+    // The frame the flares draw in.
+    const FrameContext &context;
+    // The ghost car's pose and brake input where its flares are projected
+    // (the flare presentation's own race time, when it has one).
     const glm::vec3 &flareGhostPosition;
     const glm::quat &flareGhostRotation;
     float flareGhostBrakeInput;
-    const glm::mat4 &flareVehicleToWorld;
-    std::uint32_t activeVehicleLod;
+    // Whether the occlusion queries advance this frame, and the first waits
+    // for its result; whether the clouds' light occlusion was captured.
     bool advanceFlareQueries;
     bool synchronizeInitialFlareQuery;
-    bool animationClockOverride;
     bool cloudLightOccReady;
-    // Draw's helpers.
-    FunctionRef<bool(const MipBindings &)> mipBindingsActive;
     // What UpdateFlares finds for DrawFlares.
     struct Values {
         bool flaresActive = false;

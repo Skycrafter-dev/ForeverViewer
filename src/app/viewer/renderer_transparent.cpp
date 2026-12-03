@@ -196,38 +196,18 @@ namespace foreverviewer {
 namespace sandbox = forevervalidator::experimental;
 
 void Renderer::DrawTransparent(TransparentFrame &frame) {
-    // The frame's state and Draw's helpers, by the names Draw gives them.
+    const FrameContext &context = frame.context;
     vk::DrawState &ds = MainState();
-    const auto &transparent = frame.transparent, &vehicleDistance = frame.vehicleDistance;
-    const auto &additive = frame.additive, &vehicleAdditive = frame.vehicleAdditive;
-    const auto &alphaAdditive = frame.alphaAdditive, &vehicleAlphaAdditive = frame.vehicleAlphaAdditive;
-    const auto &mainRealSelected = frame.mainRealSelected;
-    bool &localVehicleCameraPass = frame.localVehicleCameraPass;
-    bool &nativeWorldPassActive = frame.nativeWorldPassActive;
-    auto &windowInstances = frame.windowInstances;
-    const auto &effectsState = frame.effectsState;
-    const auto *const particleEmitterState = frame.particleEmitterState;
-    const bool deferStandardParticles = frame.deferStandardParticles;
-    const auto *const vehicleCamera = frame.vehicleCamera;
-    const glm::mat4 &viewProjection = frame.viewProjection, &vehicleViewProjection = frame.vehicleViewProjection;
-    const glm::vec3 &vehicleCameraRight = frame.vehicleCameraRight, &vehicleCameraUp = frame.vehicleCameraUp,
-                    &vehicleCameraPosition = frame.vehicleCameraPosition;
-    const bool fixedFunctionFog = frame.fixedFunctionFog;
-    const glm::vec3 &fixedFunctionFogColor = frame.fixedFunctionFogColor;
-    const auto &nativeWorldBinding = frame.nativeWorldBinding;
-    const auto &mainWorldPlaneRejected = frame.mainWorldPlaneRejected;
-    const auto &drawInstance = frame.drawInstance;
-    const auto &drawInstances = frame.drawInstances;
-    windowInstances.clear();
-    for (const sandbox::PhysicsSandboxRenderInstance *instance : transparent) {
-        if (mainRealSelected[instance - scene_->instances.data()]) continue;
-        if (const auto *binding = nativeWorldBinding(*instance)) {
+    drawFrameLists_.windowInstances.clear();
+    for (const sandbox::PhysicsSandboxRenderInstance *instance : drawFrameLists_.transparent) {
+        if (mainRealSelected_[instance - scene_->instances.data()]) continue;
+        if (const auto *binding = NativeWorldBinding(*instance)) {
             if (binding->delayedBuffer != NativeWorldMainDelayedBuffer::Distance424) continue;
         }
         // CellCullAndRenderObjects rejects physical providers before +424
         // enqueue. Keep legacy sort inputs and all other passes unchanged.
-        if (mainWorldPlaneRejected(*instance)) continue;
-        windowInstances.push_back(instance);
+        if (MainWorldPlaneRejected(frame.culling, context, *instance)) continue;
+        drawFrameLists_.windowInstances.push_back(instance);
     }
     // As a resident window of the scene's classified list, drawn in this
     // frame's order: each recorded draw a run of its own, drawn alone where
@@ -242,7 +222,7 @@ void Renderer::DrawTransparent(TransparentFrame &frame) {
         const char *value = std::getenv("FOREVERVIEWER_RESIDENT_TRANSPARENT");
         return value != nullptr && std::strcmp(value, "0") != 0;
     }();
-    if (residentTransparent && residentSorted_.commands && !windowInstances.empty()) {
+    if (residentTransparent && residentSorted_.commands && !drawFrameLists_.windowInstances.empty()) {
         ResidentAdditive &window = residentSorted_;
         std::vector<std::uint32_t> &masterIndex = sortedMasterIndex_;
         const std::uint64_t key = reinterpret_cast<std::uint64_t>(scene_.get()) ^ classifiedGeneration_ << 1u;
@@ -253,7 +233,7 @@ void Renderer::DrawTransparent(TransparentFrame &frame) {
             masterIndex.assign(scene_->instances.size(), ~0u);
             for (const auto *instance : classifiedLists_.transparent) {
                 std::uint32_t &at = masterIndex[instance - scene_->instances.data()];
-                if (at != ~0u || nativeWorldBinding(*instance) != nullptr || frame.mainRealKey(*instance)) continue;
+                if (at != ~0u || NativeWorldBinding(*instance) != nullptr || MainRealKey(*instance)) continue;
                 at = static_cast<std::uint32_t>(window.master.size());
                 window.master.push_back(instance);
             }
@@ -261,13 +241,13 @@ void Renderer::DrawTransparent(TransparentFrame &frame) {
         std::vector<std::uint32_t> &order = sortedOrder_;
         order.clear();
         bool byCode = false;
-        for (const auto *instance : windowInstances) {
+        for (const auto *instance : drawFrameLists_.windowInstances) {
             const std::uint32_t at = masterIndex[instance - scene_->instances.data()];
             byCode = byCode || at == ~0u;
             order.push_back(at);
         }
         if (byCode) {
-            drawInstances(windowInstances);
+            DrawInstances(context, drawFrameLists_.windowInstances);
         } else {
             std::vector<std::uint8_t> &drawn = sortedDrawn_;
             drawn.assign(window.master.size(), 0u);
@@ -276,20 +256,20 @@ void Renderer::DrawTransparent(TransparentFrame &frame) {
                 const std::uint32_t at = masterIndex[&instance - scene_->instances.data()];
                 return at != ~0u && drawn[at] != 0u;
             };
-            frame.drawResidentOrdered(window.window, window.commands.get(), window.masterVersion, window.master,
-                                      visible, order);
+            DrawResidentMain(frame.residentFrame, window.window, MainState(), window.masterVersion, window.commands.get(), false, window.master, visible, visible,
+                             [](const sandbox::PhysicsSandboxRenderInstance &) { return false; }, false, nullptr, nullptr, nullptr, &order);
         }
     } else {
-        drawInstances(windowInstances);
+        DrawInstances(context, drawFrameLists_.windowInstances);
     }
-    localVehicleCameraPass = true;
+    context.pass.localVehicleCamera = true;
     for (const sandbox::PhysicsSandboxRenderInstance *instance :
-         vehicleDistance) {
-        if (mainRealSelected[instance - scene_->instances.data()]) continue;
-        drawInstance(*instance);
+         drawFrameLists_.vehicleDistance) {
+        if (mainRealSelected_[instance - scene_->instances.data()]) continue;
+        DrawInstance(*instance, MainState(), context);
     }
-    localVehicleCameraPass = false;
-    nativeWorldPassActive = false;
+    context.pass.localVehicleCamera = false;
+    context.pass.nativeWorld = false;
     ds.BlendFunc(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE);
     ds.PolygonOffsetEnable(true);
     ds.PolygonOffsetValues(-1.0f, -1.0f);
@@ -303,48 +283,49 @@ void Renderer::DrawTransparent(TransparentFrame &frame) {
             ++window.masterVersion;
             window.master.clear();
             for (const auto *instance : list) {
-                if (nativeWorldBinding(*instance) == nullptr) window.master.push_back(instance);
+                if (NativeWorldBinding(*instance) == nullptr) window.master.push_back(instance);
             }
         }
         const auto all = [](const sandbox::PhysicsSandboxRenderInstance &) { return true; };
-        frame.drawResidentList(window.window, window.commands.get(), window.masterVersion, window.master, all);
+        DrawResidentMain(frame.residentFrame, window.window, MainState(), window.masterVersion, window.commands.get(), false, window.master, all, all,
+                         [](const sandbox::PhysicsSandboxRenderInstance &) { return false; }, false, nullptr, nullptr, nullptr);
     };
-    drawResidentList(residentAdditive_, additive);
-    localVehicleCameraPass = true;
+    drawResidentList(residentAdditive_, classifiedLists_.additive);
+    context.pass.localVehicleCamera = true;
     for (const sandbox::PhysicsSandboxRenderInstance *instance :
-         vehicleAdditive) {
-        if (nativeWorldBinding(*instance) != nullptr) continue;
-        drawInstance(*instance);
+         drawFrameLists_.vehicleAdditive) {
+        if (NativeWorldBinding(*instance) != nullptr) continue;
+        DrawInstance(*instance, MainState(), context);
     }
-    localVehicleCameraPass = false;
+    context.pass.localVehicleCamera = false;
     ds.BlendFunc(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE);
-    windowInstances.clear();
+    drawFrameLists_.windowInstances.clear();
     for (const sandbox::PhysicsSandboxRenderInstance *instance :
-         alphaAdditive) {
-        if (nativeWorldBinding(*instance) == nullptr) windowInstances.push_back(instance);
+         classifiedLists_.alphaAdditive) {
+        if (NativeWorldBinding(*instance) == nullptr) drawFrameLists_.windowInstances.push_back(instance);
     }
-    drawInstances(windowInstances);
-    localVehicleCameraPass = true;
+    DrawInstances(context, drawFrameLists_.windowInstances);
+    context.pass.localVehicleCamera = true;
     for (const sandbox::PhysicsSandboxRenderInstance *instance :
-         vehicleAlphaAdditive) {
-        if (nativeWorldBinding(*instance) != nullptr) continue;
-        drawInstance(*instance);
+         drawFrameLists_.vehicleAlphaAdditive) {
+        if (NativeWorldBinding(*instance) != nullptr) continue;
+        DrawInstance(*instance, MainState(), context);
     }
-    localVehicleCameraPass = false;
+    context.pass.localVehicleCamera = false;
     ds.PolygonOffsetEnable(false);
     DrawVehicleParticles(
-            effectsState, glm::value_ptr(vehicleCamera != nullptr
-                                          ? vehicleViewProjection
-                                          : viewProjection),
-            glm::value_ptr(vehicleCameraRight),
-            glm::value_ptr(vehicleCameraUp),
-            glm::value_ptr(vehicleCameraPosition), particleEmitterState,
-            deferStandardParticles
+            context.effectsState, glm::value_ptr(context.raceVehicleCamera != nullptr
+                                          ? context.vehicleCamera.viewProjection
+                                          : context.camera.viewProjection),
+            glm::value_ptr(context.vehicleCamera.right),
+            glm::value_ptr(context.vehicleCamera.up),
+            glm::value_ptr(context.vehicleCamera.position), context.particleEmitterState,
+            frame.deferStandardParticles
                     ? VehicleParticleRenderPass::
                               AfterDirectionalReceiverWithoutStandard
                     : VehicleParticleRenderPass::AfterDirectionalReceiver,
-            true, fixedFunctionFog,
-            glm::value_ptr(fixedFunctionFogColor));
+            true, frame.fixedFunctionFog,
+            glm::value_ptr(frame.fixedFunctionFogColor));
 }
 
 }  // namespace foreverviewer

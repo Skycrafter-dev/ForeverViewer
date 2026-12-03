@@ -33,4 +33,11 @@ struct PassState {
     WaterPassState water;
 };
 
+// The scene pass's values for the frame (Renderer::SetSceneFrameUniforms).
+struct SceneFrameValues {
+    // The clouds' shadow texture phase.
+    float cloudPhase = 0.0f;
+    FogState fog;
+};
+
 }  // namespace foreverviewer

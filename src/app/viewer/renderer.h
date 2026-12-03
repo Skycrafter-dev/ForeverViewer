@@ -14,6 +14,7 @@
 #include "app/viewer/frame/plane_range.h"
 #include "app/viewer/function_ref.h"
 #include "app/viewer/native_special_shader_queue.h"
+#include "app/viewer/native_world_resources.h"
 #include "app/viewer/native_water_targets.h"
 #include "app/viewer/native_water_camera.h"
 #include "app/viewer/lightmap_bake_pipeline.h"
@@ -82,7 +83,6 @@ namespace foreverviewer {
 class AuthoredPreLight;
 class AuthoredTSelfI;
 class AuthoredWorldPass;
-class NativeWorldResources;
 class NativeTexturePost;
 class NativeWaterStencil;
 class NativeWaterTargets;
@@ -93,6 +93,15 @@ struct OffSceneFrame;
 struct OffSceneRun;
 enum class OffSceneMode;
 struct MainQueueLists;
+struct VehicleParticleVertex;
+struct VehicleParticleTextureAddress;
+struct ShadowCascadePass;
+struct ShadowDrawState;
+struct ShadowCasterMaterial;
+struct ShadowCasterSet;
+struct PreparedShadowCaster;
+struct SceneUpload;
+struct MaterialUpload;
 struct HeadlightPass;
 struct NativeDeferredRealProvider;
 struct LightFromMapCamera;
@@ -102,6 +111,8 @@ struct FrameCamera;
 struct VehicleCameraView;
 struct RenderDiagnostics;
 struct MainViewCulling;
+struct ParticleDeferral;
+struct LiveVehicleShadow;
 struct CloudCull;
 class FrameScheduler;
 class InstancePoses;
@@ -397,12 +408,14 @@ public:
     bool ReadFramePixels(std::vector<unsigned char> *rgbTopDown, int *width,
                          int *height, std::string *error) const;
 
+    // A directional shadow caster as the cascades draw it
+    // (shadows/shadow_caster_record.h).
+    struct ShadowCasterRecord;
+
 private:
     static constexpr std::size_t ShadowCascadeCount = NativeShadowCascadeCount;
     struct Mesh;
     struct Texture;
-    // A directional shadow caster as the cascades draw it (see Draw).
-    struct ShadowCasterRecord;
     struct VehicleParticle;
     struct VehicleFlareState {
         // Occlusion queries by wheel slot: frame number and query index.
@@ -489,6 +502,15 @@ private:
         AfterDirectionalReceiverWithoutStandard,
         StandardOnly,
     };
+    bool SimulateVehicleParticles(const forevervalidator::experimental::PhysicsSandboxStateView &state,
+                                  const forevervalidator::experimental::PhysicsSandboxStateView *emitterState,
+                                  const forevervalidator::experimental::PhysicsSandboxStateView &cachedEmitterState,
+                                  bool deferDistanceReactivation, std::optional<std::uint64_t> geometryTimeMs);
+    void DrawVehicleParticleBatches(const forevervalidator::experimental::PhysicsSandboxStateView &state,
+                                    const float *viewProjectionData, const float *cameraRightData,
+                                    const float *cameraUpData, const float *cameraPositionData, bool fixedFog,
+                                    const float *fogColor, std::vector<std::vector<VehicleParticleVertex>> &batches,
+                                    std::vector<VehicleParticleTextureAddress> &textureAddresses);
     void DrawVehicleParticles(
             const forevervalidator::experimental::PhysicsSandboxStateView &state,
             const float *viewProjection, const float *cameraRight,
@@ -823,20 +845,23 @@ private:
     // The off-scene passes (passes/off_scene.cpp).
     // Instance windows, recorded by the draw workers through world packets
     // (draw/instance_recorder.cpp).
-    void DrawInstancesAfter(const FrameContext &frame, InstanceRecording &recording,
+    void DrawInstancesAfter(const FrameContext &frame,
                             const std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> &instances,
                             FunctionRef<void(vk::DrawState &,
                                              const forevervalidator::experimental::PhysicsSandboxRenderInstance &)> beforeEach,
                             std::size_t minimumChunkDraws = 0u);
-    void DrawInstances(const FrameContext &frame, InstanceRecording &recording,
+    void DrawInstances(const FrameContext &frame,
                        const std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> &instances);
+    void DrawVisibleAfter(const FrameContext &frame, const std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> &master,
+                          FunctionRef<bool(const forevervalidator::experimental::PhysicsSandboxRenderInstance &)> visible,
+                          FunctionRef<void(vk::DrawState &, const forevervalidator::experimental::PhysicsSandboxRenderInstance &)> beforeEach);
     bool EvaluateInstanceDynamics(const FrameContext &frame, const WorldPacket &packet, WorldDynamicValues &out);
     template <typename Target>
     void ApplyInstanceDynamics(Target &ds, const WorldDynamicValues &values) const;
     bool DrawNeedsFrameThread(const FrameContext &frame,
                               const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
     std::uint32_t NextWindowOrdinal(std::uint64_t key);
-    std::vector<WorldPacket> *WindowPackets(const FrameContext &frame, InstanceRecording &recording,
+    std::vector<WorldPacket> *WindowPackets(const FrameContext &frame,
                                             const vk::DrawState &main, const void *identity = nullptr);
     void BindStreams(vk::DrawState &state, bool bind);
     void CountResidentPacketChange(const WorldPacket &packet);
@@ -857,12 +882,16 @@ private:
     bool OutsideFrustumPlanes(const FrameContext &frame,
                               const forevervalidator::experimental::PhysicsSandboxRenderInstance *instance,
                               bool cullDeformedFence, PlaneRange planes) const;
+    bool OutsideSceneFrustum(const FrameContext &frame, const forevervalidator::experimental::PhysicsSandboxRenderInstance *instance, bool disabled,
+                             bool cullDeformedFence) const;
     bool MainWorldGeometryTest(MainViewCulling &culling, const FrameContext &frame,
                                const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
     bool MainWorldGeometryRejected(MainViewCulling &culling, const FrameContext &frame,
                                    const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
+    // The main pass (passes/main_pass.cpp).
+    void DrawBackground(vk::DrawState &ds, const FrameContext &frame);
     // The deferred occlusion pre-passes and mask (passes/deferred_occlusion.cpp).
-    void DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &frame, InstanceRecording &recording,
+    void DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &frame,
                                MainViewCulling &culling, const ShadowCascades &shadows,
                                FunctionRef<bool(const forevervalidator::experimental::PhysicsSandboxRenderInstance &)> mainOpaqueVisible,
                                FunctionRef<void()> drawMainWindow);
@@ -873,6 +902,9 @@ private:
                                int width, int height, const FrameTimes &frameTimes, const FrameCamera &frameCamera,
                                const VehicleFrame &vehicleFrame, const LightFromMapCamera &lightFromMapCamera,
                                bool vehicleReadsLightFromMap);
+    SceneFrameValues SetSceneFrameUniforms(vk::DrawState &ds, const FrameCamera &frameCamera,
+                                           const FrameTimes &frameTimes, const ShadowCascades &shadowCascades,
+                                           const glm::mat3 &worldToHemi);
     // The vehicle's hemisphere specular (vehicle/vehicle_hemisphere.cpp).
     glm::mat3 RenderVehicleHemisphere(vk::DrawState &ds,
                                       const forevervalidator::experimental::PhysicsSandboxStateView &state,
@@ -913,6 +945,62 @@ private:
     void CheckRealSupport(const FrameContext &frame, const MainQueueLists &lists);
     void BuildRealProviders(const FrameContext &frame, const MainQueueLists &lists) const;
     void BuildRealQueue(const FrameContext &frame, const MainQueueLists &lists) const;
+    // Scene upload's stages (scene/scene_upload.cpp).
+    bool LoadSceneConfigMoodAndSky(SceneUpload &upload);
+    bool ApplySceneSystemConfig(SceneUpload &upload);
+    void ConfigureScenePostEffectsAndLightMap(SceneUpload &upload);
+    bool LoadMoodWeatherAndClouds(SceneUpload &upload);
+    bool LoadSkyColors(SceneUpload &upload);
+    void DumpHudControls();
+    bool LoadLightMapMood(SceneUpload &upload);
+    bool LoadDepthOfField(SceneUpload &upload);
+    bool LoadColorsAndSceneFx(SceneUpload &upload);
+    bool LoadDirectionalFlares(SceneUpload &upload);
+    bool LoadDefaultFlareAndVehicleProjector(SceneUpload &upload);
+    void LoadHeadlightProjector(SceneUpload &upload);
+    void LoadVehicleFxFlare(SceneUpload &upload);
+    bool LoadMoodEnvironmentCube(SceneUpload &upload);
+
+    bool LoadSceneEnvironmentAndHud(SceneUpload &upload);
+    bool UploadSceneMeshes(SceneUpload &upload);
+    void PrepareSceneTextures();
+    bool UploadSceneMaterials(SceneUpload &upload);
+    bool UploadSceneLightMap(SceneUpload &upload);
+    // The materials' upload steps (scene/material_upload.cpp).
+    bool UploadMaterial(MaterialUpload &materials, std::size_t materialIndex);
+    bool PrepareVehicleParticleMaterial(MaterialUpload &materials, std::size_t materialIndex, const forevervalidator::experimental::PhysicsSandboxRenderMaterial &material);
+    void ReportMaterial(std::size_t materialIndex, const forevervalidator::experimental::PhysicsSandboxRenderMaterial &material);
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    void LoadAuthoredCommon(MaterialUpload &materials);
+#endif
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    NativeWorldResources::Material RetainedMaterial(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxRenderMaterial &material, bool explain = false);
+#endif
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    std::shared_ptr<AuthoredWorldPass> RetainedBasePass(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxRenderMaterial &material);
+#endif
+    void UploadSceneTexture(std::uint32_t index);
+    int UploadEmbeddedTexture(MaterialUpload &materials, std::uint32_t sourceIndex, bool srgb, std::uint32_t mipSkip, bool mipmapped);
+    bool ExtractMaterialTexture(MaterialUpload &materials, const std::string &logicalPath, std::vector<unsigned char> *bytes);
+    int UploadBitmapResource(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap, bool srgb, std::uint32_t mipSkip, bool nativeDxtRows = false);
+    int UploadMaterialBitmap(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap, bool srgb, std::uint32_t mipSkip, bool nativeDxtRows = false);
+    int UploadCubeBitmap(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap);
+    int UploadGeneratedNormalizationCube(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap);
+    int UploadGeneratedCubeInvHemi(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap);
+    int UploadGeneratedSpecularCube(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap);
+    int UploadGeneratedSpecularLut(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap);
+    void UploadVehicleBox();
+    // The scene's diagnostics (scene/scene_diagnostics.cpp).
+    void ReportInstanceSource();
+    void ReportVehicleParticleModels();
+    void ReportSky();
+    void ReportShaderCoverage();
+    void ReportVertexSearch();
+    void ReportInstanceUpload();
+    void ReportStartVisual();
+    void ReportMaterialUse();
+    void ReportMipSelectors();
+    void ReportVehicleBounds();
     // The frame's draw lists (draw/instance_classification.cpp).
     void ClassifyFrameInstances(const FrameContext &frame);
     std::uint32_t EffectiveShaderApplyFor(std::uint32_t materialIndex) const;
@@ -929,6 +1017,15 @@ private:
                             const glm::mat4 &sampleVehicleWorldToLocal, bool captureRequested);
     void RecordParticlePresentations(vk::DrawState &ds, DrawProfile *profile, const OffSceneFrame &frame);
     void RecordShadowCascades(vk::DrawState &ds, DrawProfile *profile, const OffSceneFrame &frame);
+    bool ShadowSharesPssmView(ShadowCascadePass &pass, std::size_t cascade);
+    bool ClearlyOutsideShadowVolume(ShadowCascadePass &pass, const std::array<double, 6> &world, std::size_t cascade);
+    void PrepareShadowCaster(ShadowCascadePass &pass, const ShadowCasterRecord &caster, std::size_t cascade, std::int32_t shadowSize, bool nativePackedShadowPass, PreparedShadowCaster &prepared);
+    ShadowCasterMaterial ResolveShadowCasterMaterial(const ShadowCasterRecord &caster);
+    void ApplyShadowCasterState(vk::DrawState &ds, ShadowDrawState &shadowGl, const ShadowCasterRecord &caster, const ShadowCasterMaterial &casterMaterial);
+    void PrepareShadowCasters(ShadowCascadePass &pass, ShadowCasterSet &set, std::size_t cascade, std::int32_t shadowSize, bool nativePackedShadowPass, const glm::mat4 &casterLightViewProjection);
+    void RecordShadowCasters(ShadowCascadePass &pass, const ShadowCasterSet &set);
+    void CollectShadowSources(ShadowCascadePass &pass, std::size_t cascade);
+    void SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade);
     // The SceneFx chain and the final composite (post/).
     SceneFxOutput DrawSceneFx(vk::DrawState &ds, const FrameContext &frame, const RenderCameraOutput &camera,
                               vk::TextureId foggedSceneTexture);
@@ -1044,7 +1141,16 @@ private:
         std::vector<std::uint8_t> visibleKept;
         // The world's special-shader (412) queue.
         std::vector<NativeSpecialShaderQueueEntry> worldSpecial412;
+        // Empties the lists, their storage kept from frame to frame.
         void Clear() {
+            worldOutputAlpha.reserve(128u);
+            worldDistance.reserve(128u);
+            transparent.reserve(128u);
+            clouds.reserve(64u);
+            vehicleOpaque.reserve(32u);
+            vehicleDistance.reserve(32u);
+            vehicleAdditive.reserve(16u);
+            vehicleAlphaAdditive.reserve(16u);
             worldSpecial412.clear();
             for (List *list : {&backgroundOpaque, &backgroundTransparent, &backgroundAdditive,
                                &backgroundAlphaAdditive, &worldOpaque, &worldOutputAlpha, &worldDistance, &water,
@@ -2222,8 +2328,7 @@ private:
     // The frame's water captures (water/water_captures.cpp).
     void DrawWaterCaptures(vk::DrawState &ds, const FrameContext &frame, std::deque<WaterCapture> &waterCaptures,
                            WaterCaptureFrame &waterCaptureFrame);
-    struct VehicleShadowMapsFrame;
-    void DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame);
+    void DrawVehicleShadowMaps(const OffSceneFrame &frame);
     struct VehicleShadowsFrame;
     void DrawVehicleShadows(VehicleShadowsFrame &frame);
     struct TransparentFrame;
@@ -2272,9 +2377,17 @@ private:
                           const std::array<glm::vec4, 6u> *planes, const std::vector<std::uint8_t> *planeVisibility,
                           const std::vector<std::uint8_t> *branchRejected,
                           const std::vector<std::uint32_t> *order = nullptr);
+    // The main pass's stages (passes/main_pass.cpp).
+    void DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, ResidentWindowFrame &residentFrame,
+                         MainViewCulling &mainCulling, const ShadowCascades &shadowCascades, bool fullQuality,
+                         bool reorderBackground);
+    ParticleDeferral DrawQueuesAndTranslucents(vk::DrawState &ds, const FrameContext &frame,
+                                               ResidentWindowFrame &residentFrame, MainViewCulling &mainCulling,
+                                               const CloudCull &cloudCull, FrameSideWork &sideWork, OffSceneRun &offScene,
+                                               const std::vector<LiveVehicleShadow> &liveVehicleShadows);
     // The VDep capture (water/vdep_capture.cpp).
     void RecordVdepCapture(vk::DrawState &ds, const FrameContext &frame, ResidentWindowFrame &residentFrame,
-                           const std::array<glm::vec4, 6> &sceneFrustumPlanes, bool disableVdepCulling);
+                           bool disableVdepCulling);
     // Whether the resident windows draw (else every window draws its
     // instances' packets, as drawInstancesAfter does): FOREVERVIEWER_RESIDENT
     // =0/1 decides; else a trial after a scene's first frames times both

@@ -45,27 +45,7 @@ void Renderer::RecordOffScene(vk::DrawState &ds, DrawProfile *const profile, con
     markOffScene("shadow-cascades");
     // The live vehicle shadow maps depend on the vehicle only: drawn here,
     // they do not split the scene's pass after the opaque world.
-    {
-        // (Named: a frame's helpers refer to them.)
-        const auto modelForState = [&](const sandbox::PhysicsSandboxRenderInstance &instance,
-                                       const sandbox::PhysicsSandboxStateView &pose) {
-            return frame.poses.ModelForState(instance, pose);
-        };
-        const auto drawWithModel = [&](ModelDraws &queue, const sandbox::PhysicsSandboxRenderInstance &instance,
-                                       const glm::mat4 &model) {
-            DrawWithModel(queue, instance, model, frame.spriteFrame, frame.subVisualTimeSeconds);
-        };
-        const auto lodActive = [&](const sandbox::PhysicsSandboxRenderInstance &instance, std::uint32_t lod) {
-            return frame.visibility.LodActive(instance, lod);
-        };
-        VehicleShadowMapsFrame vehicleShadowMapsFrame{
-                frame.liveVehicleShadows, frame.state, frame.effectsState, frame.activeVehicleLod, frame.saved, frame.deferred,
-                frame.vehicle.effectToWorld, frame.vehicle.hasBounds, frame.vehicle.effectLocalBoundsMin, frame.vehicle.effectLocalBoundsMax,
-                frame.vehicle.effectWorldBoundsMin, frame.vehicle.effectWorldBoundsMax, frame.vehicle.hasCollisionBounds, frame.vehicle.collisionBoundsMin,
-                frame.vehicle.collisionBoundsMax, frame.vehicle.hasDirectionalShadowBounds, frame.vehicle.directionalShadowBoundsMin,
-                frame.vehicle.directionalShadowBoundsMax, modelForState, lodActive, drawWithModel};
-        DrawVehicleShadowMaps(vehicleShadowMapsFrame);
-    }
+    DrawVehicleShadowMaps(frame);
     markOffScene("vehicle-shadow-maps");
 }
 

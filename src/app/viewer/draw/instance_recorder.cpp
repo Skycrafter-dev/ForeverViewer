@@ -315,9 +315,9 @@ std::uint32_t Renderer::NextWindowOrdinal(std::uint64_t key) {
 // (`identity`: a window drawn once a frame, told apart by it rather
 // than by its order: other windows of its key may come before it in
 // some frames, not in others.)
-std::vector<WorldPacket> *Renderer::WindowPackets(const FrameContext &frame, InstanceRecording &recording,
+std::vector<WorldPacket> *Renderer::WindowPackets(const FrameContext &frame,
                                                 const vk::DrawState &main, const void *identity) {
-    if (!recording.packetsUsable || frame.pass.water.stencilMask) return nullptr;
+    if (!frame.recording.packetsUsable || frame.pass.water.stencilMask) return nullptr;
     std::uint64_t key = 0xcbf29ce484222325ull;
     const auto mix = [&](std::uint64_t word) { key = (key ^ word) * 0x100000001b3ull; };
     const auto bits = [](float value) {
@@ -425,7 +425,7 @@ void Renderer::CapturePacket(const FrameContext &frame, WorldPacket &packet,
 
 // (`minimumChunk`: the fewest draws a worker's chunk takes; lower for
 // windows whose draws cost much each.)
-void Renderer::DrawInstancesAfter(const FrameContext &frame, InstanceRecording &recording,
+void Renderer::DrawInstancesAfter(const FrameContext &frame,
                                   const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &instances,
                                   FunctionRef<void(vk::DrawState &, const sandbox::PhysicsSandboxRenderInstance &)> beforeEach,
                                   std::size_t minimumChunkDraws) {
@@ -457,19 +457,19 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame, InstanceRecording &
             (instances.size() + InstanceRecording::ChunksPerThread * drawWorkers_->Threads() - 1u) /
                     (InstanceRecording::ChunksPerThread * drawWorkers_->Threads()),
             minimumChunk);
-    recording.chunks.clear();
+    frame.recording.chunks.clear();
     for (std::size_t index = 0u; index < instances.size();) {
         InstanceRecording::DrawChunk chunk{index, index, DrawNeedsFrameThread(frame, *instances[index])};
         while (chunk.last < instances.size() && chunk.last - chunk.first < chunkDraws &&
                DrawNeedsFrameThread(frame, *instances[chunk.last]) == chunk.frameThread) {
             ++chunk.last;
         }
-        recording.chunks.push_back(chunk);
+        frame.recording.chunks.push_back(chunk);
         index = chunk.last;
     }
     // The window's packets, by scene instance; an instance drawn twice
     // in the window draws as before the second time.
-    std::vector<WorldPacket> *const packets = WindowPackets(frame, recording, main);
+    std::vector<WorldPacket> *const packets = WindowPackets(frame, main);
     if (packets != nullptr) {
         const std::uint32_t serial = ++worldPacketSerial_;
         packetDraws_.assign(instances.size(), 0u);
@@ -496,16 +496,16 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame, InstanceRecording &
         view.depthPlanes = false;
         cullView = gpu_->Culling().View(cullPass, view);
     }
-    const std::vector<vk::Recorder *> segments = pass.Segments(static_cast<std::uint32_t>(recording.chunks.size()));
+    const std::vector<vk::Recorder *> segments = pass.Segments(static_cast<std::uint32_t>(frame.recording.chunks.size()));
     if (frame.profile != nullptr) {
-        frame.profile->Count("chunks", static_cast<long>(recording.chunks.size()));
+        frame.profile->Count("chunks", static_cast<long>(frame.recording.chunks.size()));
         long frameThreadChunks = 0;
-        for (const InstanceRecording::DrawChunk &chunk : recording.chunks) frameThreadChunks += chunk.frameThread ? 1 : 0;
+        for (const InstanceRecording::DrawChunk &chunk : frame.recording.chunks) frameThreadChunks += chunk.frameThread ? 1 : 0;
         frame.profile->Count("frame-thread chunks", frameThreadChunks);
     }
     // The frame thread records its chunks through main while the workers
     // run; they start from a snapshot of main as the window begins.
-    const bool frameThreadChunks = std::any_of(recording.chunks.begin(), recording.chunks.end(),
+    const bool frameThreadChunks = std::any_of(frame.recording.chunks.begin(), frame.recording.chunks.end(),
                                                [](const InstanceRecording::DrawChunk &chunk) { return chunk.frameThread; });
     vk::DrawState *start = &main;
     if (frameThreadChunks) {
@@ -514,11 +514,11 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame, InstanceRecording &
     }
     // The state the window's last chunk left, when a worker drew it.
     vk::DrawState *lastChunkState = nullptr;
-    drawWorkers_->Run(recording.chunks.size(), [&](std::size_t index) {
-        const InstanceRecording::DrawChunk &chunk = recording.chunks[index];
+    drawWorkers_->Run(frame.recording.chunks.size(), [&](std::size_t index) {
+        const InstanceRecording::DrawChunk &chunk = frame.recording.chunks[index];
         if (chunk.frameThread) return;
         vk::DrawState &ds = gpu_->Worker(vk::Context::ThreadSlot());
-        if (index + 1u == recording.chunks.size()) lastChunkState = &ds;
+        if (index + 1u == frame.recording.chunks.size()) lastChunkState = &ds;
         ds.CopyStateFrom(*start);
         ds.RecordInto(segments[index]);
         BindStreams(ds, true);
@@ -575,8 +575,8 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame, InstanceRecording &
             ++captured;
         }
         if (InstanceRecording::PacketStats()) {
-            recording.packetsReplayed.fetch_add(replayed, std::memory_order_relaxed);
-            recording.packetsCaptured.fetch_add(captured, std::memory_order_relaxed);
+            frame.recording.packetsReplayed.fetch_add(replayed, std::memory_order_relaxed);
+            frame.recording.packetsCaptured.fetch_add(captured, std::memory_order_relaxed);
         }
         ds.Batch(false);
         ds.CullInto(nullptr, nullptr);
@@ -587,8 +587,8 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame, InstanceRecording &
     {
         // The workers finish before anything leaves this scope.
         RenderWorkers::Joined joined(*drawWorkers_);
-        for (std::size_t index = 0u; index < recording.chunks.size(); ++index) {
-            const InstanceRecording::DrawChunk &chunk = recording.chunks[index];
+        for (std::size_t index = 0u; index < frame.recording.chunks.size(); ++index) {
+            const InstanceRecording::DrawChunk &chunk = frame.recording.chunks[index];
             if (!chunk.frameThread) continue;
             main.RecordInto(segments[index]);
             BindStreams(main, true);
@@ -603,7 +603,7 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame, InstanceRecording &
             main.Bounds({}, {}, 0u);
             BindStreams(main, false);
         }
-        drawWorkers_->WaitAllWhile([&] { return recording.scheduler.RunSideWork(); });
+        drawWorkers_->WaitAllWhile([&] { return frame.recording.scheduler.RunSideWork(); });
     }
     // Later draws see the state the window's draws left, as when the
     // frame thread draws them all (GL's state carries over).
@@ -614,9 +614,36 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame, InstanceRecording &
 }
 
 // Draws instances in order (DrawInstancesAfter with nothing before each).
-void Renderer::DrawInstances(const FrameContext &frame, InstanceRecording &recording,
+void Renderer::DrawInstances(const FrameContext &frame,
                              const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &instances) {
-    DrawInstancesAfter(frame, recording, instances, [](vk::DrawState &, const sandbox::PhysicsSandboxRenderInstance &) {});
+    DrawInstancesAfter(frame, instances, [](vk::DrawState &, const sandbox::PhysicsSandboxRenderInstance &) {});
+}
+
+// Draws the instances of `master` that `visible` keeps, in order, as
+// DrawInstancesAfter does. Big lists (the main opaque one) are tested by the
+// workers in slices: `visible` must be safe to call from several threads.
+void Renderer::DrawVisibleAfter(const FrameContext &frame, const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &master,
+                                FunctionRef<bool(const sandbox::PhysicsSandboxRenderInstance &)> visible,
+                                FunctionRef<void(vk::DrawState &, const sandbox::PhysicsSandboxRenderInstance &)> beforeEach) {
+    drawFrameLists_.visibleInstances.clear();
+    if (master.size() < 2u * VisibleChunk) {
+        for (const auto *instance : master) {
+            if (visible(*instance)) drawFrameLists_.visibleInstances.push_back(instance);
+        }
+    } else {
+        // Big lists (the main opaque one) are tested by the workers in
+        // slices; those kept draw in list order. visible must be safe to
+        // call from several threads.
+        std::vector<std::uint8_t> &kept = drawFrameLists_.visibleKept;
+        kept.assign(master.size(), 0u);
+        frame.scheduler.Chunks(master.size(), VisibleChunk, [&](std::size_t, std::size_t first, std::size_t last) {
+            for (std::size_t index = first; index < last; ++index) kept[index] = visible(*master[index]) ? 1u : 0u;
+        });
+        for (std::size_t index = 0u; index < master.size(); ++index) {
+            if (kept[index] != 0u) drawFrameLists_.visibleInstances.push_back(master[index]);
+        }
+    }
+    DrawInstancesAfter(frame, drawFrameLists_.visibleInstances, beforeEach);
 }
 
 }  // namespace foreverviewer

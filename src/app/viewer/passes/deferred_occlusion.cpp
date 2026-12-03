@@ -29,7 +29,7 @@ namespace sandbox = forevervalidator::experimental;
 // depth, then into the face normals over the same depth, then the occlusion
 // mask the world programs read. `drawMainWindow` draws the main window's
 // instances from their own recordings.
-void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &frame, InstanceRecording &recording,
+void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &frame,
                                      MainViewCulling &culling, const ShadowCascades &shadows,
                                      FunctionRef<bool(const sandbox::PhysicsSandboxRenderInstance &)> mainOpaqueVisible,
                                      FunctionRef<void()> drawMainWindow) {
@@ -86,9 +86,9 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
         deferredPrepassActive_ = true;
         gpu_->DepthOnly(&rule);
         drawMainWindow();
-        DrawInstances(frame, recording, vehiclePrepass);
+        DrawInstances(frame, vehiclePrepass);
         frame.pass.nativeWorld = true;
-        DrawInstances(frame, recording, nativeOpaque);
+        DrawInstances(frame, nativeOpaque);
         frame.pass.nativeWorld = false;
         gpu_->DepthOnly(nullptr);
         deferredPrepassActive_ = false;

@@ -210,106 +210,69 @@ glm::vec3 transformFlarePosition(const glm::mat4 &transform, const glm::vec3 &po
 }  // namespace
 
 void Renderer::UpdateFlares(FlareFrame &frame) {
-    // The frame's state and Draw's helpers, by the names Draw gives them.
+    const FrameContext &context = frame.context;
     vk::DrawState &ds = MainState();
-    auto &flaresActive = frame.values.flaresActive;
-    auto &flareColorTarget = frame.values.flareColorTarget;
-    auto &flareViewProjection = frame.values.flareViewProjection;
-    auto &flareCameraPosition = frame.values.flareCameraPosition;
-    auto &flareCameraRight = frame.values.flareCameraRight;
-    auto &flareCameraUp = frame.values.flareCameraUp;
-    auto &directionalDistance = frame.values.directionalDistance;
-    auto &directionalSourcePosition = frame.values.directionalSourcePosition;
-    const glm::mat4 &view = frame.view;
-    const glm::mat4 &vehicleView = frame.vehicleView;
-    const glm::mat4 &projection = frame.projection;
-    const glm::mat4 &vehicleProjection = frame.vehicleProjection;
-    const glm::mat4 &viewProjection = frame.viewProjection;
-    const glm::mat4 &vehicleViewProjection = frame.vehicleViewProjection;
-    const glm::vec3 &position = frame.position;
-    const glm::vec3 &cameraRight = frame.cameraRight;
-    const glm::vec3 &cameraUp = frame.cameraUp;
-    const glm::vec3 &vehicleCameraPosition = frame.vehicleCameraPosition;
-    const glm::vec3 &vehicleCameraRight = frame.vehicleCameraRight;
-    const glm::vec3 &vehicleCameraUp = frame.vehicleCameraUp;
-    const forevervalidator::camera::RaceCameraOutput *const vehicleCamera = frame.vehicleCamera;
-    const float farDistance = frame.farDistance;
-    const float vehicleFarDistance = frame.vehicleFarDistance;
-    const float requestedFarDistance = frame.requestedFarDistance;
-    const int width = frame.width;
-    const int height = frame.height;
-    const forevervalidator::experimental::PhysicsSandboxStateView &state = frame.state;
-    const bool hasGhostPose = frame.hasGhostPose;
-    const glm::vec3 &flareGhostPosition = frame.flareGhostPosition;
-    const glm::quat &flareGhostRotation = frame.flareGhostRotation;
-    const float flareGhostBrakeInput = frame.flareGhostBrakeInput;
-    const glm::mat4 &flareVehicleToWorld = frame.flareVehicleToWorld;
-    const std::uint32_t activeVehicleLod = frame.activeVehicleLod;
-    const bool advanceFlareQueries = frame.advanceFlareQueries;
-    const bool synchronizeInitialFlareQuery = frame.synchronizeInitialFlareQuery;
-    const bool animationClockOverride = frame.animationClockOverride;
-    const auto &mipBindingsActive = frame.mipBindingsActive;
     const auto &flarePresentation = flarePresentation_.Value();
 
-    flareViewProjection =
+    frame.values.flareViewProjection =
             NativeVehicleFlareCameraSample(
-                    NativeDirectionalFlareCameraDomain, viewProjection,
-                    vehicleCamera != nullptr
-                            ? &vehicleViewProjection
+                    NativeDirectionalFlareCameraDomain, context.camera.viewProjection,
+                    context.raceVehicleCamera != nullptr
+                            ? &context.vehicleCamera.viewProjection
                             : nullptr);
-    flareCameraPosition =
+    frame.values.flareCameraPosition =
             NativeVehicleFlareCameraSample(
-                    NativeDirectionalFlareCameraDomain, position,
-                    vehicleCamera != nullptr
-                            ? &vehicleCameraPosition
+                    NativeDirectionalFlareCameraDomain, context.camera.position,
+                    context.raceVehicleCamera != nullptr
+                            ? &context.vehicleCamera.position
                             : nullptr);
-    flareCameraRight =
+    frame.values.flareCameraRight =
             NativeVehicleFlareCameraSample(
-                    NativeDirectionalFlareCameraDomain, cameraRight,
-                    vehicleCamera != nullptr ? &vehicleCameraRight
+                    NativeDirectionalFlareCameraDomain, context.camera.right,
+                    context.raceVehicleCamera != nullptr ? &context.vehicleCamera.right
                                              : nullptr);
-    flareCameraUp = NativeVehicleFlareCameraSample(
-            NativeDirectionalFlareCameraDomain, cameraUp,
-            vehicleCamera != nullptr ? &vehicleCameraUp : nullptr);
+    frame.values.flareCameraUp = NativeVehicleFlareCameraSample(
+            NativeDirectionalFlareCameraDomain, context.camera.up,
+            context.raceVehicleCamera != nullptr ? &context.vehicleCamera.up : nullptr);
     if (flarePresentation) {
         // Registration uses the current game camera for bias and facing.
         // Point queries and sprites retain the viewport's prepared view.
         const auto &publishedCamera = flarePresentation->camera;
         const auto &p = publishedCamera.transform.position;
-        flareCameraPosition = {p.x, p.y, p.z};
+        frame.values.flareCameraPosition = {p.x, p.y, p.z};
     }
-    flaresActive =
-            advanceFlareQueries &&
+    frame.values.flaresActive =
+            frame.advanceFlareQueries &&
             CACHED_GETENV("FOREVERVIEWER_NO_FLARES") == nullptr &&
             (vehicleFlareTexture_ != 0u || sunFlareTexture_ != 0u) &&
             vehicleFlareStates_.size() == scene_->lights.size();
-    flareColorTarget =
+    frame.values.flareColorTarget =
             NativeVehicleFlareColorTarget(
                     scene_->fog.has_value(),
                     scene_->fog.has_value() ? scene_->fog->flags : 0u);
-    directionalDistance = requestedFarDistance * 0.95f;
-    directionalSourcePosition = glm::vec3(0.0f);
+    frame.values.directionalDistance = context.camera.farDistance * 0.95f;
+    frame.values.directionalSourcePosition = glm::vec3(0.0f);
     glm::vec3 directionalOcclusionPosition{0.0f};
-    if (flaresActive) {
+    if (frame.values.flaresActive) {
         const glm::vec3 directionalSourceDirection = glm::normalize(glm::vec3(
                 sunDirection_[0], sunDirection_[1], sunDirection_[2]));
         // sunDirection_ already points from the scene toward the source. Put
         // the visibility point on that ray at 95 percent of the camera FarZ.
-        directionalSourcePosition = flareCameraPosition +
-                directionalSourceDirection * directionalDistance;
+        frame.values.directionalSourcePosition = frame.values.flareCameraPosition +
+                directionalSourceDirection * frame.values.directionalDistance;
         const std::array<float, 3> currentCameraPosition{
-                flareCameraPosition.x, flareCameraPosition.y,
-                flareCameraPosition.z};
+                frame.values.flareCameraPosition.x, frame.values.flareCameraPosition.y,
+                frame.values.flareCameraPosition.z};
         // LensFlareAdd uses the live camera. An explicitly configured delay
         // is separate from converting the engine clock to race time.
         const auto occlusionCameraPosition =
                 NativeDirectionalFlareOcclusionCameraPosition(
-                        directionalFlareCameraPositionHistory_, state.timeMs,
+                        directionalFlareCameraPositionHistory_, context.state.timeMs,
                         directionalFlareCameraDelayMs_, currentCameraPosition);
         directionalOcclusionPosition = glm::make_vec3(
                                                occlusionCameraPosition.data()) +
-                directionalSourceDirection * directionalDistance;
-        const double flareFrameTime = animationClockOverride
+                directionalSourceDirection * frame.values.directionalDistance;
+        const double flareFrameTime = context.times.animationClockOverride
                 ? *animationClockSeconds_
                 : window_.IsOpen()
                 ? window_.TimeSeconds()
@@ -338,8 +301,8 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
         // Its four-query wheel consumes completed results without stalling,
         // except when all four slots are still in flight.
         ds.UseProgram(vehicleFlareOcclusionProgram_.get());
-        ds.SetMatrix4(vehicleFlareOcclusionViewProjectionSlot_, glm::value_ptr(projection), 1, false);
-        ds.Set(vehicleFlareOcclusionInverseViewportSlot_, 1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height));
+        ds.SetMatrix4(vehicleFlareOcclusionViewProjectionSlot_, glm::value_ptr(context.camera.projection), 1, false);
+        ds.Set(vehicleFlareOcclusionInverseViewportSlot_, 1.0f / static_cast<float>(context.width), 1.0f / static_cast<float>(context.height));
         ds.Vertices() = vehicleFlareOcclusionVertexInput_;
         ds.Topology(VK_PRIMITIVE_TOPOLOGY_POINT_LIST);
         // The guarded native RenderDoc group-35 point draws use depth test
@@ -414,33 +377,33 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
                 (light.dynamicVehicle &&
                  (!localVehicleVisible_ ||
                   light.dynamicVehicleIndex != 0u ||
-                  light.lodLevel != activeVehicleLod)) ||
-                !mipBindingsActive(light.mipBindings) ||
+                  light.lodLevel != context.activeVehicleLod)) ||
+                !context.mips.BindingsActive(light.mipBindings) ||
                 (light.flags & 0x10u) == 0u ||
                 !(light.flareSize > 0.0f)) {
                 continue;
             }
             const std::size_t paintCount = NativeVehicleFlarePaintCount(
-                    light.dynamicVehicle, hasGhostPose);
+                    light.dynamicVehicle, context.poses.Ghost().present);
             for (std::size_t queryIndex = 0; queryIndex < paintCount;
                  ++queryIndex) {
                 const auto owner = NativeVehicleFlareQueryOwnerForIndex(
-                        light.dynamicVehicle, hasGhostPose, queryIndex);
+                        light.dynamicVehicle, context.poses.Ghost().present, queryIndex);
                 const bool ghostOwner = owner == VehicleFlarePaintOwner::GhostVehicle;
                 VehicleFlareState &flare = NativeVehicleFlareOwnerState(
                         owner, vehicleFlareStates_[lightIndex],
                         ghostVehicleFlareStates_[lightIndex]);
                 const glm::mat4 lightToWorld = ghostOwner
-                        ? glm::translate(glm::mat4(1.0f), flareGhostPosition) *
-                                glm::mat4_cast(flareGhostRotation)
-                        : flareVehicleToWorld;
+                        ? glm::translate(glm::mat4(1.0f), frame.flareGhostPosition) *
+                                glm::mat4_cast(frame.flareGhostRotation)
+                        : context.vehicle.flareToWorld;
                 VehicleFlareOcclusionQueryWheel &queryWheel = flare.queryWheel;
                 prepareFlareQueryIssue(&flare);
 
                 const float sourceIntensity = light.vehicleBrakeInput
                         ? NativeVehicleBrakeFlareIntensity(
                                   NativeVehicleFlareOwnerState<const float>(
-                                          owner, state.brake, flareGhostBrakeInput),
+                                          owner, context.state.brake, frame.flareGhostBrakeInput),
                                   vehicleRearRunningLightEnabled_)
                         : light.intensity * light.flareIntensity;
                 const glm::vec3 storedPosition{
@@ -449,17 +412,17 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
                         ? transformFlarePosition(lightToWorld, storedPosition)
                         : storedPosition;
                 const glm::mat4 &lightViewProjection =
-                        flarePresentation ? flareViewProjection :
+                        flarePresentation ? frame.values.flareViewProjection :
                         NativeVehicleFlareCameraSample(
-                                light.dynamicVehicle, viewProjection,
-                                vehicleCamera != nullptr
-                                        ? &vehicleViewProjection : nullptr);
+                                light.dynamicVehicle, context.camera.viewProjection,
+                                context.raceVehicleCamera != nullptr
+                                        ? &context.vehicleCamera.viewProjection : nullptr);
                 const glm::vec3 &lightCameraPosition =
-                        flarePresentation ? flareCameraPosition :
+                        flarePresentation ? frame.values.flareCameraPosition :
                         NativeVehicleFlareCameraSample(
-                                light.dynamicVehicle, position,
-                                vehicleCamera != nullptr
-                                        ? &vehicleCameraPosition : nullptr);
+                                light.dynamicVehicle, context.camera.position,
+                                context.raceVehicleCamera != nullptr
+                                        ? &context.vehicleCamera.position : nullptr);
                 const glm::vec3 toCamera = lightCameraPosition - worldPosition;
                 const float distanceSquared = glm::dot(toCamera, toCamera);
                 const bool inRange = distanceSquared > 1.0e-8f &&
@@ -490,7 +453,7 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
                 const bool issueVisibility = inRange && facing && inFrustum &&
                         sourceIntensity > 0.01f;
                 const bool sceneFlare = flarePresentation.has_value() ||
-                        !light.dynamicVehicle || vehicleCamera == nullptr;
+                        !light.dynamicVehicle || context.raceVehicleCamera == nullptr;
                 if (!inRange) {
                     // LensFlaresFindVisible does not carry records which fall
                     // outside the point-light distance category into this frame.
@@ -505,10 +468,10 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
                     // D3D fixed-function point vertices use a CPU WorldView
                     // transform before the shader applies Projection.
                     const glm::vec3 queryViewPosition = transformFlarePosition(
-                            sceneFlare ? view : vehicleView, queryPosition);
+                            sceneFlare ? context.camera.view : context.vehicleCamera.view, queryPosition);
                     ds.SetFloats(vehicleFlareOcclusionPositionSlot_, glm::value_ptr(queryViewPosition), 3u, 1);
                     ds.SetMatrix4(vehicleFlareOcclusionViewProjectionSlot_, glm::value_ptr(
-                                    sceneFlare ? projection : vehicleProjection), 1, false);
+                                    sceneFlare ? context.camera.projection : context.vehicleCamera.projection), 1, false);
                     if (CACHED_GETENV("FOREVERVIEWER_FLARE_DIAGNOSTICS") != nullptr) {
                         std::fprintf(stderr,
                                      "flare query index=%zu owner=%u world=%.9g,%.9g,%.9g eye=%.9g,%.9g,%.9g\n",
@@ -522,7 +485,7 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
                     NativeVehicleFlareQueryMarkIssued(&queryWheel);
                     if (NativeVehicleFlareSynchronizeInitialQuery(
                                 firstFlareFrame,
-                                synchronizeInitialFlareQuery)) {
+                                frame.synchronizeInitialFlareQuery)) {
                         flare.visible = flareQuerySamples(flare.queries[issue], true).value_or(0u) != 0u;
                         NativeVehicleFlareQueryMarkConsumed(&queryWheel);
                     }
@@ -543,7 +506,7 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
                                  worldPosition.y, worldPosition.z, flareClip.x,
                                  flareClip.y, flareClip.z, flareClip.w,
                                  light.baseColor.x, light.baseColor.y,
-                                 light.baseColor.z, state.brake, sourceIntensity,
+                                 light.baseColor.z, context.state.brake, sourceIntensity,
                                  inRange ? 1u : 0u, facing ? 1u : 0u,
                                  inFrustum ? 1u : 0u,
                                  issueVisibility ? 1u : 0u,
@@ -558,11 +521,11 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
                             flare.visibleIntensity, sourceIntensity,
                             flareDelta, true);
                     const float viewDepth = NativePointFlareViewDepth(
-                            NativeVisualViewPose(sceneFlare ? view : vehicleView),
+                            NativeVisualViewPose(sceneFlare ? context.camera.view : context.vehicleCamera.view),
                             {worldPosition.x, worldPosition.y, worldPosition.z});
                     flare.visibleIntensity = NativePointFlareDepthIntensity(
                             flare.visibleIntensity, viewDepth,
-                            sceneFlare ? farDistance : vehicleFarDistance);
+                            sceneFlare ? context.camera.farDistance : context.vehicleCamera.farDistance);
                 } else {
                     flare.visibleIntensity = std::max(
                             flare.visibleIntensity - flareDelta * 3.0f, 0.0f);
@@ -571,10 +534,10 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
         }
         if (directionalFlareEnabled_) {
             VehicleFlareState &flare = directionalFlareState_;
-            ds.SetMatrix4(vehicleFlareOcclusionViewProjectionSlot_, glm::value_ptr(flareViewProjection), 1, false);
+            ds.SetMatrix4(vehicleFlareOcclusionViewProjectionSlot_, glm::value_ptr(frame.values.flareViewProjection), 1, false);
             VehicleFlareOcclusionQueryWheel &queryWheel = flare.queryWheel;
             prepareFlareQueryIssue(&flare);
-            const glm::vec4 clip = flareViewProjection *
+            const glm::vec4 clip = frame.values.flareViewProjection *
                     glm::vec4(directionalOcclusionPosition, 1.0f);
             const bool inFrustum = clip.w > 0.0f &&
                     std::abs(clip.x) <= clip.w &&
@@ -589,15 +552,15 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
             }
             if (inFrustum) {
                 const glm::vec3 queryViewPosition = transformFlarePosition(
-                        view, directionalOcclusionPosition);
+                        context.camera.view, directionalOcclusionPosition);
                 ds.SetFloats(vehicleFlareOcclusionPositionSlot_, glm::value_ptr(queryViewPosition), 3u, 1);
-                ds.SetMatrix4(vehicleFlareOcclusionViewProjectionSlot_, glm::value_ptr(projection), 1, false);
+                ds.SetMatrix4(vehicleFlareOcclusionViewProjectionSlot_, glm::value_ptr(context.camera.projection), 1, false);
                 const std::uint32_t issue = queryWheel.issueIndex;
                 issueFlareQuery(flare, issue);
                 NativeVehicleFlareQueryMarkIssued(&queryWheel);
                 if (NativeVehicleFlareSynchronizeInitialQuery(
                             firstFlareFrame,
-                            synchronizeInitialFlareQuery)) {
+                            frame.synchronizeInitialFlareQuery)) {
                     flare.visible = flareQuerySamples(flare.queries[issue], true).value_or(0u) != 0u;
                     NativeVehicleFlareQueryMarkConsumed(&queryWheel);
                 }
@@ -626,44 +589,19 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
 }
 
 void Renderer::DrawFlares(const FlareFrame &frame) {
-    // The frame's state and Draw's helpers, by the names Draw gives them.
+    const FrameContext &context = frame.context;
     vk::DrawState &ds = MainState();
-    const auto &flaresActive = frame.values.flaresActive;
-    const auto &flareViewProjection = frame.values.flareViewProjection;
-    const auto &flareCameraPosition = frame.values.flareCameraPosition;
-    const auto &flareCameraRight = frame.values.flareCameraRight;
-    const auto &flareCameraUp = frame.values.flareCameraUp;
-    const auto &directionalDistance = frame.values.directionalDistance;
-    const auto &directionalSourcePosition = frame.values.directionalSourcePosition;
-    const glm::mat4 &viewProjection = frame.viewProjection;
-    const glm::mat4 &vehicleViewProjection = frame.vehicleViewProjection;
-    const glm::vec3 &position = frame.position;
-    const glm::vec3 &cameraRight = frame.cameraRight;
-    const glm::vec3 &cameraUp = frame.cameraUp;
-    const glm::vec3 &vehicleCameraPosition = frame.vehicleCameraPosition;
-    const glm::vec3 &vehicleCameraRight = frame.vehicleCameraRight;
-    const glm::vec3 &vehicleCameraUp = frame.vehicleCameraUp;
-    const forevervalidator::camera::RaceCameraOutput *const vehicleCamera = frame.vehicleCamera;
-    const int width = frame.width;
-    const int height = frame.height;
-    const bool hasGhostPose = frame.hasGhostPose;
-    const glm::vec3 &flareGhostPosition = frame.flareGhostPosition;
-    const glm::quat &flareGhostRotation = frame.flareGhostRotation;
-    const glm::mat4 &flareVehicleToWorld = frame.flareVehicleToWorld;
-    const std::uint32_t activeVehicleLod = frame.activeVehicleLod;
-    const bool cloudLightOccReady = frame.cloudLightOccReady;
-    const auto &mipBindingsActive = frame.mipBindingsActive;
     const auto &flarePresentation = flarePresentation_.Value();
 
-        if (!flaresActive) {
+        if (!frame.values.flaresActive) {
             return;
         }
         ds.UseProgram(vehicleFlareProgram_.get());
         ds.Set(directionalBodySlot_, false);
-        ds.SetMatrix4(vehicleFlareViewProjectionSlot_, glm::value_ptr(flareViewProjection), 1, false);
-        ds.SetFloats(vehicleFlareCameraRightSlot_, glm::value_ptr(flareCameraRight), 3u, 1);
-        ds.SetFloats(vehicleFlareCameraUpSlot_, glm::value_ptr(flareCameraUp), 3u, 1);
-        ds.Set(vehicleFlareInverseViewportSlot_, 1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height));
+        ds.SetMatrix4(vehicleFlareViewProjectionSlot_, glm::value_ptr(frame.values.flareViewProjection), 1, false);
+        ds.SetFloats(vehicleFlareCameraRightSlot_, glm::value_ptr(frame.values.flareCameraRight), 3u, 1);
+        ds.SetFloats(vehicleFlareCameraUpSlot_, glm::value_ptr(frame.values.flareCameraUp), 3u, 1);
+        ds.Set(vehicleFlareInverseViewportSlot_, 1.0f / static_cast<float>(context.width), 1.0f / static_cast<float>(context.height));
         ds.SetTexture(vehicleFlareLightOccTextureSlot_, cloudLightOccTexture_);
         ds.Set(vehicleFlareUseLightOccSlot_, false);
         ds.DepthTest(false);
@@ -685,8 +623,8 @@ void Renderer::DrawFlares(const FlareFrame &frame) {
                 (light.dynamicVehicle &&
                  (!localVehicleVisible_ ||
                   light.dynamicVehicleIndex != 0u ||
-                  light.lodLevel != activeVehicleLod)) ||
-                !mipBindingsActive(light.mipBindings) ||
+                  light.lodLevel != context.activeVehicleLod)) ||
+                !context.mips.BindingsActive(light.mipBindings) ||
                 (light.flags & 0x10u) == 0u ||
                 !(light.flareSize > 0.0f)) {
                 continue;
@@ -703,21 +641,21 @@ void Renderer::DrawFlares(const FlareFrame &frame) {
             const glm::vec3 storedPosition{
                     light.position.x, light.position.y, light.position.z};
             const glm::vec3 localWorldPosition = light.dynamicVehicle
-                    ? transformFlarePosition(flareVehicleToWorld, storedPosition)
+                    ? transformFlarePosition(context.vehicle.flareToWorld, storedPosition)
                     : storedPosition;
             const glm::vec3 ghostWorldPosition = light.dynamicVehicle &&
-                            hasGhostPose
+                            context.poses.Ghost().present
                     ? transformFlarePosition(
-                              glm::translate(glm::mat4(1.0f), flareGhostPosition) *
-                                      glm::mat4_cast(flareGhostRotation),
+                              glm::translate(glm::mat4(1.0f), frame.flareGhostPosition) *
+                                      glm::mat4_cast(frame.flareGhostRotation),
                               storedPosition)
                     : localWorldPosition;
             const std::size_t paintCount = NativeVehicleFlarePaintCount(
-                    light.dynamicVehicle, hasGhostPose);
+                    light.dynamicVehicle, context.poses.Ghost().present);
             for (std::size_t paintIndex = 0u;
                  paintIndex < paintCount; ++paintIndex) {
                 const auto owner = NativeVehicleFlarePaintOwnerForIndex(
-                        light.dynamicVehicle, hasGhostPose, paintIndex);
+                        light.dynamicVehicle, context.poses.Ghost().present, paintIndex);
                 const VehicleFlareState &flare = NativeVehicleFlareOwnerState(
                         owner, vehicleFlareStates_[lightIndex],
                         ghostVehicleFlareStates_[lightIndex]);
@@ -734,7 +672,7 @@ void Renderer::DrawFlares(const FlareFrame &frame) {
                 ds.SetFloats(vehicleFlareColorSlot_, glm::value_ptr(color), 3u, 1);
                 const glm::vec3 &worldPosition =
                         NativeVehicleFlarePaintOwnerForIndex(
-                                light.dynamicVehicle, hasGhostPose,
+                                light.dynamicVehicle, context.poses.Ghost().present,
                                 paintIndex) ==
                                 VehicleFlarePaintOwner::GhostVehicle
                         ? ghostWorldPosition : localWorldPosition;
@@ -742,29 +680,29 @@ void Renderer::DrawFlares(const FlareFrame &frame) {
                         NativeVehicleFlarePaintCameraDomain(
                                 light.dynamicVehicle, paintIndex);
                 const glm::mat4 &lightViewProjection =
-                        flarePresentation ? flareViewProjection :
+                        flarePresentation ? frame.values.flareViewProjection :
                         NativeVehicleFlareCameraSample(
-                                cameraDomain, viewProjection,
-                                vehicleCamera != nullptr
-                                        ? &vehicleViewProjection : nullptr);
+                                cameraDomain, context.camera.viewProjection,
+                                context.raceVehicleCamera != nullptr
+                                        ? &context.vehicleCamera.viewProjection : nullptr);
                 const glm::vec3 &lightCameraPosition =
-                        flarePresentation ? flareCameraPosition :
+                        flarePresentation ? frame.values.flareCameraPosition :
                         NativeVehicleFlareCameraSample(
-                                cameraDomain, position,
-                                vehicleCamera != nullptr
-                                        ? &vehicleCameraPosition : nullptr);
+                                cameraDomain, context.camera.position,
+                                context.raceVehicleCamera != nullptr
+                                        ? &context.vehicleCamera.position : nullptr);
                 const glm::vec3 &lightCameraRight =
-                        flarePresentation ? flareCameraRight :
+                        flarePresentation ? frame.values.flareCameraRight :
                         NativeVehicleFlareCameraSample(
-                                cameraDomain, cameraRight,
-                                vehicleCamera != nullptr
-                                        ? &vehicleCameraRight : nullptr);
+                                cameraDomain, context.camera.right,
+                                context.raceVehicleCamera != nullptr
+                                        ? &context.vehicleCamera.right : nullptr);
                 const glm::vec3 &lightCameraUp =
-                        flarePresentation ? flareCameraUp :
+                        flarePresentation ? frame.values.flareCameraUp :
                         NativeVehicleFlareCameraSample(
-                                cameraDomain, cameraUp,
-                                vehicleCamera != nullptr
-                                        ? &vehicleCameraUp : nullptr);
+                                cameraDomain, context.camera.up,
+                                context.raceVehicleCamera != nullptr
+                                        ? &context.vehicleCamera.up : nullptr);
                 const glm::vec3 toCamera =
                         lightCameraPosition - worldPosition;
                 const float distanceSquared = glm::dot(toCamera, toCamera);
@@ -782,8 +720,8 @@ void Renderer::DrawFlares(const FlareFrame &frame) {
                     const glm::vec3 worldDirection = glm::normalize(
                             light.dynamicVehicle
                                     ? (owner == VehicleFlarePaintOwner::GhostVehicle
-                                               ? glm::mat3_cast(flareGhostRotation)
-                                               : glm::mat3(flareVehicleToWorld)) *
+                                               ? glm::mat3_cast(frame.flareGhostRotation)
+                                               : glm::mat3(context.vehicle.flareToWorld)) *
                                             storedDirection
                                     : storedDirection);
                     if (glm::dot(worldDirection,
@@ -808,9 +746,9 @@ void Renderer::DrawFlares(const FlareFrame &frame) {
                                  flareClip.x, flareClip.y, flareClip.z,
                                  flareClip.w,
                                  (flareClip.x / flareClip.w * 0.5f + 0.5f) *
-                                         static_cast<float>(width),
+                                         static_cast<float>(context.width),
                                  (0.5f - flareClip.y / flareClip.w * 0.5f) *
-                                         static_cast<float>(height),
+                                         static_cast<float>(context.height),
                                  flare.visibleIntensity, color.r,
                                  color.g, color.b, light.flareSize,
                                  flareTexture);
@@ -820,17 +758,17 @@ void Renderer::DrawFlares(const FlareFrame &frame) {
             }
         }
         if (directionalFlareEnabled_ && directionalFlareState_.visibleIntensity > 0.0f) {
-            ds.Set(vehicleFlareUseLightOccSlot_, cloudLightOccReady ? true : false);
-            ds.SetMatrix4(vehicleFlareViewProjectionSlot_, glm::value_ptr(flareViewProjection), 1, false);
-            ds.SetFloats(vehicleFlareCameraRightSlot_, glm::value_ptr(flareCameraRight), 3u, 1);
-            ds.SetFloats(vehicleFlareCameraUpSlot_, glm::value_ptr(flareCameraUp), 3u, 1);
+            ds.Set(vehicleFlareUseLightOccSlot_, frame.cloudLightOccReady ? true : false);
+            ds.SetMatrix4(vehicleFlareViewProjectionSlot_, glm::value_ptr(frame.values.flareViewProjection), 1, false);
+            ds.SetFloats(vehicleFlareCameraRightSlot_, glm::value_ptr(frame.values.flareCameraRight), 3u, 1);
+            ds.SetFloats(vehicleFlareCameraUpSlot_, glm::value_ptr(frame.values.flareCameraUp), 3u, 1);
             // CFuncWeather chunk 0x0503400c serializes 18 degrees for the
             // sun and 2.25 degrees for the moon. LensFlaresFindVisible turns
             // that half-angle into a camera-facing quad at 0.95 * FarZ.
             const float flareSize = std::tan(glm::radians(directionalFlareHalfAngle_)) *
-                    directionalDistance;
+                    frame.values.directionalDistance;
             ds.SetTexture(vehicleFlareTextureSlot_, sunFlareTexture_);
-            ds.Set(vehicleFlareCenterSizeSlot_, directionalSourcePosition.x, directionalSourcePosition.y, directionalSourcePosition.z, flareSize);
+            ds.Set(vehicleFlareCenterSizeSlot_, frame.values.directionalSourcePosition.x, frame.values.directionalSourcePosition.y, frame.values.directionalSourcePosition.z, flareSize);
             const auto packedColor = NativeDirectionalFlarePackedColor(
                     {sunColor_[0], sunColor_[1], sunColor_[2]},
                     directionalFlareParameter_,

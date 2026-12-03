@@ -3,6 +3,7 @@
 // What a water capture's passes (Renderer::DrawWaterCapture) need of the
 // frame Renderer::Draw draws: its state and the helpers Draw defines.
 
+#include "app/viewer/frame/frame_context.h"
 #include "app/viewer/frame/plane_range.h"
 #include "app/viewer/function_ref.h"
 #include "app/viewer/native_special_shader_queue.h"
@@ -27,50 +28,26 @@ struct Renderer::WaterCaptureFrame {
     // Planes an instance's box is tested against.
     using Planes = PlaneRange;
 
-    // The frame's state the captures read and change.
-    WaterPassState &pass;
-    FogState &fog;
-    std::optional<std::vector<std::uint32_t>> &mipLevels;
-    bool &nativeWorldPassActive;
-    std::vector<NativeSpecialShaderQueueEntry> &worldSpecial412;
-    // The captures drawn this frame and those kept from earlier frames.
-    std::vector<std::pair<std::vector<std::uint32_t>, const WaterCapture *>> &drawnWaterCaptures;
-    std::vector<std::vector<std::uint32_t>> &keptWaterCaptures;
-    std::uint64_t &waterCaptureGroups;
-    // The frame's values.
-    DrawProfile *profile;
-    const std::array<float, 12> &mainCameraLocation;
-    const forevervalidator::experimental::PhysicsSandboxRenderWater &waterZone;
+    // The frame the captures draw in (they set its water pass state).
+    const FrameContext &context;
+    ResidentWindowFrame &residentFrame;
     const std::array<float, 4> &waterPlane;
-    const std::vector<std::uint32_t> &mainMipLevels;
-    std::vector<std::uint32_t> &activeMipLevels;
-    const char *forcedMipLevel;
-    std::uint32_t activeVehicleLod;
-    const bool &mainSceneColorPass;
-    const bool &useMainMipLevels;
-    bool worldGpuCulling;
+    // Captures drawn this frame, by everything their image depends on: two
+    // water materials at one level share a reflection camera, and the second
+    // capture's textures are then copied from the first's.
+    std::vector<std::pair<std::vector<std::uint32_t>, const WaterCapture *>> drawnWaterCaptures;
+    // Captures kept from the previous frame (see DrawWaterCapture), by key,
+    // and the capture groups (distinct keys) met so far.
+    std::vector<std::vector<std::uint32_t>> keptWaterCaptures;
+    std::uint64_t waterCaptureGroups;
+    // FOREVERVIEWER_NO_CAPTURE_CULLING; captures kept up to keptCaptureFrames
+    // frames above 333 frames a second; copies between captures that share
+    // their image; the background drawn after the opaque world.
     bool disableCaptureCulling;
     bool amortizeWaterCaptures;
     std::uint32_t keptCaptureFrames;
     bool waterCaptureCopies;
     bool reorderBackground;
-
-    // Draw's helpers.
-    FunctionRef<void(std::size_t, std::size_t, FunctionRef<void(std::size_t, std::size_t, std::size_t)>)>
-            parallelChunks;
-    FunctionRef<bool(const Instance &)> raceDrawEligible;
-    FunctionRef<bool(const Instance &, bool *)> captureOmits;
-    FunctionRef<bool(const Instance *, bool, Planes)> outsideFrustumPlanes;
-    FunctionRef<void(const Instance &)> drawInstance;
-    FunctionRef<void(const Instances &)> drawInstances;
-    FunctionRef<void(const Instances &, FunctionRef<void(vk::DrawState &, const Instance &)>)> drawInstancesAfter;
-    // A resident window of `master` (no tests on the GPU), `visible` the
-    // frame's test.
-    FunctionRef<void(ResidentMain &, vk::ResidentCommands *, std::uint64_t, const Instances &,
-                     FunctionRef<bool(const Instance &)>)> drawResidentList;
-    FunctionRef<void()> flushWaterMips;
-    FunctionRef<void(WaterCapture &)> publishWaterCapture;
-    FunctionRef<void()> resetUncoveredDepth;
 };
 
 }  // namespace foreverviewer

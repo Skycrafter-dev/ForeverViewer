@@ -1,143 +1,175 @@
-#include "app/viewer/renderer.h"
-#include "app/viewer/parity_display.h"
-#include "app/viewer/vehicle_particle_source.h"
-#include "app/viewer/vehicle_particle_slots.h"
-#include "app/viewer/frame_side_work.h"
-#include "engine/resources/plug_file_img.h"
-#include "engine/rendering/native_image_filter.h"
-#include "engine/rendering/native_directional_flare.h"
-#include "engine/rendering/native_shader_bitmap_updates.h"
+#include "app/viewer/renderer_vehicle_shadows.h"
+
 #include "app/viewer/authored_prelight.h"
 #include "app/viewer/authored_tselfi.h"
 #include "app/viewer/authored_world_pass.h"
-#include "app/viewer/draw_profile.h"
-#include "app/vk/load_profile.h"
-#include "app/viewer/load_parallel.h"
-#include "engine/resources/system_fid_file.h"
-#include "engine/resources/system_fid_parameter_types.h"
-#include "app/viewer/native_bink_color.h"
-#include "app/viewer/native_video_clock.h"
-#include "app/viewer/native_jpeg_image.h"
-#include "app/viewer/native_projector_color.h"
-#include "app/viewer/native_world_sampler_desc.h"
-#include "app/viewer/native_surface_sampler.h"
-#include "app/viewer/native_directional_body.h"
-#include "app/viewer/native_shadow_group.h"
-#include "app/viewer/native_untextured_vertex_material.h"
-#include "app/viewer/native_fixed_sky.h"
-#include "app/viewer/native_capture_lighting.h"
-#include "app/viewer/native_texture_post.h"
-#include "app/viewer/native_water_stencil.h"
-#include "world_frag.h"
-#include "world_vert.h"
-#include "engine/rendering/native_water_fog.h"
-#include "app/viewer/native_normalization_cube.h"
-#include "app/viewer/native_jpeg_texture.h"
-#include "app/viewer/native_scene_texture.h"
-#include "app/viewer/native_projector_image_gpu.h"
-#include "app/viewer/native_tga_texture.h"
-#include "app/viewer/native_height_normal_texture.h"
-#include "app/viewer/native_height_effects_texture.h"
-#include "app/viewer/native_bink_texture.h"
-#include "app/viewer/native_specular_lut_texture.h"
-#include "app/viewer/native_scene_target.h"
-#include "app/viewer/native_camera_projection.h"
-#include "app/viewer/native_visual_projection.h"
-#include "app/viewer/native_main_raster.h"
-#include "app/viewer/native_cloud_light_occ.h"
-#include "app/viewer/native_cloud_motion.h"
-#include "app/viewer/native_cloud_visibility.h"
-#include "app/viewer/native_render_radix_sort.h"
-#include "engine/rendering/native_sprite_geometry.h"
-#include "engine/rendering/native_classic_vertex_color.h"
-#include "app/viewer/native_camera_transform.h"
-#include "engine/physics/geometry/geometry_helpers.h"
-#include "app/viewer/native_world_local_prelight.h"
-#include "app/viewer/native_world_vertex_octree.h"
-#include "app/viewer/native_world_split_prelight.h"
-#include "app/viewer/native_world_prelight.h"
-#include "app/viewer/native_scene_fx_runtime.h"
-#include "app/viewer/native_scene_fx_graph.h"
 #include "app/viewer/block_skin_images.h"
 #include "app/viewer/cloud_composition.h"
-#include "app/viewer/native_shader_uv.h"
-#include "app/viewer/native_shader_pass_samplers.h"
-#include "app/viewer/native_world_sprite.h"
-#include "app/viewer/native_deferred_real_queue.h"
-#include "app/viewer/native_main_shader_visibility.h"
+#include "app/viewer/draw_profile.h"
+#include "app/viewer/frame_side_work.h"
 #include "app/viewer/hud_layout.h"
-#include "app/viewer/native_vehicle_shadow.h"
-#include "app/viewer/native_directional_shadow.h"
-#include "app/viewer/native_shadow_caster_scene.h"
-#include "app/viewer/standalone_lightmap_baker.h"
-#include "app/viewer/standalone_lightmap_cache.h"
-#include "app/viewer/native_lightmap_layout.h"
-#include "app/viewer/native_packed_geometry.h"
-#include "app/viewer/world_texture_units.h"
-#include "app/viewer/world_packets.h"
-#include "app/viewer/stadium_grass_mapping.h"
-#include "app/viewer/vdep_fence.h"
-#include "app/viewer/world_light_binding.h"
-#include "app/viewer/water_height_normal.h"
-#include "app/viewer/mood_image_binding.h"
-#include "format/config/weather_light_gbx_reader.h"
-#include "app/viewer/material_mood.h"
-#include "app/viewer/world_fog.h"
-#include "app/viewer/native_world_specular.h"
-#include "app/viewer/native_water_eye.h"
-#include "app/viewer/native_water_camera.h"
-#include "app/viewer/native_water_plane.h"
-#include "engine/rendering/native_water_geometry.h"
-#include "app/viewer/native_water_coordinates.h"
-#include "app/viewer/native_screen_texture.h"
-#include "app/viewer/native_water_coordinates.h"
-#include "app/viewer/native_water_multisample_target.h"
-#include "app/viewer/native_water_targets.h"
-#include "app/viewer/native_water_row_copy.h"
-#include "app/viewer/native_water_resolve_shader.h"
-#include "app/viewer/native_tunnel_reflection.h"
-#include "app/viewer/native_water_parameters.h"
-#include "app/viewer/native_bay_interior.h"
-#include "app/viewer/native_shadow_cascades.h"
-#include "app/viewer/native_shadow_volume.h"
-#include "app/viewer/native_dxt_texture.h"
-#include "app/viewer/native_dds_texture.h"
-#include "app/viewer/native_vehicle_raster.h"
-#include "app/viewer/vehicle_flare_composition.h"
-#include "app/viewer/native_shadow_caster_cache.h"
-#include "app/viewer/vehicle_flare_occlusion.h"
-#include "app/viewer/vehicle_light_from_map.h"
-#include "app/viewer/vehicle_particle_emitter_state.h"
-#include "app/viewer/vehicle_particle_line.h"
-#include "app/viewer/vehicle_particle_sprite.h"
-#include "app/viewer/vehicle_particle_birth.h"
-#include "app/viewer/vehicle_particle_sort.h"
-#include "app/viewer/vehicle_particle_chain.h"
-#include "app/viewer/native_texture_stage.h"
-#include "app/viewer/particle_pass_scope.h"
-#include "app/viewer/native_world_shader_constants.h"
-#include "app/viewer/native_render_device.h"
-#include "app/viewer/native_world_fixed_state.h"
-#include "app/viewer/vehicle_particle_ring.h"
-#include "app/viewer/vehicle_particle_random.h"
-#include "app/viewer/vehicle_particle_birth_basis.h"
-#include "app/viewer/vehicle_particle_schedule.h"
-#include "app/viewer/vehicle_root_transform.h"
 #include "app/viewer/hud_speed_distance.h"
 #include "app/viewer/hud_timer.h"
 #include "app/viewer/installed_user_content.h"
+#include "app/viewer/instance_derived_values.h"
 #include "app/viewer/lightmap_cache_identity.h"
+#include "app/viewer/load_parallel.h"
+#include "app/viewer/material_mood.h"
+#include "app/viewer/mood_image_binding.h"
+#include "app/viewer/native_bay_interior.h"
+#include "app/viewer/native_bink_color.h"
+#include "app/viewer/native_bink_texture.h"
+#include "app/viewer/native_camera_projection.h"
+#include "app/viewer/native_camera_transform.h"
+#include "app/viewer/native_capture_lighting.h"
+#include "app/viewer/native_cloud_light_occ.h"
+#include "app/viewer/native_cloud_motion.h"
+#include "app/viewer/native_cloud_visibility.h"
 #include "app/viewer/native_colors_arithmetic.h"
-#include "app/viewer/scene_animation_clock.h"
-#include "app/viewer/scene_adapter_time.h"
 #include "app/viewer/native_colors_tile.h"
+#include "app/viewer/native_dds_texture.h"
+#include "app/viewer/native_deferred_real_queue.h"
+#include "app/viewer/native_directional_body.h"
+#include "app/viewer/native_directional_shadow.h"
+#include "app/viewer/native_dxt_texture.h"
+#include "app/viewer/native_fixed_sky.h"
+#include "app/viewer/native_height_effects_texture.h"
+#include "app/viewer/native_height_normal_texture.h"
+#include "app/viewer/native_jpeg_image.h"
+#include "app/viewer/native_jpeg_texture.h"
+#include "app/viewer/native_lightmap_layout.h"
+#include "app/viewer/native_main_raster.h"
+#include "app/viewer/native_main_shader_visibility.h"
+#include "app/viewer/native_normalization_cube.h"
+#include "app/viewer/native_packed_geometry.h"
+#include "app/viewer/native_projector_color.h"
+#include "app/viewer/native_projector_image_gpu.h"
+#include "app/viewer/native_render_device.h"
+#include "app/viewer/native_render_radix_sort.h"
+#include "app/viewer/native_scene_fx_graph.h"
+#include "app/viewer/native_scene_fx_runtime.h"
+#include "app/viewer/native_scene_target.h"
+#include "app/viewer/native_scene_texture.h"
+#include "app/viewer/native_screen_texture.h"
+#include "app/viewer/native_shader_pass_samplers.h"
+#include "app/viewer/native_shader_uv.h"
+#include "app/viewer/native_shadow_cascades.h"
+#include "app/viewer/native_shadow_caster_cache.h"
+#include "app/viewer/native_shadow_caster_scene.h"
+#include "app/viewer/native_shadow_group.h"
+#include "app/viewer/native_shadow_volume.h"
+#include "app/viewer/native_specular_lut_texture.h"
+#include "app/viewer/native_surface_sampler.h"
+#include "app/viewer/native_texture_post.h"
+#include "app/viewer/native_texture_stage.h"
+#include "app/viewer/native_tga_texture.h"
+#include "app/viewer/native_tunnel_reflection.h"
+#include "app/viewer/native_untextured_vertex_material.h"
+#include "app/viewer/native_vehicle_raster.h"
+#include "app/viewer/native_vehicle_shadow.h"
+#include "app/viewer/native_video_clock.h"
+#include "app/viewer/native_visual_projection.h"
+#include "app/viewer/native_warp_screen.h"
+#include "app/viewer/native_water_camera.h"
+#include "app/viewer/native_water_coordinates.h"
+#include "app/viewer/native_water_eye.h"
+#include "app/viewer/native_water_multisample_target.h"
+#include "app/viewer/native_water_parameters.h"
+#include "app/viewer/native_water_plane.h"
+#include "app/viewer/native_water_resolve_shader.h"
+#include "app/viewer/native_water_row_copy.h"
+#include "app/viewer/native_water_stencil.h"
+#include "app/viewer/native_water_targets.h"
+#include "app/viewer/native_world_fixed_state.h"
+#include "app/viewer/native_world_local_prelight.h"
+#include "app/viewer/native_world_prelight.h"
+#include "app/viewer/native_world_sampler_desc.h"
+#include "app/viewer/native_world_shader_constants.h"
+#include "app/viewer/native_world_specular.h"
+#include "app/viewer/native_world_split_prelight.h"
+#include "app/viewer/native_world_sprite.h"
+#include "app/viewer/native_world_vertex_octree.h"
+#include "app/viewer/parity_display.h"
+#include "app/viewer/particle_pass_scope.h"
+#include "app/viewer/passes/off_scene.h"
+#include "app/viewer/render_diagnostics.h"
+#include "app/viewer/renderer.h"
+#include "app/viewer/renderer_opaque_cells.h"
+#include "app/viewer/renderer_shared.h"
+#include "app/viewer/renderer_texture.h"
+#include "app/viewer/scene_adapter_time.h"
+#include "app/viewer/scene_animation_clock.h"
+#include "app/viewer/stadium_grass_mapping.h"
+#include "app/viewer/standalone_lightmap_baker.h"
+#include "app/viewer/standalone_lightmap_cache.h"
+#include "app/viewer/vdep_fence.h"
+#include "app/viewer/vehicle_flare_composition.h"
+#include "app/viewer/vehicle_flare_occlusion.h"
+#include "app/viewer/vehicle_light_from_map.h"
+#include "app/viewer/vehicle_particle_birth.h"
+#include "app/viewer/vehicle_particle_birth_basis.h"
+#include "app/viewer/vehicle_particle_chain.h"
+#include "app/viewer/vehicle_particle_emitter_state.h"
+#include "app/viewer/vehicle_particle_line.h"
+#include "app/viewer/vehicle_particle_random.h"
+#include "app/viewer/vehicle_particle_ring.h"
+#include "app/viewer/vehicle_particle_schedule.h"
+#include "app/viewer/vehicle_particle_slots.h"
+#include "app/viewer/vehicle_particle_sort.h"
+#include "app/viewer/vehicle_particle_source.h"
+#include "app/viewer/vehicle_particle_sprite.h"
+#include "app/viewer/vehicle_root_transform.h"
+#include "app/viewer/video_playback.h"
+#include "app/viewer/water_height_normal.h"
+#include "app/viewer/world_fog.h"
+#include "app/viewer/world_light_binding.h"
+#include "app/viewer/world_packets.h"
+#include "app/viewer/world_texture_units.h"
+#include "app/vk/load_profile.h"
+#include "engine/physics/geometry/geometry_helpers.h"
+#include "engine/rendering/native_classic_vertex_color.h"
+#include "engine/rendering/native_directional_flare.h"
+#include "engine/rendering/native_image_filter.h"
+#include "engine/rendering/native_shader_bitmap_updates.h"
+#include "engine/rendering/native_shadow_factor.h"
+#include "engine/rendering/native_sprite_geometry.h"
+#include "engine/rendering/native_water_fog.h"
+#include "engine/rendering/native_water_geometry.h"
+#include "engine/rendering/plug_tree_visual_mip_selection.h"
+#include "engine/resources/plug_file_img.h"
+#include "engine/resources/system_fid_file.h"
+#include "engine/resources/system_fid_parameter_types.h"
+#include "format/archive/archive_class_ids.h"
+#include "format/archive/tmnf_gbx_body_reader.h"
+#include "format/config/directional_scene_light_gbx_reader.h"
+#include "format/config/light_map_cache_gbx_reader.h"
+#include "format/config/light_map_mood_gbx_reader.h"
+#include "format/config/points_in_sphere_gbx_reader.h"
+#include "format/config/system_config_display_gbx_reader.h"
+#include "format/config/weather_light_gbx_reader.h"
+#include "format/effects/colors_gbx_reader.h"
+#include "format/effects/depth_of_field_gbx_reader.h"
+#include "format/materials/dds_image.h"
+#include "format/materials/dxt1_compressor.h"
+#include "format/materials/material_render_archive_decoder.h"
+#include "format/materials/native_bitmap_opacity.h"
+#include "format/materials/skin_material_remap_catalog.h"
+#include "format/materials/tga_image.h"
+#include "format/pack/block_info_catalog/decoration_mood_lighting.h"
+#include "format/pack/installed/installed_pack_session.h"
+#include "format/pack/installed/plug_file_pack.h"
+#include "format/static_solid/static_scene_archive_loader.h"
+#include "format/static_solid/static_solid_light_gbx_decoder.h"
+#include "world_frag.h"
+#include "world_vert.h"
+
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/type_ptr.hpp>
+
 #include <algorithm>
 #include <array>
-#include <exception>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -148,6 +180,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -161,64 +194,12 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
-#include "engine/rendering/native_shadow_factor.h"
-#include "app/viewer/native_warp_screen.h"
-#include "app/viewer/video_playback.h"
-#include "format/config/system_config_display_gbx_reader.h"
-#include "format/config/directional_scene_light_gbx_reader.h"
-#include "engine/rendering/plug_tree_visual_mip_selection.h"
-#include "format/config/light_map_cache_gbx_reader.h"
-#include "format/config/points_in_sphere_gbx_reader.h"
-#include "format/config/light_map_mood_gbx_reader.h"
-#include "format/archive/archive_class_ids.h"
-#include "format/archive/tmnf_gbx_body_reader.h"
-#include "format/materials/skin_material_remap_catalog.h"
-#include "format/materials/material_render_archive_decoder.h"
-#include "format/effects/colors_gbx_reader.h"
-#include "format/effects/depth_of_field_gbx_reader.h"
-#include "format/materials/tga_image.h"
-#include "format/materials/dds_image.h"
-#include "format/materials/native_bitmap_opacity.h"
-#include "format/materials/dxt1_compressor.h"
-#include "format/pack/block_info_catalog/decoration_mood_lighting.h"
-#include "format/pack/installed/installed_pack_session.h"
-#include "format/pack/installed/plug_file_pack.h"
-#include "format/static_solid/static_solid_light_gbx_decoder.h"
-#include "format/static_solid/static_scene_archive_loader.h"
-#include "app/viewer/instance_derived_values.h"
-#include "app/viewer/renderer_opaque_cells.h"
-#include "app/viewer/renderer_shared.h"
-#include "app/viewer/renderer_texture.h"
-
-#include "app/viewer/renderer_shared.h"
-#include "app/viewer/renderer_vehicle_shadows.h"
-#include "app/viewer/render_diagnostics.h"
 
 namespace foreverviewer {
 namespace sandbox = forevervalidator::experimental;
 
-void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
-    // The frame's state and Draw's helpers, by the names Draw gives them.
+void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
     vk::DrawState &ds = MainState();
-    auto &liveVehicleShadows = frame.liveVehicleShadows;
-    const auto &state = frame.state;
-    const auto &effectsState = frame.effectsState;
-    const std::uint32_t activeVehicleLod = frame.activeVehicleLod;
-    const vk::DrawState::Saved &offSceneSaved = frame.offSceneSaved;
-    const bool offSceneDeferred = frame.offSceneDeferred;
-    const glm::mat4 &effectVehicleToWorld = frame.effectVehicleToWorld;
-    const bool hasVehicleBounds = frame.hasVehicleBounds;
-    const glm::vec3 &effectLocalBoundsMin = frame.effectLocalBoundsMin, &effectLocalBoundsMax = frame.effectLocalBoundsMax;
-    const glm::vec3 &effectWorldBoundsMin = frame.effectWorldBoundsMin, &effectWorldBoundsMax = frame.effectWorldBoundsMax;
-    const bool hasVehicleCollisionBounds = frame.hasVehicleCollisionBounds;
-    const glm::vec3 &vehicleCollisionBoundsMin = frame.vehicleCollisionBoundsMin,
-                    &vehicleCollisionBoundsMax = frame.vehicleCollisionBoundsMax;
-    const bool hasVehicleDirectionalShadowBounds = frame.hasVehicleDirectionalShadowBounds;
-    const glm::vec3 &vehicleDirectionalShadowBoundsMin = frame.vehicleDirectionalShadowBoundsMin,
-                    &vehicleDirectionalShadowBoundsMax = frame.vehicleDirectionalShadowBoundsMax;
-    const auto &instanceModelForState = frame.instanceModelForState;
-    const auto &instanceLodActive = frame.instanceLodActive;
-    const auto &drawWithModel = frame.drawWithModel;
 
     // The draw state and target they change are put back, and the state
     // they leave is restored where they were drawn before.
@@ -255,42 +236,42 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
         const NativeShadowBox localCaster =
                 NativeVehicleShadowLocalBox(*vehicleCorpus);
         const NativeShadowBox authoredWorldCaster = TransformNativeShadowBox(
-                localCaster, effectVehicleToWorld);
+                localCaster, frame.vehicle.effectToWorld);
         NativeShadowBox cachedAuthoredWorldCaster = authoredWorldCaster;
         cachedAuthoredWorldCaster.center =
                 directionalVehicleShadowCenterHistory_.Observe(
-                        state.timeMs, authoredWorldCaster.center);
+                        frame.state.timeMs, authoredWorldCaster.center);
         NativeShadowBox worldCaster = authoredWorldCaster;
         // Shadow_ComputeWorldPrVolume receives the selected tree's live box.
         // Build its oriented extent in vehicle space, while retaining the
         // exact world center contributed by independently animated children.
-        if (hasVehicleBounds) {
+        if (frame.vehicle.hasBounds) {
             const NativeShadowBox liveLocalCaster{
-                    0.5f * (effectLocalBoundsMin + effectLocalBoundsMax),
-                    0.5f * (effectLocalBoundsMax - effectLocalBoundsMin)};
+                    0.5f * (frame.vehicle.effectLocalBoundsMin + frame.vehicle.effectLocalBoundsMax),
+                    0.5f * (frame.vehicle.effectLocalBoundsMax - frame.vehicle.effectLocalBoundsMin)};
             worldCaster = NativeVehicleShadowBoxFromLiveTree(
-                    liveLocalCaster, effectVehicleToWorld, effectWorldBoundsMin,
-                    effectWorldBoundsMax);
+                    liveLocalCaster, frame.vehicle.effectToWorld, frame.vehicle.effectWorldBoundsMin,
+                    frame.vehicle.effectWorldBoundsMax);
         }
         NativeShadowBox suspendedCorpusCaster = worldCaster;
-        if (hasVehicleCollisionBounds) {
+        if (frame.vehicle.hasCollisionBounds) {
             const NativeShadowBox collisionLocalCaster{
-                    0.5f * (vehicleCollisionBoundsMin +
-                            vehicleCollisionBoundsMax),
-                    0.5f * (vehicleCollisionBoundsMax -
-                            vehicleCollisionBoundsMin)};
+                    0.5f * (frame.vehicle.collisionBoundsMin +
+                            frame.vehicle.collisionBoundsMax),
+                    0.5f * (frame.vehicle.collisionBoundsMax -
+                            frame.vehicle.collisionBoundsMin)};
             suspendedCorpusCaster = TransformNativeShadowBox(
-                    collisionLocalCaster, effectVehicleToWorld);
+                    collisionLocalCaster, frame.vehicle.effectToWorld);
         }
         NativeShadowBox authoredCorpusCaster = suspendedCorpusCaster;
-        if (hasVehicleDirectionalShadowBounds) {
+        if (frame.vehicle.hasDirectionalShadowBounds) {
             const NativeShadowBox authoredLocalCaster{
-                    0.5f * (vehicleDirectionalShadowBoundsMin +
-                            vehicleDirectionalShadowBoundsMax),
-                    0.5f * (vehicleDirectionalShadowBoundsMax -
-                            vehicleDirectionalShadowBoundsMin)};
+                    0.5f * (frame.vehicle.directionalShadowBoundsMin +
+                            frame.vehicle.directionalShadowBoundsMax),
+                    0.5f * (frame.vehicle.directionalShadowBoundsMax -
+                            frame.vehicle.directionalShadowBoundsMin)};
             authoredCorpusCaster = TransformNativeShadowBox(
-                    authoredLocalCaster, effectVehicleToWorld);
+                    authoredLocalCaster, frame.vehicle.effectToWorld);
         }
         const NativeShadowBox &collisionCorpusCaster =
                 NativeDirectionalVehicleShadowCorpusCaster(
@@ -402,7 +383,7 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
                                  sunColor_[0], sunColor_[1], sunColor_[2],
                                  moodAmbientSettings_.vehicleShadowStrength);
                 }
-                liveVehicleShadows.push_back(LiveVehicleShadow{
+                frame.liveVehicleShadows.push_back(LiveVehicleShadow{
                         projection * lightView,
                         sunShadowFactor,
                         layerCaster.center - layerCaster.half,
@@ -415,7 +396,7 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
                         NativeDirectionalVehicleShadowSurfaceAttenuation});
                 if (RenderDiagnostics::Get().diagnostics) {
                     const glm::vec4 &plane =
-                            liveVehicleShadows.back().distanceFadePlane;
+                            frame.liveVehicleShadows.back().distanceFadePlane;
                     std::fprintf(stderr,
                                  "live vehicle shadow distance fade plane="
                                  "%g,%g,%g,%g authoredCenter=%g,%g,%g\n",
@@ -532,7 +513,7 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
                     sample,
                     {spotCasterCenter.x, spotCasterCenter.y, spotCasterCenter.z},
                     moodAmbientSettings_.vehicleShadowStrength);
-            liveVehicleShadows.push_back({
+            frame.liveVehicleShadows.push_back({
                     projection * lightView,
                     glm::vec3(factor.x, factor.y, factor.z),
                     casterBoundsMinimum,
@@ -548,39 +529,39 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
                 const glm::vec3 axis = -glm::vec3(lightView[0][2], lightView[1][2], lightView[2][2]);
                 constexpr float FadeLength = 23.5f;
                 const float startDepth = glm::dot(axis, lightPosition) + minimumDepth;
-                liveVehicleShadows.back().distanceFadePlane =
+                frame.liveVehicleShadows.back().distanceFadePlane =
                         glm::vec4(axis / FadeLength, -startDepth / FadeLength);
-                liveVehicleShadows.back().clipVolume = false;
+                frame.liveVehicleShadows.back().clipVolume = false;
             }
         }
-        std::sort(liveVehicleShadows.begin(), liveVehicleShadows.end(),
+        std::sort(frame.liveVehicleShadows.begin(), frame.liveVehicleShadows.end(),
                   [](const auto &left, const auto &right) {
                       return left.distanceSquared < right.distanceSquared;
                   });
         // 009b1ee0 records at most the mood's ShadowCountCarHuman shadows
         // for the car, the sun's first: Day moods keep the sun's alone, Sunset
         // and Night moods add up to three positional lights.
-        const bool hasSun = !liveVehicleShadows.empty() && liveVehicleShadows.front().distanceSquared < 0.0f;
+        const bool hasSun = !frame.liveVehicleShadows.empty() && frame.liveVehicleShadows.front().distanceSquared < 0.0f;
         const std::uint32_t moodCount = moodAmbientSettings_.vehicleShadowCount;
         std::size_t positionalAllowed = moodCount > (hasSun ? 1u : 0u)
                 ? moodCount - (hasSun ? 1u : 0u) : 0u;
-        liveVehicleShadows.erase(
-                std::remove_if(liveVehicleShadows.begin(), liveVehicleShadows.end(),
+        frame.liveVehicleShadows.erase(
+                std::remove_if(frame.liveVehicleShadows.begin(), frame.liveVehicleShadows.end(),
                                [&](const LiveVehicleShadow &shadow) {
                                    if (shadow.distanceSquared < 0.0f) return false;
                                    if (positionalAllowed == 0u) return true;
                                    --positionalAllowed;
                                    return false;
                                }),
-                liveVehicleShadows.end());
+                frame.liveVehicleShadows.end());
         const std::size_t shadowCap = positionalVehicleShadowFaded_ ? 4u : 2u;
-        if (liveVehicleShadows.size() > shadowCap) {
-            liveVehicleShadows.resize(shadowCap);
+        if (frame.liveVehicleShadows.size() > shadowCap) {
+            frame.liveVehicleShadows.resize(shadowCap);
         }
     }
     for (std::size_t shadowIndex = 0u;
-         shadowIndex < liveVehicleShadows.size(); ++shadowIndex) {
-        const LiveVehicleShadow &shadow = liveVehicleShadows[shadowIndex];
+         shadowIndex < frame.liveVehicleShadows.size(); ++shadowIndex) {
+        const LiveVehicleShadow &shadow = frame.liveVehicleShadows[shadowIndex];
         gpu_->SetTarget(TextureTarget(*gpu_, vehicleShadowTextures_[shadowIndex], vehicleShadowDepthTexture_));
         constexpr std::int32_t ShadowSize = static_cast<std::int32_t>(
                 NativeDirectionalVehicleShadowTextureSize);
@@ -617,11 +598,12 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
         for (const std::uint32_t index : vehicleShadowCasters_) {
             const auto &instance = scene_->instances[index];
             if (!instance.visible ||
-                !instanceLodActive(instance, activeVehicleLod) ||
+                !frame.visibility.LodActive(instance, frame.activeVehicleLod) ||
                 instance.meshIndex >= meshes_.size()) {
                 continue;
             }
-            drawWithModel(casterDraws, instance, instanceModelForState(instance, effectsState));
+            DrawWithModel(casterDraws, instance, frame.poses.ModelForState(instance, frame.effectsState), frame.spriteFrame,
+                          frame.subVisualTimeSeconds);
         }
         ds.DepthTest(false);
         ds.UseProgram(vehicleShadowBlurProgram_.get());
@@ -668,28 +650,12 @@ void Renderer::DrawVehicleShadowMaps(VehicleShadowMapsFrame &frame) {
     }
     ds.Restore(beforeVehicleShadowMaps);
     gpu_->SetTarget(targetBeforeVehicleShadowMaps);
-    if (!offSceneDeferred) ds.RestoreFrom(*offSceneStart_, offSceneSaved);
+    if (!frame.deferred) ds.RestoreFrom(*offSceneStart_, frame.saved);
 }
 
 void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
-    // The frame's state and Draw's helpers, by the names Draw gives them.
+    const FrameContext &context = frame.context;
     vk::DrawState &ds = MainState();
-    const auto &liveVehicleShadows = frame.liveVehicleShadows;
-    DrawProfile *const profile = frame.profile;
-    const int width = frame.width, height = frame.height;
-    const glm::mat4 &viewProjection = frame.viewProjection, &vehicleViewProjection = frame.vehicleViewProjection;
-    const auto *const vehicleCamera = frame.vehicleCamera;
-    const auto &worldOpaque = frame.worldOpaque;
-    const auto &water = frame.water;
-    const glm::mat4 &effectVehicleToWorld = frame.effectVehicleToWorld, &vehicleToWorld = frame.vehicleToWorld;
-    const std::uint32_t activeVehicleLod = frame.activeVehicleLod;
-    const auto &parallelChunks = frame.parallelChunks;
-    const auto &visibleMipsActive = frame.visibleMipsActive;
-    const auto &instanceModel = frame.instanceModel;
-    const auto &useMeshInput = frame.useMeshInput;
-    const auto &meshDrawFrame = frame.meshDrawFrame;
-    const auto &drawWithModel = frame.drawWithModel;
-    const auto &drawInstances = frame.drawInstances;
 
     // The vehicle shadows' receivers are surfaces the scene already drew,
     // drawn again to apply the shadow: native tests them LESSEQUAL against
@@ -728,9 +694,9 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
     // receivers leave, without drawing them; 2 the shadows only (drawn
     // after the headlight pass and the lamp reflections).
     const int part = vehicleShadowsPart_;
-    if (!liveVehicleShadows.empty()) {
+    if (!frame.liveVehicleShadows.empty()) {
         const bool reuseSceneDepth = VehicleGroundEffectCanReuseSceneDepth(
-                vehicleCamera != nullptr);
+                context.raceVehicleCamera != nullptr);
         const ReceiverDepthOffset receiverOffset = beginReceiverDepthOffset();
         // The local-effect draw keeps the synchronous camera while the loaded
         // track depth belongs to the preceding scene camera. Native submits a
@@ -745,12 +711,12 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
         ds.UseProgram(vehicleShadowReceiverProgram_.get());
         const glm::mat4 &groundEffectViewProjection =
                 NativeVehicleGroundEffectCameraSample(
-                        viewProjection,
-                        vehicleCamera != nullptr
-                                ? &vehicleViewProjection
+                        context.camera.viewProjection,
+                        context.raceVehicleCamera != nullptr
+                                ? &context.vehicleCamera.viewProjection
                                 : nullptr);
         ds.SetMatrix4(vehicleShadowReceiverViewProjectionSlot_, glm::value_ptr(groundEffectViewProjection), 1, false);
-        ds.Set(vehicleShadowReceiverInverseViewportSlot_, 1.0f / static_cast<float>(width), 1.0f / static_cast<float>(height));
+        ds.Set(vehicleShadowReceiverInverseViewportSlot_, 1.0f / static_cast<float>(context.width), 1.0f / static_cast<float>(context.height));
         ds.SetTexture(vehicleShadowReceiverDistanceRampTextureSlot_, vehicleShadowDistanceRampTexture_);
         if (receiverWorldBoxes_.size() != scene_->instances.size() ||
             receiverWorldBoxesScene_ != scene_.get()) {
@@ -776,15 +742,15 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
         // reading compact per-instance arrays go first. Each touches only
         // its own instance's box, so chunks run in parallel.
         constexpr std::size_t ChunkReceivers = 512u;
-        const std::size_t shadowCount = liveVehicleShadows.size();
+        const std::size_t shadowCount = frame.liveVehicleShadows.size();
         std::vector<std::vector<std::pair<std::uint32_t, glm::mat4>>> &receiverHits = receiverHits_;
-        const std::size_t receiverChunks = (worldOpaque.size() + ChunkReceivers - 1u) / ChunkReceivers;
+        const std::size_t receiverChunks = (classifiedLists_.worldOpaque.size() + ChunkReceivers - 1u) / ChunkReceivers;
         // One more list per shadow after the opaque chunks: the +415
         // output-alpha receivers, drawn after the opaque ones.
         const std::size_t hitChunks = receiverChunks + 1u;
         receiverHits.resize(hitChunks * shadowCount);
         const auto reaches = [&](const NativeShadowBox &box, std::size_t shadowIndex) {
-            const glm::mat4 &projector = liveVehicleShadows[shadowIndex].projector;
+            const glm::mat4 &projector = frame.liveVehicleShadows[shadowIndex].projector;
             return !NativeVehicleShadowReceiverClearlyOutsideFootprint(box, projector) &&
                     NativeVehicleShadowReceiverIntersectsFootprint(box, projector);
         };
@@ -801,7 +767,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                 }
                 if (reached == 0u) return;
             }
-            if (!visibleMipsActive(*instance)) return;
+            if (!context.visibility.VisibleMipsActive(*instance)) return;
             if (!receiverWorldBoxReady_[receiverIndex]) {
                 // Static receivers' world boxes are the same in every
                 // frame: model and mesh bounds come from the scene.
@@ -815,14 +781,14 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                 receiverWorldBoxes_[receiverIndex] = TransformNativeShadowBox(
                         NativeShadowBox{0.5f * (boundsMinimum + boundsMaximum),
                                         0.5f * (boundsMaximum - boundsMinimum)},
-                        instanceModel(*instance));
+                        context.poses.Model(*instance));
                 receiverWorldBoxReady_[receiverIndex] = 1u;
                 for (std::size_t shadowIndex = 0u; shadowIndex < shadowCount; ++shadowIndex) {
                     if (reaches(receiverWorldBoxes_[receiverIndex], shadowIndex)) reached |= 1u << shadowIndex;
                 }
                 if (reached == 0u) return;
             }
-            const glm::mat4 model = instanceModel(*instance);
+            const glm::mat4 model = context.poses.Model(*instance);
             const auto &sourceMesh = scene_->meshes[instance->meshIndex];
             const glm::vec3 localMinimum{
                     sourceMesh.boundsMin.x, sourceMesh.boundsMin.y,
@@ -849,7 +815,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                 if ((reached & (1u << shadowIndex)) != 0u) hit(shadowIndex, static_cast<std::uint32_t>(receiverIndex), model);
             }
         };
-        const auto testReceiver = [&](std::size_t opaque, const auto &hit) { testInstance(worldOpaque[opaque], hit); };
+        const auto testReceiver = [&](std::size_t opaque, const auto &hit) { testInstance(classifiedLists_.worldOpaque[opaque], hit); };
         const auto clearHits = [&](std::size_t chunk) {
             for (std::size_t shadowIndex = 0u; shadowIndex < shadowCount; ++shadowIndex) {
                 receiverHits[chunk * shadowCount + shadowIndex].clear();
@@ -864,8 +830,8 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
             // Static receivers: a box from the mesh bounds and the world
             // transform, the one the receiver test builds (instanceModel is
             // that transform for them).
-            BuildOpaqueCells(receiverCells_, worldOpaque, classifiedGeneration_, scene_.get(), [&](std::size_t position, NativeShadowBox *box) {
-                const std::size_t index = static_cast<std::size_t>(worldOpaque[position] - scene_->instances.data());
+            BuildOpaqueCells(receiverCells_, classifiedLists_.worldOpaque, classifiedGeneration_, scene_.get(), [&](std::size_t position, NativeShadowBox *box) {
+                const std::size_t index = static_cast<std::size_t>(classifiedLists_.worldOpaque[position] - scene_->instances.data());
                 if (receiverEligible_[index] == 0u) return 0;
                 if (!receiverWorldBoxReady_[index]) {
                     const auto &instance = scene_->instances[index];
@@ -874,7 +840,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                     const glm::vec3 maximum{mesh.boundsMax.x, mesh.boundsMax.y, mesh.boundsMax.z};
                     receiverWorldBoxes_[index] = TransformNativeShadowBox(
                             NativeShadowBox{0.5f * (minimum + maximum), 0.5f * (maximum - minimum)},
-                            instanceModel(instance));
+                            context.poses.Model(instance));
                     receiverWorldBoxReady_[index] = 1u;
                 }
                 *box = receiverWorldBoxes_[index];
@@ -885,7 +851,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
         std::vector<std::uint32_t> &candidates = opaqueCandidates_;
         OpaqueCandidates(receiverCells_, &candidates, [&](const NativeShadowBox &cellBox) {
             for (std::size_t shadowIndex = 0u; shadowIndex < shadowCount; ++shadowIndex) {
-                if (!NativeVehicleShadowReceiverClearlyOutsideFootprint(cellBox, liveVehicleShadows[shadowIndex].projector))
+                if (!NativeVehicleShadowReceiverClearlyOutsideFootprint(cellBox, frame.liveVehicleShadows[shadowIndex].projector))
                     return false;
             }
             return true;
@@ -897,7 +863,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
         const std::size_t ranges = (candidates.size() + RangeCandidates - 1u) / RangeCandidates;
         auto &rangeHits = receiverRangeHits_;
         if (rangeHits.size() < ranges) rangeHits.resize(ranges);
-        parallelChunks(ranges, 1u, [&](std::size_t, std::size_t first, std::size_t last) {
+        context.scheduler.Chunks(ranges, 1u, [&](std::size_t, std::size_t first, std::size_t last) {
             for (std::size_t range = first; range < last; ++range) {
                 auto &hits = rangeHits[range];
                 hits.clear();
@@ -914,27 +880,27 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
         for (std::size_t range = 0u; range < ranges; ++range) {
             for (const auto &hit : rangeHits[range]) receiverHits[hit.list].emplace_back(hit.receiver, hit.model);
         }
-        for (const auto *instance : frame.outputAlphaReceivers) {
+        for (const auto *instance : drawFrameLists_.worldOutputAlpha) {
             testInstance(instance, [&](std::size_t shadowIndex, std::uint32_t receiver, const glm::mat4 &model) {
                 receiverHits[receiverChunks * shadowCount + shadowIndex].emplace_back(receiver, model);
             });
         }
-        if (profile != nullptr) profile->Count("receiver candidates", static_cast<long>(candidates.size()));
+        if (context.profile != nullptr) context.profile->Count("receiver candidates", static_cast<long>(candidates.size()));
         for (std::size_t shadowIndex = 0u;
-             shadowIndex < liveVehicleShadows.size(); ++shadowIndex) {
+             shadowIndex < frame.liveVehicleShadows.size(); ++shadowIndex) {
             ds.SetMatrix4(vehicleShadowReceiverProjectorSlot_, glm::value_ptr(
-                                       liveVehicleShadows[shadowIndex].projector), 1, false);
-            ds.SetFloats(vehicleShadowReceiverLightDirectionSlot_, glm::value_ptr(liveVehicleShadows[shadowIndex].
+                                       frame.liveVehicleShadows[shadowIndex].projector), 1, false);
+            ds.SetFloats(vehicleShadowReceiverLightDirectionSlot_, glm::value_ptr(frame.liveVehicleShadows[shadowIndex].
                                                 lightDirection), 3u, 1);
-            ds.SetFloats(vehicleShadowReceiverDistanceFadePlaneSlot_, glm::value_ptr(liveVehicleShadows[shadowIndex].
+            ds.SetFloats(vehicleShadowReceiverDistanceFadePlaneSlot_, glm::value_ptr(frame.liveVehicleShadows[shadowIndex].
                                                 distanceFadePlane), 4u, 1);
-            ds.Set(vehicleShadowReceiverSurfaceAttenuationSlot_, liveVehicleShadows[shadowIndex].surfaceAttenuation
+            ds.Set(vehicleShadowReceiverSurfaceAttenuationSlot_, frame.liveVehicleShadows[shadowIndex].surfaceAttenuation
                             ? true : false);
-            ds.SetFloats(vehicleShadowReceiverBoundsMinimumSlot_, glm::value_ptr(liveVehicleShadows[shadowIndex].
+            ds.SetFloats(vehicleShadowReceiverBoundsMinimumSlot_, glm::value_ptr(frame.liveVehicleShadows[shadowIndex].
                                                 boundsMinimum), 3u, 1);
-            ds.SetFloats(vehicleShadowReceiverBoundsMaximumSlot_, glm::value_ptr(liveVehicleShadows[shadowIndex].
+            ds.SetFloats(vehicleShadowReceiverBoundsMaximumSlot_, glm::value_ptr(frame.liveVehicleShadows[shadowIndex].
                                                 boundsMaximum), 3u, 1);
-            ds.Set(vehicleShadowReceiverClipVolumeSlot_, liveVehicleShadows[shadowIndex].clipVolume
+            ds.Set(vehicleShadowReceiverClipVolumeSlot_, frame.liveVehicleShadows[shadowIndex].clipVolume
                                 ? true : false);
             ds.SetTexture(vehicleShadowReceiverTextureSlot_, vehicleShadowTextures_[shadowIndex]);
             // The receivers in order, each through its slot (see
@@ -958,7 +924,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                 for (const auto &[receiver, model] : receiverHits[chunk * shadowCount + shadowIndex]) {
                     const auto *instance = &scene_->instances[receiver];
                     const Mesh &mesh = meshes_[instance->meshIndex];
-                    const auto [frameBaseVertex, frameWeight] = meshDrawFrame(mesh, instance->materialIndex, true);
+                    const auto [frameBaseVertex, frameWeight] = MeshDrawFrame(mesh, instance->materialIndex, true, context.times.subVisualTimeSeconds);
                     std::uint32_t *words = slotWords.data() + (next + 1u) * SlotWords;
                     std::memcpy(words, glm::value_ptr(model), sizeof model);
                     std::memcpy(&words[16], &frameWeight, sizeof frameWeight);
@@ -988,17 +954,17 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                 if (meshOf[first] == ~0u) {
                     ds.Vertices() = sharedVertexInputs_[0];
                 } else {
-                    useMeshInput(ds, meshes_[meshOf[first]]);
+                    UseMeshInput(ds, meshes_[meshOf[first]], context.spriteFrame);
                 }
                 if (part != 1)
                 ds.DrawIndexedIndirect(commandSpan.buffer,
                                        commandSpan.offset + first * sizeof(VkDrawIndexedIndirectCommand),
                                        static_cast<std::uint32_t>(last - first),
                                        sizeof(VkDrawIndexedIndirectCommand));
-                if (profile != nullptr) profile->Count("receiver runs");
+                if (context.profile != nullptr) context.profile->Count("receiver runs");
                 first = last;
             }
-            if (profile != nullptr) profile->Count("receivers", static_cast<long>(count));
+            if (context.profile != nullptr) context.profile->Count("receivers", static_cast<long>(count));
         }
         ds.BlendEnable(false);
         if (!reuseSceneDepth) ds.DepthTest(true);
@@ -1008,14 +974,14 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
     }
     ds.BlendEnable(false);
     ds.DepthWrite(true);
-    if (part != 2) drawInstances(water);
+    if (part != 2) DrawInstances(context, classifiedLists_.water);
     if (part != 1 && vehicleContactShadowProjectorEnabled_ &&
         vehicleProjectorTexture_ != 0u &&
         CACHED_GETENV("FOREVERVIEWER_NO_PROJECTOR") == nullptr) {
         const sandbox::PhysicsSandboxRenderLight *projector = nullptr;
         for (const auto &light : scene_->lights) {
             if (light.dynamicVehicle && light.visible && localVehicleVisible_ &&
-                light.lodLevel == activeVehicleLod &&
+                light.lodLevel == context.activeVehicleLod &&
                 light.type ==
                         sandbox::PhysicsSandboxRenderLightType::Frustum &&
                 light.frustumOrthographic &&
@@ -1031,7 +997,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
             // the retained corpus. Its archived frame receives no wheel lift.
             const glm::mat4 &contactVehicleToWorld =
                     NativeVehicleContactShadowSample(
-                            vehicleToWorld, &effectVehicleToWorld);
+                            context.vehicle.toWorld, &context.vehicle.effectToWorld);
             const glm::mat4 projectorWorld = contactVehicleToWorld *
                     ToMatrix(projector->worldTransform);
             const glm::mat4 projectorWorldToLocal =
@@ -1056,13 +1022,13 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
             ds.UseProgram(vehicleProjectorProgram_.get());
             const glm::mat4 &groundEffectViewProjection =
                     NativeVehicleContactShadowSample(
-                            viewProjection,
-                            vehicleCamera != nullptr
-                                    ? &vehicleViewProjection
+                            context.camera.viewProjection,
+                            context.raceVehicleCamera != nullptr
+                                    ? &context.vehicleCamera.viewProjection
                                     : nullptr);
             ds.SetMatrix4(vehicleProjectorViewProjectionSlot_, glm::value_ptr(
                                        groundEffectViewProjection), 1, false);
-            ds.Set(vehicleProjectorViewportOffsetSlot_, NativeVehicleCommonViewportOriginScale / width, -NativeVehicleCommonViewportOriginScale / height);
+            ds.Set(vehicleProjectorViewportOffsetSlot_, NativeVehicleCommonViewportOriginScale / context.width, -NativeVehicleCommonViewportOriginScale / context.height);
             ds.SetMatrix4(vehicleProjectorWorldToLocalSlot_, glm::value_ptr(projectorWorldToLocal), 1, false);
             ds.SetFloats(vehicleProjectorCenterHalfSlot_, glm::value_ptr(centerHalf), 4u, 1);
             ds.SetFloats(vehicleProjectorDepthCenterHalfSlot_, glm::value_ptr(depthCenterHalf), 2u, 1);
@@ -1132,8 +1098,8 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
             // their own tests would (see BuildOpaqueCells); the others are
             // tested in list order.
             if (projectorCells_.generation != classifiedGeneration_ || projectorCells_.scene != scene_.get()) {
-                BuildOpaqueCells(projectorCells_, worldOpaque, classifiedGeneration_, scene_.get(), [&](std::size_t position, NativeShadowBox *box) {
-                    const std::size_t index = static_cast<std::size_t>(worldOpaque[position] - scene_->instances.data());
+                BuildOpaqueCells(projectorCells_, classifiedLists_.worldOpaque, classifiedGeneration_, scene_.get(), [&](std::size_t position, NativeShadowBox *box) {
+                    const std::size_t index = static_cast<std::size_t>(classifiedLists_.worldOpaque[position] - scene_->instances.data());
                     if (projectorEligible_[index] == 0u) return 0;
                     const auto &bounds = instanceWorldBoxes_[index];
                     if (bounds[3] < 0.0f) return 2;
@@ -1146,10 +1112,10 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                 return outsideProjectorBox(cellBox.center, cellBox.half);
             });
             std::vector<std::uint8_t> projectorReceives(projectorCandidates.size(), 0u);
-            parallelChunks(projectorCandidates.size(), 1024u, [&](std::size_t, std::size_t first, std::size_t last) {
+            context.scheduler.Chunks(projectorCandidates.size(), 1024u, [&](std::size_t, std::size_t first, std::size_t last) {
                 for (std::size_t candidate = first; candidate < last; ++candidate) {
-                    const sandbox::PhysicsSandboxRenderInstance *instance = worldOpaque[projectorCandidates[candidate]];
-                    projectorReceives[candidate] = !outsideProjector(*instance) && visibleMipsActive(*instance);
+                    const sandbox::PhysicsSandboxRenderInstance *instance = classifiedLists_.worldOpaque[projectorCandidates[candidate]];
+                    projectorReceives[candidate] = !outsideProjector(*instance) && context.visibility.VisibleMipsActive(*instance);
                 }
             });
             // Fragments outside the box's screen rectangle are discarded
@@ -1172,8 +1138,8 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                         inFront = false;
                         break;
                     }
-                    const glm::vec2 pixel((clip.x / clip.w * 0.5f + 0.5f) * static_cast<float>(width),
-                                          (clip.y / clip.w * 0.5f + 0.5f) * static_cast<float>(height));
+                    const glm::vec2 pixel((clip.x / clip.w * 0.5f + 0.5f) * static_cast<float>(context.width),
+                                          (clip.y / clip.w * 0.5f + 0.5f) * static_cast<float>(context.height));
                     low = glm::min(low, pixel);
                     high = glm::max(high, pixel);
                 }
@@ -1181,8 +1147,8 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                     glm::all(glm::lessThan(glm::abs(high), glm::vec2(1e6f)))) {
                     const std::int32_t x0 = std::max(0, static_cast<std::int32_t>(std::floor(low.x)) - 2);
                     const std::int32_t y0 = std::max(0, static_cast<std::int32_t>(std::floor(low.y)) - 2);
-                    const std::int32_t x1 = std::min(static_cast<std::int32_t>(width), static_cast<std::int32_t>(std::ceil(high.x)) + 2);
-                    const std::int32_t y1 = std::min(static_cast<std::int32_t>(height), static_cast<std::int32_t>(std::ceil(high.y)) + 2);
+                    const std::int32_t x1 = std::min(static_cast<std::int32_t>(context.width), static_cast<std::int32_t>(std::ceil(high.x)) + 2);
+                    const std::int32_t y1 = std::min(static_cast<std::int32_t>(context.height), static_cast<std::int32_t>(std::ceil(high.y)) + 2);
                     projectorScissor = std::array<std::int32_t, 4>{x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0)};
                 }
             }
@@ -1199,8 +1165,8 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
             projectorDraws.weightLocation = vehicleProjectorSubVisualWeightSlot_;
             for (std::size_t candidate = 0u; candidate < projectorCandidates.size(); ++candidate) {
                 if (projectorReceives[candidate] == 0u) continue;
-                const sandbox::PhysicsSandboxRenderInstance *instance = worldOpaque[projectorCandidates[candidate]];
-                const glm::mat4 model = instanceModel(*instance);
+                const sandbox::PhysicsSandboxRenderInstance *instance = classifiedLists_.worldOpaque[projectorCandidates[candidate]];
+                const glm::mat4 model = context.poses.Model(*instance);
                 if (const char *value =
                             RenderDiagnostics::Get().instanceInfo) {
                     const std::size_t projectorInstanceIndex =
@@ -1250,7 +1216,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                         }
                     }
                 }
-                drawWithModel(projectorDraws, *instance, model);
+                DrawWithModel(projectorDraws, *instance, model, context.spriteFrame, context.times.subVisualTimeSeconds);
             }
             if (projectorScissor && !scissorWasEnabled) {
                 ds.ScissorEnable(false);

@@ -4,18 +4,27 @@
 #include "app/viewer/renderer_shared.h"
 #include "app/viewer/scene_adapter_time.h"
 #include "app/viewer/scene_animation_clock.h"
+#include "app/viewer/shadows/shadow_cascades.h"
 #include "app/viewer/stadium_grass_mapping.h"
 #include "app/viewer/vehicle/light_from_map_camera.h"
 #include "app/viewer/vehicle/vehicle_frame.h"
+#include "app/viewer/world_fog.h"
 #include "app/viewer/world_light_binding.h"
+#include "app/viewer/world_texture_units.h"
 
 #include <glm/gtc/type_ptr.hpp>
 
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace foreverviewer {
+
+namespace sandbox = forevervalidator::experimental;
 
 
 // The world program's values for the whole frame: camera, times, sun and
@@ -132,6 +141,76 @@ void Renderer::SetWorldFrameUniforms(vk::DrawState &ds, const forevervalidator::
     // blend intensity and y as the replacement gloss.
     ds.Set(vehicleDirtIntensityGlossSlot_, state.car.dirtIntensity, 0.0f);
     ds.Set(vehicleGlassPassSlot_, 1);
+}
+
+// The scene pass's frame values: the clouds' shadow phase, the hemisphere
+// rotation, the camera's axes, the shadow cascades' projections and the
+// fog (whose state the water captures change while they draw), and the
+// per-pass switches' defaults.
+SceneFrameValues Renderer::SetSceneFrameUniforms(vk::DrawState &ds, const FrameCamera &frameCamera,
+                                                 const FrameTimes &frameTimes, const ShadowCascades &shadowCascades,
+                                                 const glm::mat3 &worldToHemi) {
+    constexpr float DefaultCloudsPeriodSeconds = 342.0f;
+    // A live native CFuncShaderLayerUV probe identifies the shared
+    // DefaultClouds object by its 85 shader consumers. Its archived period is
+    // 342 seconds, mode is type 4, translation velocity is (1, 1), and scale
+    // is (0.002, 0.002). ComputeFromTime wraps scene-local time by that period
+    // before ComputeInternal writes the translated bitmap-address matrix.
+    SceneFrameValues values;
+    float &cloudPhase = values.cloudPhase;
+    cloudPhase = std::fmod(
+            frameTimes.cloudTimeSeconds / DefaultCloudsPeriodSeconds, 1.0f);
+    if (cloudPhase < 0.0f) cloudPhase += 1.0f;
+    if (const char *forcedPhase =
+                CACHED_GETENV("FOREVERVIEWER_CLOUD_PHASE")) {
+        cloudPhase = std::fmod(std::strtof(forcedPhase, nullptr), 1.0f);
+        if (cloudPhase < 0.0f) cloudPhase += 1.0f;
+    }
+    ds.Set(cloudPhaseSlot_, cloudPhase);
+    // D3D packs the HLSL row-vector matrix transposed in the constant rows.
+    // The captured cF0..cF2 values therefore numerically match this GLSL
+    // column-vector multiplication without another transpose.
+    ds.SetMatrix3(worldToHemiSlot_, glm::value_ptr(worldToHemi), 1, false);
+    ds.SetFloats(cameraRightSlot_, glm::value_ptr(frameCamera.right), 3u, 1);
+    ds.SetFloats(cameraUpSlot_, glm::value_ptr(frameCamera.up), 3u, 1);
+    ds.SetMatrix4(lightViewProjectionsSlot_, glm::value_ptr(shadowCascades.textureProjections[0]), static_cast<std::int32_t>(ShadowCascadeCount), false);
+    ds.SetFloats(shadowSplitWeightsSlot_, glm::value_ptr(shadowCascades.splitWeights[0]), 2u, static_cast<std::int32_t>(shadowCascades.splitWeights.size()));
+    ds.Set(shadowFirstSplitSlot_, shadowCascades.firstSplit);
+    ds.SetFloats(cameraForwardSlot_, glm::value_ptr(frameCamera.forward), 3u, 1);
+    // (The fog's state, which the water captures change while they draw.)
+    FogState &fogState = values.fog;
+    if (scene_->fog.has_value()) {
+        const sandbox::PhysicsSandboxRenderFog &fog = *scene_->fog;
+        fogState.start = fog.start;
+        fogState.end = fog.end;
+        if ((fog.flags & 8u) == 0u) {
+            fogState.start *= frameCamera.farDistance;
+            fogState.end *= frameCamera.farDistance;
+        }
+        fogState.enabled = ((fog.flags >> 1u) & 3u) != 0u &&
+                fogState.end > fogState.start;
+    }
+    fogState.worldEnabled = fogState.enabled &&
+            NativeWorldUsesVertexFog(scene_->fog->flags);
+    fogState.packedColor = scene_->fog
+            ? NativeWorldFogColor({scene_->fog->color.x, scene_->fog->color.y,
+                                   scene_->fog->color.z})
+            : std::array<float, 3>{};
+    if (fogState.enabled) {
+        ds.SetFloats(nativeFogColorSlot_, fogState.packedColor.data(), 3u, 1);
+    }
+    static_assert(ShadowCascadeCount == WorldTextureUnits::ShadowCount);
+    for (std::size_t cascade = 0u; cascade < ShadowCascadeCount; ++cascade) {
+        ds.SetTexture(shadowTexturesSlot_, shadowDepthTextures_[cascade], static_cast<std::uint32_t>(cascade));
+    }
+    ds.SetTexture(backgroundDepthTextureSlot_, backgroundDepthTexture_);
+    deferredMaskReady_ = false;
+    ds.SetTexture(deferredMaskSlot_, WaterReflectionStandIn(0xffffffffu));
+    ds.SetFloats(ambientOccMidGraySlot_, moodAmbientSettings_.parameters.midGray.data(), 3u, 1);
+    ds.SetTexture(headlightTextureSlot_, headlightTexture_ != 0u ? headlightTexture_ : WaterReflectionStandIn(0xff000000u));
+    ds.Set(headlightPassSlot_, false);
+    ds.Set(backgroundDepthReadySlot_, false);
+    return values;
 }
 
 }  // namespace foreverviewer

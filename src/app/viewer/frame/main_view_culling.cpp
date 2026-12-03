@@ -245,4 +245,12 @@ bool Renderer::OutsideFrustumPlanes(const FrameContext &frame, const sandbox::Ph
     return false;
 }
 
+// Whether an instance lies outside the scene camera's frustum (never when
+// `disabled`).
+bool Renderer::OutsideSceneFrustum(const FrameContext &frame, const sandbox::PhysicsSandboxRenderInstance *instance, bool disabled,
+                                   bool cullDeformedFence) const {
+    if (disabled) return false;
+    return OutsideFrustumPlanes(frame, instance, cullDeformedFence, frame.camera.scenePlanes);
+}
+
 }  // namespace foreverviewer

@@ -1,147 +1,173 @@
-#include "app/viewer/frame/sub_visual_animation.h"
-#include "app/viewer/renderer.h"
-#include "app/viewer/instance_derived_values.h"
 #include "app/viewer/renderer_resident_window.h"
-#include "app/viewer/renderer_shared.h"
-#include "app/viewer/parity_display.h"
-#include "app/viewer/vehicle_particle_source.h"
-#include "app/viewer/vehicle_particle_slots.h"
-#include "app/viewer/frame_side_work.h"
-#include "engine/resources/plug_file_img.h"
-#include "engine/rendering/native_image_filter.h"
-#include "engine/rendering/native_directional_flare.h"
-#include "engine/rendering/native_shader_bitmap_updates.h"
+
 #include "app/viewer/authored_prelight.h"
 #include "app/viewer/authored_tselfi.h"
 #include "app/viewer/authored_world_pass.h"
-#include "app/viewer/draw_profile.h"
-#include "app/vk/load_profile.h"
-#include "app/viewer/load_parallel.h"
-#include "engine/resources/system_fid_file.h"
-#include "engine/resources/system_fid_parameter_types.h"
-#include "app/viewer/native_bink_color.h"
-#include "app/viewer/native_video_clock.h"
-#include "app/viewer/native_jpeg_image.h"
-#include "app/viewer/native_projector_color.h"
-#include "app/viewer/native_world_sampler_desc.h"
-#include "app/viewer/native_surface_sampler.h"
-#include "app/viewer/native_directional_body.h"
-#include "app/viewer/native_shadow_group.h"
-#include "app/viewer/native_untextured_vertex_material.h"
-#include "app/viewer/native_fixed_sky.h"
-#include "app/viewer/native_capture_lighting.h"
-#include "app/viewer/native_texture_post.h"
-#include "app/viewer/native_water_stencil.h"
-#include "world_frag.h"
-#include "world_vert.h"
-#include "engine/rendering/native_water_fog.h"
-#include "app/viewer/native_normalization_cube.h"
-#include "app/viewer/native_jpeg_texture.h"
-#include "app/viewer/native_scene_texture.h"
-#include "app/viewer/native_projector_image_gpu.h"
-#include "app/viewer/native_tga_texture.h"
-#include "app/viewer/native_height_normal_texture.h"
-#include "app/viewer/native_height_effects_texture.h"
-#include "app/viewer/native_bink_texture.h"
-#include "app/viewer/native_specular_lut_texture.h"
-#include "app/viewer/native_scene_target.h"
-#include "app/viewer/native_camera_projection.h"
-#include "app/viewer/native_visual_projection.h"
-#include "app/viewer/native_main_raster.h"
-#include "app/viewer/native_cloud_light_occ.h"
-#include "app/viewer/native_cloud_motion.h"
-#include "app/viewer/native_cloud_visibility.h"
-#include "app/viewer/native_render_radix_sort.h"
-#include "engine/rendering/native_sprite_geometry.h"
-#include "engine/rendering/native_classic_vertex_color.h"
-#include "app/viewer/native_camera_transform.h"
-#include "engine/physics/geometry/geometry_helpers.h"
-#include "app/viewer/native_world_local_prelight.h"
-#include "app/viewer/native_world_vertex_octree.h"
-#include "app/viewer/native_world_split_prelight.h"
-#include "app/viewer/native_world_prelight.h"
-#include "app/viewer/native_scene_fx_runtime.h"
-#include "app/viewer/native_scene_fx_graph.h"
 #include "app/viewer/block_skin_images.h"
 #include "app/viewer/cloud_composition.h"
-#include "app/viewer/native_shader_uv.h"
-#include "app/viewer/native_shader_pass_samplers.h"
-#include "app/viewer/native_world_sprite.h"
-#include "app/viewer/native_deferred_real_queue.h"
-#include "app/viewer/native_main_shader_visibility.h"
+#include "app/viewer/draw/instance_recording.h"
+#include "app/viewer/draw_profile.h"
+#include "app/viewer/frame/sub_visual_animation.h"
+#include "app/viewer/frame_side_work.h"
 #include "app/viewer/hud_layout.h"
-#include "app/viewer/native_vehicle_shadow.h"
-#include "app/viewer/native_directional_shadow.h"
-#include "app/viewer/native_shadow_caster_scene.h"
-#include "app/viewer/standalone_lightmap_baker.h"
-#include "app/viewer/standalone_lightmap_cache.h"
-#include "app/viewer/native_lightmap_layout.h"
-#include "app/viewer/native_packed_geometry.h"
-#include "app/viewer/world_texture_units.h"
-#include "app/viewer/world_packets.h"
-#include "app/viewer/stadium_grass_mapping.h"
-#include "app/viewer/vdep_fence.h"
-#include "app/viewer/world_light_binding.h"
-#include "app/viewer/water_height_normal.h"
-#include "app/viewer/mood_image_binding.h"
-#include "format/config/weather_light_gbx_reader.h"
-#include "app/viewer/material_mood.h"
-#include "app/viewer/world_fog.h"
-#include "app/viewer/native_world_specular.h"
-#include "app/viewer/native_water_eye.h"
-#include "app/viewer/native_water_camera.h"
-#include "app/viewer/native_water_plane.h"
-#include "engine/rendering/native_water_geometry.h"
-#include "app/viewer/native_water_coordinates.h"
-#include "app/viewer/native_screen_texture.h"
-#include "app/viewer/native_water_coordinates.h"
-#include "app/viewer/native_water_multisample_target.h"
-#include "app/viewer/native_water_targets.h"
-#include "app/viewer/native_water_row_copy.h"
-#include "app/viewer/native_water_resolve_shader.h"
-#include "app/viewer/native_tunnel_reflection.h"
-#include "app/viewer/native_water_parameters.h"
-#include "app/viewer/native_bay_interior.h"
-#include "app/viewer/native_shadow_cascades.h"
-#include "app/viewer/native_shadow_volume.h"
-#include "app/viewer/native_dxt_texture.h"
-#include "app/viewer/native_dds_texture.h"
-#include "app/viewer/native_vehicle_raster.h"
-#include "app/viewer/vehicle_flare_composition.h"
-#include "app/viewer/native_shadow_caster_cache.h"
-#include "app/viewer/vehicle_flare_occlusion.h"
-#include "app/viewer/vehicle_light_from_map.h"
-#include "app/viewer/vehicle_particle_emitter_state.h"
-#include "app/viewer/vehicle_particle_line.h"
-#include "app/viewer/vehicle_particle_sprite.h"
-#include "app/viewer/vehicle_particle_birth.h"
-#include "app/viewer/vehicle_particle_sort.h"
-#include "app/viewer/vehicle_particle_chain.h"
-#include "app/viewer/native_texture_stage.h"
-#include "app/viewer/particle_pass_scope.h"
-#include "app/viewer/native_world_shader_constants.h"
-#include "app/viewer/native_render_device.h"
-#include "app/viewer/native_world_fixed_state.h"
-#include "app/viewer/vehicle_particle_ring.h"
-#include "app/viewer/vehicle_particle_random.h"
-#include "app/viewer/vehicle_particle_birth_basis.h"
-#include "app/viewer/vehicle_particle_schedule.h"
-#include "app/viewer/vehicle_root_transform.h"
 #include "app/viewer/hud_speed_distance.h"
 #include "app/viewer/hud_timer.h"
 #include "app/viewer/installed_user_content.h"
+#include "app/viewer/instance_derived_values.h"
 #include "app/viewer/lightmap_cache_identity.h"
+#include "app/viewer/load_parallel.h"
+#include "app/viewer/material_mood.h"
+#include "app/viewer/mood_image_binding.h"
+#include "app/viewer/native_bay_interior.h"
+#include "app/viewer/native_bink_color.h"
+#include "app/viewer/native_bink_texture.h"
+#include "app/viewer/native_camera_projection.h"
+#include "app/viewer/native_camera_transform.h"
+#include "app/viewer/native_capture_lighting.h"
+#include "app/viewer/native_cloud_light_occ.h"
+#include "app/viewer/native_cloud_motion.h"
+#include "app/viewer/native_cloud_visibility.h"
 #include "app/viewer/native_colors_arithmetic.h"
-#include "app/viewer/scene_animation_clock.h"
-#include "app/viewer/scene_adapter_time.h"
 #include "app/viewer/native_colors_tile.h"
+#include "app/viewer/native_dds_texture.h"
+#include "app/viewer/native_deferred_real_queue.h"
+#include "app/viewer/native_directional_body.h"
+#include "app/viewer/native_directional_shadow.h"
+#include "app/viewer/native_dxt_texture.h"
+#include "app/viewer/native_fixed_sky.h"
+#include "app/viewer/native_height_effects_texture.h"
+#include "app/viewer/native_height_normal_texture.h"
+#include "app/viewer/native_jpeg_image.h"
+#include "app/viewer/native_jpeg_texture.h"
+#include "app/viewer/native_lightmap_layout.h"
+#include "app/viewer/native_main_raster.h"
+#include "app/viewer/native_main_shader_visibility.h"
+#include "app/viewer/native_normalization_cube.h"
+#include "app/viewer/native_packed_geometry.h"
+#include "app/viewer/native_projector_color.h"
+#include "app/viewer/native_projector_image_gpu.h"
+#include "app/viewer/native_render_device.h"
+#include "app/viewer/native_render_radix_sort.h"
+#include "app/viewer/native_scene_fx_graph.h"
+#include "app/viewer/native_scene_fx_runtime.h"
+#include "app/viewer/native_scene_target.h"
+#include "app/viewer/native_scene_texture.h"
+#include "app/viewer/native_screen_texture.h"
+#include "app/viewer/native_shader_pass_samplers.h"
+#include "app/viewer/native_shader_uv.h"
+#include "app/viewer/native_shadow_cascades.h"
+#include "app/viewer/native_shadow_caster_cache.h"
+#include "app/viewer/native_shadow_caster_scene.h"
+#include "app/viewer/native_shadow_group.h"
+#include "app/viewer/native_shadow_volume.h"
+#include "app/viewer/native_specular_lut_texture.h"
+#include "app/viewer/native_surface_sampler.h"
+#include "app/viewer/native_texture_post.h"
+#include "app/viewer/native_texture_stage.h"
+#include "app/viewer/native_tga_texture.h"
+#include "app/viewer/native_tunnel_reflection.h"
+#include "app/viewer/native_untextured_vertex_material.h"
+#include "app/viewer/native_vehicle_raster.h"
+#include "app/viewer/native_vehicle_shadow.h"
+#include "app/viewer/native_video_clock.h"
+#include "app/viewer/native_visual_projection.h"
+#include "app/viewer/native_warp_screen.h"
+#include "app/viewer/native_water_camera.h"
+#include "app/viewer/native_water_coordinates.h"
+#include "app/viewer/native_water_eye.h"
+#include "app/viewer/native_water_multisample_target.h"
+#include "app/viewer/native_water_parameters.h"
+#include "app/viewer/native_water_plane.h"
+#include "app/viewer/native_water_resolve_shader.h"
+#include "app/viewer/native_water_row_copy.h"
+#include "app/viewer/native_water_stencil.h"
+#include "app/viewer/native_water_targets.h"
+#include "app/viewer/native_world_fixed_state.h"
+#include "app/viewer/native_world_local_prelight.h"
+#include "app/viewer/native_world_prelight.h"
+#include "app/viewer/native_world_sampler_desc.h"
+#include "app/viewer/native_world_shader_constants.h"
+#include "app/viewer/native_world_specular.h"
+#include "app/viewer/native_world_split_prelight.h"
+#include "app/viewer/native_world_sprite.h"
+#include "app/viewer/native_world_vertex_octree.h"
+#include "app/viewer/parity_display.h"
+#include "app/viewer/particle_pass_scope.h"
+#include "app/viewer/renderer.h"
+#include "app/viewer/renderer_shared.h"
+#include "app/viewer/scene_adapter_time.h"
+#include "app/viewer/scene_animation_clock.h"
+#include "app/viewer/stadium_grass_mapping.h"
+#include "app/viewer/standalone_lightmap_baker.h"
+#include "app/viewer/standalone_lightmap_cache.h"
+#include "app/viewer/vdep_fence.h"
+#include "app/viewer/vehicle_flare_composition.h"
+#include "app/viewer/vehicle_flare_occlusion.h"
+#include "app/viewer/vehicle_light_from_map.h"
+#include "app/viewer/vehicle_particle_birth.h"
+#include "app/viewer/vehicle_particle_birth_basis.h"
+#include "app/viewer/vehicle_particle_chain.h"
+#include "app/viewer/vehicle_particle_emitter_state.h"
+#include "app/viewer/vehicle_particle_line.h"
+#include "app/viewer/vehicle_particle_random.h"
+#include "app/viewer/vehicle_particle_ring.h"
+#include "app/viewer/vehicle_particle_schedule.h"
+#include "app/viewer/vehicle_particle_slots.h"
+#include "app/viewer/vehicle_particle_sort.h"
+#include "app/viewer/vehicle_particle_source.h"
+#include "app/viewer/vehicle_particle_sprite.h"
+#include "app/viewer/vehicle_root_transform.h"
+#include "app/viewer/video_playback.h"
+#include "app/viewer/water_height_normal.h"
+#include "app/viewer/world_fog.h"
+#include "app/viewer/world_light_binding.h"
+#include "app/viewer/world_packets.h"
+#include "app/viewer/world_texture_units.h"
+#include "app/vk/load_profile.h"
+#include "engine/physics/geometry/geometry_helpers.h"
+#include "engine/rendering/native_classic_vertex_color.h"
+#include "engine/rendering/native_directional_flare.h"
+#include "engine/rendering/native_image_filter.h"
+#include "engine/rendering/native_shader_bitmap_updates.h"
+#include "engine/rendering/native_shadow_factor.h"
+#include "engine/rendering/native_sprite_geometry.h"
+#include "engine/rendering/native_water_fog.h"
+#include "engine/rendering/native_water_geometry.h"
+#include "engine/rendering/plug_tree_visual_mip_selection.h"
+#include "engine/resources/plug_file_img.h"
+#include "engine/resources/system_fid_file.h"
+#include "engine/resources/system_fid_parameter_types.h"
+#include "format/archive/archive_class_ids.h"
+#include "format/archive/tmnf_gbx_body_reader.h"
+#include "format/config/directional_scene_light_gbx_reader.h"
+#include "format/config/light_map_cache_gbx_reader.h"
+#include "format/config/light_map_mood_gbx_reader.h"
+#include "format/config/points_in_sphere_gbx_reader.h"
+#include "format/config/system_config_display_gbx_reader.h"
+#include "format/config/weather_light_gbx_reader.h"
+#include "format/effects/colors_gbx_reader.h"
+#include "format/effects/depth_of_field_gbx_reader.h"
+#include "format/materials/dds_image.h"
+#include "format/materials/dxt1_compressor.h"
+#include "format/materials/material_render_archive_decoder.h"
+#include "format/materials/native_bitmap_opacity.h"
+#include "format/materials/skin_material_remap_catalog.h"
+#include "format/materials/tga_image.h"
+#include "format/pack/block_info_catalog/decoration_mood_lighting.h"
+#include "format/pack/installed/installed_pack_session.h"
+#include "format/pack/installed/plug_file_pack.h"
+#include "format/static_solid/static_scene_archive_loader.h"
+#include "format/static_solid/static_solid_light_gbx_decoder.h"
+#include "world_frag.h"
+#include "world_vert.h"
+
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/type_ptr.hpp>
+
 #include <algorithm>
 #include <array>
-#include <exception>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -152,6 +178,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -165,30 +192,6 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
-#include "engine/rendering/native_shadow_factor.h"
-#include "app/viewer/native_warp_screen.h"
-#include "app/viewer/video_playback.h"
-#include "format/config/system_config_display_gbx_reader.h"
-#include "format/config/directional_scene_light_gbx_reader.h"
-#include "engine/rendering/plug_tree_visual_mip_selection.h"
-#include "format/config/light_map_cache_gbx_reader.h"
-#include "format/config/points_in_sphere_gbx_reader.h"
-#include "format/config/light_map_mood_gbx_reader.h"
-#include "format/archive/archive_class_ids.h"
-#include "format/archive/tmnf_gbx_body_reader.h"
-#include "format/materials/skin_material_remap_catalog.h"
-#include "format/materials/material_render_archive_decoder.h"
-#include "format/effects/colors_gbx_reader.h"
-#include "format/effects/depth_of_field_gbx_reader.h"
-#include "format/materials/tga_image.h"
-#include "format/materials/dds_image.h"
-#include "format/materials/native_bitmap_opacity.h"
-#include "format/materials/dxt1_compressor.h"
-#include "format/pack/block_info_catalog/decoration_mood_lighting.h"
-#include "format/pack/installed/installed_pack_session.h"
-#include "format/pack/installed/plug_file_pack.h"
-#include "format/static_solid/static_solid_light_gbx_decoder.h"
-#include "format/static_solid/static_scene_archive_loader.h"
 
 namespace foreverviewer {
 namespace sandbox = forevervalidator::experimental;
@@ -261,51 +264,11 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                                   const std::vector<std::uint8_t> *planeVisibility,
                                   const std::vector<std::uint8_t> *branchRejected,
                                   const std::vector<std::uint32_t> *order) {
-    // The frame's values and Draw's helpers, by the names Draw gives them.
-    const auto &state = frame.state;
-    DrawProfile *const profile = frame.profile;
-    auto &visibleInstances = frame.visibleInstances;
-    std::vector<std::uint8_t> &visibleKept = frame.visibleKept;
-    const glm::mat4 &view = frame.view;
-    const glm::vec3 &position = frame.position;
-    const auto &cameraFrustum = frame.cameraFrustum;
-    const float mipProjectionFactor = frame.mipProjectionFactor;
-    const float cloudPhase = frame.cloudPhase;
-    const float nativeFogStart = frame.nativeFogStart, nativeFogEnd = frame.nativeFogEnd;
-    const glm::mat3 &specularLightRotation = frame.specularLightRotation;
-    const auto &nativeProjection = frame.nativeProjection;
-    const auto &nativeVdepProjection = frame.nativeVdepProjection;
-    const bool mainSceneColorPass = frame.mainSceneColorPass;
-    const bool useMainMipLevels = frame.useMainMipLevels;
-    const bool vdepCaptureActive = frame.vdepCaptureActive;
-    const auto &mainMipLevels = frame.mainMipLevels;
-    const auto &activeMipLevels = frame.activeMipLevels;
-    const auto &waterCaptureMipLevels = frame.waterCaptureMipLevels;
-    const glm::mat4 *const waterCaptureView = frame.waterCaptureView;
-    const glm::mat4 *const waterCaptureViewProjection = frame.waterCaptureViewProjection;
-    const glm::vec3 *const waterCaptureCameraPosition = frame.waterCaptureCameraPosition;
-    const bool worldBatching = frame.worldBatching;
-    const bool residentGpuPoses = frame.residentGpuPoses;
-    const bool residentGpuItems = frame.residentGpuItems;
-    const auto &parallelChunks = frame.parallelChunks;
-    const auto &windowPackets = frame.windowPackets;
-    const auto &raceDrawEligible = frame.raceDrawEligible;
-    const auto &raceDrawEligibleAnyLevel = frame.raceDrawEligibleAnyLevel;
-    const auto &drawNeedsFrameThread = frame.drawNeedsFrameThread;
-    const InstanceVisibility &visibility = frame.visibility;
-    const float subVisualTimeSeconds = frame.subVisualTimeSeconds;
-    const auto &evaluateInstanceDynamics = frame.evaluateInstanceDynamics;
-    const auto &applyInstanceDynamics = frame.applyInstanceDynamics;
-    const auto &applyRecordDynamics = frame.applyRecordDynamics;
-    const auto &bindStreams = frame.bindStreams;
-    const auto &drawInstanceWith = frame.drawInstanceWith;
-    const auto &drawInstances = frame.drawInstances;
-    const auto &countResidentPacketChange = frame.countResidentPacketChange;
-    const auto &capturePacket = frame.capturePacket;
+    const FrameContext &context = frame.context;
     const bool residentCounted = residentCountSet >= 0 ? residentCountSet == 1
             : gpu_->GetDevice().Capabilities().residentCountedDraws;
     const auto dt0 = std::chrono::steady_clock::now();
-    std::vector<WorldPacket> *const packets = windowPackets(main, &resident);
+    std::vector<WorldPacket> *const packets = WindowPackets(context, main, &resident);
     // (Reserved here when it was not before the pass: the pass ends.)
     if (commands != nullptr && !commands->Reserved()) commands->Reserve();
     if (commands != nullptr) commands->Refresh();
@@ -320,14 +283,14 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
     const bool mainTests = planeVisibility != nullptr;
     // (As evaluateInstanceDynamics: the water and VDep captures' own
     // projection, view and eye.)
-    const auto &windowProjection = waterCaptureViewProjection != nullptr ? frame.waterCaptureProjection()
-            : vdepCaptureActive ? nativeVdepProjection : nativeProjection;
-    const glm::mat4 &windowView = waterCaptureViewProjection != nullptr ? *waterCaptureView : view;
-    const glm::vec3 &windowEye = waterCaptureCameraPosition != nullptr ? *waterCaptureCameraPosition : position;
+    const auto &windowProjection = context.pass.water.viewProjection != nullptr ? context.pass.water.capture->nativeProjection
+            : context.pass.vdepCapture ? context.nativeVdepProjection : context.camera.nativeProjection;
+    const glm::mat4 &windowView = context.pass.water.viewProjection != nullptr ? *context.pass.water.view : context.camera.view;
+    const glm::vec3 &windowEye = context.pass.water.cameraPosition != nullptr ? *context.pass.water.cameraPosition : context.camera.position;
     // Visible (1) and eligible (2) instances, tested in slices. With
     // GPU-written commands: eligible and visible but for their box (2),
     // their bits for the GPU; the exact result of an instance on demand.
-    std::vector<std::uint8_t> &kept = visibleKept;
+    std::vector<std::uint8_t> &kept = drawFrameLists_.visibleKept;
     kept.assign(master.size(), 0u);
     if (gpuCommands) {
         resident.bits.assign((master.size() + 31u) / 32u, 0u);
@@ -355,21 +318,21 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         kept = resident.mayEver;
         for (const std::uint32_t index : resident.cpuTested) {
             const auto &instance = *master[index];
-            if (visibleButBox(instance) && raceDrawEligible(instance)) resident.bits[index / 32u] |= 1u << (index % 32u);
+            if (visibleButBox(instance) && context.visibility.DrawEligible(instance)) resident.bits[index / 32u] |= 1u << (index % 32u);
         }
     } else {
-        parallelChunks(master.size(), VisibleChunk, [&](std::size_t, std::size_t first, std::size_t last) {
+        context.scheduler.Chunks(master.size(), VisibleChunk, [&](std::size_t, std::size_t first, std::size_t last) {
             for (std::size_t index = first; index < last; ++index) {
                 const auto &instance = *master[index];
                 if (gpuCommands) {
-                    if (visibleButBox(instance) && raceDrawEligible(instance)) {
+                    if (visibleButBox(instance) && context.visibility.DrawEligible(instance)) {
                         kept[index] = 2u;
                         resident.bits[index / 32u] |= 1u << (index % 32u);
                     }
                     continue;
                 }
                 if (!visible(instance)) continue;
-                kept[index] = raceDrawEligible(instance) ? 2u : 1u;
+                kept[index] = context.visibility.DrawEligible(instance) ? 2u : 1u;
             }
         });
     }
@@ -378,7 +341,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         std::uint8_t &known = resident.exact[index];
         if (known == 0u) {
             const auto &instance = *master[index];
-            known = static_cast<std::uint8_t>(1u + (!visible(instance) ? 0u : raceDrawEligible(instance) ? 2u : 1u));
+            known = static_cast<std::uint8_t>(1u + (!visible(instance) ? 0u : context.visibility.DrawEligible(instance) ? 2u : 1u));
         }
         return static_cast<std::uint8_t>(known - 1u);
     };
@@ -415,22 +378,22 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
     // ResidentChoice), by its packets.
     // An ordered window's instances by their packets, in its order.
     const auto drawInOrder = [&] {
-        visibleInstances.clear();
+        drawFrameLists_.visibleInstances.clear();
         for (const std::uint32_t at : *order) {
-            if (exactKept(at) != 0u) visibleInstances.push_back(master[at]);
+            if (exactKept(at) != 0u) drawFrameLists_.visibleInstances.push_back(master[at]);
         }
-        drawInstances(visibleInstances);
+        DrawInstances(context, drawFrameLists_.visibleInstances);
     };
     if (order != nullptr && (packets == nullptr || !residentChoice_.on || commands == nullptr)) {
         drawInOrder();
         return;
     }
     if (packets == nullptr || !residentChoice_.on) {
-        visibleInstances.clear();
+        drawFrameLists_.visibleInstances.clear();
         for (std::size_t index = 0u; index < master.size(); ++index) {
-            if (exactKept(index) != 0u) visibleInstances.push_back(master[index]);
+            if (exactKept(index) != 0u) drawFrameLists_.visibleInstances.push_back(master[index]);
         }
-        drawInstances(visibleInstances);
+        DrawInstances(context, drawFrameLists_.visibleInstances);
         return;
     }
     const std::uint64_t generation = gpu_->ResourceGeneration();
@@ -554,7 +517,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
             }
             return static_cast<std::uint32_t>(items.size() / 8u - 1u);
         };
-        if (residentGpuItems && mainTests) {
+        if (frame.residentGpuItems && mainTests) {
             for (const BranchPoses &range : branchPoseRanges_) {
                 addItem(branchPoses_[range.first].data(), range.count, range.box.data());
             }
@@ -562,8 +525,8 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         for (std::size_t index = 0u; index < master.size(); ++index) {
             const auto &instance = *master[index];
             const std::size_t scene = static_cast<std::size_t>(&instance - scene_->instances.data());
-            if (raceDrawEligibleAnyLevel(instance)) resident.mayEver[index] = 2u;
-            const InstanceHot *hot = visibility.Entry(instance);
+            if (context.visibility.DrawEligibleAnyLevel(instance)) resident.mayEver[index] = 2u;
+            const InstanceHot *hot = context.visibility.Entry(instance);
             const std::size_t box = scene;
             const bool fence = box < instanceFrustumBoxes_.size() &&
                     instanceFrustumBoxes_[box].kind == InstanceFrustumBox::Fence;
@@ -579,15 +542,15 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                     continue;
                 }
                 entry[1] = (hot->flags & InstanceHot::Drawable) != 0u &&
-                        !(mainSceneColorPass && (hot->flags & InstanceHot::MainRejected) != 0u) ? 1u : 0u;
+                        !(context.pass.mainSceneColor && (hot->flags & InstanceHot::MainRejected) != 0u) ? 1u : 0u;
                 entry[2] = hot->mipFirst;
                 entry[3] = hot->mipCount;
                 continue;
             }
-            const std::uint8_t cpuFlags = InstanceHot::Vehicle | (residentGpuItems ? 0u : InstanceHot::HighMipLeaf);
+            const std::uint8_t cpuFlags = InstanceHot::Vehicle | (frame.residentGpuItems ? 0u : InstanceHot::HighMipLeaf);
             // (With the GPU's items, a fence's tests are the GPU's, its
             // deformed box too: flag 32.)
-            if (hot == nullptr || (hot->flags & cpuFlags) != 0u || (fence && !residentGpuItems)) {
+            if (hot == nullptr || (hot->flags & cpuFlags) != 0u || (fence && !frame.residentGpuItems)) {
                 entry[1] = 8u;
                 resident.cpuTested.push_back(static_cast<std::uint32_t>(index));
                 continue;
@@ -621,7 +584,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 instance.renderLayer == sandbox::PhysicsSandboxRenderLayer::World) {
                 flags |= 2u;
                 if (instance.staticVisionCorpus) flags |= 4u;
-                if (residentGpuItems && instance.staticVisionCorpus) {
+                if (frame.residentGpuItems && instance.staticVisionCorpus) {
                     entry[5] = instanceBranch_[scene];
                     if (instance.highMipLeaf) {
                         // (As mainWorldGeometryTest: its box through its
@@ -643,12 +606,12 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         const std::size_t mipWords = std::max<std::size_t>(instanceTable_.AllMips().size(), 1u) * 2u;
         if (items.empty()) items.assign(8u, 0u);
         if (itemPoses.empty()) itemPoses.assign(12u, 0u);
-        std::vector<std::uint32_t> parents = residentGpuItems ? branchParent_ : std::vector<std::uint32_t>{};
+        std::vector<std::uint32_t> parents = frame.residentGpuItems ? branchParent_ : std::vector<std::uint32_t>{};
         if (parents.empty()) parents.push_back(~0u);
         if (fences.empty()) fences.assign(21u, 0u);
         if (classes.empty()) classes.assign(8u, 0u);
         resident.fences = static_cast<std::uint32_t>(resident.fenceFar.empty() ? 0u : fences.size() / 21u);
-        resident.items = static_cast<std::uint32_t>(residentGpuItems && mainTests ? items.size() / 8u : 0u);
+        resident.items = static_cast<std::uint32_t>(frame.residentGpuItems && mainTests ? items.size() / 8u : 0u);
         resident.tests = std::make_unique<vk::Arena>(
                 gpu_->Vulkan(), (entries.size() + mipWords + items.size() + itemPoses.size() + parents.size() +
                                  fences.size() + classes.size()) * 4u + 192u, deviceArenas);
@@ -687,14 +650,14 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
             V::WaterRefractionProjection;
     // (The specular and terrain uv values too, where the GPU poses
     // with binary64: their eyes are computed so.)
-    const std::uint32_t gpuRecordValues = RecordValues | (residentGpuPoses ? V::Specular | V::TerrainUvRows : 0u);
+    const std::uint32_t gpuRecordValues = RecordValues | (frame.residentGpuPoses ? V::Specular | V::TerrainUvRows : 0u);
     // An instance's eye poses (see ResidentCommands' WriteValues): the
     // specular frame's inverse, the terrain world's inverse, its terrain
     // layers (count, bit 8 + layer: rebased) and per layer its uv rows
     // before the rebase. Its words: none without either value.
     const auto eyePoseWords = [&](std::size_t index) -> std::size_t {
         const WorldPacket &packet = (*packets)[sceneOf(index)];
-        if (!residentGpuPoses || !packet.inputs || (packet.hot.set & (V::Specular | V::TerrainUvRows)) == 0u) return 0u;
+        if (!frame.residentGpuPoses || !packet.inputs || (packet.hot.set & (V::Specular | V::TerrainUvRows)) == 0u) return 0u;
         return 25u + 8u * packet.inputs->terrainLayerCount;
     };
     const auto eyePosesOf = [&](std::size_t index, std::uint32_t *out) {
@@ -704,7 +667,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         std::fill(out, out + eyePoseWords(index), 0u);
         if ((hot.set & V::Specular) != 0u) {
             const NativeWorldSpecularFrame &frame = instanceDerived_->SpecularFrame(
-                    hot.instanceIndex, in.worldSpaceSpecular ? glm::mat4(1.0f) : hot.model, specularLightRotation);
+                    hot.instanceIndex, in.worldSpaceSpecular ? glm::mat4(1.0f) : hot.model, context.specularLightRotation);
             std::memcpy(out, frame.inverse.data(), 48u);
         }
         if ((hot.set & V::TerrainUvRows) == 0u) return;
@@ -750,7 +713,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         WorldPacket &packet = (*packets)[sceneOf(index)];
         if (packet.stale) return;
         packet.stale = true;
-        countResidentPacketChange(packet);
+        CountResidentPacketChange(packet);
         unfit.store(true, std::memory_order_relaxed);
     };
     // A block key whose values cannot be made: its instances.
@@ -784,8 +747,8 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
     // fitting the frame.
     const auto toCapture = [&](std::size_t index) {
         const WorldPacket &packet = (*packets)[sceneOf(index)];
-        return resident.repeated[index] == 0u && !drawNeedsFrameThread(*master[index]) &&
-                raceDrawEligibleAnyLevel(*master[index]) &&
+        return resident.repeated[index] == 0u && !DrawNeedsFrameThread(context, *master[index]) &&
+                context.visibility.DrawEligibleAnyLevel(*master[index]) &&
                 (packet.captures == 0u || packet.stale ||
                  (packet.valid && packet.draws.front().generation != generation) ||
                  (!packet.valid && packet.drewNothing && !drawsNothing(index)));
@@ -867,20 +830,20 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
             // code where they are, in any frame that draws them. Those
             // whose capture drew nothing draw nothing.
             // (Instances that draw at no level of detail are not.)
-            if (!raceDrawEligibleAnyLevel(*master[index])) continue;
+            if (!context.visibility.DrawEligibleAnyLevel(*master[index])) continue;
             // (Animated sub-visuals draw at the frame of the time: their
             // vertex offsets follow it, so they are drawn by their code.)
             // (Recorded only where the GPU writes the commands and values.)
             const bool animated = packet.valid && (packet.hot.set & WorldDynamicValues::SubVisual) != 0u &&
                     resident.subVisualBoundary[index] != 0u;
-            if (resident.repeated[index] != 0u || drawNeedsFrameThread(*master[index]) || animated ||
+            if (resident.repeated[index] != 0u || DrawNeedsFrameThread(context, *master[index]) || animated ||
                 (packet.captures != 0u && !recordable(packet) && !drawsNothing(index))) {
                 // FOREVERVIEWER_RESIDENT_BY_CODE: why each is.
                 static const bool explain = std::getenv("FOREVERVIEWER_RESIDENT_BY_CODE") != nullptr;
                 if (explain) {
                     std::fprintf(stderr, "resident by code: window of %zu, material %u:%s%s%s%s\n", master.size(),
                                  master[index]->materialIndex, resident.repeated[index] != 0u ? " repeated" : "",
-                                 drawNeedsFrameThread(*master[index]) ? " frame-thread" : "", animated ? " animated" : "",
+                                 DrawNeedsFrameThread(context, *master[index]) ? " frame-thread" : "", animated ? " animated" : "",
                                  packet.captures != 0u && !recordable(packet) ? (packet.valid ? " unbatchable" : " uncacheable") : "");
                 }
                 resident.boundaryOf[index] = static_cast<std::uint32_t>(entry.boundaries.size());
@@ -892,23 +855,23 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         for (std::uint32_t slot = 0u; slot < 1u; ++slot) {
             if (entry.arenaBytes == 0u) entry.arenaBytes = ResidentArenaBytes;
             vk::DrawState &state = entry.window->Begin(slot, main, entry.arenaBytes);
-            bindStreams(state, true);
+            BindStreams(state, true);
             std::uint32_t draws = 0u;
             for (std::size_t index = first; index < last; ++index) {
                 const std::size_t scene = sceneOf(index);
                 if (resident.boundaryOf[index] != ~0u) {
                     // Drawn between this part and the next.
                     entry.window->Split(slot);
-                    bindStreams(state, true);
+                    BindStreams(state, true);
                     continue;
                 }
                 const WorldPacket &packet = (*packets)[scene];
                 if (!recordable(packet)) continue;
                 WorldDynamicValues values;
-                if (!evaluateInstanceDynamics(packet, values)) {
+                if (!EvaluateInstanceDynamics(context, packet, values)) {
                     // (Captured again, then the range records again.)
                     markUnfit(index);
-                    bindStreams(state, false);
+                    BindStreams(state, false);
                     entry.window->End();
                     return false;
                 }
@@ -918,7 +881,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                         state.ReplayEnd(captureDraw);
                         continue;
                     }
-                    state.Replay(captureDraw, [&](vk::DrawState &into) { applyInstanceDynamics(into, values); });
+                    state.Replay(captureDraw, [&](vk::DrawState &into) { ApplyInstanceDynamics(into, values); });
                     ++real;
                 }
                 if (slot == 0u) {
@@ -928,7 +891,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 }
                 draws += real;
             }
-            bindStreams(state, false);
+            BindStreams(state, false);
         }
         const bool recorded = entry.window->End();
         entry.linked = linked;
@@ -956,13 +919,13 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 chain.clear();
                 const auto &instanceRef = *master[index];
                 const InstanceReplayInputs &hot = (*packets)[sceneOf(index)].hot;
-                if (!residentGpuPoses || hot.visualCoordinates != 1 || hot.preparedSprite ||
+                if (!frame.residentGpuPoses || hot.visualCoordinates != 1 || hot.preparedSprite ||
                     hot.packedLowQualitySprite || instanceRef.dynamicCloud) {
                     return false;
                 }
                 // (As evaluateInstanceDynamics: in the main scene pass and the
                 // water captures, a leaf's pose replaces its own.)
-                const bool nativeScenePass = mainSceneColorPass || waterCaptureViewProjection != nullptr;
+                const bool nativeScenePass = context.pass.mainSceneColor || context.pass.water.viewProjection != nullptr;
                 if (nativeScenePass && instanceRef.staticVisionCorpus && instanceRef.highMipVisualPose &&
                     instanceRef.renderLayer == sandbox::PhysicsSandboxRenderLayer::World) {
                     const auto &pose = *instanceRef.highMipVisualPose;
@@ -1224,11 +1187,11 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                     if (shown++ < 8) {
                         const auto &instance = *master[index];
                         const std::size_t scene = sceneOf(index);
-                        const InstanceHot *hot = visibility.Entry(instance);
+                        const InstanceHot *hot = context.visibility.Entry(instance);
                         std::fprintf(stderr, "resident verify: entry %zu (scene %zu): GPU tests %u, CPU %u "
                                              "(now: eligible %d visible %d hot %d vehicle %d cloud %d layer %d static %d "
                                              "leaf %d planes %d branch %d box kind %d)\n", index,
-                                     scene, (found >> 1u) & 1u, verify.tested[index], (int)raceDrawEligible(instance),
+                                     scene, (found >> 1u) & 1u, verify.tested[index], (int)context.visibility.DrawEligible(instance),
                                      (int)visibleButBox(instance), hot ? (int)hot->flags : -1, (int)instance.dynamicVehicle,
                                      (int)instance.dynamicCloud, (int)instance.renderLayer, (int)instance.staticVisionCorpus,
                                      (int)instance.highMipLeaf.has_value(),
@@ -1344,7 +1307,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         // (With the GPU's tests, the CPU's own instances pass them here
         // first, as the GPU will.)
         if (gpuTests && resident.gpuValues[index] == 0u &&
-            !(visibleButBox(*master[index]) && raceDrawEligible(*master[index]))) {
+            !(visibleButBox(*master[index]) && context.visibility.DrawEligible(*master[index]))) {
             return;
         }
         const bool posedByGpu = gpuCommands && resident.gpuValues[index] != 0u;
@@ -1361,7 +1324,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
             if (blocksDone) return;
         }
         const WorldPacket &packet = (*packets)[scene];
-        if (!evaluateInstanceDynamics(packet, values)) {
+        if (!EvaluateInstanceDynamics(context, packet, values)) {
             markUnfit(index);
             return;
         }
@@ -1376,7 +1339,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
             const auto &run = recording.runs[recorded.run];
             const std::size_t recordAt = run.records + static_cast<std::size_t>(recorded.index) * run.recordBytes;
             vk::RecordWriter writer(captureDraw.state->program->Resident()->RecordCopies(), data + recordAt);
-            applyRecordDynamics(writer, values);
+            ApplyInstanceDynamics(writer, values);
             window.Touch(slot, recordAt, run.recordBytes);
             // The values the same for a run's instances, in its
             // constant block: written by the first instance drawn
@@ -1459,21 +1422,21 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
             main.RecordInto(nullptr);
             // (On the workers, as drawInstancesAfter captures: those left
             // to the frame thread are not captured.)
-            parallelChunks(pending.size(), 256u, [&](std::size_t, std::size_t first, std::size_t last) {
+            context.scheduler.Chunks(pending.size(), 256u, [&](std::size_t, std::size_t first, std::size_t last) {
                 vk::DrawState &ds = gpu_->Worker(vk::Context::ThreadSlot());
                 ds.CopyStateFrom(main);
                 ds.RecordInto(&resident.scratch->Begin());
-                bindStreams(ds, true);
-                ds.Batch(worldBatching);
+                BindStreams(ds, true);
+                ds.Batch(InstanceRecording::WorldBatching());
                 captureAnyLevel = true;
                 for (std::size_t at = first; at < last; ++at) {
                     const std::size_t index = pending[at];
                     WorldPacket &packet = (*packets)[sceneOf(index)];
-                    capturePacket(packet, *master[index], ds);
+                    CapturePacket(context, packet, *master[index], ds);
                 }
                 captureAnyLevel = false;
                 ds.Batch(false);
-                bindStreams(ds, false);
+                BindStreams(ds, false);
                 ds.RecordInto(nullptr);
             });
         }
@@ -1493,7 +1456,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
             recording = toRecord;
             while (!recording.empty()) {
                 recorded.assign(recording.size(), 0u);
-                parallelChunks(recording.size(), 1u, [&](std::size_t, std::size_t first, std::size_t last) {
+                context.scheduler.Chunks(recording.size(), 1u, [&](std::size_t, std::size_t first, std::size_t last) {
                     for (std::size_t at = first; at < last; ++at) recorded[at] = record(recording[at]) ? 1u : 0u;
                 });
                 std::size_t full = 0u;
@@ -1523,7 +1486,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         // GPU-written commands: the runs that may draw (their instances'
         // bounds near the view; any run with an instance without a box).
         if (gpuCommands) {
-            parallelChunks(ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
+            context.scheduler.Chunks(ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
                 for (std::size_t range = firstRange; range < lastRange; ++range) {
                     if (fromRecording[range] == 0u) continue;
                     auto &entry = resident.ranges[range];
@@ -1560,13 +1523,13 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
             const std::size_t keys = resident.spanKeys.size();
             resident.spanKeyValues.resize(keys);
             resident.spanKeyValid.assign(keys, 0u);
-            parallelChunks(keys, 64u, [&](std::size_t, std::size_t first, std::size_t last) {
+            context.scheduler.Chunks(keys, 64u, [&](std::size_t, std::size_t first, std::size_t last) {
                 WorldDynamicValues values;
                 for (std::size_t key = first; key < last; ++key) {
                     const std::uint32_t index = resident.spanKeyInstance[key];
                     if (index == ~0u) continue;
                     const WorldPacket &packet = (*packets)[sceneOf(index)];
-                    if (!packet.valid || !packet.inputs || !evaluateInstanceDynamics(packet, values)) continue;
+                    if (!packet.valid || !packet.inputs || !EvaluateInstanceDynamics(context, packet, values)) continue;
                     spanValuesOf(values, resident.spanKeyValues[key]);
                     resident.spanKeyValid[key] = 1u;
                 }
@@ -1574,7 +1537,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
             for (std::size_t key = 0u; key < keys; ++key) {
                 if (resident.spanKeyValid[key] == 0u && resident.spanKeyInstance[key] != ~0u) unfitKey(key);
             }
-            parallelChunks(ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
+            context.scheduler.Chunks(ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
                 for (std::size_t range = firstRange; range < lastRange; ++range) {
                     if (fromRecording[range] == 0u) continue;
                     auto &entry = resident.ranges[range];
@@ -1620,9 +1583,9 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 auto *floats = reinterpret_cast<float *>(span.data);
                 std::memset(words, 0, 4u * total);
                 std::memcpy(floats + 37, glm::value_ptr(windowEye), 12u);
-                floats[0] = position.x;
-                floats[1] = position.y;
-                floats[2] = position.z;
+                floats[0] = context.camera.position.x;
+                floats[1] = context.camera.position.y;
+                floats[2] = context.camera.position.z;
                 // As NativeProjectedCloudUvRows's basis.
                 const float inverseSqrt2 = 1.0f / std::sqrt(2.0f);
                 const float inverseSqrt6 = 1.0f / std::sqrt(6.0f);
@@ -1634,8 +1597,8 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 const NativeVisualTransform::Pose viewPose = NativeVisualViewPose(windowView);
                 std::memcpy(floats + 22, viewPose.data(), 48u);
                 floats[34] = static_cast<float>(NativeFloat::Divide(1.0,
-                        NativeFloat::Add(nativeFogEnd, -static_cast<double>(nativeFogStart))));
-                floats[35] = nativeFogEnd;
+                        NativeFloat::Add(context.fog.end, -static_cast<double>(context.fog.start))));
+                floats[35] = context.fog.end;
                 for (std::size_t key = 0u; key < resident.requirementKeys.size(); ++key) {
                     const auto applied = NativeShaderProjection::ApplyDepth(windowProjection, resident.requirementKeys[key]);
                     std::memcpy(floats + requirementBase + 37u * key + 20u, applied.data(), 64u);
@@ -1651,18 +1614,18 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                                                                   resident.requirementKeys[key]);
                     std::memcpy(floats + requirementBase + 37u * key, glm::value_ptr(clip), 64u);
                     const auto fog = NativeWorldFogPlane({clip[0][3], clip[1][3], clip[2][3], clip[3][3]},
-                                                         nativeFogStart, nativeFogEnd);
+                                                         context.fog.start, context.fog.end);
                     std::memcpy(floats + requirementBase + 37u * key + 16u, fog.data(), 16u);
                 }
                 for (std::size_t key = 0u; key < resident.animationKeys.size(); ++key) {
                     auto animation = BaySignAnimationWithPeriod(resident.animationKeys[key].first, shaderFunctionAdapterTimeMs_);
                     if (resident.animationKeys[key].second != 0) {
-                        animation[0] = NativeStadiumStartLightPhase(state.racePresentationTimeMs);
+                        animation[0] = NativeStadiumStartLightPhase(context.state.racePresentationTimeMs);
                     }
                     std::memcpy(floats + animationBase + 2u * key, animation.data(), 8u);
                 }
                 for (std::size_t key = 0u; key < resident.farKeys.size(); ++key) {
-                    floats[farBase + key] = foreverviewer::NativeVDepMipMaximum(resident.farKeys[key], mipProjectionFactor);
+                    floats[farBase + key] = foreverviewer::NativeVDepMipMaximum(resident.farKeys[key], context.mips.projectionFactor);
                 }
                 // Animated sub-visuals: the frame's vertex offset (frame times
                 // vertices per frame) and blend weight.
@@ -1671,15 +1634,15 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                     const auto &sub = resident.subVisualKeys[key];
                     std::uint32_t frame = 0u;
                     float weight = 0.0f;
-                    SubVisualAt(subVisualTimeSeconds, sub[0], sub[1], static_cast<std::uint32_t>(sub[2]), frame, weight);
+                    SubVisualAt(context.times.subVisualTimeSeconds, sub[0], sub[1], static_cast<std::uint32_t>(sub[2]), frame, weight);
                     words[subVisualBase + 2u * key] = frame * static_cast<std::uint32_t>(sub[3]);
                     floats[subVisualBase + 2u * key + 1u] = weight;
                 }
                 {
                     constexpr float CoastRoadCloudInitialPhase = 0.406f;
-                    floats[16] = cloudPhase;
+                    floats[16] = context.cloudPhase;
                     floats[17] = std::fmod(CoastRoadCloudInitialPhase +
-                                                   0.001f * static_cast<float>(std::max(state.racePresentationTimeMs, 0)),
+                                                   0.001f * static_cast<float>(std::max(context.state.racePresentationTimeMs, 0)),
                                            1.0f);
                 }
                 for (std::size_t key = 0u; key < resident.cloudUvKeys.size(); ++key) {
@@ -1711,7 +1674,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         // (once every key's values were made: else the key's instances
         // capture again first).
         if (gpuCommands && !unfit.load()) {
-            parallelChunks(ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
+            context.scheduler.Chunks(ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
                 WorldDynamicValues values;
                 for (std::size_t range = firstRange; range < lastRange; ++range) {
                     if (fromRecording[range] == 0u) continue;
@@ -1758,13 +1721,13 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
             // writes a block; the others must agree).
             resident.evaluated.resize(master.size());
             resident.evaluatedOk.assign(master.size(), 0u);
-            parallelChunks(master.size(), 32u, [&](std::size_t, std::size_t first, std::size_t last) {
+            context.scheduler.Chunks(master.size(), 32u, [&](std::size_t, std::size_t first, std::size_t last) {
                 for (std::size_t index = first; index < last; ++index) {
                     if (kept[index] != 2u || fromRecording[index / ResidentRangeInstances] == 0u ||
                         resident.firstDraw[index] == ~0u) continue;
                     const WorldPacket &packet = (*packets)[sceneOf(index)];
                     WorldDynamicValues &values = resident.evaluated[index];
-                    if (!evaluateInstanceDynamics(packet, values)) {
+                    if (!EvaluateInstanceDynamics(context, packet, values)) {
                         resident.evaluatedOk[index] = 2u;
                         continue;
                     }
@@ -1781,7 +1744,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                         vk::RecordWriter writer(captureDraw.state->program->Resident()->RecordCopies(),
                                                 data + run.records +
                                                         static_cast<std::size_t>(recorded.index) * run.recordBytes);
-                        applyRecordDynamics(writer, values);
+                        ApplyInstanceDynamics(writer, values);
                     }
                 }
             });
@@ -1845,12 +1808,12 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
     if (rangesDrawn != ranges) {
         NoteResidentFailure("ranges not drawn from their recordings");
         restartMain();
-        visibleInstances.clear();
+        drawFrameLists_.visibleInstances.clear();
         for (std::size_t index = 0u; index < master.size(); ++index) {
-            if (exactKept(index) != 0u) visibleInstances.push_back(master[index]);
+            if (exactKept(index) != 0u) drawFrameLists_.visibleInstances.push_back(master[index]);
         }
         main.RecordInto(nullptr);
-        drawInstances(visibleInstances);
+        DrawInstances(context, drawFrameLists_.visibleInstances);
         return;
     }
     if (verifyNow && unfit.load() == false && rangesDrawn == ranges) {
@@ -1861,13 +1824,13 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         verify.exact.assign(master.size(), 0u);
         verify.records.clear();
         verify.expected.clear();
-        parallelChunks(master.size(), VisibleChunk, [&](std::size_t, std::size_t first, std::size_t last) {
+        context.scheduler.Chunks(master.size(), VisibleChunk, [&](std::size_t, std::size_t first, std::size_t last) {
             for (std::size_t index = first; index < last; ++index) {
                 // (Every recorded instance: the GPU tests those of runs
                 // not drawing too.)
                 if (fromRecording[index / ResidentRangeInstances] == 0u || resident.firstDraw[index] == ~0u) continue;
                 const auto &instance = *master[index];
-                verify.tested[index] = visibleButBox(instance) && raceDrawEligible(instance) ? 1u : 0u;
+                verify.tested[index] = visibleButBox(instance) && context.visibility.DrawEligible(instance) ? 1u : 0u;
                 verify.exact[index] = exactKept(index) == 2u ? 1u : 0u;
             }
         });
@@ -1878,7 +1841,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 continue;
             }
             const WorldPacket &packet = (*packets)[sceneOf(index)];
-            if (!evaluateInstanceDynamics(packet, values)) continue;
+            if (!EvaluateInstanceDynamics(context, packet, values)) continue;
             auto &entry = resident.ranges[index / ResidentRangeInstances];
             vk::ResidentWindow &window = *entry.window;
             const std::uint32_t slot = window.Slot();
@@ -1900,7 +1863,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 std::memcpy(verify.expected.data() + record.expected, window.Data(slot) + record.offset, record.bytes);
                 vk::RecordWriter writer(captureDraw.state->program->Resident()->RecordCopies(),
                                         verify.expected.data() + record.expected);
-                applyRecordDynamics(writer, values);
+                ApplyInstanceDynamics(writer, values);
                 verify.records.push_back(record);
             }
         }
@@ -1911,7 +1874,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
     // after which recorded instance.
     using Instance = sandbox::PhysicsSandboxRenderInstance;
     const Instance *const fromBefore = reinterpret_cast<const Instance *>(&resident);  // "the range before's"
-    parallelChunks(ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
+    context.scheduler.Chunks(ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
         for (std::size_t range = firstRange; range < lastRange; ++range) {
             if (fromRecording[range] == 0u) continue;
             auto &entry = resident.ranges[range];
@@ -1979,7 +1942,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         }
         resident.startValues.Update(*resident.start, gpu_->Vulkan().Current()->Number(), programs);
     }
-    parallelChunks(ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
+    context.scheduler.Chunks(ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
         for (std::size_t range = firstRange; range < lastRange; ++range) {
             if (fromRecording[range] == 0u) continue;
             vk::ResidentWindow &window = *resident.ranges[range].window;
@@ -2064,7 +2027,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         }();
         const bool everyRun = everyRunSet >= 0 ? everyRunSet == 1
                 : !gpu_->GetDevice().Capabilities().costlyEmptyIndirectDraws;
-        parallelChunks(groupCount, 1u, [&](std::size_t, std::size_t first, std::size_t last) {
+        context.scheduler.Chunks(groupCount, 1u, [&](std::size_t, std::size_t first, std::size_t last) {
             for (std::size_t group = first; group < last; ++group) {
                 bundleCommands[group] = resident.bundles[group]->Commands(frameNumber, slot, ResidentStaleFrames,
                                                                            pass, residentCounted,
@@ -2203,9 +2166,9 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 const bool gpuItems = branchRejected == nullptr;
                 const std::vector<std::uint8_t> none(branchesKnown || gpuItems ? 0u : sceneCount, 0u);
                 // (The levels the window's instances draw at, as hotMipsActive picks them.)
-                const bool mainLevels = useMainMipLevels && !RecordingOffScene();
-                const auto &windowLevels = mainLevels ? mainMipLevels
-                        : waterCaptureMipLevels && !RecordingOffScene() ? *waterCaptureMipLevels : activeMipLevels;
+                const bool mainLevels = context.pass.useMainMipLevels && !RecordingOffScene();
+                const auto &windowLevels = mainLevels ? context.mips.main
+                        : context.mips.waterCapture && !RecordingOffScene() ? *context.mips.waterCapture : context.mips.active;
                 const VkDeviceAddress levels = upload(windowLevels.data(), windowLevels.size() * 4u);
                 const VkDeviceAddress planeBytes = upload(planesKnown ? planeVisibility->data() : nullptr,
                                                           planesKnown ? sceneCount : 0u);
@@ -2234,7 +2197,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                     put(18u, resident.testItems);
                     put(20u, resident.testItemPoses);
                     put(22u, commands->Address(results.buffer, results.offset));
-                    std::memcpy(header + 24, cameraFrustum.data(), 24u);
+                    std::memcpy(header + 24, context.camera.frustum.data(), 24u);
                     put(30u, resident.testParents);
                 }
                 // The fences' tables, their classes' maximum depths this
@@ -2242,12 +2205,12 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 std::vector<float> &depths = resident.fenceDepths;
                 depths.assign(std::max<std::size_t>(resident.fenceFar.size(), 1u), 0.0f);
                 for (std::size_t kind = 0u; kind < resident.fenceFar.size(); ++kind) {
-                    depths[kind] = NativeVDepMipMaximum(resident.fenceFar[kind], mipProjectionFactor);
+                    depths[kind] = NativeVDepMipMaximum(resident.fenceFar[kind], context.mips.projectionFactor);
                 }
                 put(32u, resident.testFences);
                 put(34u, resident.testFenceClasses);
                 put(36u, upload(depths.data(), depths.size() * 4u));
-                std::memcpy(header + 38, glm::value_ptr(position), 12u);
+                std::memcpy(header + 38, glm::value_ptr(context.camera.position), 12u);
                 tests = upload(header, sizeof header);
             }
             // What the CPU wrote into the device arenas this frame, sent
@@ -2332,7 +2295,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         main.RecordInto(nullptr);
         const std::size_t slices = (orderedDrawn.size() + OrderedSlice - 1u) / OrderedSlice;
         const std::vector<vk::Recorder *> segments = pass.Segments(static_cast<std::uint32_t>(slices));
-        parallelChunks(orderedDrawn.size(), OrderedSlice, [&](std::size_t slice, std::size_t first, std::size_t last) {
+        context.scheduler.Chunks(orderedDrawn.size(), OrderedSlice, [&](std::size_t slice, std::size_t first, std::size_t last) {
             for (std::size_t at = first; at < last; ++at) drawOrdered(*segments[slice], orderedDrawn[at]);
             segments[slice]->Finish();
         });
@@ -2354,24 +2317,24 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 if (previous != nullptr) {
                     const WorldPacket &packet = (*packets)[static_cast<std::size_t>(previous - scene_->instances.data())];
                     WorldDynamicValues values;
-                    if (evaluateInstanceDynamics(packet, values)) {
+                    if (EvaluateInstanceDynamics(context, packet, values)) {
                         for (const auto &captureDraw : packet.draws) {
                             if (captureDraw.end) {
                                 main.ReplayEnd(captureDraw);
                                 continue;
                             }
                             main.ReplayWithoutDraw(captureDraw,
-                                                   [&](vk::DrawState &into) { applyInstanceDynamics(into, values); });
+                                                   [&](vk::DrawState &into) { ApplyInstanceDynamics(into, values); });
                         }
                     }
                 }
                 mainMoved = true;
                 main.RecordInto(nullptr);
-                bindStreams(main, true);
-                main.Batch(worldBatching);
-                drawInstanceWith(*master[at], main);
+                BindStreams(main, true);
+                main.Batch(InstanceRecording::WorldBatching());
+                DrawInstance(*master[at], main, context);
                 main.Batch(false);
-                bindStreams(main, false);
+                BindStreams(main, false);
                 main.RecordInto(nullptr);
                 previous = nullptr;
                 lastByCode = true;
@@ -2410,24 +2373,24 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                     restartMain();
                     const WorldPacket &packet = (*packets)[static_cast<std::size_t>(before - scene_->instances.data())];
                     WorldDynamicValues values;
-                    if (evaluateInstanceDynamics(packet, values)) {
+                    if (EvaluateInstanceDynamics(context, packet, values)) {
                         for (const auto &captureDraw : packet.draws) {
                             if (captureDraw.end) {
                                 main.ReplayEnd(captureDraw);
                                 continue;
                             }
                             main.ReplayWithoutDraw(captureDraw,
-                                                   [&](vk::DrawState &into) { applyInstanceDynamics(into, values); });
+                                                   [&](vk::DrawState &into) { ApplyInstanceDynamics(into, values); });
                         }
                     }
                 }
                 mainMoved = true;
                 main.RecordInto(nullptr);
-                bindStreams(main, true);
-                main.Batch(worldBatching);
-                drawInstanceWith(scene_->instances[entry.boundaries[part]], main);
+                BindStreams(main, true);
+                main.Batch(InstanceRecording::WorldBatching());
+                DrawInstance(scene_->instances[entry.boundaries[part]], main, context);
                 main.Batch(false);
-                bindStreams(main, false);
+                BindStreams(main, false);
                 boundaryTime += std::chrono::steady_clock::now() - boundaryStart;
             }
         }
@@ -2442,24 +2405,24 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         restartMain();
         const WorldPacket &packet = (*packets)[static_cast<std::size_t>(lastRecorded - scene_->instances.data())];
         WorldDynamicValues values;
-        if (evaluateInstanceDynamics(packet, values)) {
+        if (EvaluateInstanceDynamics(context, packet, values)) {
             vk::DrawState &after = gpu_->Snapshot();
             after.CopyStateFrom(main);
-            bindStreams(after, true);
+            BindStreams(after, true);
             for (const auto &captureDraw : packet.draws) {
                 if (captureDraw.end) {
                     after.ReplayEnd(captureDraw);
                     continue;
                 }
-                after.ReplayWithoutDraw(captureDraw, [&](vk::DrawState &into) { applyInstanceDynamics(into, values); });
+                after.ReplayWithoutDraw(captureDraw, [&](vk::DrawState &into) { ApplyInstanceDynamics(into, values); });
             }
-            bindStreams(after, false);
+            BindStreams(after, false);
             main.AdoptStateFrom(after);
         }
     }
-    if (profile != nullptr) {
-        profile->Count("resident ranges", static_cast<long>(rangesDrawn));
-        profile->Count("ranges recorded", static_cast<long>(recordedNow));
+    if (context.profile != nullptr) {
+        context.profile->Count("resident ranges", static_cast<long>(rangesDrawn));
+        context.profile->Count("ranges recorded", static_cast<long>(recordedNow));
         // The recordings' runs and commands, and those drawing.
         std::array<std::uint64_t, 4> fs{};
         for (std::size_t range = 0u; range < ranges; ++range) {
@@ -2467,37 +2430,37 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
             const auto one = resident.ranges[range].window->FrameStats();
             for (std::size_t item = 0u; item < fs.size(); ++item) fs[item] += one[item];
         }
-        profile->Count("runs drawing", static_cast<long>(fs[0]));
-        profile->Count("runs", static_cast<long>(fs[1]));
-        profile->Count("commands drawing", static_cast<long>(fs[2]));
-        profile->Count("commands", static_cast<long>(fs[3]));
+        context.profile->Count("runs drawing", static_cast<long>(fs[0]));
+        context.profile->Count("runs", static_cast<long>(fs[1]));
+        context.profile->Count("commands drawing", static_cast<long>(fs[2]));
+        context.profile->Count("commands", static_cast<long>(fs[3]));
         long bundleRuns = 0, bundleRecordings = 0;
         for (const auto &bundle : resident.bundles) {
             bundleRuns += static_cast<long>(bundle->Runs());
             bundleRecordings += static_cast<long>(bundle->Recordings());
         }
-        profile->Count("bundles", static_cast<long>(resident.bundles.size()));
-        profile->Count("bundle runs", bundleRuns);
+        context.profile->Count("bundles", static_cast<long>(resident.bundles.size()));
+        context.profile->Count("bundle runs", bundleRuns);
         // (Since the bundles were made: the mean over a report rises
         // by the report's re-records.)
-        profile->Count("bundle recordings so far", bundleRecordings);
-        profile->Count("gpu commands", gpuCommands ? 1 : 0);
+        context.profile->Count("bundle recordings so far", bundleRecordings);
+        context.profile->Count("gpu commands", gpuCommands ? 1 : 0);
         // Where the window's frame-thread time goes.
         const auto us = [](auto a, auto c) { return static_cast<long>(std::chrono::duration_cast<std::chrono::microseconds>(c - a).count()); };
         const auto dt7 = std::chrono::steady_clock::now();
-        profile->Count("us kept", us(dt0, dt1));
-        profile->Count("us setup", us(dt1, dt2));
-        profile->Count("us candidates", us(dt2, dt3));
-        profile->Count("us dynamics", us(dt3, dt4));
-        profile->Count("us ranges", us(dt4, dt5));
-        profile->Count("us draw", us(dt5, dt6));
-        profile->Count("by code", boundariesDrawn);
-        profile->Count("us by code", static_cast<long>(std::chrono::duration_cast<std::chrono::microseconds>(boundaryTime).count()));
-        profile->Count("us after", us(dt6, dt7));
-        profile->Count("gpu runs", gpuCommands ? static_cast<long>(resident.gpuRuns.size()) : 0);
-        profile->Count("gpu items", gpuCommands ? static_cast<long>(resident.items) : 0);
-        profile->Count("cpu tested", static_cast<long>(resident.cpuTested.size()));
-        profile->Count("fences", static_cast<long>(resident.fences));
+        context.profile->Count("us kept", us(dt0, dt1));
+        context.profile->Count("us setup", us(dt1, dt2));
+        context.profile->Count("us candidates", us(dt2, dt3));
+        context.profile->Count("us dynamics", us(dt3, dt4));
+        context.profile->Count("us ranges", us(dt4, dt5));
+        context.profile->Count("us draw", us(dt5, dt6));
+        context.profile->Count("by code", boundariesDrawn);
+        context.profile->Count("us by code", static_cast<long>(std::chrono::duration_cast<std::chrono::microseconds>(boundaryTime).count()));
+        context.profile->Count("us after", us(dt6, dt7));
+        context.profile->Count("gpu runs", gpuCommands ? static_cast<long>(resident.gpuRuns.size()) : 0);
+        context.profile->Count("gpu items", gpuCommands ? static_cast<long>(resident.items) : 0);
+        context.profile->Count("cpu tested", static_cast<long>(resident.cpuTested.size()));
+        context.profile->Count("fences", static_cast<long>(resident.fences));
 
         if (gpuCommands) {
             // (The instances the CPU poses that may draw.)
@@ -2506,10 +2469,10 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 if (fromRecording[range] == 0u) continue;
                 for (const std::uint32_t index : resident.ranges[range].cpuValued) cpuValues += candidate(index);
             }
-            profile->Count("cpu values", cpuValues);
+            context.profile->Count("cpu values", cpuValues);
         }
-        profile->Count("bundle runs", bundleRuns);
-        profile->Count("bundle recordings", bundleRecordings);
+        context.profile->Count("bundle runs", bundleRuns);
+        context.profile->Count("bundle recordings", bundleRecordings);
     }
 }
 
@@ -2534,14 +2497,14 @@ void Renderer::DrawResidentMain(ResidentWindowFrame &frame, ResidentMain &reside
         drawFrameLists_.visibleInstances.clear();
         if (order != nullptr) {
             for (const std::uint32_t at : *order) {
-                if (visible(*master[at]) && frame.visibility.DrawEligible(*master[at])) drawFrameLists_.visibleInstances.push_back(master[at]);
+                if (visible(*master[at]) && frame.context.visibility.DrawEligible(*master[at])) drawFrameLists_.visibleInstances.push_back(master[at]);
             }
         } else {
             for (const auto *instance : master) {
-                if (visible(*instance) && frame.visibility.DrawEligible(*instance)) drawFrameLists_.visibleInstances.push_back(instance);
+                if (visible(*instance) && frame.context.visibility.DrawEligible(*instance)) drawFrameLists_.visibleInstances.push_back(instance);
             }
         }
-        frame.drawInstances(drawFrameLists_.visibleInstances);
+        DrawInstances(frame.context, drawFrameLists_.visibleInstances);
     }
 }
 

@@ -8,6 +8,7 @@
 #include "app/viewer/draw_profile.h"
 #include "app/viewer/frame/frame_camera.h"
 #include "app/viewer/frame/frame_clock.h"
+#include "app/viewer/frame/frame_scheduler.h"
 #include "app/viewer/frame/instance_poses.h"
 #include "app/viewer/frame/instance_visibility.h"
 #include "app/viewer/frame/mip_selection.h"
@@ -32,6 +33,8 @@
 
 namespace foreverviewer {
 
+struct InstanceRecording;
+
 struct FrameContext {
     const RenderDiagnostics &diagnostics;
     // The frame's profile (FOREVERVIEWER_DRAW_PROFILE), else null.
@@ -52,7 +55,7 @@ struct FrameContext {
     const FrameCamera &camera;
     const VehicleCameraView &vehicleCamera;
     const InstancePoses &poses;
-    const MipSelection &mips;
+    MipSelection &mips;
     const InstanceVisibility &visibility;
     const VehicleFrame &vehicle;
     const VehicleLights &vehicleLights;
@@ -90,6 +93,11 @@ struct FrameContext {
     // (FOREVERVIEWER_GPU_CULL), and the counts of its reasons (profile).
     bool worldGpuCulling;
     std::array<std::atomic<long>, 6> *worldCullReasons;
+    // The frame's scheduler, and its recording of instance windows.
+    const FrameScheduler &scheduler;
+    InstanceRecording &recording;
+    // The vehicle level of detail drawn (the car's visual).
+    std::uint32_t activeVehicleLod;
 };
 
 }  // namespace foreverviewer

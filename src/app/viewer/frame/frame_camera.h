@@ -36,6 +36,9 @@ struct FrameCamera {
     glm::mat4 view{1.0f};
     glm::mat4 projection{1.0f};
     glm::mat4 viewProjection{1.0f};
+    // The view-projection's clip planes, normalized (left, right, bottom,
+    // top, near, far: inside where dot(plane, (p, 1)) >= 0).
+    std::array<glm::vec4, 6> scenePlanes{};
     glm::mat4 cameraToWorld{1.0f};
     // The camera's axes in the world.
     glm::vec3 right{0.0f};

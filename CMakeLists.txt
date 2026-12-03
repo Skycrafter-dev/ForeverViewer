@@ -433,9 +433,16 @@ if(FOREVERVIEWER_BUILD_RENDERER)
         src/app/viewer/draw/sprite_sorting.cpp
         src/app/viewer/draw/texture_upload.cpp
         src/app/viewer/scene/installed_assets.cpp
+        src/app/viewer/scene/scene_diagnostics.cpp
         src/app/viewer/scene/scene_upload.cpp
+        src/app/viewer/scene/lightmap_upload.cpp
+        src/app/viewer/scene/material_textures.cpp
+        src/app/viewer/scene/material_upload.cpp
+        src/app/viewer/scene/mood_upload.cpp
+        src/app/viewer/scene/prelight.cpp
         src/app/viewer/shadows/shadow_cascades.cpp
         src/app/viewer/passes/deferred_occlusion.cpp
+        src/app/viewer/passes/main_pass.cpp
         src/app/viewer/passes/off_scene.cpp
         src/app/viewer/passes/particles_fog.cpp
         src/app/viewer/shadows/shadow_cascade_pass.cpp
@@ -458,6 +465,7 @@ if(FOREVERVIEWER_BUILD_RENDERER)
         src/app/viewer/lighting/local_lights.cpp
         src/app/viewer/vehicle/light_from_map_camera.cpp
         src/app/viewer/vehicle/vehicle_frame.cpp
+        src/app/viewer/vehicle/particle_simulation.cpp
         src/app/viewer/vehicle/vehicle_particles.cpp
         src/app/viewer/vehicle/vehicle_visual_rig.cpp
         src/app/viewer/renderer_resident_window.cpp
@@ -467,6 +475,14 @@ if(FOREVERVIEWER_BUILD_RENDERER)
         src/app/viewer/renderer_flares.cpp
         src/app/viewer/presentation_state.cpp
         src/app/viewer/standalone_lightmap_baker.cpp
+        src/app/viewer/lightmap/bake_casters.cpp
+        src/app/viewer/lightmap/bake_raster.cpp
+        src/app/viewer/lightmap/bake_sampling.cpp
+        src/app/viewer/lightmap/bake_scene.cpp
+        src/app/viewer/lightmap/bake_shadows.cpp
+        src/app/viewer/lightmap/bake_testing.cpp
+        src/app/viewer/lightmap/prelight_mappings.cpp
+        src/app/viewer/lightmap/vpacker_scene.cpp
         src/app/viewer/lightmap_gpu_baker.cpp
         src/app/viewer/lightmap_bake_pipeline.cpp
         src/app/viewer/lightmap_bc1_gpu.cpp
@@ -2437,7 +2453,15 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
 
     add_executable(foreverviewer-standalone-lightmap-baker-tests
         tests/standalone_lightmap_baker_tests.cpp
-        src/app/viewer/standalone_lightmap_baker.cpp)
+        src/app/viewer/standalone_lightmap_baker.cpp
+        src/app/viewer/lightmap/bake_casters.cpp
+        src/app/viewer/lightmap/bake_raster.cpp
+        src/app/viewer/lightmap/bake_sampling.cpp
+        src/app/viewer/lightmap/bake_scene.cpp
+        src/app/viewer/lightmap/bake_shadows.cpp
+        src/app/viewer/lightmap/bake_testing.cpp
+        src/app/viewer/lightmap/prelight_mappings.cpp
+        src/app/viewer/lightmap/vpacker_scene.cpp)
     target_include_directories(
         foreverviewer-standalone-lightmap-baker-tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include"

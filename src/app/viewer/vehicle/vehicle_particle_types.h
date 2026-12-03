@@ -2,6 +2,7 @@
 
 // A live vehicle particle as the renderer simulates and draws it.
 
+#include <glm/glm.hpp>
 #include "app/viewer/renderer.h"
 #include "app/viewer/vehicle_particle_chain.h"
 #include "app/viewer/vehicle_particle_line.h"
@@ -53,6 +54,16 @@ struct Renderer::VehicleParticle {
     NativeVehicleParticleChainLink chain;
     std::shared_ptr<VehicleParticle> virtualSection;
     bool virtualPoint = false;
+};
+
+// A vertex of a vehicle particle batch.
+struct VehicleParticleVertex {
+    glm::vec3 position;
+    glm::vec2 uv;
+    glm::vec4 color;
+    glm::vec3 normal{};
+    glm::vec3 tangent{};
+    float lightTrail = 0.0f;
 };
 
 }  // namespace foreverviewer

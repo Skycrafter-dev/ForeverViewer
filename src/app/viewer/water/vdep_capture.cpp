@@ -23,7 +23,7 @@ namespace sandbox = forevervalidator::experimental;
 // through): the world opaque instances its visible filters keep, drawn from
 // their recordings into the VDep target, then its gutter passes.
 void Renderer::RecordVdepCapture(vk::DrawState &ds, const FrameContext &frame, ResidentWindowFrame &residentFrame,
-                                 const std::array<glm::vec4, 6> &sceneFrustumPlanes, bool disableVdepCulling) {
+                                 bool disableVdepCulling) {
     gpu_->SetTarget(TextureTarget(*gpu_, vdepColorTexture_, vdepDepthTexture_));
     // The window's commands written by the GPU, before its pass.
     if (gpu_->CurrentPass() == nullptr && gpu_->GetDevice().Capabilities().bufferDeviceAddress) {
@@ -56,7 +56,7 @@ void Renderer::RecordVdepCapture(vk::DrawState &ds, const FrameContext &frame, R
     }
     // (Its test is a box's alone: the GPU's, as the main window's.)
     const auto vdepVisible = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
-        return disableVdepCulling || !OutsideFrustumPlanes(frame, &instance, false, sceneFrustumPlanes);
+        return disableVdepCulling || !OutsideFrustumPlanes(frame, &instance, false, frame.camera.scenePlanes);
     };
     const auto vdepBoxed = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
         const std::size_t index = static_cast<std::size_t>(&instance - scene_->instances.data());
@@ -65,7 +65,7 @@ void Renderer::RecordVdepCapture(vk::DrawState &ds, const FrameContext &frame, R
     };
     DrawResidentMain(residentFrame, residentVdep_, MainState(), vdepMasterVersion_, residentVdepCommands_.get(), true, vdepMaster_,
                      vdepVisible, [](const sandbox::PhysicsSandboxRenderInstance &) { return true; }, vdepBoxed,
-                     false, &sceneFrustumPlanes, nullptr, nullptr);
+                     false, &frame.camera.scenePlanes, nullptr, nullptr);
     frame.pass.vdepCapture = false;
     if (vdepGutterPassCount_ != 0u) {
         const bool cullEnabled = ds.CullEnabled();

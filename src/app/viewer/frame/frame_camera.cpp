@@ -28,6 +28,14 @@ FrameCamera MakeFrameCamera(const RenderCameraOutput &camera, int width, int hei
     result.nativeProjection = NativeFrustumMath::Projection(false, result.frustum, true, 1u);
     result.projection = NativeCameraOpenGlProjection(result.nativeProjection);
     result.viewProjection = result.projection * result.view;
+    const auto clipRow = [&](unsigned row) {
+        return glm::vec4(result.viewProjection[0][row], result.viewProjection[1][row],
+                         result.viewProjection[2][row], result.viewProjection[3][row]);
+    };
+    result.scenePlanes = {{clipRow(3u) + clipRow(0u), clipRow(3u) - clipRow(0u),
+                           clipRow(3u) + clipRow(1u), clipRow(3u) - clipRow(1u),
+                           clipRow(3u) + clipRow(2u), clipRow(3u) - clipRow(2u)}};
+    for (glm::vec4 &plane : result.scenePlanes) plane /= glm::length(glm::vec3(plane));
     result.nativePose = NativeRenderCameraPose(camera);
     result.worldPlanes = NativeWorldFrustumPlanes(NativeWorldFrustum{false, result.frustum}, &result.nativePose);
     result.cameraToWorld = RenderCameraOpenGlWorld(camera);
