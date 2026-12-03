@@ -21925,7 +21925,8 @@ void Renderer::Draw(
         }
     }
     const auto drawHeadlightPass = [&](const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &list) {
-        if (!headlightPass) return;
+        // The instance-ID image has no additive terms.
+        if (!headlightPass || instanceIdsEnabled) return;
         const HeadlightPass &pass = *headlightPass;
         // A receiver's bounding sphere against the frustum's planes.
         const glm::vec3 sideX = glm::normalize(glm::vec3(1.0f, 0.0f, -pass.half.x));
