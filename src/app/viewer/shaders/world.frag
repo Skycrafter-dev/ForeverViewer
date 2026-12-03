@@ -976,8 +976,11 @@ void materialMain() {
             ambientPrelight = vWorldAmbientPrelight;
             directionalPrelight = vWorldDirectionalPrelight;
         }
-        vec3 light = mix(
-                ambientPrelight, directionalPrelight, shadowDiffuse);
+        // Disp Diff X2: v0 * VDepAmbOcc + (v1 - v0) * ShadowDiffus; the
+        // DiffA (borders) program lerps Color0 to Color1 without occlusion.
+        vec3 light = ambientPrelight *
+                        (uMaterialMode == 24 ? deferredAmbientOcclusion() : vec3(1.0)) +
+                (directionalPrelight - ambientPrelight) * shadowDiffuse;
         vec3 clouds = texture(uCloudTexture, vCloudUv).rgb;
         if (uHeadlightPass) {
             fragColor = vec4(nativeHeadlightLight() * surface * 2.0 * clouds, 0.0);
