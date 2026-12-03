@@ -4494,6 +4494,7 @@ bool Renderer::BuildProgram(std::string *error) {
     turboRouletteRgbSlot_ = program_->Uniform("uTurboRouletteRgb");
     trafficLightPhaseSlot_ = program_->Uniform("uTrafficLightPhase");
     selfIllumCSpecLSlot_ = program_->Uniform("uSelfIllumCSpecL");
+    soilWithoutOcclusionSlot_ = program_->Uniform("uSoilWithoutOcclusion");
     alpineSignsPhaseSlot_ = program_->Uniform("uAlpineSignsPhase");
     materialAnimationSlot_ = program_->Uniform("uMaterialAnimation");
     vehicleRgbLightFromMapSlot_ = program_->Uniform("uVehicleRgbLightFromMap");
@@ -9412,12 +9413,16 @@ bool Renderer::UploadScene(
             materialModes_[materialIndex] = 62;
         }
         if (color != nullptr && blend2 != nullptr && blendMask != nullptr &&
-            occlusion != nullptr && preLight != nullptr &&
+            preLight != nullptr &&
             color->generatedUv == 0x000f9004u &&
             blend2->generatedUv == 0x000f9004u &&
             blendMask->generatedUv == 0x000f9004u &&
-            material.shaderPath ==
-                    "Techno2\\Media\\Shader\\SoilGen21 PC3.Shader.Gbx") {
+            ((occlusion != nullptr && material.shaderPath ==
+                    "Techno2\\Media\\Shader\\SoilGen21 PC3.Shader.Gbx") ||
+             // The NoOcc shader runs the same programs without an Occlusion
+             // bitmap (TerrainModifier grass).
+             material.shaderPath ==
+                    "Techno2\\Media\\Shader\\SoilGen21NoOcc PC3.Shader.Gbx")) {
             materialModes_[materialIndex] = 49;
         }
         if (soil != nullptr && occlusion != nullptr && preLight != nullptr &&
@@ -15867,6 +15872,7 @@ void Renderer::Draw(
     ds.Set(nativeUnitVectorCompressionSlot_, 0);
     ds.Set(nativeVertexSpecularSlot_, 0);
     ds.Set(selfIllumCSpecLSlot_, 0);
+    ds.Set(soilWithoutOcclusionSlot_, 0);
     ds.Set(nativeTunnelReflectionSlot_, 0);
     ds.Set(nativeBayEyeSlot_, 0);
     ds.Set(skipFakeSpecTextureSlot_, 0);
@@ -17446,7 +17452,7 @@ void Renderer::Draw(
             (materialMode == 51 &&
              !hasTextureIndex(stripeTextureIndex)) ||
             ((materialMode >= 49 && materialMode <= 51) &&
-             (!hasTextureIndex(occlusionTextureIndex) ||
+             ((materialMode != 49 && !hasTextureIndex(occlusionTextureIndex)) ||
               (!hasTextureIndex(preLightTextureIndex) &&
                lightMapTexture_ == 0u))) ||
             ((materialMode == 52 || materialMode == 53 || materialMode == 61 ||
@@ -18075,6 +18081,8 @@ void Renderer::Draw(
                  !worldPackedInstances_[instanceIndex] || worldSpaceSpecular);
         setUniform1i(nativeVertexSpecularSlot_, nativeSpecular && materialMode != 14);
         setUniform1i(selfIllumCSpecLSlot_, materialMode == 13 && materialSelfIllumCSpecL_[instance.materialIndex]);
+        setUniform1i(soilWithoutOcclusionSlot_, materialMode == 49 && !hasTextureIndex(
+                materialOcclusionTextureIndices_[instance.materialIndex]));
         setUniform1i(deferredOcclusionSlot_, deferredMaskReady_ && mainSceneColorPass && !headlightPassActive_ &&
                 instance.materialIndex < materialAmbientOcclusion_.size() &&
                 materialAmbientOcclusion_[instance.materialIndex]);

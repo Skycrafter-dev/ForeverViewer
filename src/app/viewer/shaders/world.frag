@@ -43,6 +43,8 @@ uniform bool uNativeBaseDiffusePrelight;
 uniform bool uNativeTwoSidedDiffusePrelight;
 uniform bool uNativeVertexSpecular;
 uniform bool uSelfIllumCSpecL;
+// SoilGen21 materials without an Occlusion bitmap (SoilGen21NoOcc).
+uniform bool uSoilWithoutOcclusion;
 uniform bool uNativePixelSpecular;
 uniform vec3 uSpecularLightDirectionVisual;
 uniform bool uNativeTunnelReflection;
@@ -758,7 +760,7 @@ void materialMain() {
                 texture(uPreLightTexture, prelightUv).rgb,
                 vWorldDirectionalPrelight,
                 uPackedPreLightAD ? shadowDiffuseFor(normalize(vWorldNormal)) : 1.0, 0.0);
-        float occlusion = texture(uOcclusionTexture,
+        float occlusion = uSoilWithoutOcclusion ? 1.0 : texture(uOcclusionTexture,
                 uMaterialMode == 49 ? vUv : vUv1).r;
         vec3 clouds = uSkipCloudTexture ? vec3(0.5)
                 : texture(uCloudTexture, vCloudUv).rgb;

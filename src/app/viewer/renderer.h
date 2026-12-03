@@ -1243,6 +1243,7 @@ private:
     vk::Constant turboRouletteRgbSlot_;
     vk::Constant trafficLightPhaseSlot_;
     vk::Constant selfIllumCSpecLSlot_;
+    vk::Constant soilWithoutOcclusionSlot_;
     bool positionalVehicleShadowFaded_ = false;
     bool lowSunWithoutWorldShadows_ = false;
     // Which parts DrawVehicleShadows draws (see there).
