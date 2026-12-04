@@ -227,57 +227,57 @@ bool Renderer::BuildHudProgram(std::string *error) {
     hudProgram_.sizeSlot = hudProgram_.program->Uniform("uSize");
     hudProgram_.radiusSlot = hudProgram_.program->Uniform("uRadius");
     // HUD quads stream from the frame ring (see DrawHudQuad).
-    hudVertexInput_.Clear();
-    hudVertexInput_.Binding(0u, VK_NULL_HANDLE, 0u, sizeof(HudVertex));
-    hudVertexInput_.Attribute(0u, 0u, VK_FORMAT_R32G32_SFLOAT, 0u);
-    hudVertexInput_.Attribute(1u, 0u, VK_FORMAT_R32G32_SFLOAT, 2u * sizeof(float));
+    hud_.vertexInput.Clear();
+    hud_.vertexInput.Binding(0u, VK_NULL_HANDLE, 0u, sizeof(HudVertex));
+    hud_.vertexInput.Attribute(0u, 0u, VK_FORMAT_R32G32_SFLOAT, 0u);
+    hud_.vertexInput.Attribute(1u, 0u, VK_FORMAT_R32G32_SFLOAT, 2u * sizeof(float));
     return true;
 }
 
 Renderer::RaceHudState Renderer::SaveRaceHudState() const {
-    return {observedFinish_, observedRespawnCount_, hudDistance_,
-            hudInputSpeed_, hudDisplayedDistanceSpeedTime_,
-            hudDisplayedSpeed_, hudCheckpointValueLatchMs_, hudSplit_};
+    return {clock_.observedFinish, clock_.observedRespawnCount, hud_.distance,
+            hud_.inputSpeed, hud_.displayedDistanceSpeedTime,
+            hud_.displayedSpeed, hud_.checkpointValueLatchMs, hud_.split};
 }
 
 void Renderer::RestoreRaceHudState(const RaceHudState &state) {
-    observedFinish_ = state.observedFinish;
-    observedRespawnCount_ = state.observedRespawnCount;
-    hudDistance_ = state.distance;
-    hudInputSpeed_ = state.inputSpeed;
-    hudDisplayedDistanceSpeedTime_ = state.displayedDistanceSpeedTime;
-    hudDisplayedSpeed_ = state.displayedSpeed;
-    hudCheckpointValueLatchMs_ = state.checkpointValueLatchMs;
-    hudSplit_ = state.split;
+    clock_.observedFinish = state.observedFinish;
+    clock_.observedRespawnCount = state.observedRespawnCount;
+    hud_.distance = state.distance;
+    hud_.inputSpeed = state.inputSpeed;
+    hud_.displayedDistanceSpeedTime = state.displayedDistanceSpeedTime;
+    hud_.displayedSpeed = state.displayedSpeed;
+    hud_.checkpointValueLatchMs = state.checkpointValueLatchMs;
+    hud_.split = state.split;
 }
 
 void Renderer::ObserveRaceHudPresentation(
         std::int32_t racePresentationTimeMs,
         std::int64_t interfaceTimeMs) {
     if (racePresentationTimeMs < 0) {
-        if (!prestartFlareFirstInterfaceTimeMs_.has_value() ||
-            (prestartFlareLastInterfaceTimeMs_.has_value() &&
-             interfaceTimeMs < *prestartFlareLastInterfaceTimeMs_)) {
-            prestartFlareFirstInterfaceTimeMs_ = interfaceTimeMs;
+        if (!vehicle_.prestartFlareFirstInterfaceTimeMs.has_value() ||
+            (vehicle_.prestartFlareLastInterfaceTimeMs.has_value() &&
+             interfaceTimeMs < *vehicle_.prestartFlareLastInterfaceTimeMs)) {
+            vehicle_.prestartFlareFirstInterfaceTimeMs = interfaceTimeMs;
         }
-        prestartFlareLastInterfaceTimeMs_ = interfaceTimeMs;
-        prestartFlareHistoryPending_ = true;
+        vehicle_.prestartFlareLastInterfaceTimeMs = interfaceTimeMs;
+        vehicle_.prestartFlareHistoryPending = true;
     }
     ObserveRaceCountdownPresentation(racePresentationTimeMs, interfaceTimeMs);
 }
 
 void Renderer::ObserveRaceCountdownPresentation(
         std::int32_t raceAdapterTimeMs, std::int64_t interfaceTimeMs) {
-    hudCountdownCueState_.Observe(raceAdapterTimeMs, interfaceTimeMs);
-    hudCountdownHistoryObserved_ = true;
+    hud_.countdownCueState.Observe(raceAdapterTimeMs, interfaceTimeMs);
+    hud_.countdownHistoryObserved = true;
 }
 
 void Renderer::SetStuntsTimeLimitMs(std::uint32_t timeLimitMs) {
-    stuntsTimeLimitMs_ = timeLimitMs;
+    clock_.stuntsTimeLimitMs = timeLimitMs;
 }
 
 void Renderer::SetRaceComparison(std::optional<RaceHudComparison> comparison) {
-    hudComparison_ = std::move(comparison);
+    hud_.comparison = std::move(comparison);
 }
 
 void Renderer::DrawHudQuad(
@@ -302,15 +302,15 @@ void Renderer::DrawHudQuad(
     }};
     vk::DrawState &ds = MainState();
     const vk::RingSpan stream = ds.Stream(vertices.data(), sizeof(vertices));
-    ds.Vertices() = hudVertexInput_;
+    ds.Vertices() = hud_.vertexInput;
     ds.Vertices().Binding(0u, stream.buffer, stream.offset, sizeof(HudVertex));
     ds.SetFloats(hudProgram_.colorSlot, color, 4u, 1);
     ds.Set(hudProgram_.sizeSlot, width, height);
     ds.Set(hudProgram_.radiusSlot, radius);
     ds.Set(hudProgram_.hasTextureSlot, texture != 0u ? true : false);
-    const bool supersampleFont = texture == ledFontTexture_ ||
-            std::find(unitedFontTextures_.begin(), unitedFontTextures_.end(),
-                      texture) != unitedFontTextures_.end();
+    const bool supersampleFont = texture == sceneTextures_.ledFontTexture ||
+            std::find(sceneTextures_.unitedFontTextures.begin(), sceneTextures_.unitedFontTextures.end(),
+                      texture) != sceneTextures_.unitedFontTextures.end();
     ds.Set(hudProgram_.fontSupersampleSlot, supersampleFont);
     ds.SetTexture(hudProgram_.textureSlot, texture);
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
@@ -487,9 +487,9 @@ void Renderer::DrawHudText(
                                  1.0f - glyph->textureRect[3]);
                 }
                 const std::uint32_t glyphTexture = useLedFont
-                        ? ledFontTexture_
-                        : (glyph->page < unitedFontTextures_.size()
-                                ? unitedFontTextures_[glyph->page]
+                        ? sceneTextures_.ledFontTexture
+                        : (glyph->page < sceneTextures_.unitedFontTextures.size()
+                                ? sceneTextures_.unitedFontTextures[glyph->page]
                                 : 0u);
                 const float fontHeight = style->styleTextScale[0] *
                         raceHudMasterTextScale_[0] * height;
@@ -815,14 +815,14 @@ void Renderer::DrawLedText(
                         1.0f - glyph->textureRect[1],
                         glyph->textureRect[2],
                         1.0f - glyph->textureRect[3],
-                        shadowColor, ledFontTexture_, 0.0f,
+                        shadowColor, sceneTextures_.ledFontTexture, 0.0f,
                         framebufferWidth, framebufferHeight);
             DrawHudQuad(x + left, y - top, right - left, top - bottom,
                         glyph->textureRect[0],
                         1.0f - glyph->textureRect[1],
                         glyph->textureRect[2],
                         1.0f - glyph->textureRect[3],
-                        color, ledFontTexture_, 0.0f,
+                        color, sceneTextures_.ledFontTexture, 0.0f,
                         framebufferWidth, framebufferHeight);
         }
         x += glyph->metrics[0] * horizontalMetricScale;
@@ -831,7 +831,7 @@ void Renderer::DrawLedText(
 }
 
 void Renderer::SetTrackMusic(const assets::Provider &files, const std::string &customMusicPath) {
-    hudMusicInfo_ = !customMusicPath.empty() &&
+    hud_.musicInfo = !customMusicPath.empty() &&
             assets::GameFile(files, assets::Area::Downloads, customMusicPath).Exists();
 }
 
@@ -1189,7 +1189,7 @@ void Renderer::DrawHud(
                  icon->controlIconTextureRect[1] == 0.0f)) {
                 DrawHudQuad(pixelLeft, pixelTop, pixelWidth, pixelHeight,
                             cellU0, cellV0, cellU1, cellV1, white,
-                            hudPlayerCardTexture_, 0.0f, width, height);
+                            hud_.playerCardTexture, 0.0f, width, height);
                 return;
             }
 
@@ -1240,7 +1240,7 @@ void Renderer::DrawHud(
                                 ys[ySlice + 1u] - ys[ySlice],
                                 us[xSlice], vs[ySlice], us[xSlice + 1u],
                                 vs[ySlice + 1u], white,
-                                hudPlayerCardTexture_, 0.0f, width, height);
+                                hud_.playerCardTexture, 0.0f, width, height);
                 }
             }
         };
@@ -1276,7 +1276,7 @@ void Renderer::DrawHud(
         // CardPosition's best-score line carries the stopwatch from the
         // second installed player-card atlas. It is a 128x128 cell in the
         // 4x8 sheet, drawn at the line's authored 3/64 square extent.
-        if (active && hudPlayerCardSecondaryTexture_ != 0u) {
+        if (active && hud_.playerCardSecondaryTexture != 0u) {
             const CardControlRect iconRect = stopwatchControl.valid
                     ? stopwatchControl
                     : CardControlRect{-27.5f / 64.0f, -5.5f / 64.0f,
@@ -1289,7 +1289,7 @@ void Renderer::DrawHud(
                             iconSize * 0.5f,
                     iconSize, iconSize,
                     0.25f, 0.25f, 0.5f, 0.375f,
-                    white, hudPlayerCardSecondaryTexture_, 0.0f,
+                    white, hud_.playerCardSecondaryTexture, 0.0f,
                     width, height);
         }
 
@@ -1347,7 +1347,7 @@ void Renderer::DrawHud(
     const AuthoredControlRect challengeQuad =
             authoredRect("QuadChallengeName");
     const float virtualRight = 2.0f * interfaceUnit;
-    drawAuthoredQuadScaledX(challengeQuad, hudChallengeTexture_,
+    drawAuthoredQuadScaledX(challengeQuad, hud_.challengeTexture,
                             challengeHorizontalScale, virtualRight,
                             static_cast<float>(width));
     const float challengeRight = static_cast<float>(width) -
@@ -1395,7 +1395,7 @@ void Renderer::DrawHud(
     // top center, shown for 10 s of the game's clock once the music plays
     // (here: until 7.4 s of race time, the countdown's 2.6 s before it).
     // Its entries take the music file's tags; none are shown here.
-    if (hudMusicInfo_ && hudBgs1Texture_ != 0u && hudIconsTexture_ != 0u &&
+    if (hud_.musicInfo && hud_.bgs1Texture != 0u && hud_.iconsTexture != 0u &&
         state.racePresentationTimeMs < 7400) {
         const float white[4]{1.0f, 1.0f, 1.0f, 1.0f};
         // The interface program's clip: x mirrors the frame's own x, y is
@@ -1414,7 +1414,7 @@ void Renderer::DrawHud(
                 const float left = pixelX(xs[column]), right = pixelX(xs[column + 1]);
                 const float top = pixelY(ys[row]), bottom = pixelY(ys[row + 1]);
                 DrawHudQuad(left, top, right - left, bottom - top, us[column], vs[row], us[column + 1],
-                            vs[row + 1], white, hudBgs1Texture_, 0.0f, width, height);
+                            vs[row + 1], white, hud_.bgs1Texture, 0.0f, width, height);
             }
         }
         // Icons64x64_1 cells (16 x 8): Music 61, NotBuddy 109.
@@ -1423,7 +1423,7 @@ void Renderer::DrawHud(
             const float left = pixelX(centerX + half), right = pixelX(centerX - half);
             const float top = pixelY(centerY + half), bottom = pixelY(centerY - half);
             DrawHudQuad(left, top, right - left, bottom - top, u0, v0, u0 + 1.0f / 16.0f, v0 + 1.0f / 8.0f,
-                        white, hudIconsTexture_, 0.0f, width, height);
+                        white, hud_.iconsTexture, 0.0f, width, height);
         };
         drawIcon(61, 0.304688f, -0.0390625f, 0.0234375f);
         drawIcon(109, -0.289062f, -0.0390625f, 0.0234375f);
@@ -1434,23 +1434,23 @@ void Renderer::DrawHud(
     // effects run on the independent interface clock, even while paused.
     // Captures can replay that history; playback and video advance it here.
     std::int64_t hudInterfaceTimeMs = 0;
-    if (hudCountdownHistoryObserved_) {
-        hudInterfaceTimeMs = hudCountdownCueState_.LastInterfaceTimeMs();
-    } else if (animationClockSeconds_) {
+    if (hud_.countdownHistoryObserved) {
+        hudInterfaceTimeMs = hud_.countdownCueState.LastInterfaceTimeMs();
+    } else if (clock_.animationClockSeconds) {
         hudInterfaceTimeMs = static_cast<std::int64_t>(
-                std::floor(*animationClockSeconds_ * 1000.0));
-        hudCountdownCueState_.Observe(
+                std::floor(*clock_.animationClockSeconds * 1000.0));
+        hud_.countdownCueState.Observe(
                 state.racePresentationTimeMs, hudInterfaceTimeMs);
     } else {
         hudInterfaceTimeMs = std::chrono::duration_cast<
                 std::chrono::milliseconds>(ProcessUptime()).count();
-        hudCountdownCueState_.Observe(
+        hud_.countdownCueState.Observe(
                 state.racePresentationTimeMs, hudInterfaceTimeMs);
     }
     NativeLocalRaceCountdownCueVisual countdownVisualState =
-            hudCountdownCueState_.Visual(hudInterfaceTimeMs);
+            hud_.countdownCueState.Visual(hudInterfaceTimeMs);
     const int countdownVisual = countdownVisualState.index;
-    if (countdownVisual >= 0 && hudCountdownTexture_ != 0u) {
+    if (countdownVisual >= 0 && hud_.countdownTexture != 0u) {
         constexpr const char *CountdownIds[4]{
                 "Quad3", "Quad2", "Quad1", "QuadGo"};
         const AuthoredControlRect countdown = authoredRect(
@@ -1476,18 +1476,18 @@ void Renderer::DrawHud(
             DrawHudQuad(rect.left, rect.top, rect.width, rect.height,
                         u0, countdownUvInset, u1,
                         1.0f - countdownUvInset,
-                        countdownColor.data(), hudCountdownTexture_, 0.0f,
+                        countdownColor.data(), hud_.countdownTexture, 0.0f,
                         width, height);
         }
     }
 
     const std::string currentTime = FormatEntryRaceTime(
-            state, stuntsTimeLimitMs_);
+            state, clock_.stuntsTimeLimitMs);
     // FrameRaceTime / QuadBottom. The frame deliberately extends below the
     // viewport; the installed texture supplies the native clipped blue panel.
     AuthoredControlRect timerBackground = authoredRect("QuadBottom");
     timerBackground.x -= dynamicRootOffset;
-    drawAuthoredQuadScaledX(timerBackground, hudRaceTimerTexture_,
+    drawAuthoredQuadScaledX(timerBackground, hud_.raceTimerTexture,
                             interfaceHalfWidth,
                             static_cast<float>(width) * 0.5f,
                             static_cast<float>(width) * 0.5f);
@@ -1508,12 +1508,12 @@ void Renderer::DrawHud(
                 (virtualRight - baseX) * interfaceHalfWidth;
     };
     drawAuthoredQuadScaledX(authoredRect("QuadSpeed"),
-                            hudChallengeTexture_, interfaceHalfWidth,
+                            hud_.challengeTexture, interfaceHalfWidth,
                             virtualRight, static_cast<float>(width));
     // CTrackManiaRace::UpdateAsync converts abs(CSceneVehicle::GetSpeed())
     // with x87 RC=truncate before publishing Race.CarSpeedDisplay.
     const unsigned speed = static_cast<unsigned>(std::max(
-            0.0f, hudDisplayedSpeed_));
+            0.0f, hud_.displayedSpeed));
     char speedText[16]{};
     std::snprintf(speedText, sizeof(speedText), "%u", speed);
     const AuthoredControlRect speedEntry = authoredTextOrigin("EntrySpeed");
@@ -1525,7 +1525,7 @@ void Renderer::DrawHud(
                 screenY(speedEntry.y), interfaceUnit, 4u,
                 white, width, height, interfaceHalfWidth);
     const unsigned distance = RaceHudDistanceMeters(
-            hudDisplayedDistanceSpeedTime_);
+            hud_.displayedDistanceSpeedTime);
     char distanceText[16]{};
     std::snprintf(distanceText, sizeof(distanceText), "%u", distance);
     const AuthoredControlRect distanceEntry =
@@ -1558,10 +1558,10 @@ void Renderer::DrawHud(
     // UpdateCheckpointInfo hides the four checkpoint controls only when the
     // interface clock is strictly greater than PlayerOnCheckPoint's captured
     // clock plus 2000 ms. Finished/retired player state bypasses that hide.
-    const bool showSplit = hudSplit_.timeMs.has_value() &&
-            (hudSplit_.isFinish ||
+    const bool showSplit = hud_.split.timeMs.has_value() &&
+            (hud_.split.isFinish ||
              RaceHudCheckpointSplitRemainsVisible(
-                     hudSplit_.observedAtMs, state.timeMs));
+                     hud_.split.observedAtMs, state.timeMs));
     if (showSplit) {
         const auto drawSplitEntry = [&](const char *entryId,
                                        const std::string &splitText,
@@ -1589,7 +1589,7 @@ void Renderer::DrawHud(
                             "start=%g finish=%d\n",
                             splitAnchorX, screenY(splitEntry.y), splitWidth,
                             splitNode->verticalAlign, splitNode->horizontalAlign,
-                            splitX, hudSplit_.isFinish ? 1 : 0);
+                            splitX, hud_.split.isFinish ? 1 : 0);
                 }
                 DrawHudText(
                         splitText, splitX, screenY(splitEntry.y), interfaceUnit,
@@ -1598,10 +1598,10 @@ void Renderer::DrawHud(
                         splitNode->verticalAlign);
             }
         };
-        drawSplitEntry("EntryCheckPointTime", FormatRaceTime(*hudSplit_.timeMs),
+        drawSplitEntry("EntryCheckPointTime", FormatRaceTime(*hud_.split.timeMs),
                        white);
-        if (hudSplit_.deltaMs) {
-            const std::int32_t delta = *hudSplit_.deltaMs;
+        if (hud_.split.deltaMs) {
+            const std::int32_t delta = *hud_.split.deltaMs;
             const std::string text = RaceHudCheckpointDeltaColor(delta) +
                     std::string(delta > 0 ? "+" : "") +
                     FormatRacePresentationTime(delta);

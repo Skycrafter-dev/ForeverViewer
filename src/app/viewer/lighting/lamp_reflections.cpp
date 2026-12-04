@@ -41,7 +41,7 @@ void Renderer::ClearLampReflectionMask() {
     const glm::mat4 identity(1.0f);
     ds.UseProgram(lampReflectionProgram_.program.get());
     ds.SetMatrix4(lampReflectionProgram_.viewProjectionSlot, glm::value_ptr(identity), 1, false);
-    ds.SetTexture(lampReflectionProgram_.textureSlot, defaultFlareTexture_);
+    ds.SetTexture(lampReflectionProgram_.textureSlot, sceneTextures_.defaultFlareTexture);
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     ds.ColorMask(false, false, false, true);
     ds.BlendEnable(true);
@@ -50,7 +50,7 @@ void Renderer::ClearLampReflectionMask() {
     ds.DepthWrite(false);
     ds.CullEnable(false);
     const vk::RingSpan span = ds.Stream(triangle, sizeof triangle);
-    ds.Vertices() = lampReflectionVertexInput_;
+    ds.Vertices() = geometry_.lampReflectionVertexInput;
     ds.Vertices().Binding(0u, span.buffer, span.offset, sizeof(Vertex));
     ds.Draw(3u);
     ds.Restore(saved);
@@ -73,7 +73,7 @@ void Renderer::DrawLampReflections(const glm::mat4 &viewProjection, const glm::v
         // types end before those fields (undefined data, rejected).
         if (light.type != sandbox::PhysicsSandboxRenderLightType::Spot) continue;
         if (light.dynamicVehicle || !light.reflectsOnGround || !light.visible || !(light.flareSize > 0.0f) ||
-            !(light.flareMaximumDistance > 0.0f) || (light.nightOnly && !moodIsNight_)) continue;
+            !(light.flareMaximumDistance > 0.0f) || (light.nightOnly && !mood_.isNight)) continue;
         // The lamp's mirror image under its ground plane: distance, facing
         // and the quad all use it.
         const glm::vec3 image(light.position.x, 2.0f * ground - light.position.y, light.position.z);
@@ -131,7 +131,7 @@ void Renderer::DrawLampReflections(const glm::mat4 &viewProjection, const glm::v
     const auto saved = ds.Save();
     ds.UseProgram(lampReflectionProgram_.program.get());
     ds.SetMatrix4(lampReflectionProgram_.viewProjectionSlot, glm::value_ptr(viewProjection), 1, false);
-    ds.SetTexture(lampReflectionProgram_.textureSlot, defaultFlareTexture_);
+    ds.SetTexture(lampReflectionProgram_.textureSlot, sceneTextures_.defaultFlareTexture);
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     ds.BlendEnable(true);
     ds.BlendFuncSeparate(VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE);
@@ -140,7 +140,7 @@ void Renderer::DrawLampReflections(const glm::mat4 &viewProjection, const glm::v
     ds.DepthCompare(VK_COMPARE_OP_LESS_OR_EQUAL);
     ds.CullEnable(false);
     const vk::RingSpan span = ds.Stream(vertices.data(), vertices.size() * sizeof(Vertex));
-    ds.Vertices() = lampReflectionVertexInput_;
+    ds.Vertices() = geometry_.lampReflectionVertexInput;
     ds.Vertices().Binding(0u, span.buffer, span.offset, sizeof(Vertex));
     ds.Draw(static_cast<std::uint32_t>(vertices.size()));
     ds.Restore(saved);

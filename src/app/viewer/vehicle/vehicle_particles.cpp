@@ -61,30 +61,30 @@ namespace sandbox = forevervalidator::experimental;
 
 void Renderer::SetVehicleParticleRandomStateBeforeFirstBirth(
         std::uint32_t state) {
-    vehicleParticleInitialRandomState_ = state;
-    vehicleParticleRandomState_ = state;
+    vehicleParticle_.initialRandomState = state;
+    vehicleParticle_.randomState = state;
 }
 
 void Renderer::SetVehicleParticleRandomStatesBeforeBirth(
         std::vector<VehicleParticleRandomBirthState> states) {
-    vehicleParticleRandomStatesBeforeBirth_ = std::move(states);
-    if (!vehicleParticleRandomStatesBeforeBirth_.empty()) {
-        vehicleParticleInitialRandomState_ =
-                vehicleParticleRandomStatesBeforeBirth_.front().state;
-        vehicleParticleRandomState_ = vehicleParticleInitialRandomState_;
+    vehicleParticle_.randomStatesBeforeBirth = std::move(states);
+    if (!vehicleParticle_.randomStatesBeforeBirth.empty()) {
+        vehicleParticle_.initialRandomState =
+                vehicleParticle_.randomStatesBeforeBirth.front().state;
+        vehicleParticle_.randomState = vehicleParticle_.initialRandomState;
     }
 }
 
 void Renderer::SetVehicleParticleRandomBirthStateOverrides(
         std::vector<std::pair<std::uint64_t, std::uint32_t>> overrides) {
-    vehicleParticleRandomBirthStateOverrides_ = std::move(overrides);
+    vehicleParticle_.randomBirthStateOverrides = std::move(overrides);
 }
 
 void Renderer::SetVehicleParticleLightFromMapColors(
         VehicleParticleLightFromMapColors colors) {
-    vehicleParticleLightFromMapColors_ = std::move(colors);
-    lightFromMapColorsPending_ = false;
-    vehicleParticleLightFromMapColorsOverridden_ = true;
+    vehicleParticle_.lightFromMapColors = std::move(colors);
+    lightFromMap_.colorsPending = false;
+    vehicleParticle_.lightFromMapColorsOverridden = true;
 }
 
 bool Renderer::BuildVehicleParticleProgram(std::string *error) {
@@ -119,13 +119,13 @@ bool Renderer::BuildVehicleParticleProgram(std::string *error) {
     clamp.border = {0.0f, 0.0f, 0.0f, 0.0f};
     clamp.minFilter = clamp.magFilter = VK_FILTER_LINEAR;
     clamp.mipmap = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-    vehicleParticleClampSampler_ = clamp;
+    vehicleParticle_.clampSampler = clamp;
     vk::SamplerDesc line = clamp;
     line.addressV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    vehicleParticleLineSampler_ = line;
+    vehicleParticle_.lineSampler = line;
     // Particle vertices stream from the frame ring (binding 0, see
     // DrawVehicleParticles).
-    vk::VertexInputState &input = vehicleParticleVertexInput_;
+    vk::VertexInputState &input = vehicleParticle_.vertexInput;
     input.Clear();
     constexpr std::uint32_t stride = 16u * sizeof(float);
     input.Binding(0u, VK_NULL_HANDLE, 0u, stride);
@@ -157,55 +157,55 @@ void Renderer::ObserveParticlePresentationState(
     waterEmitter.car.waterSplashVisualIntensity = waterState.car.waterSplashVisualIntensity;
     waterEmitter.car.waterSplashEventPosition = waterState.car.waterSplashEventPosition;
     waterEmitter.car.waterSplashEventPositionValid = waterState.car.waterSplashEventPositionValid;
-    vehicleWaterPresentation_.PublishCorpus(state);
+    vehicle_.vehicleWaterPresentation.PublishCorpus(state);
     QueueVehicleParticlePresentation(
             waterState, waterEmitter,
-            &deferredVehicleParticlePresentations_,
-            &deferredVehicleParticleEmitterPresentations_,
+            &vehicle_.deferredVehicleParticlePresentations,
+            &vehicle_.deferredVehicleParticleEmitterPresentations,
             preparedDrawCount,
-            &deferredVehicleParticlePreparedDrawCount_);
-    deferredVehicleParticleDistanceReactivationDeferrals_.push_back(
+            &vehicle_.deferredVehicleParticlePreparedDrawCount);
+    vehicle_.deferredVehicleParticleDistanceReactivationDeferrals.push_back(
             deferDistanceReactivation);
-    deferredVehicleParticleGeometryTimes_.push_back(geometryTimeMs.value_or(state.timeMs));
+    vehicle_.deferredVehicleParticleGeometryTimes.push_back(geometryTimeMs.value_or(state.timeMs));
 }
 
 void Renderer::ResetVehicleParticleSimulation() {
-    vehicleParticlePreparedDrawCount_ = 0u;
-    vehicleParticlePublishedCachedEmitterLightFromMapColors_.reset();
-    vehicleParticlePriorPreparedParticles_.clear();
-    vehicleParticlePriorPreparedPresentationTimeMs_.reset();
-    vehicleParticles_.clear();
-    for (auto &accumulators : vehicleParticleEmissionAccumulators_) {
+    vehicleParticle_.preparedDrawCount = 0u;
+    vehicleParticle_.publishedCachedEmitterLightFromMapColors.reset();
+    vehicleParticle_.priorPreparedParticles.clear();
+    vehicleParticle_.priorPreparedPresentationTimeMs.reset();
+    vehicleParticle_.particles.clear();
+    for (auto &accumulators : vehicleParticle_.emissionAccumulators) {
         std::fill(accumulators.begin(), accumulators.end(), 0.0f);
     }
-    for (auto &positions : vehicleParticleEmitterLastPositions_) {
+    for (auto &positions : vehicleParticle_.emitterLastPositions) {
         std::fill(positions.begin(), positions.end(),
                   std::array<float, 3u>{});
     }
-    for (auto &states : vehicleParticleEmitterScheduleStates_) {
+    for (auto &states : vehicleParticle_.emitterScheduleStates) {
         std::fill(states.begin(), states.end(),
                   NativeVehicleParticleEmitterScheduleState{});
     }
-    for (auto &times : vehicleParticleEmitterLastEmissionTimes_) {
+    for (auto &times : vehicleParticle_.emitterLastEmissionTimes) {
         std::fill(times.begin(), times.end(),
                   NativeVehicleParticleInitialEmissionTime);
     }
-    for (auto &modelSlots : vehicleParticleGroupNextSlots_) {
+    for (auto &modelSlots : vehicleParticle_.groupNextSlots) {
         std::fill(modelSlots.begin(), modelSlots.end(), 0u);
     }
-    std::fill(vehicleParticleGroupBirthSequences_.begin(),
-              vehicleParticleGroupBirthSequences_.end(), 0u);
-    std::fill(vehicleParticleEmitterBirthSequences_.begin(),
-              vehicleParticleEmitterBirthSequences_.end(), 0u);
-    vehicleParticlePreviousGhostTransformValid_ = false;
-    vehicleParticleWaterSplashEventInitialized_ = false;
-    vehicleParticleRandomState_ = vehicleParticleInitialRandomState_;
-    vehicleParticleBirthSequence_ = 0u;
-    deferredVehicleParticlePresentations_.clear();
-    deferredVehicleParticleEmitterPresentations_.clear();
-    deferredVehicleParticleDistanceReactivationDeferrals_.clear();
-    deferredVehicleParticleGeometryTimes_.clear();
-    deferredVehicleParticlePreparedDrawCount_ = 0u;
+    std::fill(vehicleParticle_.groupBirthSequences.begin(),
+              vehicleParticle_.groupBirthSequences.end(), 0u);
+    std::fill(vehicleParticle_.emitterBirthSequences.begin(),
+              vehicleParticle_.emitterBirthSequences.end(), 0u);
+    vehicleParticle_.previousGhostTransformValid = false;
+    vehicleParticle_.waterSplashEventInitialized = false;
+    vehicleParticle_.randomState = vehicleParticle_.initialRandomState;
+    vehicleParticle_.birthSequence = 0u;
+    vehicle_.deferredVehicleParticlePresentations.clear();
+    vehicle_.deferredVehicleParticleEmitterPresentations.clear();
+    vehicle_.deferredVehicleParticleDistanceReactivationDeferrals.clear();
+    vehicle_.deferredVehicleParticleGeometryTimes.clear();
+    vehicle_.deferredVehicleParticlePreparedDrawCount = 0u;
 }
 
 // Draws the particle batches built for this pass: per material, its
@@ -270,7 +270,7 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
                 dumpTime && std::strtoull(dumpTime, nullptr, 10) == state.timeMs) {
             if (const char *prefix = CACHED_GETENV("FOREVERVIEWER_PARTICLE_TEXTURE_DUMP"); prefix && material) {
                 for (std::size_t i = 0; i < material->bitmaps.size(); ++i) {
-                    const auto &binding = particleBitmapBindings_[materialIndex][i];
+                    const auto &binding = materials_.particleBitmapBindings[materialIndex][i];
                     if (binding.texture < 0) continue;
                     const auto texture = textures_[binding.texture].name;
                     const auto width = static_cast<std::int32_t>(gpu_->ImageOf(texture).Width());
@@ -308,38 +308,38 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
         const std::uint32_t apply = generatedWater ? 0x060000a4u
                 : scene_->materials[materialIndex].shaderApplyField;
         const std::int32_t textureIndex = !generatedWater && materialIndex <
-                materialTextureIndices_.size()
-                ? materialTextureIndices_[materialIndex] : -1;
+                materials_.textureIndices.size()
+                ? materials_.textureIndices[materialIndex] : -1;
         const bool hasTexture = textureIndex >= 0 &&
                 static_cast<std::size_t>(textureIndex) < textures_.size();
         const auto address = textureAddresses[materialIndex];
         const vk::TextureId particleTexture = hasTexture ? textures_[static_cast<std::size_t>(textureIndex)].name : 0u;
         if (!hasTexture || !address.clampU) ds.SetTexture(vehicleParticleProgram_.textureSlot, particleTexture);
         else ds.SetTexture(vehicleParticleProgram_.textureSlot, particleTexture,
-                           address.clampV ? vehicleParticleClampSampler_ : vehicleParticleLineSampler_);
+                           address.clampV ? vehicleParticle_.clampSampler : vehicleParticle_.lineSampler);
         ds.Set(vehicleParticleProgram_.hasTextureSlot, hasTexture ? true : false);
         ds.Set(vehicleParticleProgram_.d3dIsotropicLodSlot, hasTexture && address.d3dIsotropicLod
                             ? true : false);
         const vk::RingSpan particleVertices = ds.Stream(vertices.data(), vertices.size() * sizeof(VehicleParticleVertex));
-        ds.Vertices() = vehicleParticleVertexInput_;
+        ds.Vertices() = vehicleParticle_.vertexInput;
         ds.Vertices().Binding(0u, particleVertices.buffer, particleVertices.offset, sizeof(VehicleParticleVertex));
         const auto requirements = material
-                ? materialPreparedShaderRequirements_[materialIndex].value_or(material->shaderRequirementFlags)
+                ? materials_.preparedShaderRequirements[materialIndex].value_or(material->shaderRequirementFlags)
                 : 0x100u;
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
         const auto &registry = NativeAuthoredBuiltinRegistry();
         NativeWorldShaderInputs inputs;
         inputs.world = inputs.modelView = {1,0,0,0,1,0,0,0,1,0,0,0};
         inputs.eye = {sortEye.x, sortEye.y, sortEye.z};
-        inputs.ambient = {ambientColor_[0],ambientColor_[1],ambientColor_[2],1.0f};
+        inputs.ambient = {mood_.ambientColor[0],mood_.ambientColor[1],mood_.ambientColor[2],1.0f};
         const float inv2 = 1.0f / std::sqrt(2.0f), inv6 = 1.0f / std::sqrt(6.0f);
         inputs.worldToClouds = {0,-inv2,inv2,2*inv6,inv6,-inv6,0,0,0,0,0,0};
         NativeWorldFixedState fixed;
         NativeWorldFixedState::AmbientLight ambient{1u,
-                {ambientColor_[0],ambientColor_[1],ambientColor_[2]}, 1.0f};
+                {mood_.ambientColor[0],mood_.ambientColor[1],mood_.ambientColor[2]}, 1.0f};
         NativeWorldFixedState::DirectionalLight direct{1u,
-                {sunColor_[0],sunColor_[1],sunColor_[2]},
-                {doubleSidedLightColor_[0],doubleSidedLightColor_[1],doubleSidedLightColor_[2]}};
+                {mood_.sunColor[0],mood_.sunColor[1],mood_.sunColor[2]},
+                {mood_.doubleSidedLightColor[0],mood_.doubleSidedLightColor[1],mood_.doubleSidedLightColor[2]}};
         fixed.SetLighting(&ambient, true, &direct, 1u);
         inputs.fixedState = &fixed;
         if (material) for (std::size_t i = 0; i < material->shaderTextureApplies.size(); ++i) {
@@ -368,7 +368,7 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
                 if (bitmap.shaderTextureApplyIndex != i) continue;
                 sampler.bitmapFlags = bitmap.archivedFlags4c;
                 sampler.bitmapFlags54 = bitmap.archivedFlags54.value_or(0u);
-                const auto texture = particleBitmapBindings_[materialIndex][bitmapIndex].texture;
+                const auto texture = materials_.particleBitmapBindings[materialIndex][bitmapIndex].texture;
                 if (texture >= 0) {
                     auto &image = textures_[texture];
                     std::int32_t width = image.particleWidth, height = image.particleHeight;
@@ -394,11 +394,11 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
             NativeWorldRenderStateInput stateInput;
             stateInput.effectiveRequirementFlags = requirements;
             stateInput.shaderApplyField = material
-                    ? materialEffectiveShaderApplyFields_[materialIndex].value_or(apply) : apply;
+                    ? materials_.effectiveShaderApplyFields[materialIndex].value_or(apply) : apply;
             stateInput.provenOutputAlphaAvailable = material &&
                     NativeWorldOutputAlphaAvailable(*material, requirements).value_or(false);
             stateInput.passIndex = passIndex;
-            stateInput.viewportShadowQuality = particleViewportShadowQuality_;
+            stateInput.viewportShadowQuality = options_.particleViewportShadowQuality;
             if (material && !material->shaderPasses.empty()) {
                 stateInput.passRenderState = material->shaderPasses[passIndex].renderState;
                 stateInput.passRenderStateAvailable = true;
@@ -433,11 +433,11 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
             ds.Set(vehicleParticleProgram_.alphaReferenceSlot, passState.alpha.reference);
             ds.Set(vehicleParticleProgram_.fixedFogSlot, fixedFog && (requirements & 0x2000u));
             bool drawn = false;
-            if (material && !material->shaderPasses.empty() && particleAuthoredPasses_[materialIndex].empty())
+            if (material && !material->shaderPasses.empty() && materials_.particleAuthoredPasses[materialIndex].empty())
                 std::fprintf(stderr,"particle missing authored pass material=%zu vertices=%zu\n",materialIndex,vertices.size());
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
-            if (material && passIndex < particleAuthoredPasses_[materialIndex].size()) {
-                const auto &authored = particleAuthoredPasses_[materialIndex][passIndex];
+            if (material && passIndex < materials_.particleAuthoredPasses[materialIndex].size()) {
+                const auto &authored = materials_.particleAuthoredPasses[materialIndex][passIndex];
                 if (authored) {
                     auto owner = nativeWorldResources_->Enter();
                     auto &shader = authored->Shader();
@@ -489,7 +489,7 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
                                 if (*bitmap.shaderTextureApplyIndex != *application) continue;
                             } else if (!address.Bitmap() || !nativeWorldResources_->IsSelectedSource(
                                     address.Bitmap()->fid, bitmap.sourcePath)) continue;
-                            const auto &binding = particleBitmapBindings_[materialIndex][i];
+                            const auto &binding = materials_.particleBitmapBindings[materialIndex][i];
                             if (binding.texture >= 0) return AuthoredShaderTextureBinding{0u,textures_[binding.texture].name,binding.sampler};
                         }
                         return {};
@@ -575,7 +575,7 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
                                  element * 2u);
                     ParticleBitmapBinding binding;
                     for (std::size_t j = 0; j < material->bitmaps.size(); ++j)
-                        if (material->bitmaps[j].shaderTextureApplyIndex == i) binding = particleBitmapBindings_[materialIndex][j];
+                        if (material->bitmaps[j].shaderTextureApplyIndex == i) binding = materials_.particleBitmapBindings[materialIndex][j];
                     ds.SetTexture(vehicleParticleProgram_.stageTexturesSlot,
                                   binding.texture >= 0 ? textures_[binding.texture].name : 0u, binding.sampler, element);
                     const std::int32_t hasTexture = binding.texture >= 0;
@@ -631,11 +631,11 @@ void Renderer::DrawVehicleParticles(
         return;
     }
     const bool simulationPrepared = simulationAlreadyPrepared ||
-            (explicitParticlePresentationHistory_ &&
+            (vehicle_.explicitParticlePresentationHistory &&
              renderPass != VehicleParticleRenderPass::All) ||
             ConsumeVehicleParticlePreparedDraw(
-                    &vehicleParticlePreparedDrawCount_) ||
-            vehicleParticleTimeline_.HasPresentationAt(state.timeMs);
+                    &vehicleParticle_.preparedDrawCount) ||
+            vehicleParticle_.timeline.HasPresentationAt(state.timeMs);
     const auto &cachedEmitterState =
             emitterState != nullptr ? *emitterState : state;
     if (!simulationPrepared &&
@@ -646,14 +646,14 @@ void Renderer::DrawVehicleParticles(
     const bool beforeDirectionalReceiver =
             renderPass == VehicleParticleRenderPass::BeforeDirectionalReceiver;
     const bool hasPriorPreparation =
-            vehicleParticlePriorPreparedPresentationTimeMs_.has_value();
+            vehicleParticle_.priorPreparedPresentationTimeMs.has_value();
     const auto &renderParticles = NativeVehicleParticleDrawState(
             beforeDirectionalReceiver, hasPriorPreparation,
-            vehicleParticlePriorPreparedParticles_, vehicleParticles_);
+            vehicleParticle_.priorPreparedParticles, vehicleParticle_.particles);
     const std::uint64_t currentPresentationTimeMs =
-            vehicleParticleTimeline_.RenderPreparationTimeMs(state.timeMs);
+            vehicleParticle_.timeline.RenderPreparationTimeMs(state.timeMs);
     const std::uint64_t priorPreparedPresentationTimeMs =
-            vehicleParticlePriorPreparedPresentationTimeMs_.value_or(
+            vehicleParticle_.priorPreparedPresentationTimeMs.value_or(
                     currentPresentationTimeMs);
     const std::uint64_t renderPresentationTimeMs =
             NativeVehicleParticleDrawState(
@@ -703,8 +703,8 @@ void Renderer::DrawVehicleParticles(
                              particle.sizeX, particle.sizeY, particle.alpha,
                              type.materialIndex,
                              type.materialIndex <
-                                             materialTextureIndices_.size()
-                                     ? materialTextureIndices_[
+                                             materials_.textureIndices.size()
+                                     ? materials_.textureIndices[
                                                type.materialIndex] : -1);
                 break;
             }
@@ -868,7 +868,7 @@ void Renderer::DrawVehicleParticles(
                     keys.push_back(glm::dot(glm::make_vec3(position.data()) - sortEye, sortBack));
                 }
                 for (auto index : NativeVehicleParticleSpriteOrder(keys, type.sortSprites,
-                        &vehicleParticleSpriteSortOrder_))
+                        &vehicleParticle_.spriteSortOrder))
                     orderedParticles.push_back(group[index]);
             }
         }

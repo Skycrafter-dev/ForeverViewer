@@ -44,7 +44,7 @@ bool NativeHeadlightReceiverMode(int mode) {
 // Sunset and Night moods (no projector permutation draws in Day or
 // Sunrise races).
 std::optional<HeadlightPass> Renderer::FindHeadlightPass(const VehicleFrame &vehicle, std::uint32_t activeVehicleLod) const {
-if (headlightTexture_ != 0u && localVehicleVisible_ && vehicleRearRunningLightEnabled_ &&
+if (sceneTextures_.headlightTexture != 0u && vehicle_.localVehicleVisible && mood_.vehicleRearRunningLightEnabled &&
     CACHED_GETENV("FOREVERVIEWER_NO_HEADLIGHTS") == nullptr) {
     for (const auto &light : scene_->lights) {
         if (!light.dynamicVehicle || !light.visible || light.lodLevel != activeVehicleLod ||
@@ -96,8 +96,8 @@ void Renderer::DrawHeadlightPass(vk::DrawState &ds, const FrameContext &frame, c
     std::vector<const sandbox::PhysicsSandboxRenderInstance *> receivers;
     for (const auto *instance : list) {
         if (instance->dynamicVehicle || instance->dynamicCloud ||
-            instance->materialIndex >= materialModes_.size()) continue;
-        if (!NativeHeadlightReceiverMode(materialModes_[instance->materialIndex])) continue;
+            instance->materialIndex >= materials_.modes.size()) continue;
+        if (!NativeHeadlightReceiverMode(materials_.modes[instance->materialIndex])) continue;
         if (!frame.visibility.VisibleMipsActive(*instance) || !inFrustum(*instance)) continue;
         receivers.push_back(instance);
     }
@@ -116,7 +116,7 @@ void Renderer::DrawHeadlightPass(vk::DrawState &ds, const FrameContext &frame, c
     // The additive receivers draw with black fog (a fogged term); the
     // redrawn glass with the scene's.
     const auto redrawn = [&](const sandbox::PhysicsSandboxRenderInstance *instance) {
-        return materialModes_[instance->materialIndex] == 32;
+        return materials_.modes[instance->materialIndex] == 32;
     };
     for (const auto *instance : receivers) if (!redrawn(instance)) DrawInstance(*instance, MainState(), frame);
     if (frame.fog.enabled) ds.SetFloats(worldProgram_.nativeFogColorSlot, frame.fog.packedColor.data(), 3u, 1);

@@ -23,7 +23,7 @@ void Renderer::DumpShadowMaps(const char *path) {
          cascade < ShadowCascadeCount; ++cascade) {
         const std::size_t sourceSize = cascade == 0u ? baseWorldShadowMapSize_ : 1280u;
         std::vector<float> depth(sourceSize * sourceSize, 1.0f);
-        const auto texels = gpu_->Read(gpu_->ImageOf(shadowDepthTextures_[cascade]), 0u, 0u, 0, 0,
+        const auto texels = gpu_->Read(gpu_->ImageOf(shadow_.depthTextures[cascade]), 0u, 0u, 0, 0,
                                        static_cast<std::uint32_t>(sourceSize),
                                        static_cast<std::uint32_t>(sourceSize), VK_IMAGE_ASPECT_DEPTH_BIT);
         for (std::size_t texel = 0u; texel < depth.size(); ++texel) {

@@ -24,15 +24,15 @@ namespace sandbox = forevervalidator::experimental;
 // their recordings into the VDep target, then its gutter passes.
 void Renderer::RecordVdepCapture(vk::DrawState &ds, const FrameContext &frame, ResidentWindowFrame &residentFrame,
                                  bool disableVdepCulling) {
-    gpu_->SetTarget(TextureTarget(*gpu_, vdepColorTexture_, vdepDepthTexture_));
+    gpu_->SetTarget(TextureTarget(*gpu_, vdep_.colorTexture, vdep_.depthTexture));
     // The window's commands written by the GPU, before its pass.
     if (gpu_->CurrentPass() == nullptr && gpu_->GetDevice().Capabilities().bufferDeviceAddress) {
-        if (!residentVdepCommands_) residentVdepCommands_ = std::make_unique<vk::ResidentCommands>(*gpu_);
-        residentVdepCommands_->Reserve();
+        if (!resident_.vdepCommands) resident_.vdepCommands = std::make_unique<vk::ResidentCommands>(*gpu_);
+        resident_.vdepCommands->Reserve();
     }
-    ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(vdepTargetWidth_), static_cast<float>(vdepTargetHeight_));
+    ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(vdep_.targetWidth), static_cast<float>(vdep_.targetHeight));
     ds.UseProgram(worldProgram_.program.get());
-    ds.Set(worldProgram_.inverseViewportSlot, 1.0f / static_cast<float>(vdepTargetWidth_), 1.0f / static_cast<float>(vdepTargetHeight_));
+    ds.Set(worldProgram_.inverseViewportSlot, 1.0f / static_cast<float>(vdep_.targetWidth), 1.0f / static_cast<float>(vdep_.targetHeight));
     ds.Scissor(false);
     ds.ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     ds.ClearDepthStencil(true, 1.0f);
@@ -43,16 +43,16 @@ void Renderer::RecordVdepCapture(vk::DrawState &ds, const FrameContext &frame, R
     // The instances the capture's filters keep are the window's master
     // list, drawn from its recordings (as the main window), those the
     // camera may see (FOREVERVIEWER_NO_VDEP_CULLING: all).
-    const std::array<std::uint64_t, 5> key{classifiedGeneration_, vdepVisibleFilters_[0], vdepVisibleFilters_[1],
-                                           vdepVisibleFilters_[2], vdepVisibleFilters_[3]};
-    if (key != vdepMasterKey_) {
-        vdepMaster_.clear();
-        for (const auto *instance : classifiedLists_.worldOpaque) {
-            if (foreverviewer::NativeVDepInstanceVisible(vdepVisibleFilters_, instance->visibleId,
-                                                         instance->shaderVisibleId)) vdepMaster_.push_back(instance);
+    const std::array<std::uint64_t, 5> key{lists_.classifiedGeneration, vdep_.visibleFilters[0], vdep_.visibleFilters[1],
+                                           vdep_.visibleFilters[2], vdep_.visibleFilters[3]};
+    if (key != resident_.vdepMasterKey) {
+        resident_.vdepMaster.clear();
+        for (const auto *instance : lists_.classifiedLists.worldOpaque) {
+            if (foreverviewer::NativeVDepInstanceVisible(vdep_.visibleFilters, instance->visibleId,
+                                                         instance->shaderVisibleId)) resident_.vdepMaster.push_back(instance);
         }
-        vdepMasterKey_ = key;
-        ++vdepMasterVersion_;
+        resident_.vdepMasterKey = key;
+        ++resident_.vdepMasterVersion;
     }
     // (Its test is a box's alone: the GPU's, as the main window's.)
     const auto vdepVisible = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
@@ -63,29 +63,29 @@ void Renderer::RecordVdepCapture(vk::DrawState &ds, const FrameContext &frame, R
         return !disableVdepCulling && index < instanceFrustumBoxes_.size() &&
                 instanceFrustumBoxes_[index].kind == InstanceFrustumBox::Box;
     };
-    DrawResidentMain(residentFrame, residentVdep_, MainState(), vdepMasterVersion_, residentVdepCommands_.get(), true, vdepMaster_,
+    DrawResidentMain(residentFrame, resident_.vdep, MainState(), resident_.vdepMasterVersion, resident_.vdepCommands.get(), true, resident_.vdepMaster,
                      vdepVisible, [](const sandbox::PhysicsSandboxRenderInstance &) { return true; }, vdepBoxed,
                      false, &frame.camera.scenePlanes, nullptr, nullptr);
     frame.pass.vdepCapture = false;
-    if (vdepGutterPassCount_ != 0u) {
+    if (vdep_.gutterPassCount != 0u) {
         const bool cullEnabled = ds.CullEnabled();
         ds.CullEnable(false);
         ds.DepthTest(false);
         ds.DepthWrite(false);
         ds.UseProgram(vdepGutterProgram_.program.get());
-        ds.Vertices() = skyVertexInput_;
+        ds.Vertices() = geometry_.skyVertexInput;
         ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-        for (unsigned int pass = 0u; pass < vdepGutterPassCount_; ++pass) {
-            gpu_->SetTarget(TextureTarget(*gpu_, vdepGutterTexture_, vdepDepthTexture_));
-            ds.SetTexture(vdepGutterProgram_.sourceSlot, vdepColorTexture_);
+        for (unsigned int pass = 0u; pass < vdep_.gutterPassCount; ++pass) {
+            gpu_->SetTarget(TextureTarget(*gpu_, vdep_.gutterTexture, vdep_.depthTexture));
+            ds.SetTexture(vdepGutterProgram_.sourceSlot, vdep_.colorTexture);
             ds.Draw(3u);
-            std::swap(vdepColorTexture_, vdepGutterTexture_);
+            std::swap(vdep_.colorTexture, vdep_.gutterTexture);
         }
         if (cullEnabled) ds.CullEnable(true);
         ds.DepthTest(true);
         ds.DepthWrite(true);
     }
-    gpu_->SetTarget(TextureTarget(*gpu_, sceneColorTexture_, sceneDepthTexture_));
+    gpu_->SetTarget(TextureTarget(*gpu_, targets_.sceneColorTexture, targets_.sceneDepthTexture));
     ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(frame.width), static_cast<float>(frame.height));
     ds.UseProgram(worldProgram_.program.get());
     ds.Set(worldProgram_.inverseViewportSlot, 1.0f / static_cast<float>(frame.width), 1.0f / static_cast<float>(frame.height));

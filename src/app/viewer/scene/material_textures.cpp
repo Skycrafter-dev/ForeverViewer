@@ -46,7 +46,7 @@ void Renderer::UploadSceneTexture(std::uint32_t index) {
     }
     texture.name = UploadSceneTextureRgba(*gpu_, source, true, "scene texture");
     if (texture.name != 0u && source.width > 64u && source.height > 64u) {
-        gpu_->Tex(texture.name).baseLevel = static_cast<std::uint32_t>(static_cast<std::int32_t>(textureMipSkipCount_));
+        gpu_->Tex(texture.name).baseLevel = static_cast<std::uint32_t>(static_cast<std::int32_t>(options_.textureMipSkipCount));
     }
 }
 
@@ -130,7 +130,7 @@ int Renderer::UploadBitmapResource(MaterialUpload &materials, const sandbox::Phy
     const bool anisotropic =
             (NativeWorldUsesAnisotropicSampler(bitmap.archivedSamplerFlags) ||
              nativeCoastRoadAnisotropy) &&
-            anisotropicSampleCount_ > 1u;
+            options_.anisotropicSampleCount > 1u;
     const bool dx9FilterModeAnisotropic =
             NativeWorldUsesAnisotropicSampler(bitmap.archivedSamplerFlags);
     const bool normalFromHeight = NativeHeightNormal::Usage(bitmap.archivedFlags4c & 255u);

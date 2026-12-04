@@ -19,31 +19,31 @@ void Renderer::SelectMipLevels(const FrameCamera &frameCamera, const FrameSchedu
     mips.freshPackedAlphas.assign(scene_->mipSelectors.size(), 1.0f);
     // Selectors write their own entries in parallel: bytes, not bits.
     mips.hasFreshPackedAlpha.assign(scene_->mipSelectors.size(), 0u);
-    freshPackedMipDepths_.assign(scene_->mipSelectors.size(), 0u);
+    mipPacked_.freshPackedMipDepths.assign(scene_->mipSelectors.size(), 0u);
     // The packed records and selectors of the scene's mips, the same from
     // frame to frame.
-    if (mipPackedScene_ != scene_.get() || mipPackedRecords_.size() != scene_->mipSelectors.size()) {
-        mipPackedScene_ = scene_.get();
-        mipPackedRecords_.assign(scene_->mipSelectors.size(), nullptr);
-        mipPackedSelectors_.assign(scene_->mipSelectors.size(), 0u);
-        for (const auto &cell : worldMipRefreshCells_) {
+    if (mipPacked_.scene != scene_.get() || mipPacked_.records.size() != scene_->mipSelectors.size()) {
+        mipPacked_.scene = scene_.get();
+        mipPacked_.records.assign(scene_->mipSelectors.size(), nullptr);
+        mipPacked_.selectors.assign(scene_->mipSelectors.size(), 0u);
+        for (const auto &cell : mipPacked_.worldMipRefreshCells) {
             if (!cell.supported) continue;
             for (const auto &record : cell.records) {
-                if (record.selectorIndex < mipPackedRecords_.size())
-                    mipPackedRecords_[record.selectorIndex] = &record;
+                if (record.selectorIndex < mipPacked_.records.size())
+                    mipPacked_.records[record.selectorIndex] = &record;
             }
         }
         for (const auto &object : scene_->vpackerObjects) {
             if (object.mipRecord &&
-                object.mipSelectorIndex < mipPackedSelectors_.size()) {
-                mipPackedSelectors_[object.mipSelectorIndex] = 1u;
+                object.mipSelectorIndex < mipPacked_.selectors.size()) {
+                mipPacked_.selectors[object.mipSelectorIndex] = 1u;
             }
         }
-        mipSourceRequirements_.clear();
-        mipSourceRequirements_.reserve(scene_->instances.size());
+        mipPacked_.mipSourceRequirements.clear();
+        mipPacked_.mipSourceRequirements.reserve(scene_->instances.size());
         for (const auto &instance : scene_->instances)
-            mipSourceRequirements_.push_back(instance.materialIndex < materialPreparedShaderRequirements_.size()
-                    ? materialPreparedShaderRequirements_[instance.materialIndex] : std::nullopt);
+            mipPacked_.mipSourceRequirements.push_back(instance.materialIndex < materials_.preparedShaderRequirements.size()
+                    ? materials_.preparedShaderRequirements[instance.materialIndex] : std::nullopt);
         // The collection's resolved providers read them.
         worldBaseFrameCache_ = {};
     }
@@ -53,18 +53,18 @@ void Renderer::SelectMipLevels(const FrameCamera &frameCamera, const FrameSchedu
     mips.projectionFactor = frameCamera.frustum[4];
     const GmVec4 &mipNearPlane = mips.nearPlane;
     const float mipProjectionFactor = mips.projectionFactor;
-    NativeVpackerMarkFreshMipSelectors(worldMipRefreshCells_,
+    NativeVpackerMarkFreshMipSelectors(mipPacked_.worldMipRefreshCells,
                                        {mipNearPlane.x, mipNearPlane.y, mipNearPlane.z, mipNearPlane.w},
-                                       mipProjectionFactor, treeMipScaleZ_, freshPackedMipDepths_);
+                                       mipProjectionFactor, options_.treeMipScaleZ, mipPacked_.freshPackedMipDepths);
     // The selectors of supported cells, which take their last level unless
     // fresh (made once per scene).
-    if (mipCellSelectorsScene_ != scene_.get() || mipCellSelectors_.size() != scene_->mipSelectors.size()) {
-        mipCellSelectorsScene_ = scene_.get();
-        mipCellSelectors_.assign(scene_->mipSelectors.size(), 0u);
-        for (const auto &cell : worldMipRefreshCells_) {
+    if (mipPacked_.mipCellSelectorsScene != scene_.get() || mipPacked_.mipCellSelectors.size() != scene_->mipSelectors.size()) {
+        mipPacked_.mipCellSelectorsScene = scene_.get();
+        mipPacked_.mipCellSelectors.assign(scene_->mipSelectors.size(), 0u);
+        for (const auto &cell : mipPacked_.worldMipRefreshCells) {
             if (!cell.supported) continue;
             for (const auto selectorIndex : cell.selectorIndices) {
-                if (selectorIndex < mipCellSelectors_.size()) mipCellSelectors_[selectorIndex] = 1u;
+                if (selectorIndex < mipPacked_.mipCellSelectors.size()) mipPacked_.mipCellSelectors[selectorIndex] = 1u;
             }
         }
     }
@@ -75,13 +75,13 @@ void Renderer::SelectMipLevels(const FrameCamera &frameCamera, const FrameSchedu
     for (std::size_t selectorIndex = firstSelector;
          selectorIndex < lastSelector; ++selectorIndex) {
         const auto &selector = scene_->mipSelectors[selectorIndex];
-        const auto *packedRecord = mipPackedRecords_[selectorIndex];
+        const auto *packedRecord = mipPacked_.records[selectorIndex];
         const std::size_t levelCount = selector.levelFarDistances.size();
         // CellCullAndRenderObjects dispatches physical low members of
         // supported cells on the broad all-low path without writing
         // selector state: their last level, but for those fresh.
-        if (forcedMipLevel == nullptr && mipCellSelectors_[selectorIndex] != 0u &&
-            freshPackedMipDepths_[selectorIndex] == 0u && levelCount != 0u) {
+        if (forcedMipLevel == nullptr && mipPacked_.mipCellSelectors[selectorIndex] != 0u &&
+            mipPacked_.freshPackedMipDepths[selectorIndex] == 0u && levelCount != 0u) {
             mips.active[selectorIndex] = static_cast<std::uint32_t>(levelCount - 1u);
             continue;
         }
@@ -98,7 +98,7 @@ void Renderer::SelectMipLevels(const FrameCamera &frameCamera, const FrameSchedu
                     {packedRecord->halfExtents[0], packedRecord->halfExtents[1],
                      packedRecord->halfExtents[2]},
                     mipNearPlane);
-        } else if (mipPackedSelectors_[selectorIndex] && selector.hasAlignedBounds) {
+        } else if (mipPacked_.selectors[selectorIndex] && selector.hasAlignedBounds) {
             minimumDepth = PackedPlugTreeVisualMipMinimumDepth(
                     {selector.boundsCenter.x, selector.boundsCenter.y,
                      selector.boundsCenter.z},
@@ -119,15 +119,15 @@ void Renderer::SelectMipLevels(const FrameCamera &frameCamera, const FrameSchedu
             }
         }
         mips.active[selectorIndex] = SelectPlugTreeVisualMipLevel(
-                selector.levelFarDistances, minimumDepth, treeMipScaleZ_,
+                selector.levelFarDistances, minimumDepth, options_.treeMipScaleZ,
                 mipProjectionFactor);
         if (packedRecord != nullptr &&
-            freshPackedMipDepths_[selectorIndex]) {
+            mipPacked_.freshPackedMipDepths[selectorIndex]) {
             // CellAreAllMipLow updates even a low-level selector after its
             // broad test fails. Preserve unsupported/stale cases separately.
             const float projectedDepth = minimumDepth * mipProjectionFactor;
             mips.freshPackedAlphas[selectorIndex] = PlugTreeVisualMipAlpha(
-                    treeMipScaleZ_ * projectedDepth,
+                    options_.treeMipScaleZ * projectedDepth,
                     selector.levelFarDistances.front());
             mips.hasFreshPackedAlpha[selectorIndex] = 1u;
         }
@@ -140,12 +140,12 @@ void Renderer::SelectMipLevels(const FrameCamera &frameCamera, const FrameSchedu
     }
     });
     mips.main = mips.active;
-    if (worldMipRuntime_ && forcedMipLevel == nullptr) {
+    if (mipPacked_.worldMipRuntime && forcedMipLevel == nullptr) {
         const NativeWorldMipRefreshState state{0u,
                 {mipNearPlane.x, mipNearPlane.y, mipNearPlane.z, mipNearPlane.w},
-                mipProjectionFactor, treeMipScaleZ_};
-        auto frame = CollectNativeWorldBaseFrame(*worldPlaneCullScene_, *worldMipRuntime_,
-                {frameCamera.worldPlanes.begin(), frameCamera.worldPlanes.end()}, 0u, false, state, mipSourceRequirements_,
+                mipProjectionFactor, options_.treeMipScaleZ};
+        auto frame = CollectNativeWorldBaseFrame(*worldPlaneCullScene_, *mipPacked_.worldMipRuntime,
+                {frameCamera.worldPlanes.begin(), frameCamera.worldPlanes.end()}, 0u, false, state, mipPacked_.mipSourceRequirements,
                 worldBaseFrameCache_, [&](std::size_t count, const auto &job) {
                     scheduler.Chunks(count, 1u, [&](std::size_t, std::size_t first, std::size_t last) {
                         for (std::size_t at = first; at < last; ++at) job(at);
@@ -154,7 +154,7 @@ void Renderer::SelectMipLevels(const FrameCamera &frameCamera, const FrameSchedu
         mips.mainFrame = std::move(frame.mips);
         mips.mainWorldDraws = std::move(frame.draws);
         for (std::size_t index = 0; index < mips.main.size(); ++index)
-            if (worldMipRuntime_->registered[index]) mips.main[index] = mips.mainFrame->levels[index];
+            if (mipPacked_.worldMipRuntime->registered[index]) mips.main[index] = mips.mainFrame->levels[index];
     }
 }
 

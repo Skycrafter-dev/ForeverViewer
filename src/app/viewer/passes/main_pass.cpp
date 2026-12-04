@@ -46,15 +46,15 @@ namespace sandbox = forevervalidator::experimental;
 // whole (as programs): opaque, transparent, additive, alpha additive.
 void Renderer::DrawBackground(vk::DrawState &ds, const FrameContext &frame) {
     const auto everyInstance = [](const sandbox::PhysicsSandboxRenderInstance &) { return true; };
-    DrawVisibleAfter(frame, classifiedLists_.backgroundOpaque, everyInstance, [](auto &, const auto &) {});
+    DrawVisibleAfter(frame, lists_.classifiedLists.backgroundOpaque, everyInstance, [](auto &, const auto &) {});
     ds.BlendEnable(true);
     ds.DepthWrite(false);
     ds.BlendFunc(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
-    DrawVisibleAfter(frame, classifiedLists_.backgroundTransparent, everyInstance, [](auto &, const auto &) {});
+    DrawVisibleAfter(frame, lists_.classifiedLists.backgroundTransparent, everyInstance, [](auto &, const auto &) {});
     ds.BlendFunc(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE);
-    DrawVisibleAfter(frame, classifiedLists_.backgroundAdditive, everyInstance, [](auto &, const auto &) {});
+    DrawVisibleAfter(frame, lists_.classifiedLists.backgroundAdditive, everyInstance, [](auto &, const auto &) {});
     ds.BlendFunc(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE);
-    DrawVisibleAfter(frame, classifiedLists_.backgroundAlphaAdditive, everyInstance, [](auto &, const auto &) {});
+    DrawVisibleAfter(frame, lists_.classifiedLists.backgroundAlphaAdditive, everyInstance, [](auto &, const auto &) {});
     ds.BlendEnable(false);
     ds.DepthWrite(true);
 }
@@ -74,18 +74,18 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
     // which covers it whole (opaque materials neither blend nor skip their
     // depth writes; the sky before them writes no depth).
     const bool backgroundAfterOpaque = reorderBackground &&
-            !(classifiedLists_.backgroundOpaque.empty() && classifiedLists_.backgroundTransparent.empty() && classifiedLists_.backgroundAdditive.empty() &&
-              classifiedLists_.backgroundAlphaAdditive.empty());
+            !(lists_.classifiedLists.backgroundOpaque.empty() && lists_.classifiedLists.backgroundTransparent.empty() && lists_.classifiedLists.backgroundAdditive.empty() &&
+              lists_.classifiedLists.backgroundAlphaAdditive.empty());
     PrepareMainViewCulling(mainCulling, frame, frame.scheduler, residentFrame.residentGpuItems);
     // The opaque instances the native world binding leaves to this pass,
     // the same from frame to frame; those visible now draw. Each test
     // touches only its own instance's entries, so workers make them.
-    if (mainOpaqueInput_ != classifiedLists_.worldOpaque) {
-        mainOpaqueInput_ = classifiedLists_.worldOpaque;
-        ++mainOpaqueVersion_;
-        mainOpaqueMaster_.clear();
-        for (const sandbox::PhysicsSandboxRenderInstance *instance : classifiedLists_.worldOpaque) {
-            if (NativeWorldBinding(*instance) == nullptr) mainOpaqueMaster_.push_back(instance);
+    if (resident_.mainOpaqueInput != lists_.classifiedLists.worldOpaque) {
+        resident_.mainOpaqueInput = lists_.classifiedLists.worldOpaque;
+        ++resident_.mainOpaqueVersion;
+        resident_.mainOpaqueMaster.clear();
+        for (const sandbox::PhysicsSandboxRenderInstance *instance : lists_.classifiedLists.worldOpaque) {
+            if (NativeWorldBinding(*instance) == nullptr) resident_.mainOpaqueMaster.push_back(instance);
         }
     }
     const auto mainOpaqueVisible = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
@@ -113,14 +113,14 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
     // quality 5. A mood without its own CHmsAmbientOcc takes the defaults
     // (Bay and Coast draw OccZCmp with radius 0.024); a mood lit by a
     // light-map pack (Stadium) draws none.
-    const bool deferredOcclusion = deferredImageSpace_ && !frame.worldGpuCulling && deferredDepthTexture_ != 0u &&
-            particleViewportShadowQuality_ >= 5u && moodAmbientSettings_.lightMapPackPath.empty() &&
-            worldShadowMapsEnabled_ && directionalLightCastsShadows_ && !lowSunWithoutWorldShadows_;
+    const bool deferredOcclusion = deferred_.imageSpace && !frame.worldGpuCulling && deferred_.depthTexture != 0u &&
+            options_.particleViewportShadowQuality >= 5u && mood_.ambientSettings.lightMapPackPath.empty() &&
+            options_.worldShadowMapsEnabled && mood_.directionalLightCastsShadows && !lowSunWithoutWorldShadows_;
     if (deferredOcclusion) {
         // The main window's instances from their own recordings.
         const auto drawMainWindow = [&] {
-            DrawResidentMain(residentFrame, residentDeferred_, MainState(), deferredMasterVersion_, residentDeferredCommands_.get(),
-                             true, deferredMaster_, mainOpaqueVisible, mainOpaqueVisibleButBox, mainOpaqueBoxed,
+            DrawResidentMain(residentFrame, resident_.deferred, MainState(), resident_.deferredMasterVersion, resident_.deferredCommands.get(),
+                             true, resident_.deferredMaster, mainOpaqueVisible, mainOpaqueVisibleButBox, mainOpaqueBoxed,
                              !mainCulling.disableScene && !mainCulling.disableFence, &frame.camera.scenePlanes,
                              &mainCulling.worldPlaneVisibility, mainCulling.lazyBranches ? nullptr : &mainCulling.highMipBranchRejected);
         };
@@ -130,13 +130,13 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
     // background may begin it).
     if (gpu_->CurrentPass() == nullptr &&
         gpu_->GetDevice().Capabilities().bufferDeviceAddress) {
-        if (!residentCommands_) residentCommands_ = std::make_unique<vk::ResidentCommands>(*gpu_);
-        residentCommands_->Reserve();
+        if (!resident_.commands) resident_.commands = std::make_unique<vk::ResidentCommands>(*gpu_);
+        resident_.commands->Reserve();
         // (And the additive window's.)
-        if (!residentAdditive_.commands) residentAdditive_.commands = std::make_unique<vk::ResidentCommands>(*gpu_);
-        residentAdditive_.commands->Reserve();
-        if (!residentSorted_.commands) residentSorted_.commands = std::make_unique<vk::ResidentCommands>(*gpu_);
-        residentSorted_.commands->Reserve();
+        if (!resident_.additive.commands) resident_.additive.commands = std::make_unique<vk::ResidentCommands>(*gpu_);
+        resident_.additive.commands->Reserve();
+        if (!resident_.sorted.commands) resident_.sorted.commands = std::make_unique<vk::ResidentCommands>(*gpu_);
+        resident_.sorted.commands->Reserve();
     }
     if (backgroundAfterOpaque) {
         ds.BlendEnable(false);
@@ -200,7 +200,7 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
         if (!occluderStart_) occluderStart_ = std::make_unique<vk::DrawState>(*gpu_);
         occluderStart_->KeepValuesOf(main);
         gpu_->DepthOnly(&occluderRule_);
-        DrawVisibleAfter(frame, mainOpaqueMaster_, [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
+        DrawVisibleAfter(frame, resident_.mainOpaqueMaster, [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
             return !MainWorldGeometryRejected(mainCulling, frame, instance) &&
                     !OutsideSceneFrustum(frame, &instance, mainCulling.disableScene, !mainCulling.disableFence) && large(instance);
         }, [](auto &, const auto &) {});
@@ -213,7 +213,7 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
         ds.StencilFunction(VK_COMPARE_OP_ALWAYS, 1, 0xffu);
         ds.StencilOperation(VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE);
     }
-    DrawResidentMain(residentFrame, residentMain_, MainState(), mainOpaqueVersion_, residentCommands_.get(), true, mainOpaqueMaster_,
+    DrawResidentMain(residentFrame, resident_.main, MainState(), resident_.mainOpaqueVersion, resident_.commands.get(), true, resident_.mainOpaqueMaster,
                      mainOpaqueVisible,
                      mainOpaqueVisibleButBox, mainOpaqueBoxed, !mainCulling.disableScene && !mainCulling.disableFence,
                      &frame.camera.scenePlanes,
@@ -233,26 +233,26 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
     }
     // Custom +412 follows opaque geometry and precedes +415. Visibility is
     // decided before qsort: even an invisible equal-key entry changes ties.
-    drawFrameLists_.worldSpecial412.erase(std::remove_if(drawFrameLists_.worldSpecial412.begin(), drawFrameLists_.worldSpecial412.end(),
+    lists_.drawFrameLists.worldSpecial412.erase(std::remove_if(lists_.drawFrameLists.worldSpecial412.begin(), lists_.drawFrameLists.worldSpecial412.end(),
             [&](const auto &entry) {
                 const auto &instance = scene_->instances[entry.instanceIndex];
                 return !frame.visibility.DrawEligible(instance, true) || MainWorldGeometryRejected(mainCulling, frame, instance);
-            }), drawFrameLists_.worldSpecial412.end());
-    SortNativeSpecialShaderQueue(drawFrameLists_.worldSpecial412);
-    if (!drawFrameLists_.worldSpecial412.empty()) {
+            }), lists_.drawFrameLists.worldSpecial412.end());
+    SortNativeSpecialShaderQueue(lists_.drawFrameLists.worldSpecial412);
+    if (!lists_.drawFrameLists.worldSpecial412.empty()) {
         const VkCompareOp previousDepthFunction = ds.DepthCompareOp();
         const bool previousDepthWrite = ds.DepthWriteEnabled();
         frame.pass.nativeWorld = true;
-        drawFrameLists_.windowInstances.clear();
-        for (const auto &entry : drawFrameLists_.worldSpecial412) {
-            drawFrameLists_.windowInstances.push_back(&scene_->instances[entry.instanceIndex]);
+        lists_.drawFrameLists.windowInstances.clear();
+        for (const auto &entry : lists_.drawFrameLists.worldSpecial412) {
+            lists_.drawFrameLists.windowInstances.push_back(&scene_->instances[entry.instanceIndex]);
         }
-        DrawInstances(frame, drawFrameLists_.windowInstances);
+        DrawInstances(frame, lists_.drawFrameLists.windowInstances);
         frame.pass.nativeWorld = false;
         ds.DepthCompare(previousDepthFunction);
         ds.DepthWrite(previousDepthWrite);
     }
-    if (directionalBodyEnabled_ && moonFlareTexture_ != 0u) {
+    if (mood_.directionalBodyEnabled && sceneTextures_.moonFlareTexture != 0u) {
         DrawDirectionalBody(ds, frame);
     }
     // Native +415 precedes ShadowRender and writes depth without blending.
@@ -261,11 +261,11 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
     // World cell/object and tree-box rejection precedes RenderVisual's choice
     // of delayed queue, so output-alpha providers share these geometry gates.
     frame.pass.nativeWorld = true;
-    drawFrameLists_.windowInstances.clear();
-    for (const auto *instance : drawFrameLists_.worldOutputAlpha) {
-        if (!MainWorldGeometryRejected(mainCulling, frame, *instance)) drawFrameLists_.windowInstances.push_back(instance);
+    lists_.drawFrameLists.windowInstances.clear();
+    for (const auto *instance : lists_.drawFrameLists.worldOutputAlpha) {
+        if (!MainWorldGeometryRejected(mainCulling, frame, *instance)) lists_.drawFrameLists.windowInstances.push_back(instance);
     }
-    DrawInstances(frame, drawFrameLists_.windowInstances);
+    DrawInstances(frame, lists_.drawFrameLists.windowInstances);
     frame.pass.nativeWorld = false;
     ds.BlendEnable(false);
     ds.DepthWrite(true);
@@ -284,15 +284,15 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
                                                      const std::vector<LiveVehicleShadow> &liveVehicleShadows) {
     // Keep auxiliary views and projected receivers on their existing paths.
     // Only the main-camera distance phase admits normalized-opacity draws.
-    drawFrameLists_.transparent.insert(drawFrameLists_.transparent.end(), drawFrameLists_.worldDistance.begin(), drawFrameLists_.worldDistance.end());
+    lists_.drawFrameLists.transparent.insert(lists_.drawFrameLists.transparent.end(), lists_.drawFrameLists.worldDistance.begin(), lists_.drawFrameLists.worldDistance.end());
     // Retain legacy sort inputs so moving the proven +415 draws does not
     // also permute unrelated equal-distance legacy entries. Skip their
     // duplicate draw below; reflection/refraction keep their existing path.
     // The transparent instances' geometry tests (the queues below ask them
     // in order), made on the workers first: each instance's result and the
     // branches it reads are memoized, the same whoever asks first.
-    frame.scheduler.Chunks(drawFrameLists_.transparent.size(), 64u, [&](std::size_t, std::size_t first, std::size_t last) {
-        for (std::size_t index = first; index < last; ++index) (void)MainWorldGeometryRejected(mainCulling, frame, *drawFrameLists_.transparent[index]);
+    frame.scheduler.Chunks(lists_.drawFrameLists.transparent.size(), 64u, [&](std::size_t, std::size_t first, std::size_t last) {
+        for (std::size_t index = first; index < last; ++index) (void)MainWorldGeometryRejected(mainCulling, frame, *lists_.drawFrameLists.transparent[index]);
     });
     // The queues' preparation below is side steps (see FrameSideWork),
     // added in the order they ran in before: they run while the vehicle
@@ -303,11 +303,11 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
     // depends on their order.)
     std::vector<NativeDeferredRealProvider> mainRealProviders;
     std::vector<NativeDeferredRealKey> mainRealQueue;
-    std::vector<std::uint8_t> &mainRealSelected = mainRealSelected_;
+    std::vector<std::uint8_t> &mainRealSelected = lists_.mainRealSelected;
     bool mainRealSupported = false;
     // What the steps read and write (FOREVERVIEWER_SIDE_WORK=check runs
     // them again on copies).
-    MainQueueLists queueLists{&drawFrameLists_.transparent, &drawFrameLists_.clouds, &mainRealSelected, &mainRealEligible_, &mainRealProviders,
+    MainQueueLists queueLists{&lists_.drawFrameLists.transparent, &lists_.drawFrameLists.clouds, &mainRealSelected, &lists_.mainRealEligible, &mainRealProviders,
                               &mainRealQueue, &mainRealSupported};
     const auto cullClouds = [&] { CullClouds(frame, queueLists, cloudCull); };
     const auto findRealEligible = [&] { FindRealEligible(frame, queueLists, mainCulling); };
@@ -320,8 +320,8 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
     const bool sideCheck = FrameSideWork::Check();
     MainQueueStore checkStore;
     if (sideCheck) {
-        checkStore.transparent = drawFrameLists_.transparent;
-        checkStore.clouds = drawFrameLists_.clouds;
+        checkStore.transparent = lists_.drawFrameLists.transparent;
+        checkStore.clouds = lists_.drawFrameLists.clouds;
     }
     sideWork.Add(cullClouds);
     sideWork.Add(findRealEligible);
@@ -342,11 +342,11 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
         ds.DepthWrite(true);
         ds.DepthCompare(VK_COMPARE_OP_LESS);
         ds.UseProgram(vehicleShadowPrograms_.blurProgram.get());
-        ds.Vertices() = vehicleShadowVertexInput_;
+        ds.Vertices() = vehicleShadow_.vertexInput;
         ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
         ds.Viewport(0.0f, 0.0f, static_cast<float>(ShadowSize), static_cast<float>(ShadowSize));
     }
-    gpu_->SetTarget(TextureTarget(*gpu_, sceneColorTexture_, sceneDepthTexture_));
+    gpu_->SetTarget(TextureTarget(*gpu_, targets_.sceneColorTexture, targets_.sceneDepthTexture));
     // The scene pass culls its batched world draws on the GPU (recorded
     // before the pass begins, so only when it has not begun yet).
     if (frame.worldGpuCulling && gpu_->CurrentPass() == nullptr) gpu_->CullNextPass();
@@ -401,9 +401,9 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
     const bool lateVehicleShadows = headlightPass && CACHED_GETENV("FOREVERVIEWER_EARLY_VEHICLE_SHADOWS") == nullptr;
     const auto drawVehicleShadows = [&](int part) {
         VehicleShadowsFrame vehicleShadowsFrame{frame, liveVehicleShadows};
-        vehicleShadowsPart_ = part;
+        vehicleShadow_.sPart = part;
         DrawVehicleShadows(vehicleShadowsFrame);
-        vehicleShadowsPart_ = 0;
+        vehicleShadow_.sPart = 0;
     };
     drawVehicleShadows(lateVehicleShadows ? 1 : 0);
     if (frame.profile != nullptr) frame.profile->Mark("vehicle-shadows");
@@ -439,10 +439,10 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
     // backbuffer through the ordinary textured queue. The replay submission
     // can therefore replace an exactly coincident player pose: drawn in
     // order.
-    DrawInstancesAfter(frame, drawFrameLists_.vehicleOpaque, [](vk::DrawState &, const auto &) {}, InstanceRecording::VehicleChunkDraws);
+    DrawInstancesAfter(frame, lists_.drawFrameLists.vehicleOpaque, [](vk::DrawState &, const auto &) {}, InstanceRecording::VehicleChunkDraws);
     frame.pass.localVehicleCamera = false;
     ds.DepthCompare(VK_COMPARE_OP_LESS);
-    if (!hasVehicleVisual_) {
+    if (!vehicle_.hasVehicleVisual) {
         DrawVehicle(frame.state, glm::value_ptr(frame.camera.viewProjection));
     }
     ds.DepthCompare(VK_COMPARE_OP_LESS_OR_EQUAL);
@@ -452,7 +452,7 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
     // opaque surface before it blends.
     // Depth only: its readers (warp glass, the fog target's depth tests)
     // never test or read stencil.
-    gpu_->CopyImage(gpu_->ImageOf(sceneDepthTexture_), 0u, 0u, 0, 0, gpu_->ImageOf(backgroundDepthTexture_), 0u, 0u,
+    gpu_->CopyImage(gpu_->ImageOf(targets_.sceneDepthTexture), 0u, 0u, 0, 0, gpu_->ImageOf(targets_.backgroundDepthTexture), 0u, 0u,
                     0, 0, static_cast<std::uint32_t>(frame.width), static_cast<std::uint32_t>(frame.height),
                     VK_IMAGE_ASPECT_DEPTH_BIT);
     ds.Set(worldProgram_.backgroundDepthReadySlot, true);
@@ -476,15 +476,15 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
     // Captured CloudsPC2 streams face the current presentation camera,
     // independently of the weather clock. Keep the frame's billboard axes.
     sideWork.Finish(sortCloudsStep);
-    drawFrameLists_.windowInstances.clear();
-    for (const sandbox::PhysicsSandboxRenderInstance *instance : drawFrameLists_.clouds) {
-        if (!mainRealSelected[instance - scene_->instances.data()]) drawFrameLists_.windowInstances.push_back(instance);
+    lists_.drawFrameLists.windowInstances.clear();
+    for (const sandbox::PhysicsSandboxRenderInstance *instance : lists_.drawFrameLists.clouds) {
+        if (!mainRealSelected[instance - scene_->instances.data()]) lists_.drawFrameLists.windowInstances.push_back(instance);
     }
-    DrawInstancesAfter(frame, drawFrameLists_.windowInstances, [&](auto &state, const sandbox::PhysicsSandboxRenderInstance &instance) {
-        if (instance.meshIndex < meshes_.size() &&
+    DrawInstancesAfter(frame, lists_.drawFrameLists.windowInstances, [&](auto &state, const sandbox::PhysicsSandboxRenderInstance &instance) {
+        if (instance.meshIndex < geometry_.meshes.size() &&
             instance.meshIndex < scene_->meshes.size() &&
-            !meshes_[instance.meshIndex].spritePositionStream) {
-            SortLegacySpriteMesh(state, &meshes_[instance.meshIndex], meshes_[instance.meshIndex].sprite,
+            !geometry_.meshes[instance.meshIndex].spritePositionStream) {
+            SortLegacySpriteMesh(state, &geometry_.meshes[instance.meshIndex], geometry_.meshes[instance.meshIndex].sprite,
                                  scene_->meshes[instance.meshIndex],
                                  frame.poses.Model(instance), frame.camera.forward,
                                  frame.camera.position, frame.spriteFrame);
@@ -507,8 +507,8 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
         const auto sameKeys = [](const NativeDeferredRealKey &a, const NativeDeferredRealKey &b) {
             return std::memcmp(&a.key, &b.key, sizeof a.key) == 0 && a.recordIndex == b.recordIndex;
         };
-        const char *differs = drawFrameLists_.transparent != checkStore.transparent ? "transparent order"
-                : drawFrameLists_.clouds != checkStore.clouds ? "clouds"
+        const char *differs = lists_.drawFrameLists.transparent != checkStore.transparent ? "transparent order"
+                : lists_.drawFrameLists.clouds != checkStore.clouds ? "clouds"
                 : mainRealSupported != checkStore.supported ? "real-key support"
                 : mainRealSelected != checkStore.selected ? "real-key selection"
                 : !std::equal(mainRealProviders.begin(), mainRealProviders.end(), checkStore.providers.begin(),
@@ -530,7 +530,7 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
         // Only the projector receivers' programs leave a reflection mask in
         // the alpha: the rest of the scene's is 0 there.
         if (lampReflections) ClearLampReflectionMask();
-        drawHeadlightPass(classifiedLists_.worldOpaque);
+        drawHeadlightPass(lists_.classifiedLists.worldOpaque);
         if (lampReflections) DrawLampReflections(frame.camera.viewProjection, frame.camera.position, frame.camera.right, frame.camera.up, frame.camera.forward);
         if (lateVehicleShadows) {
             vk::DrawState &shadowState = MainState();
@@ -539,7 +539,7 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
             shadowState.Restore(savedShadowState);
         }
         DrawTransparent(transparentFrame);
-        drawHeadlightPass(drawFrameLists_.transparent);
+        drawHeadlightPass(lists_.drawFrameLists.transparent);
     }
     if (splitTail) gpu_->EndPass();
     return {deferStandardParticles, deferVehicleMarks};

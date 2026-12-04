@@ -32,44 +32,44 @@ void Renderer::RecordParticlePresentations(vk::DrawState &ds, DrawProfile *const
         if (liveLightFromMapSaved) return;
         liveLightFromMapSaved = true;
         ResolveLightFromMapColors();
-        targetLightFromMapColors = vehicleParticleLightFromMapColors_;
+        targetLightFromMapColors = vehicleParticle_.lightFromMapColors;
         if (!frame.hasLightFromMap) return;
-        if (lightFromMapBackupTexture_ == 0u) {
+        if (lightFromMap_.backupTexture == 0u) {
             if (SideThread::OnSideThread()) throw std::runtime_error("A texture made on the side thread");
-            lightFromMapBackupTexture_ = CreateRenderTexture(
+            lightFromMap_.backupTexture = CreateRenderTexture(
                     *gpu_, VK_FORMAT_R8G8B8A8_UNORM, VehicleLightFromMapAtlasSize, VehicleLightFromMapAtlasSize,
                     VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, "light from map backup",
                     VehicleLightFromMapMipCount);
         }
         for (std::uint32_t level = 0u; level < VehicleLightFromMapMipCount; ++level) {
             const std::uint32_t size = VehicleLightFromMapAtlasSize >> level;
-            gpu_->CopyImage(gpu_->ImageOf(lightFromMapColorTexture_), level, 0u, 0, 0,
-                            gpu_->ImageOf(lightFromMapBackupTexture_), level, 0u, 0, 0, size, size);
+            gpu_->CopyImage(gpu_->ImageOf(lightFromMap_.colorTexture), level, 0u, 0, 0,
+                            gpu_->ImageOf(lightFromMap_.backupTexture), level, 0u, 0, 0, size, size);
         }
     };
     // VisualUpdateAsync reads the live LightFromMap object record before it
     // schedules particle births. Off-screen oracle presentation histories
     // arrive before their first render, so rebuild that record at each active
     // historical vehicle pose before releasing the corresponding sample.
-    vehicleParticleLightingPrepared_ = true;
+    vehicleParticle_.lightingPrepared = true;
     auto deferredPresentations =
             TakeVehicleParticlePresentationsAfterLighting(
-                    vehicleParticleLightingPrepared_,
-                    &deferredVehicleParticlePresentations_);
+                    vehicleParticle_.lightingPrepared,
+                    &vehicle_.deferredVehicleParticlePresentations);
     auto deferredEmitterPresentations =
             TakeVehicleParticlePresentationsAfterLighting(
-                    vehicleParticleLightingPrepared_,
-                    &deferredVehicleParticleEmitterPresentations_);
+                    vehicleParticle_.lightingPrepared,
+                    &vehicle_.deferredVehicleParticleEmitterPresentations);
     auto deferredDistanceReactivationDeferrals =
             TakeVehicleParticlePresentationsAfterLighting(
-                    vehicleParticleLightingPrepared_,
-                    &deferredVehicleParticleDistanceReactivationDeferrals_);
+                    vehicleParticle_.lightingPrepared,
+                    &vehicle_.deferredVehicleParticleDistanceReactivationDeferrals);
     auto deferredGeometryTimes = TakeVehicleParticlePresentationsAfterLighting(
-            vehicleParticleLightingPrepared_, &deferredVehicleParticleGeometryTimes_);
+            vehicleParticle_.lightingPrepared, &vehicle_.deferredVehicleParticleGeometryTimes);
     const std::size_t deferredPreparedDrawCount =
             TakeVehicleParticlePreparedDrawsAfterLighting(
-                    vehicleParticleLightingPrepared_,
-                    &deferredVehicleParticlePreparedDrawCount_);
+                    vehicleParticle_.lightingPrepared,
+                    &vehicle_.deferredVehicleParticlePreparedDrawCount);
     const auto hasActiveWheelEmitter = [&](const auto &presentation) {
         for (const auto &emitter : scene_->vehicleParticleEmitters) {
             if (emitter.kind != 0u || emitter.simulationWheelIndex < 0 ||
@@ -130,41 +130,41 @@ void Renderer::RecordParticlePresentations(vk::DrawState &ds, DrawProfile *const
          presentationIndex < deferredPresentations.size();
          ++presentationIndex) {
         const auto &presentation = deferredPresentations[presentationIndex];
-        if (!vehicleParticleLightFromMapColorsOverridden_ &&
+        if (!vehicleParticle_.lightFromMapColorsOverridden &&
             hasActiveWheelEmitter(presentation) &&
             historicalLightingTime != presentation.timeMs) {
             saveLiveLightFromMap();
             RenderLightFromMap(ds, profile, frame, vehicleWorldToLocalForState(presentation), false);
             historicalLightingTime = presentation.timeMs;
         }
-        vehicleParticleCachedEmitterLightFromMapColors_.reset();
-        if (!vehicleParticleLightFromMapColorsOverridden_ &&
+        vehicleParticle_.cachedEmitterLightFromMapColors.reset();
+        if (!vehicleParticle_.lightFromMapColorsOverridden &&
             presentationIndex < deferredEmitterPresentations.size() &&
             hasActiveWheelEmitter(presentation)) {
             const auto &cachedPresentation =
                     deferredEmitterPresentations[presentationIndex];
             if (historicalCachedLightingTime != cachedPresentation.timeMs) {
                 saveLiveLightFromMap();
-                const auto liveColors = vehicleParticleLightFromMapColors_;
+                const auto liveColors = vehicleParticle_.lightFromMapColors;
                 RenderLightFromMap(ds, profile, frame, vehicleWorldToLocalForState(cachedPresentation),
                         false);
                 const auto generatedCachedColors =
-                        vehicleParticleLightFromMapColors_;
-                vehicleParticleLightFromMapColors_ = liveColors;
+                        vehicleParticle_.lightFromMapColors;
+                vehicleParticle_.lightFromMapColors = liveColors;
                 // Native VisualUpdateAsync consumes the object record from
                 // the preceding paint; this Draw publishes its replacement.
                 historicalPublishedCachedLightFromMapColors =
                         NativeVehicleParticlePriorLightingRecord(
-                                vehicleParticlePublishedCachedEmitterLightFromMapColors_,
+                                vehicleParticle_.publishedCachedEmitterLightFromMapColors,
                                 generatedCachedColors);
                 nextPublishedCachedLightFromMapColors = generatedCachedColors;
                 historicalCachedLightFromMapColors = generatedCachedColors;
                 historicalCachedLightingTime = cachedPresentation.timeMs;
             }
-            vehicleParticleCachedEmitterLightFromMapColors_ =
+            vehicleParticle_.cachedEmitterLightFromMapColors =
                     historicalPublishedCachedLightFromMapColors;
         }
-        vehicleParticlePreparedDrawCount_ = 0u;
+        vehicleParticle_.preparedDrawCount = 0u;
         const bool deferDistanceReactivation =
                 presentationIndex <
                         deferredDistanceReactivationDeferrals.size() &&
@@ -180,37 +180,37 @@ void Renderer::RecordParticlePresentations(vk::DrawState &ds, DrawProfile *const
                         : std::nullopt);
     }
     if (nextPublishedCachedLightFromMapColors.has_value()) {
-        vehicleParticlePublishedCachedEmitterLightFromMapColors_ =
+        vehicleParticle_.publishedCachedEmitterLightFromMapColors =
                 nextPublishedCachedLightFromMapColors;
     }
     // A native paint group owns one particle-manager update but can contain
     // several discarded viewport Draws. Consume that paint multiplicity
     // without publishing another generic-state simulation between ticks.
     if (!deferredPresentations.empty()) {
-        vehicleParticlePreparedDrawCount_ = deferredPreparedDrawCount;
+        vehicleParticle_.preparedDrawCount = deferredPreparedDrawCount;
     }
-    vehicleParticleCachedEmitterLightFromMapColors_.reset();
-    if (!vehicleParticleLightFromMapColorsOverridden_ &&
+    vehicleParticle_.cachedEmitterLightFromMapColors.reset();
+    if (!vehicleParticle_.lightFromMapColorsOverridden &&
         frame.particleEmitterState != nullptr &&
         hasActiveWheelEmitter(frame.state)) {
         if (historicalCachedLightingTime == frame.particleEmitterState->timeMs) {
-            vehicleParticleCachedEmitterLightFromMapColors_ =
+            vehicleParticle_.cachedEmitterLightFromMapColors =
                     historicalCachedLightFromMapColors;
         } else {
             saveLiveLightFromMap();
             RenderLightFromMap(ds, profile, frame, vehicleWorldToLocalForState(*frame.particleEmitterState), false);
-            vehicleParticleCachedEmitterLightFromMapColors_ =
-                    vehicleParticleLightFromMapColors_;
+            vehicleParticle_.cachedEmitterLightFromMapColors =
+                    vehicleParticle_.lightFromMapColors;
         }
     }
-    if (liveLightFromMapSaved) vehicleParticleLightFromMapColors_ = targetLightFromMapColors;
+    if (liveLightFromMapSaved) vehicleParticle_.lightFromMapColors = targetLightFromMapColors;
     if (frame.hasLightFromMap) {
         // Historical particle poses must not replace any level of the live
         // car's atlas. The material sampler can select levels other than 5.
         for (std::uint32_t level = 0u; liveLightFromMapSaved && level < VehicleLightFromMapMipCount; ++level) {
             const std::uint32_t size = VehicleLightFromMapAtlasSize >> level;
-            gpu_->CopyImage(gpu_->ImageOf(lightFromMapBackupTexture_), level, 0u, 0, 0,
-                            gpu_->ImageOf(lightFromMapColorTexture_), level, 0u, 0, 0, size, size);
+            gpu_->CopyImage(gpu_->ImageOf(lightFromMap_.backupTexture), level, 0u, 0, 0,
+                            gpu_->ImageOf(lightFromMap_.colorTexture), level, 0u, 0, 0, size, size);
         }
     }
 }

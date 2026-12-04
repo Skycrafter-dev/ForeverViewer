@@ -67,16 +67,16 @@ bool Renderer::SimulateVehicleParticles(const sandbox::PhysicsSandboxStateView &
                                         const sandbox::PhysicsSandboxStateView &cachedEmitterState,
                                         bool deferDistanceReactivation, std::optional<std::uint64_t> geometryTimeMs) {
     const std::uint64_t priorPresentationTimeMs =
-            vehicleParticleTimeline_.PresentationTimeMs(state.timeMs);
-    if (!vehicleParticleTimeline_.BeginPresentation(state.timeMs)) {
+            vehicleParticle_.timeline.PresentationTimeMs(state.timeMs);
+    if (!vehicleParticle_.timeline.BeginPresentation(state.timeMs)) {
         ResetVehicleParticleSimulation();
         return false;
     }
-    vehicleParticleTimeline_.MarkPresented();
-    vehicleParticlePriorPreparedParticles_ = vehicleParticles_;
-    vehicleParticlePriorPreparedPresentationTimeMs_ =
+    vehicleParticle_.timeline.MarkPresented();
+    vehicleParticle_.priorPreparedParticles = vehicleParticle_.particles;
+    vehicleParticle_.priorPreparedPresentationTimeMs =
             priorPresentationTimeMs;
-for (VehicleParticle &particle : vehicleParticles_) {
+for (VehicleParticle &particle : vehicleParticle_.particles) {
     const auto &type = scene_->vehicleParticleModels[particle.modelIndex].
             particleTypes[particle.typeIndex];
     const bool alive = type.multiState
@@ -91,7 +91,7 @@ for (VehicleParticle &particle : vehicleParticles_) {
 }
 
 const auto randomUnit = [this]() {
-    return NativeVehicleParticleRandomUnit(vehicleParticleRandomState_);
+    return NativeVehicleParticleRandomUnit(vehicleParticle_.randomState);
 };
 const auto randomSpread = [&randomUnit](float mean, float spread) {
     return mean + (randomUnit() * 2.0f - 1.0f) * spread;
@@ -137,7 +137,7 @@ const auto initializeBirth = [&](VehicleParticle &particle, const auto &type,
     particle.lineEndpointRights = NativeVehicleParticleLineInitialEndpointRights({basis[0].x,basis[0].y,basis[0].z});
 };
 std::map<std::array<std::uint32_t,3>,VehicleParticle::Source> liveSources;
-for (auto &particle : vehicleParticles_) particle.virtualSection.reset();
+for (auto &particle : vehicleParticle_.particles) particle.virtualSection.reset();
 const auto particleCarBasis = [](const auto &car) {
     const auto r = VehicleParticleCorpusTransform(car).rotation;
     return glm::mat3(glm::vec3(r.basisX.x, r.basisX.y, r.basisX.z),
@@ -147,32 +147,32 @@ const auto particleCarBasis = [](const auto &car) {
 const glm::mat3 carBasis = particleCarBasis(state.car);
 const glm::mat3 cachedEmitterCarBasis = particleCarBasis(cachedEmitterState.car);
 bool ghostTrailActive = state.racePresentationTimeMs >= 0 &&
-        ghostTrajectoryStepMs_ != 0u &&
-        !ghostTrajectoryPositions_.empty() &&
-        ghostTrajectoryRotations_.size() ==
-                ghostTrajectoryPositions_.size();
+        ghost_.trajectoryStepMs != 0u &&
+        !ghost_.trajectoryPositions.empty() &&
+        ghost_.trajectoryRotations.size() ==
+                ghost_.trajectoryPositions.size();
 glm::mat4 ghostTransform(1.0f);
 glm::mat3 ghostBasis(1.0f);
 if (ghostTrailActive) {
     const float sample = static_cast<float>(state.timeMs) /
-            static_cast<float>(ghostTrajectoryStepMs_);
+            static_cast<float>(ghost_.trajectoryStepMs);
     const std::size_t first = std::min<std::size_t>(
             static_cast<std::size_t>(sample),
-            ghostTrajectoryPositions_.size() - 1u);
+            ghost_.trajectoryPositions.size() - 1u);
     const std::size_t second = std::min(
-            first + 1u, ghostTrajectoryPositions_.size() - 1u);
+            first + 1u, ghost_.trajectoryPositions.size() - 1u);
     const float blend = std::clamp(
             sample - static_cast<float>(first), 0.0f, 1.0f);
-    const auto &firstPosition = ghostTrajectoryPositions_[first];
-    const auto &secondPosition = ghostTrajectoryPositions_[second];
+    const auto &firstPosition = ghost_.trajectoryPositions[first];
+    const auto &secondPosition = ghost_.trajectoryPositions[second];
     const glm::vec3 position = glm::mix(
             glm::vec3(firstPosition[0], firstPosition[1],
                       firstPosition[2]),
             glm::vec3(secondPosition[0], secondPosition[1],
                       secondPosition[2]),
             blend);
-    const auto &firstRotation = ghostTrajectoryRotations_[first];
-    const auto &secondRotation = ghostTrajectoryRotations_[second];
+    const auto &firstRotation = ghost_.trajectoryRotations[first];
+    const auto &secondRotation = ghost_.trajectoryRotations[second];
     const glm::quat rotation = glm::normalize(glm::slerp(
             glm::quat(firstRotation[0], firstRotation[1],
                       firstRotation[2], firstRotation[3]),
@@ -184,17 +184,17 @@ if (ghostTrailActive) {
             glm::mat4_cast(rotation);
 }
 const glm::mat4 previousGhostTransform =
-        vehicleParticlePreviousGhostTransformValid_
+        vehicleParticle_.previousGhostTransformValid
         ? glm::make_mat4(
-                  vehicleParticlePreviousGhostTransform_.data())
+                  vehicleParticle_.previousGhostTransform.data())
         : ghostTransform;
 const bool waterSplashEvent =
-        vehicleParticleWaterSplashEventInitialized_ &&
+        vehicleParticle_.waterSplashEventInitialized &&
         state.car.waterSplashEventCounter !=
-                vehicleParticleWaterSplashEventCounter_;
-vehicleParticleWaterSplashEventCounter_ =
+                vehicleParticle_.waterSplashEventCounter;
+vehicleParticle_.waterSplashEventCounter =
         state.car.waterSplashEventCounter;
-vehicleParticleWaterSplashEventInitialized_ = true;
+vehicleParticle_.waterSplashEventInitialized = true;
 if (waterSplashEvent &&
     CACHED_GETENV("FOREVERVIEWER_PARTICLE_DIAGNOSTICS") != nullptr) {
     std::fprintf(stderr,
@@ -267,9 +267,9 @@ const auto wheelContactPositions =
 const auto cachedEmitterWheelContactPositions =
         buildWheelContactPositions(
                 cachedEmitterState, cachedEmitterCarBasis);
-if (vehicleParticleEmissionAccumulators_.size() !=
+if (vehicleParticle_.emissionAccumulators.size() !=
     scene_->vehicleParticleEmitters.size()) {
-    vehicleParticleEmissionAccumulators_.assign(
+    vehicleParticle_.emissionAccumulators.assign(
             scene_->vehicleParticleEmitters.size(), {});
 }
 std::uint32_t renderPreparationRandomCalls = 0u;
@@ -298,7 +298,7 @@ for (std::size_t emitterIndex = 0u;
         for (const auto &light : scene_->lights) {
             if (light.dynamicVehicle &&
                 light.dynamicVehicleIndex == 0u &&
-                light.lodLevel == activeVehicleVisualIndex_ &&
+                light.lodLevel == vehicle_.activeVehicleVisualIndex &&
                 light.vehicleVisualLightIndex ==
                         emitter.visualTargetIndex) {
                 trailTarget = &light;
@@ -334,11 +334,11 @@ for (std::size_t emitterIndex = 0u;
                           wheel->contactMaterialId) != ids.end();
     }
     if (!NativeVehicleParticleEmitterIsActive(gate)) {
-        std::fill(vehicleParticleEmissionAccumulators_[emitterIndex].begin(),
-                  vehicleParticleEmissionAccumulators_[emitterIndex].end(),
+        std::fill(vehicleParticle_.emissionAccumulators[emitterIndex].begin(),
+                  vehicleParticle_.emissionAccumulators[emitterIndex].end(),
                   0.0f);
         auto &schedules =
-                vehicleParticleEmitterScheduleStates_[emitterIndex];
+                vehicleParticle_.emitterScheduleStates[emitterIndex];
         for (std::size_t typeIndex = 0u;
              typeIndex < schedules.size(); ++typeIndex) {
             auto &schedule = schedules[typeIndex];
@@ -346,7 +346,7 @@ for (std::size_t emitterIndex = 0u;
             // Active&MinDist drops only its live successor on the
             // deactivation edge; deposited segments remain active.
             VehicleParticle *lineHead = nullptr;
-            for (VehicleParticle &particle : vehicleParticles_) {
+            for (VehicleParticle &particle : vehicleParticle_.particles) {
                 if (!particle.active ||
                     particle.emitterIndex != emitterIndex ||
                     particle.typeIndex != typeIndex ||
@@ -376,7 +376,7 @@ for (std::size_t emitterIndex = 0u;
         continue;
     }
     const std::size_t quality = std::min<std::size_t>(
-            vehicleParticleQuality_, emitter.particleModelPaths.size() - 1u);
+            vehicleParticle_.quality, emitter.particleModelPaths.size() - 1u);
     const std::string &modelPath = emitter.particleModelPaths[quality];
     if (modelPath.empty()) continue;
     const auto modelIt = std::find_if(
@@ -389,15 +389,15 @@ for (std::size_t emitterIndex = 0u;
     const std::uint32_t modelIndex = static_cast<std::uint32_t>(
             std::distance(scene_->vehicleParticleModels.begin(), modelIt));
     auto &emissionAccumulators =
-            vehicleParticleEmissionAccumulators_[emitterIndex];
+            vehicleParticle_.emissionAccumulators[emitterIndex];
     if (emissionAccumulators.size() != modelIt->particleTypes.size()) {
         emissionAccumulators.assign(modelIt->particleTypes.size(), 0.0f);
-        vehicleParticleEmitterLastPositions_[emitterIndex].assign(
+        vehicleParticle_.emitterLastPositions[emitterIndex].assign(
                 modelIt->particleTypes.size(), {});
-        vehicleParticleEmitterLastEmissionTimes_[emitterIndex].assign(
+        vehicleParticle_.emitterLastEmissionTimes[emitterIndex].assign(
                 modelIt->particleTypes.size(),
                 NativeVehicleParticleInitialEmissionTime);
-        vehicleParticleEmitterScheduleStates_[emitterIndex].assign(
+        vehicleParticle_.emitterScheduleStates[emitterIndex].assign(
                 modelIt->particleTypes.size(), {});
     }
     const bool useCachedEmitterTransform = emitterState != nullptr &&
@@ -462,8 +462,8 @@ for (std::size_t emitterIndex = 0u;
         const auto *emitterLightFromMapColors =
                 NativeVehicleParticleEmitterLightFromMapColors(
                         useCachedEmitterLighting,
-                        vehicleParticleLightFromMapColors_,
-                        vehicleParticleCachedEmitterLightFromMapColors_);
+                        vehicleParticle_.lightFromMapColors,
+                        vehicleParticle_.cachedEmitterLightFromMapColors);
         if (emitterLightFromMapColors != nullptr) {
             const auto color = NativeVehicleParticleLightFromMapColor(
                     *emitterLightFromMapColors,
@@ -517,7 +517,7 @@ for (std::size_t emitterIndex = 0u;
         // SetMobilLightTrails keeps the opponent's default red in Sunset;
         // only the true Night vehicle state applies the low-saturation
         // running-light color.
-        emitterColor = vehicleNightLightsEnabled_
+        emitterColor = mood_.vehicleNightLightsEnabled
                 ? glm::vec3(0.55f, 0.45f, 0.45f)
                 : glm::vec3(1.0f, 0.0f, 0.0f);
     } else {
@@ -587,9 +587,9 @@ for (std::size_t emitterIndex = 0u;
         liveSources[{modelIndex,static_cast<std::uint32_t>(typeIndex),static_cast<std::uint32_t>(emitterIndex)}] = source;
         float &accumulator = emissionAccumulators[typeIndex];
         auto &storedPosition =
-                vehicleParticleEmitterLastPositions_[emitterIndex][typeIndex];
+                vehicleParticle_.emitterLastPositions[emitterIndex][typeIndex];
         auto &schedule =
-                vehicleParticleEmitterScheduleStates_[emitterIndex]
+                vehicleParticle_.emitterScheduleStates[emitterIndex]
                                                      [typeIndex];
         const bool renderPreparationWasActive =
                 schedule.renderPreparationActive;
@@ -602,7 +602,7 @@ for (std::size_t emitterIndex = 0u;
                 schedule.DeferDistanceReactivation(
                         deferDistanceReactivation);
         auto &lastEmissionTime =
-                vehicleParticleEmitterLastEmissionTimes_[emitterIndex]
+                vehicleParticle_.emitterLastEmissionTimes[emitterIndex]
                                                        [typeIndex];
         glm::vec3 previousEmitterPosition = emitterPosition;
         float emitterTravel = 0.0f;
@@ -620,7 +620,7 @@ for (std::size_t emitterIndex = 0u;
         }
         if (type.emissionMode == 1u) {
             VehicleParticle *latestLine = nullptr;
-            for (VehicleParticle &value : vehicleParticles_) {
+            for (VehicleParticle &value : vehicleParticle_.particles) {
                 if (value.active &&
                     value.emitterIndex == emitterIndex &&
                     value.modelIndex == modelIndex &&
@@ -781,13 +781,13 @@ for (std::size_t emitterIndex = 0u;
             particle.modelIndex = modelIndex;
             particle.typeIndex = static_cast<std::uint32_t>(typeIndex);
             particle.ringSlot = NativeVehicleParticleRingSlot(
-                    vehicleParticleGroupNextSlots_[modelIndex][typeIndex],
+                    vehicleParticle_.groupNextSlots[modelIndex][typeIndex],
                     type.maximumParticleCount);
-            particle.birthSequence = vehicleParticleBirthSequence_++;
+            particle.birthSequence = vehicleParticle_.birthSequence++;
             const std::uint64_t groupBirthSequence =
-                    vehicleParticleGroupBirthSequences_[modelIndex];
+                    vehicleParticle_.groupBirthSequences[modelIndex];
             const std::uint64_t emitterBirthSequence =
-                    vehicleParticleEmitterBirthSequences_[emitterIndex]++;
+                    vehicleParticle_.emitterBirthSequences[emitterIndex]++;
             std::uint32_t groupEmitterIndex = 0u;
             for (std::size_t preceding = 0u;
                  preceding < emitterIndex; ++preceding) {
@@ -803,28 +803,28 @@ for (std::size_t emitterIndex = 0u;
             bool capturedBirthCheckpoint = false;
             const bool usedEmitterBirthState =
                     SynchronizeVehicleParticleRandomStateBeforeBirth(
-                    vehicleParticleRandomState_,
-                    vehicleParticleRandomStatesBeforeBirth_,
-                    vehicleParticleRandomBirthStateOverrides_,
+                    vehicleParticle_.randomState,
+                    vehicleParticle_.randomStatesBeforeBirth,
+                    vehicleParticle_.randomBirthStateOverrides,
                     particle.birthSequence, particle.modelIndex,
                     groupBirthSequence, groupEmitterIndex,
                     emitterBirthSequence, &capturedBirthCheckpoint);
             if (!usedEmitterBirthState) {
-                ++vehicleParticleGroupBirthSequences_[modelIndex];
+                ++vehicleParticle_.groupBirthSequences[modelIndex];
             }
             const auto replacedRingSlot = std::find_if(
-                    vehicleParticles_.begin(), vehicleParticles_.end(),
+                    vehicleParticle_.particles.begin(), vehicleParticle_.particles.end(),
                     [&particle](const VehicleParticle &value) {
                         return value.modelIndex == particle.modelIndex &&
                                value.typeIndex == particle.typeIndex &&
                                value.ringSlot == particle.ringSlot;
                     });
-            if (replacedRingSlot != vehicleParticles_.end()) {
+            if (replacedRingSlot != vehicleParticle_.particles.end()) {
                 if (type.multiState) {
                     NativeVehicleParticleChainReplace(particle.ringSlot,
                             replacedRingSlot->chain, [&](std::uint32_t slot)
                                     -> NativeVehicleParticleChainLink * {
-                        for (auto &value : vehicleParticles_)
+                        for (auto &value : vehicleParticle_.particles)
                             if (value.modelIndex == modelIndex &&
                                 value.typeIndex == typeIndex && value.ringSlot == slot)
                                 return &value.chain;
@@ -900,7 +900,7 @@ for (std::size_t emitterIndex = 0u;
                 // The hook checkpoints GroupEmitOnePart, AFTER four
                 // GenerateSplashPart rand calls and its momentum RandReal.
                 for (unsigned call = 0; call < 5; ++call)
-                    NativeVehicleParticleRandomRetreat(vehicleParticleRandomState_);
+                    NativeVehicleParticleRandomRetreat(vehicleParticle_.randomState);
             }
             if (generatedSplash) {
                 const float azimuth = NativeVehicleParticleSplashAzimuth(
@@ -931,7 +931,7 @@ for (std::size_t emitterIndex = 0u;
                         type.splashMomentumMaximum, randomUnit);
                 particle.velocity += glm::make_vec3(momentum.data());
             }
-            const std::uint32_t randomStateBeforeBirth = vehicleParticleRandomState_;
+            const std::uint32_t randomStateBeforeBirth = vehicleParticle_.randomState;
             initializeBirth(particle,type,source,generatedSplash);
             if (CACHED_GETENV("FOREVERVIEWER_PARTICLE_DIAGNOSTICS") !=
                 nullptr) {
@@ -944,7 +944,7 @@ for (std::size_t emitterIndex = 0u;
                         static_cast<unsigned long long>(
                                 particle.birthTimeMs),
                         randomStateBeforeBirth,
-                        vehicleParticleRandomState_);
+                        vehicleParticle_.randomState);
                 std::fprintf(
                         stderr,
                         "particle source transform model=%u type=%u "
@@ -998,7 +998,7 @@ for (std::size_t emitterIndex = 0u;
                         particle.weight);
             }
             VehicleParticle *previousParticle = nullptr;
-            for (VehicleParticle &value : vehicleParticles_) {
+            for (VehicleParticle &value : vehicleParticle_.particles) {
                 if ((type.multiState ? value.chain.head : value.active) &&
                     value.emitterIndex == particle.emitterIndex &&
                     value.modelIndex == particle.modelIndex &&
@@ -1049,14 +1049,14 @@ for (std::size_t emitterIndex = 0u;
                         particle.chain, UINT32_MAX, nullptr, activationWasPending);
             particle.lineStartTextureV = particle.trailTextureV;
             const auto ringSlot = std::find_if(
-                    vehicleParticles_.begin(), vehicleParticles_.end(),
+                    vehicleParticle_.particles.begin(), vehicleParticle_.particles.end(),
                     [&particle](const VehicleParticle &value) {
                         return value.modelIndex == particle.modelIndex &&
                                value.typeIndex == particle.typeIndex &&
                                value.ringSlot == particle.ringSlot;
                     });
-            if (ringSlot == vehicleParticles_.end()) {
-                vehicleParticles_.push_back(std::move(particle));
+            if (ringSlot == vehicleParticle_.particles.end()) {
+                vehicleParticle_.particles.push_back(std::move(particle));
             } else {
                 *ringSlot = std::move(particle);
             }
@@ -1078,8 +1078,8 @@ for (std::size_t emitterIndex = 0u;
     }
 }
 
-if (vehicleParticleBirthSequence_ != 0u &&
-    vehicleParticleTimeline_.BeginRenderPreparation(geometryTimeMs.value_or(state.timeMs))) {
+if (vehicleParticle_.birthSequence != 0u &&
+    vehicleParticle_.timeline.BeginRenderPreparation(geometryTimeMs.value_or(state.timeMs))) {
     if (CACHED_GETENV("FOREVERVIEWER_PARTICLE_DIAGNOSTICS") != nullptr) {
         std::fprintf(
                 stderr,
@@ -1089,12 +1089,12 @@ if (vehicleParticleBirthSequence_ != 0u &&
     }
     for (std::uint32_t call = 0u;
          call < renderPreparationRandomCalls; ++call) {
-        NativeVehicleParticleRandomAdvance(vehicleParticleRandomState_);
+        NativeVehicleParticleRandomAdvance(vehicleParticle_.randomState);
     }
     for (const auto &[key, source] : liveSources) {
         const auto &type = scene_->vehicleParticleModels[key[0]].particleTypes[key[1]];
         if (!type.multiState || (type.renderKind != 5u && type.renderKind != 6u && type.renderKind != 7u)) continue;
-        for (auto &head : vehicleParticles_) {
+        for (auto &head : vehicleParticle_.particles) {
             if (!head.chain.head || head.modelIndex != key[0] ||
                 head.typeIndex != key[1] || head.emitterIndex != key[2]) continue;
             auto section = std::make_shared<VehicleParticle>();
@@ -1118,10 +1118,10 @@ if (vehicleParticleBirthSequence_ != 0u &&
 }
 
 if (ghostTrailActive) {
-    std::memcpy(vehicleParticlePreviousGhostTransform_.data(),
+    std::memcpy(vehicleParticle_.previousGhostTransform.data(),
                 glm::value_ptr(ghostTransform),
-                sizeof(vehicleParticlePreviousGhostTransform_));
-    vehicleParticlePreviousGhostTransformValid_ = true;
+                sizeof(vehicleParticle_.previousGhostTransform));
+    vehicleParticle_.previousGhostTransformValid = true;
 }
     return true;
 }

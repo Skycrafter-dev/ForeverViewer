@@ -26,22 +26,22 @@ void Renderer::DrawFinalComposite(vk::DrawState &ds, const FrameContext &frame, 
     ds.CullEnable(false);
     ds.BlendEnable(false);
     ds.UseProgram(postProgram_.program.get());
-    ds.SetTexture(postProgram_.sceneTextureSlot, sceneFx.colorsComposite ? colorsTexture_ : sceneFx.texture);
-    ds.SetTexture(postProgram_.depthTextureSlot, sceneDepthTexture_);
+    ds.SetTexture(postProgram_.sceneTextureSlot, sceneFx.colorsComposite ? targets_.colorsTexture : sceneFx.texture);
+    ds.SetTexture(postProgram_.depthTextureSlot, targets_.sceneDepthTexture);
     ds.Set(postProgram_.texelSizeSlot, 1.0f / frame.width, 1.0f / frame.height);
     ds.Set(postProgram_.nearFarSlot, frame.camera.nearDistance, frame.camera.farDistance);
     ds.Set(postProgram_.effectsEnabledSlot, false);
-    ds.Vertices() = skyVertexInput_;
+    ds.Vertices() = geometry_.skyVertexInput;
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     ds.Draw(3u);
 
-    lastFrameViewProjection_ = frame.camera.projection * frame.camera.view;
-    lastFrameSize_ = {static_cast<float>(frame.width), static_cast<float>(frame.height)};
-    lastFrameEye_ = glm::vec3(glm::inverse(frame.camera.view)[3]);
+    lastFrame_.viewProjection = frame.camera.projection * frame.camera.view;
+    lastFrame_.size = {static_cast<float>(frame.width), static_cast<float>(frame.height)};
+    lastFrame_.eye = glm::vec3(glm::inverse(frame.camera.view)[3]);
     {
         // The cars shown hide the overlays behind them.
         std::vector<RaceHologramOverlay::CarPose> cars;
-        if (localVehicleVisible_) {
+        if (vehicle_.localVehicleVisible) {
             cars.push_back({glm::vec3(frame.state.car.position.x,
                                       frame.state.car.position.y,
                                       frame.state.car.position.z),
@@ -53,17 +53,17 @@ void Renderer::DrawFinalComposite(vk::DrawState &ds, const FrameContext &frame, 
         if (frame.poses.Ghost().present) cars.push_back({frame.poses.Ghost().position, frame.poses.Ghost().rotation});
         raceHolograms_.DrawCarMask(frame.camera.projection * frame.camera.view, cars, frame.width, frame.height);
     }
-    racePath_.Draw(frame.camera.view, frame.camera.projection, sceneDepthTexture_,
+    racePath_.Draw(frame.camera.view, frame.camera.projection, targets_.sceneDepthTexture,
                    raceHolograms_.CarMaskTexture(), frame.camera.nearDistance, frame.camera.farDistance,
                    frame.width, frame.height);
-    raceHolograms_.Draw(frame.camera.view, frame.camera.projection, sceneDepthTexture_, frame.camera.nearDistance,
+    raceHolograms_.Draw(frame.camera.view, frame.camera.projection, targets_.sceneDepthTexture, frame.camera.nearDistance,
                         frame.camera.farDistance, frame.width, frame.height);
-    if (hudEnabled_ &&
+    if (hud_.enabled &&
         !frame.diagnostics.instanceIds &&
         CACHED_GETENV("FOREVERVIEWER_NO_HUD") == nullptr) {
         DrawHud(frame.state, frame.width, frame.height);
     }
-    debugOverlay_.Draw(ds, frame.width, frame.height);
+    host_.debugOverlay.Draw(ds, frame.width, frame.height);
 }
 
 }  // namespace foreverviewer

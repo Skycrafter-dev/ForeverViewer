@@ -87,13 +87,13 @@ void Renderer::PrepareShadowCaster(ShadowCascadePass &pass, const ShadowCaster &
     // inside the static casters' box: they are kept across frames.
     const bool baseRasterKept = cascade == 0u && caster.retained && !caster.sprite;
     const bool baseRasterKnown = baseRasterKept &&
-            shadowBaseRasterStamps_[shadowInstanceIndex] == shadowBaseRasterStamp_;
+            shadow_.baseRasterStamps[shadowInstanceIndex] == shadow_.baseRasterStamp;
     std::optional<NativeWorldVisualLocation> retainedShadowLocation;
     if (caster.retained && !baseRasterKnown) {
         NativeWorldObjectVisual retainedVisual;
         if (caster.physicalSource == nullptr &&
             !(ShadowSharesPssmView(pass, cascade) &&
-              shadowSharedLocationStamps_[shadowInstanceIndex] == shadowSharedStamp_)) {
+              shadow_.sharedLocationStamps[shadowInstanceIndex] == shadow_.sharedStamp)) {
             const auto &retainedPose = nativePackedShadowPass
                     ? instance.highMipVisualPose : instance.corpusVisualPose;
             retainedVisual.world = NativeVisualWorldPose(ToMatrix(retainedPose->parentTransform));
@@ -104,18 +104,18 @@ void Renderer::PrepareShadowCaster(ShadowCascadePass &pass, const ShadowCaster &
         // CreateVolumes (009b21f0) sets bit 3 for the nonzero shadow
         // formats. This directional pass uses that extra-bias path.
         const NativeShadowCasterLight light{8u, false,
-                {{-sunDirection_[0], -sunDirection_[1], -sunDirection_[2]}},
+                {{-mood_.sunDirection[0], -mood_.sunDirection[1], -mood_.sunDirection[2]}},
                 directionalShadowBias_.extra};
         const bool shared = ShadowSharesPssmView(pass, cascade);
-        if (shared && shadowSharedLocationStamps_[shadowInstanceIndex] == shadowSharedStamp_) {
-            retainedShadowLocation = shadowSharedLocations_[shadowInstanceIndex];
+        if (shared && shadow_.sharedLocationStamps[shadowInstanceIndex] == shadow_.sharedStamp) {
+            retainedShadowLocation = shadow_.sharedLocations[shadowInstanceIndex];
         } else {
             retainedShadowLocation = BuildNativeShadowCasterSceneLocation(
                     caster.physicalSource != nullptr ? caster.physicalSource->visual : retainedVisual,
                     pass.frame.shadows.views[cascade], shadowSourceShaderFlags, light);
             if (shared && retainedShadowLocation) {
-                shadowSharedLocations_[shadowInstanceIndex] = *retainedShadowLocation;
-                shadowSharedLocationStamps_[shadowInstanceIndex] = shadowSharedStamp_;
+                shadow_.sharedLocations[shadowInstanceIndex] = *retainedShadowLocation;
+                shadow_.sharedLocationStamps[shadowInstanceIndex] = shadow_.sharedStamp;
             }
         }
     }
@@ -123,7 +123,7 @@ void Renderer::PrepareShadowCaster(ShadowCascadePass &pass, const ShadowCaster &
     // the shader reads uModel only for the others.
     if (!caster.retained && !preparedShadowSprite) {
         prepared.matrix = NativeDirectionalShadowCasterModel(
-                pass.frame.poses.Model(instance), glm::make_vec3(sunDirection_),
+                pass.frame.poses.Model(instance), glm::make_vec3(mood_.sunDirection),
                 shadowSourceShaderFlags, directionalShadowBias_.extra);
     }
     if (caster.retained && !preparedShadowSprite) {
@@ -133,12 +133,12 @@ void Renderer::PrepareShadowCaster(ShadowCascadePass &pass, const ShadowCaster &
             prepared.matrix = NativeDirectionalShadowRasterProjection(
                     glm::transpose(glm::make_mat4(clip.data())), static_cast<float>(shadowSize));
             if (baseRasterKept) {
-                std::memcpy(shadowBaseRasters_[shadowInstanceIndex].data(),
+                std::memcpy(shadow_.baseRasters[shadowInstanceIndex].data(),
                             glm::value_ptr(prepared.matrix), sizeof(float) * 16u);
-                shadowBaseRasterStamps_[shadowInstanceIndex] = shadowBaseRasterStamp_;
+                shadow_.baseRasterStamps[shadowInstanceIndex] = shadow_.baseRasterStamp;
             }
         } else {
-            prepared.matrix = glm::make_mat4(shadowBaseRasters_[shadowInstanceIndex].data());
+            prepared.matrix = glm::make_mat4(shadow_.baseRasters[shadowInstanceIndex].data());
         }
     }
     if (preparedShadowSprite) {
@@ -168,19 +168,19 @@ void Renderer::PrepareShadowCaster(ShadowCascadePass &pass, const ShadowCaster &
 ShadowCasterMaterial Renderer::ResolveShadowCasterMaterial(const ShadowCaster &caster) {
     const sandbox::PhysicsSandboxRenderInstance &instance = *caster.instance;
     const auto &material = scene_->materials[instance.materialIndex];
-    const auto shadowShader = materialShadowShaders_[instance.materialIndex];
+    const auto shadowShader = materials_.shadowShaders[instance.materialIndex];
     const std::int32_t textureIndex =
             shadowShader.kind == NativeShadowShaderKind::Alpha
-            ? materialShadowTextureIndices_[instance.materialIndex]
-            : instance.materialIndex < materialTextureIndices_.size()
-            ? materialTextureIndices_[instance.materialIndex] : -1;
+            ? materials_.shadowTextureIndices[instance.materialIndex]
+            : instance.materialIndex < materials_.textureIndices.size()
+            ? materials_.textureIndices[instance.materialIndex] : -1;
     const bool hasTexture = textureIndex >= 0 &&
             static_cast<std::size_t>(textureIndex) < textures_.size();
     ShadowCasterMaterial result;
     result.alpha =
             shadowShader.kind == NativeShadowShaderKind::Opaque ? NativeAlphaState{} :
             shadowShader.kind == NativeShadowShaderKind::Alpha
-            ? NativeForcedShadowAlphaTest(*materialEffectiveShaderApplyFields_[instance.materialIndex],
+            ? NativeForcedShadowAlphaTest(*materials_.effectiveShaderApplyFields[instance.materialIndex],
                                          material.shaderApplyField2)
             : NativeShadowAlphaTest(material, hasTexture);
     result.nativeDxtRows = shadowShader.kind == NativeShadowShaderKind::Alpha &&
@@ -188,7 +188,7 @@ ShadowCasterMaterial Renderer::ResolveShadowCasterMaterial(const ShadowCaster &c
     if (result.alpha.compare != 6) {
         result.texture = textures_[textureIndex].name;
         if (shadowShader.kind == NativeShadowShaderKind::Alpha) {
-            result.sampler = materialShadowSamplers_[instance.materialIndex];
+            result.sampler = materials_.shadowSamplers[instance.materialIndex];
         }
     }
     return result;
@@ -248,7 +248,7 @@ void Renderer::PrepareShadowCasters(ShadowCascadePass &pass, ShadowCasterSet &se
         const sandbox::PhysicsSandboxRenderInstance &instance = *caster.instance;
         const auto shadowInstanceIndex = static_cast<std::size_t>(&instance - scene_->instances.data());
         const auto &shadowMesh = scene_->meshes[instance.meshIndex];
-        const Mesh &mesh = meshes_[instance.meshIndex];
+        const Mesh &mesh = geometry_.meshes[instance.meshIndex];
         const auto [baseVertex, weight] = MeshDrawFrame(mesh, instance.materialIndex, true, pass.frame.subVisualTimeSeconds);
         const bool packedPosition = caster.packed && caster.retained;
         std::uint32_t *words = slotWords + (index + 1u) * SlotWords;
@@ -264,7 +264,7 @@ void Renderer::PrepareShadowCasters(ShadowCascadePass &pass, ShadowCasterSet &se
         }
         words[19] = mesh.shared ? mesh.sharedFirstVertex : 0u;
         words[20] = packedPosition
-                ? static_cast<std::uint32_t>(worldPackedPositionOffsets_[shadowInstanceIndex] * 3u) : 0u;
+                ? static_cast<std::uint32_t>(worldPacked_.positionOffsets[shadowInstanceIndex] * 3u) : 0u;
         words[21] = shadowMesh.spriteAtlasGridU;
         words[22] = shadowMesh.spriteAtlasGridV;
         VkDrawIndexedIndirectCommand &command = commands[index];
@@ -279,7 +279,7 @@ void Renderer::PrepareShadowCasters(ShadowCascadePass &pass, ShadowCasterSet &se
         // Sprites expand in the shader: never left out.
         const float *center = nullptr, *half = nullptr;
         if (packedPosition) {
-            const auto &box = worldPackedPositionBoxes_[shadowInstanceIndex];
+            const auto &box = worldPacked_.positionBoxes[shadowInstanceIndex];
             if (box[7] != 0.0f) {
                 center = box.data();
                 half = box.data() + 4;
@@ -336,8 +336,8 @@ void Renderer::PrepareShadowCasters(ShadowCascadePass &pass, ShadowCasterSet &se
             caster.cullDisabled != previous.cullDisabled) {
             return false;
         }
-        const Mesh &mesh = meshes_[caster.meshIndex];
-        const Mesh &previousMesh = meshes_[previous.meshIndex];
+        const Mesh &mesh = geometry_.meshes[caster.meshIndex];
+        const Mesh &previousMesh = geometry_.meshes[previous.meshIndex];
         if (mesh.shared != previousMesh.shared ||
             (!mesh.shared && caster.meshIndex != previous.meshIndex)) {
             return false;
@@ -402,7 +402,7 @@ void Renderer::RecordShadowCasters(ShadowCascadePass &pass, const ShadowCasterSe
         ds.StorageBuffer(static_cast<std::uint32_t>(shadowPrograms_.blockBindings[0]), set.slotSpan.buffer,
                          set.slotSpan.offset);
         ds.StorageBuffer(static_cast<std::uint32_t>(shadowPrograms_.blockBindings[1]),
-                         gpu_->Handle(worldPackedPositionBuffer_));
+                         gpu_->Handle(worldPacked_.positionBuffer));
         shadowGl = {};
         shadowGl.opaqueProgram = opaque;
         shadowGl.spriteProgram = sprite;
@@ -420,11 +420,11 @@ void Renderer::RecordShadowCasters(ShadowCascadePass &pass, const ShadowCasterSe
             pass.ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
         }
         ApplyShadowCasterState(pass.ds, pass.shadowGl, caster, set.materials[first]);
-        const Mesh &mesh = meshes_[caster.instance->meshIndex];
+        const Mesh &mesh = geometry_.meshes[caster.instance->meshIndex];
         // The programs read no vertex color: either shared array serves
         // a mesh in the shared geometry. A sprite expands from its
         // points (see Mesh::spritePointsBuffer).
-        pass.ds.Vertices() = mesh.shared ? sharedVertexInputs_[0]
+        pass.ds.Vertices() = mesh.shared ? geometry_.sharedVertexInputs[0]
                 : sprite && !mesh.spriteShared ? mesh.spritePointsInput : mesh.vertexInput;
         pass.ds.DrawIndexedIndirect(set.commandSpan.buffer,
                                set.commandSpan.offset + run.firstCommand * sizeof(VkDrawIndexedIndirectCommand),
@@ -436,7 +436,7 @@ void Renderer::RecordShadowCasters(ShadowCascadePass &pass, const ShadowCasterSe
         for (const ShadowCaster *caster : casters) {
             if (!caster->sprite) continue;
             ++sprites;
-            if (!meshes_[caster->instance->meshIndex].spriteShared) ++pointSprites;
+            if (!geometry_.meshes[caster->instance->meshIndex].spriteShared) ++pointSprites;
             if (shadowPrograms_.opaqueProgram != nullptr && caster->opaque) ++opaqueSprites;
         }
         pass.profile->Count("sprite casters", sprites);
@@ -450,11 +450,11 @@ void Renderer::RecordShadowCasters(ShadowCascadePass &pass, const ShadowCasterSe
 }
 
 void Renderer::CollectShadowSources(ShadowCascadePass &pass, std::size_t cascade) {
-    std::vector<std::uint32_t> &stamps = shadowSourceStamps_[cascade];
+    std::vector<std::uint32_t> &stamps = shadow_.sourceStamps[cascade];
     stamps.resize(worldPlaneCullScene_->instanceCount, 0u);
     for (const auto *object : CollectNativeWorldPlaneObjects(*worldPlaneCullScene_, pass.frame.shadows.planes[cascade],
                                                              &pass.frame.mips.active, pass.pssmSkipsOutside)) {
-        for (const auto source : object->sourceInstanceIndices) stamps[source] = shadowSourceStamp_;
+        for (const auto source : object->sourceInstanceIndices) stamps[source] = shadow_.sourceStamp;
     }
     pass.cascadeHasSources[cascade] = true;
 }
@@ -469,7 +469,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
     // The base cascade's map may be kept (see below): cleared once known.
     const bool deferredClear = cascade == 0u && pass.shadowStaticCacheEnabled;
     if (!pass.frame.shadows.active[cascade]) {
-        if (cascade == 0u) shadowBaseKept_ = false;
+        if (cascade == 0u) shadow_.baseKept = false;
         return;
     }
     // DXVK renders the D3D shadow target through a negative-height
@@ -509,36 +509,36 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
         addKey(&shadowSize, sizeof shadowSize);
         addKey(pass.frame.shadows.views[cascade].data(), sizeof pass.frame.shadows.views[cascade]);
         addKey(pass.frame.shadows.frusta[cascade].values.data(), sizeof pass.frame.shadows.frusta[cascade].values);
-        addKey(sunDirection_, 3u * sizeof(float));
+        addKey(mood_.sunDirection, 3u * sizeof(float));
         addKey(&directionalShadowBias_.extra, sizeof(float));
-        if (key != shadowBaseRasterKey_ ||
-            shadowBaseRasterStamps_.size() != scene_->instances.size()) {
-            shadowBaseRasterKey_ = std::move(key);
-            if (++shadowBaseRasterStamp_ == 0u ||
-                shadowBaseRasterStamps_.size() != scene_->instances.size()) {
-                shadowBaseRasterStamps_.assign(scene_->instances.size(), 0u);
-                shadowBaseRasters_.resize(scene_->instances.size());
-                shadowBaseRasterStamp_ = 1u;
+        if (key != shadow_.baseRasterKey ||
+            shadow_.baseRasterStamps.size() != scene_->instances.size()) {
+            shadow_.baseRasterKey = std::move(key);
+            if (++shadow_.baseRasterStamp == 0u ||
+                shadow_.baseRasterStamps.size() != scene_->instances.size()) {
+                shadow_.baseRasterStamps.assign(scene_->instances.size(), 0u);
+                shadow_.baseRasters.resize(scene_->instances.size());
+                shadow_.baseRasterStamp = 1u;
             }
         }
     }
     std::size_t shadowSourceCount = pass.cascadeHasSources[cascade] ? pass.registeredSources->size() : 0u;
-    const std::uint32_t *shadowSourceStamps = shadowSourceStamps_[cascade].data();
+    const std::uint32_t *shadowSourceStamps = shadow_.sourceStamps[cascade].data();
     const auto shadowWorldSource = [&](std::size_t instance) {
-        return shadowSourceStamps[instance] == shadowSourceStamp_ ? NativeWorldPlaneSourceVisibility::Visible
+        return shadowSourceStamps[instance] == shadow_.sourceStamp ? NativeWorldPlaneSourceVisibility::Visible
                 : static_cast<NativeWorldPlaneSourceVisibility>((*pass.registeredSources)[instance]);
     };
     // A valid branch rejected by this cascade's view (`share`: may use
     // and fill the boxes of the PSSM view shared by the cascades).
     const auto cascadeBranchTest = [&](std::size_t branchIndex, bool share) {
-        if (ClearlyOutsideShadowVolume(pass, highMipBranchWorldBoxes_[branchIndex], cascade)) return true;
-        const BranchPoses &range = branchPoseRanges_[branchIndex];
+        if (ClearlyOutsideShadowVolume(pass, branches_.highMipBranchWorldBoxes[branchIndex], cascade)) return true;
+        const BranchPoses &range = branches_.poseRanges[branchIndex];
         const NativeCloudVisibility::Box box{
                 range.box[0], range.box[1], range.box[2], range.box[3], range.box[4], range.box[5]};
         // (Decided in binary64 where clearly so, see FilteredRejected.)
         std::optional<bool> filtered;
         if (pass.frame.branchFilter != 0) {
-            filtered = NativeCloudVisibility::FilteredRejected(branchPoses_.data() + range.first, range.count,
+            filtered = NativeCloudVisibility::FilteredRejected(branches_.poses.data() + range.first, range.count,
                                                                pass.frame.shadows.views[cascade], box, pass.frame.shadows.frusta[cascade]);
             if (filtered && pass.frame.branchFilter == 1) return *filtered;
         }
@@ -547,7 +547,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
         if (shared && pass.sharedBranchBoxes[branchIndex]) {
             viewBox = *pass.sharedBranchBoxes[branchIndex];
         } else {
-            const auto *pose = branchPoses_.data() + range.first;
+            const auto *pose = branches_.poses.data() + range.first;
             auto parentView = NativeVisualTransform::Compose(pose[0], pass.frame.shadows.views[cascade]);
             for (std::uint32_t local = 1u; local < range.count; ++local) {
                 parentView = NativeVisualTransform::Compose(pose[local], parentView);
@@ -566,7 +566,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
     // Where the branches nest, a caster's branches are tested when asked
     // (its chain, outermost first, each once for the cascade); else every
     // branch, each instance of the rejected ones marked.
-    const bool lazyShadowBranches = nativePackedShadowPass && branchesNest_;
+    const bool lazyShadowBranches = nativePackedShadowPass && branches_.nest;
     std::vector<std::uint8_t> shadowHighMipBranchRejected(
             nativePackedShadowPass && !lazyShadowBranches ? scene_->instances.size() : 0u, 0u);
     std::vector<std::atomic<std::uint8_t>> shadowBranchKnown(lazyShadowBranches ? scene_->highMipBranches.size() : 0u);
@@ -598,7 +598,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
             }
             return value == 2u;
         };
-        for (std::uint32_t branch = instanceBranch_[scene]; branch != ~0u; branch = branchParent_[branch]) {
+        for (std::uint32_t branch = branches_.instanceBranch[scene]; branch != ~0u; branch = branches_.parent[branch]) {
             if (depth == chain.size()) {
                 if (known(branch)) return true;
                 continue;
@@ -628,22 +628,22 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
                 leaf.boundsHalfExtents.x, leaf.boundsHalfExtents.y, leaf.boundsHalfExtents.z};
         const std::size_t index = static_cast<std::size_t>(&instance - scene_->instances.data());
         const bool shared = ShadowSharesPssmView(pass, cascade);
-        if (pass.frame.branchFilter == 1 && (!shared || shadowSharedLeafStamps_[index] != shadowSharedStamp_)) {
+        if (pass.frame.branchFilter == 1 && (!shared || shadow_.sharedLeafStamps[index] != shadow_.sharedStamp)) {
             const auto parentPose = NativeVisualWorldPose(ToMatrix(leaf.parentTransform));
             if (const auto rejected = NativeCloudVisibility::FilteredRejected(
                         &parentPose, 1u, pass.frame.shadows.views[cascade], box, pass.frame.shadows.frusta[cascade])) {
                 return *rejected;
             }
         }
-        if (!shared || shadowSharedLeafStamps_[index] != shadowSharedStamp_) {
+        if (!shared || shadow_.sharedLeafStamps[index] != shadow_.sharedStamp) {
             const auto parentView = NativeVisualTransform::Compose(
                     NativeVisualWorldPose(ToMatrix(leaf.parentTransform)), pass.frame.shadows.views[cascade]);
-            shadowSharedLeafBoxes_[index] = NativeCloudVisibility::Transform(box, parentView);
-            shadowSharedLeafStamps_[index] = shared ? shadowSharedStamp_ : 0u;
+            shadow_.sharedLeafBoxes[index] = NativeCloudVisibility::Transform(box, parentView);
+            shadow_.sharedLeafStamps[index] = shared ? shadow_.sharedStamp : 0u;
         }
         // RenderTree tests its stored box before pushing the node's local.
         return !NativeCloudVisibility::Intersects(pass.frame.shadows.frusta[cascade],
-                shadowSharedLeafBoxes_[index]);
+                shadow_.sharedLeafBoxes[index]);
     };
     const auto shadowLodActive = [&](const auto &instance) {
         if (const InstanceHot *hot = pass.frame.visibility.Entry(instance)) {
@@ -694,8 +694,8 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
     const auto casterRect = [&](const ShadowCaster &caster, std::array<std::int32_t, 4> &rect) {
         const sandbox::PhysicsSandboxRenderInstance &instance = *caster.instance;
         const auto index = static_cast<std::size_t>(&instance - scene_->instances.data());
-        if (!instance.dynamicVehicle && shadowBaseRectStamps_[index] == shadowBaseRasterStamp_) {
-            rect = shadowBaseRects_[index];
+        if (!instance.dynamicVehicle && shadow_.baseRectStamps[index] == shadow_.baseRasterStamp) {
+            rect = shadow_.baseRects[index];
             return rect[0] <= rect[2];
         }
         const auto &mesh = scene_->meshes[instance.meshIndex];
@@ -736,20 +736,20 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
             made[2] = std::max(made[2], made[0] + 1);
             made[3] = std::max(made[3], made[1] + 1);
         }
-        shadowBaseRects_[index] = made;
-        shadowBaseRectStamps_[index] = shadowBaseRasterStamp_;
+        shadow_.baseRects[index] = made;
+        shadow_.baseRectStamps[index] = shadow_.baseRasterStamp;
         rect = made;
         return made[0] <= made[2];
     };
     const bool orthographic = rasterProjection[0][3] == 0.0f && rasterProjection[1][3] == 0.0f &&
             rasterProjection[2][3] == 0.0f && rasterProjection[3][3] == 1.0f;
-    if (trackBase && shadowBaseRectStamps_.size() != scene_->instances.size()) {
-        shadowBaseRectStamps_.assign(scene_->instances.size(), 0u);
-        shadowBaseRects_.resize(scene_->instances.size());
-        shadowBaseSeen_.assign(scene_->instances.size(), 0u);
+    if (trackBase && shadow_.baseRectStamps.size() != scene_->instances.size()) {
+        shadow_.baseRectStamps.assign(scene_->instances.size(), 0u);
+        shadow_.baseRects.resize(scene_->instances.size());
+        shadow_.baseSeen.assign(scene_->instances.size(), 0u);
     }
-    const std::uint32_t baseLastFrame = shadowBaseFrame_;
-    const std::uint32_t baseFrameMark = trackBase ? ++shadowBaseFrame_ : shadowBaseFrame_;
+    const std::uint32_t baseLastFrame = shadow_.baseFrame;
+    const std::uint32_t baseFrameMark = trackBase ? ++shadow_.baseFrame : shadow_.baseFrame;
     // Whether this cascade keeps a candidate at the frame's mip levels
     // (its LOD) and outside lists; the first tests of a caster's build.
     const auto casterKept = [&](std::uint32_t candidate) {
@@ -773,7 +773,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
         const auto &material =
                 scene_->materials[instance.materialIndex];
         const auto &shadowMesh = scene_->meshes[instance.meshIndex];
-        const auto shadowShader = materialShadowShaders_[instance.materialIndex];
+        const auto shadowShader = materials_.shadowShaders[instance.materialIndex];
         const auto &retainedPose = nativePackedShadowPass
                 ? instance.highMipVisualPose : instance.corpusVisualPose;
         const auto *physicalSource = nativePackedShadowPass && instance.staticVisionCorpus &&
@@ -784,9 +784,9 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
                 ? &*worldShadowPhysicalSources_[shadowInstanceIndex] : nullptr;
         const bool packedShadowGeometry = physicalSource && physicalSource->packed &&
                 !shadowMesh.sprite && !shadowMesh.hasPosition1 &&
-                worldPackedPositionBuffer_ != 0u &&
-                shadowInstanceIndex < worldPackedPositionOffsets_.size() &&
-                worldPackedPositionOffsets_[shadowInstanceIndex] != NativePackedVisualPositions::Missing;
+                worldPacked_.positionBuffer != 0u &&
+                shadowInstanceIndex < worldPacked_.positionOffsets.size() &&
+                worldPacked_.positionOffsets[shadowInstanceIndex] != NativePackedVisualPositions::Missing;
         const bool physicalShadowGeometry = physicalSource &&
                 (packedShadowGeometry || (!physicalSource->packed && instance.corpusVisualPose));
         const auto shadowSourceShaderFlags = physicalShadowGeometry
@@ -804,7 +804,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
         const bool preparedShadowSprite = (nativePackedShadowPass || retainedShadowLocation) && instance.staticVisionCorpus &&
                 !instance.dynamicVehicle && !instance.dynamicCloud && shadowMesh.sprite &&
                 shadowMesh.spriteRecordStride == 28u &&
-                meshes_[instance.meshIndex].spritePositionStream &&
+                geometry_.meshes[instance.meshIndex].spritePositionStream &&
                 NativeHighQualityWorldSpriteShader(material.shaderPath);
         if (shadowMesh.sprite && shadowMesh.spriteRecordStride == 28u && !preparedShadowSprite) return false;
         caster.instance = &instance;
@@ -819,8 +819,8 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
         caster.sourcesVisibility = nativePackedShadowPass && instance.staticVisionCorpus &&
                 !instance.dynamicVehicle && !instance.dynamicCloud;
         caster.planeTested = !instance.dynamicVehicle && !instance.dynamicCloud &&
-                instance.materialIndex < materialModes_.size() &&
-                materialModes_[instance.materialIndex] != 37 &&
+                instance.materialIndex < materials_.modes.size() &&
+                materials_.modes[instance.materialIndex] != 37 &&
                 shadowInstanceIndex < staticLightInteractions_.size() &&
                 staticLightInteractions_[shadowInstanceIndex].valid;
         caster.sceneIndex = static_cast<std::uint32_t>(shadowInstanceIndex);
@@ -830,18 +830,18 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
             caster.planeBox = {bounds.boundsCenter[0], bounds.boundsCenter[1], bounds.boundsCenter[2],
                                bounds.boundsHalfExtent[0], bounds.boundsHalfExtent[1], bounds.boundsHalfExtent[2]};
         }
-        const Mesh &casterMesh = meshes_[instance.meshIndex];
+        const Mesh &casterMesh = geometry_.meshes[instance.meshIndex];
         const std::int32_t casterTexture =
                 shadowShader.kind == NativeShadowShaderKind::Alpha
-                ? materialShadowTextureIndices_[instance.materialIndex]
-                : instance.materialIndex < materialTextureIndices_.size()
-                ? materialTextureIndices_[instance.materialIndex] : -1;
+                ? materials_.shadowTextureIndices[instance.materialIndex]
+                : instance.materialIndex < materials_.textureIndices.size()
+                ? materials_.textureIndices[instance.materialIndex] : -1;
         const bool casterHasTexture = casterTexture >= 0 &&
                 static_cast<std::size_t>(casterTexture) < textures_.size();
         const NativeAlphaState casterAlpha =
                 shadowShader.kind == NativeShadowShaderKind::Opaque ? NativeAlphaState{} :
                 shadowShader.kind == NativeShadowShaderKind::Alpha
-                ? NativeForcedShadowAlphaTest(*materialEffectiveShaderApplyFields_[instance.materialIndex],
+                ? NativeForcedShadowAlphaTest(*materials_.effectiveShaderApplyFields[instance.materialIndex],
                                              material.shaderApplyField2)
                 : NativeShadowAlphaTest(material, casterHasTexture);
         caster.opaque = casterAlpha.compare == 6;
@@ -850,7 +850,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
         // earlier frames' world passes change.
         const bool sampledThroughTexture = casterAlpha.compare != 6 &&
                 shadowShader.kind != NativeShadowShaderKind::Alpha;
-        const bool animated = materialModes_[instance.materialIndex] == 37 &&
+        const bool animated = materials_.modes[instance.materialIndex] == 37 &&
                 casterMesh.subVisualCount > 1u && casterMesh.subVisualVertexCount > 0u;
         caster.staticEligible = pass.shadowStaticCacheEnabled &&
                 !instance.dynamicVehicle && !instance.dynamicCloud && !instance.funcTreeAnimation &&
@@ -879,7 +879,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
         }
         glm::vec3 center(caster.planeBox[0], caster.planeBox[1], caster.planeBox[2]);
         if ((caster.sourceShaderFlags & 0x10000u) != 0u) {
-            center -= glm::make_vec3(sunDirection_) * directionalShadowBias_.extra;
+            center -= glm::make_vec3(mood_.sunDirection) * directionalShadowBias_.extra;
         }
         const glm::vec3 half(caster.planeBox[3], caster.planeBox[4], caster.planeBox[5]);
         for (const glm::vec4 &plane : shadowPlanes) {
@@ -909,38 +909,38 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
         };
         const auto *scenePointer = scene_.get();
         addKey(&scenePointer, sizeof scenePointer);
-        const std::uint64_t sizes[] = {shadowCasterCandidates_.size(), textures_.size(), meshes_.size(),
+        const std::uint64_t sizes[] = {shadow_.casterCandidates.size(), textures_.size(), geometry_.meshes.size(),
                                        pass.frame.mips.active.size()};
         addKey(sizes, sizeof sizes);
         const std::uint32_t words[] = {pass.frame.activeVehicleLod, pass.frame.forcedMipLevel != nullptr,
-                                       static_cast<std::uint32_t>(worldPackedPositionBuffer_),
+                                       static_cast<std::uint32_t>(worldPacked_.positionBuffer),
                                        pass.pssmHasNativeState, pass.pssmUsesStaticTrees, pass.pssmSkipsOutside,
                                        pass.shadowStaticCacheEnabled};
         addKey(words, sizeof words);
         // The candidates' records depend on these inputs (not the mip
         // levels); which of them a cascade keeps depends on the mip
         // levels too.
-        std::vector<ShadowCaster> &records = shadowCasterRecords_[variant];
-        if (key != shadowRecordKeys_[variant]) {
+        std::vector<ShadowCaster> &records = shadow_.casterRecords[variant];
+        if (key != shadow_.recordKeys[variant]) {
             const auto buildStart = std::chrono::steady_clock::now();
             constexpr std::size_t ChunkBuild = 256u;
             std::vector<std::vector<ShadowCaster>> built(
-                    (shadowCasterCandidates_.size() + ChunkBuild - 1u) / ChunkBuild);
-            pass.frame.scheduler.Chunks(shadowCasterCandidates_.size(), ChunkBuild, [&](std::size_t chunk,
+                    (shadow_.casterCandidates.size() + ChunkBuild - 1u) / ChunkBuild);
+            pass.frame.scheduler.Chunks(shadow_.casterCandidates.size(), ChunkBuild, [&](std::size_t chunk,
                     std::size_t firstCandidate, std::size_t lastCandidate) {
                 for (std::size_t candidateIndex = firstCandidate; candidateIndex < lastCandidate;
                      ++candidateIndex) {
                     ShadowCaster caster;
-                    if (buildCaster(shadowCasterCandidates_[candidateIndex], caster)) {
+                    if (buildCaster(shadow_.casterCandidates[candidateIndex], caster)) {
                         built[chunk].push_back(caster);
                     }
                 }
             });
             records.clear();
             for (const auto &chunk : built) records.insert(records.end(), chunk.begin(), chunk.end());
-            ++shadowRecordBuilds_[variant];
-            shadowRecordKeys_[variant] = key;
-            shadowBuiltKeys_[variant].clear();
+            ++shadow_.recordBuilds[variant];
+            shadow_.recordKeys[variant] = key;
+            shadow_.builtKeys[variant].clear();
             if (pass.profile != nullptr) {
                 pass.profile->Count("caster builds");
                 pass.profile->Count("build us", static_cast<long>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -952,19 +952,19 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
             // The prefilter tests the mip levels of the casters it
             // finds only (see below): the PSSM built list and its
             // filter are left stale, and made whole when next asked.
-            shadowRecordFilters_[1].records = ~std::uint64_t(0);
-            shadowBuiltKeys_[1].clear();
-            shadowBuiltCasters_[1].clear();
-        } else if (key != shadowBuiltKeys_[variant]) {
+            shadow_.recordFilters[1].records = ~std::uint64_t(0);
+            shadow_.builtKeys[1].clear();
+            shadow_.builtCasters[1].clear();
+        } else if (key != shadow_.builtKeys[variant]) {
             const auto filterStart = std::chrono::steady_clock::now();
             // Which records the mip levels keep: all tested when the
             // records are new, else those of the selectors whose level
             // changed (a record's test reads only its own selectors'
             // levels; the rest of what it reads is in the records' key).
-            ShadowRecordFilter &filter = shadowRecordFilters_[variant];
+            ShadowRecordFilter &filter = shadow_.recordFilters[variant];
             bool changed = false;
-            if (filter.records != shadowRecordBuilds_[variant] || filter.levels.size() != pass.frame.mips.active.size()) {
-                filter.records = shadowRecordBuilds_[variant];
+            if (filter.records != shadow_.recordBuilds[variant] || filter.levels.size() != pass.frame.mips.active.size()) {
+                filter.records = shadow_.recordBuilds[variant];
                 filter.kept.assign(records.size(), 0u);
                 pass.frame.scheduler.Chunks(records.size(), 1024u, [&](std::size_t, std::size_t first, std::size_t last) {
                     for (std::size_t index = first; index < last; ++index) {
@@ -1010,15 +1010,15 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
                     std::abort();
                 }
             }
-            std::vector<const ShadowCaster *> &casters = shadowBuiltCasters_[variant];
+            std::vector<const ShadowCaster *> &casters = shadow_.builtCasters[variant];
             if (changed) {
                 casters.clear();
                 for (std::size_t index = 0u; index < records.size(); ++index) {
                     if (filter.kept[index] != 0u) casters.push_back(&records[index]);
                 }
-                ++shadowBuiltListGenerations_[variant];
+                ++shadow_.builtListGenerations[variant];
             }
-            shadowBuiltKeys_[variant] = std::move(key);
+            shadow_.builtKeys[variant] = std::move(key);
             if (pass.profile != nullptr) {
                 pass.profile->Count("caster filters");
                 pass.profile->Count("filter us", static_cast<long>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1027,7 +1027,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
         }
         if (variant == 1u) pass.pssmCastersBuilt = true;
     }
-    const std::vector<const ShadowCaster *> &builtCasters = shadowBuiltCasters_[variant];
+    const std::vector<const ShadowCaster *> &builtCasters = shadow_.builtCasters[variant];
     // A PSSM caster whose box lies clearly outside the cascade's clip
     // volume draws nothing (prepareShadowCasters leaves it out by its
     // `outside` test), so it is neither tested for visibility nor
@@ -1038,31 +1038,31 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
     // that box and the prepared matrices' products. Set
     // FOREVERVIEWER_SHADOW_PREFILTER=0 to test every caster, =check to
     // test every caster and abort where a caster left out here drew.
-    const std::vector<ShadowCaster> &pssmRecords = shadowCasterRecords_[1];
+    const std::vector<ShadowCaster> &pssmRecords = shadow_.casterRecords[1];
     bool prefilterPssm = cascade != 0u && ShadowPrefilterMode() != 0 && !pass.disableShadowCulling && orthographic &&
-            (pass.lazyPssm || shadowRecordFilters_[1].kept.size() == pssmRecords.size());
+            (pass.lazyPssm || shadow_.recordFilters[1].kept.size() == pssmRecords.size());
     // Whether the frame's mip levels keep PSSM record `index`, tested
     // once a frame for the cascades (casterKept is the same for them).
     const auto pssmKept = [&](std::size_t index) {
-        if (shadowKeptStamps_.size() != pssmRecords.size()) {
-            shadowKeptStamps_.assign(pssmRecords.size(), 0u);
-            shadowKept_.assign(pssmRecords.size(), 0u);
+        if (shadow_.keptStamps.size() != pssmRecords.size()) {
+            shadow_.keptStamps.assign(pssmRecords.size(), 0u);
+            shadow_.kept.assign(pssmRecords.size(), 0u);
         }
-        if (shadowKeptStamps_[index] != shadowKeptStamp_) {
-            shadowKeptStamps_[index] = shadowKeptStamp_;
-            shadowKept_[index] = casterKept(pssmRecords[index].sceneIndex) ? 1u : 0u;
+        if (shadow_.keptStamps[index] != shadow_.keptStamp) {
+            shadow_.keptStamps[index] = shadow_.keptStamp;
+            shadow_.kept[index] = casterKept(pssmRecords[index].sceneIndex) ? 1u : 0u;
         }
-        return shadowKept_[index] != 0u;
+        return shadow_.kept[index] != 0u;
     };
     std::vector<const ShadowCaster *> prefilteredCasters;
     if (prefilterPssm) {
         const auto prefilterStart = std::chrono::steady_clock::now();
-        const std::array<float, 4> light{sunDirection_[0], sunDirection_[1], sunDirection_[2],
+        const std::array<float, 4> light{mood_.sunDirection[0], mood_.sunDirection[1], mood_.sunDirection[2],
                                          directionalShadowBias_.extra};
-        if (shadowPrefilterRecords_ != shadowRecordBuilds_[1] ||
-            std::memcmp(shadowPrefilterLight_.data(), light.data(), sizeof light) != 0) {
-            shadowPrefilterRecords_ = shadowRecordBuilds_[1];
-            shadowPrefilterLight_ = light;
+        if (shadow_.prefilterRecords != shadow_.recordBuilds[1] ||
+            std::memcmp(shadow_.prefilterLight.data(), light.data(), sizeof light) != 0) {
+            shadow_.prefilterRecords = shadow_.recordBuilds[1];
+            shadow_.prefilterLight = light;
             if (pass.profile != nullptr) pass.profile->Count("prefilter builds");
             std::vector<ShadowCasterPrefilter::Box> boxes(pssmRecords.size());
             pass.frame.scheduler.Chunks(pssmRecords.size(), 512u, [&](std::size_t, std::size_t first, std::size_t last) {
@@ -1073,10 +1073,10 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
                            std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
                     const sandbox::PhysicsSandboxRenderInstance &instance = *caster.instance;
                     if (caster.sprite || instance.dynamicVehicle || instance.dynamicCloud) continue;
-                    const Mesh &mesh = meshes_[instance.meshIndex];
+                    const Mesh &mesh = geometry_.meshes[instance.meshIndex];
                     const float *center = nullptr, *half = nullptr;
                     if (caster.packed && caster.retained) {
-                        const auto &box = worldPackedPositionBoxes_[caster.sceneIndex];
+                        const auto &box = worldPacked_.positionBoxes[caster.sceneIndex];
                         if (box[7] != 0.0f) {
                             center = box.data();
                             half = box.data() + 4;
@@ -1101,7 +1101,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
                             }
                         }
                         const NativeShadowCasterLight casterLight{8u, false,
-                                {{-sunDirection_[0], -sunDirection_[1], -sunDirection_[2]}},
+                                {{-mood_.sunDirection[0], -mood_.sunDirection[1], -mood_.sunDirection[2]}},
                                 directionalShadowBias_.extra};
                         const auto location = BuildNativeShadowCasterSceneLocation(
                                 caster.physicalSource != nullptr ? caster.physicalSource->visual : retainedVisual,
@@ -1111,7 +1111,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
                         for (std::size_t value = 0u; value < 12u; ++value) pose[value] = location->world[value];
                     } else {
                         const glm::mat4 model = NativeDirectionalShadowCasterModel(
-                                ToMatrix(instance.worldTransform), glm::make_vec3(sunDirection_),
+                                ToMatrix(instance.worldTransform), glm::make_vec3(mood_.sunDirection),
                                 caster.sourceShaderFlags, directionalShadowBias_.extra);
                         for (std::size_t axis = 0u; axis < 3u; ++axis) {
                             for (std::size_t k = 0u; k < 3u; ++k) pose[axis * 3u + k] = model[k][axis];
@@ -1133,11 +1133,11 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
                     for (std::size_t value = 0u; value < 6u; ++value) out[value] = static_cast<float>(world[value]);
                 }
             });
-            shadowPrefilter_.Build(std::move(boxes), {sunDirection_[0], sunDirection_[1], sunDirection_[2]});
+            shadow_.prefilter.Build(std::move(boxes), {mood_.sunDirection[0], mood_.sunDirection[1], mood_.sunDirection[2]});
         }
-        prefilterPssm = shadowPrefilter_.Size() == pssmRecords.size() && shadowPrefilter_.Begin(rasterProjection);
+        prefilterPssm = shadow_.prefilter.Size() == pssmRecords.size() && shadow_.prefilter.Begin(rasterProjection);
         if (prefilterPssm && ShadowPrefilterMode() == 1) {
-            shadowPrefilter_.ForEachKept([&](std::size_t index) {
+            shadow_.prefilter.ForEachKept([&](std::size_t index) {
                 if (pssmKept(index)) prefilteredCasters.push_back(&pssmRecords[index]);
             });
         }
@@ -1160,14 +1160,14 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
         const auto sourcesStart = std::chrono::steady_clock::now();
         bool found = false;
         if (prefilterPssm) {
-            shadowSourceLookup_.Bind(*worldPlaneCullScene_);
-            if (shadowSourceLookup_.Begin(pass.frame.shadows.planes[cascade], pass.frame.mips.active, pass.pssmSkipsOutside)) {
-                std::vector<std::uint32_t> &stamps = shadowSourceStamps_[cascade];
+            shadow_.sourceLookup.Bind(*worldPlaneCullScene_);
+            if (shadow_.sourceLookup.Begin(pass.frame.shadows.planes[cascade], pass.frame.mips.active, pass.pssmSkipsOutside)) {
+                std::vector<std::uint32_t> &stamps = shadow_.sourceStamps[cascade];
                 stamps.resize(worldPlaneCullScene_->instanceCount, 0u);
                 for (const ShadowCaster *caster : pssmCandidates) {
                     if (caster->sourcesVisibility && caster->sceneIndex < stamps.size() &&
-                        shadowSourceLookup_.Of(caster->sceneIndex) == NativeWorldPlaneSourceVisibility::Visible) {
-                        stamps[caster->sceneIndex] = shadowSourceStamp_;
+                        shadow_.sourceLookup.Of(caster->sceneIndex) == NativeWorldPlaneSourceVisibility::Visible) {
+                        stamps[caster->sceneIndex] = shadow_.sourceStamp;
                     }
                 }
                 found = true;
@@ -1179,7 +1179,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
                     }
                     for (const ShadowCaster *caster : pssmCandidates) {
                         if (!caster->sourcesVisibility || caster->sceneIndex >= stamps.size()) continue;
-                        const bool lazy = stamps[caster->sceneIndex] == shadowSourceStamp_;
+                        const bool lazy = stamps[caster->sceneIndex] == shadow_.sourceStamp;
                         if (lazy == (collected[caster->sceneIndex] != 0u)) continue;
                         std::fprintf(stderr, "shadow sources: cascade %zu scene %u lookup %d, collection %d\n", cascade,
                                      caster->sceneIndex, lazy, !lazy);
@@ -1191,7 +1191,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
         if (!found) CollectShadowSources(pass, cascade);
         pass.cascadeHasSources[cascade] = true;
         shadowSourceCount = pass.registeredSources->size();
-        shadowSourceStamps = shadowSourceStamps_[cascade].data();
+        shadowSourceStamps = shadow_.sourceStamps[cascade].data();
         if (pass.profile != nullptr) {
             pass.profile->Count("sources us", static_cast<long>(std::chrono::duration_cast<std::chrono::microseconds>(
                                                   std::chrono::steady_clock::now() - sourcesStart).count()));
@@ -1205,27 +1205,27 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
         // Static casters have no mip bindings: every mip level keeps
         // them, so they are listed from the records, and the others
         // from the base cascade's kept list.
-        const std::vector<ShadowCaster> &baseRecords = shadowCasterRecords_[0];
-        if (shadowBaseLists_ != shadowRecordKeys_[0]) {
-            shadowBaseStaticAll_.clear();
+        const std::vector<ShadowCaster> &baseRecords = shadow_.casterRecords[0];
+        if (shadow_.baseLists != shadow_.recordKeys[0]) {
+            shadow_.baseStaticAll.clear();
             for (std::size_t index = 0u; index < baseRecords.size(); ++index) {
                 if (baseRecords[index].staticEligible)
-                    shadowBaseStaticAll_.push_back(static_cast<std::uint32_t>(index));
+                    shadow_.baseStaticAll.push_back(static_cast<std::uint32_t>(index));
             }
-            shadowBaseLists_ = shadowRecordKeys_[0];
-            shadowBaseStaticKey_.clear();
+            shadow_.baseLists = shadow_.recordKeys[0];
+            shadow_.baseStaticKey.clear();
         }
-        if (shadowBaseOthersListGeneration_ != shadowBuiltListGenerations_[0] ||
-            shadowBaseOthersKey_.empty()) {
-            shadowBaseOthers_.clear();
+        if (shadow_.baseOthersListGeneration != shadow_.builtListGenerations[0] ||
+            shadow_.baseOthersKey.empty()) {
+            shadow_.baseOthers.clear();
             for (std::size_t index = 0u; index < builtCasters.size(); ++index) {
-                if (!builtCasters[index]->staticEligible) shadowBaseOthers_.push_back(static_cast<std::uint32_t>(index));
+                if (!builtCasters[index]->staticEligible) shadow_.baseOthers.push_back(static_cast<std::uint32_t>(index));
             }
-            shadowBaseOthersKey_ = shadowBuiltKeys_[0];
-            shadowBaseOthersListGeneration_ = shadowBuiltListGenerations_[0];
-            ++shadowBaseOthersGeneration_;
+            shadow_.baseOthersKey = shadow_.builtKeys[0];
+            shadow_.baseOthersListGeneration = shadow_.builtListGenerations[0];
+            ++shadow_.baseOthersGeneration;
         }
-        std::vector<std::uint32_t> key = shadowRecordKeys_[0];
+        std::vector<std::uint32_t> key = shadow_.recordKeys[0];
         const auto addWords = [&key](const void *data, std::size_t size) {
             const auto *bytes = static_cast<const unsigned char *>(data);
             for (std::size_t offset = 0u; offset < size; offset += 4u) {
@@ -1235,28 +1235,28 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
             }
         };
         addWords(glm::value_ptr(casterLightViewProjection), 16u * sizeof(float));
-        addWords(sunDirection_, 3u * sizeof(float));
+        addWords(mood_.sunDirection, 3u * sizeof(float));
         addWords(&directionalShadowBias_.extra, sizeof(float));
-        if (key != shadowBaseStaticKey_) {
+        if (key != shadow_.baseStaticKey) {
             constexpr std::size_t ChunkStatic = 512u;
             std::vector<std::vector<std::uint32_t>> shown(
-                    (shadowBaseStaticAll_.size() + ChunkStatic - 1u) / ChunkStatic);
-            pass.frame.scheduler.Chunks(shadowBaseStaticAll_.size(), ChunkStatic, [&](std::size_t chunk, std::size_t first,
+                    (shadow_.baseStaticAll.size() + ChunkStatic - 1u) / ChunkStatic);
+            pass.frame.scheduler.Chunks(shadow_.baseStaticAll.size(), ChunkStatic, [&](std::size_t chunk, std::size_t first,
                                                                          std::size_t last) {
                 for (std::size_t index = first; index < last; ++index) {
-                    if (casterVisible(baseRecords[shadowBaseStaticAll_[index]])) {
-                        shown[chunk].push_back(shadowBaseStaticAll_[index]);
+                    if (casterVisible(baseRecords[shadow_.baseStaticAll[index]])) {
+                        shown[chunk].push_back(shadow_.baseStaticAll[index]);
                     }
                 }
             });
-            shadowBaseStaticShown_.clear();
+            shadow_.baseStaticShown.clear();
             for (const auto &chunk : shown) {
-                shadowBaseStaticShown_.insert(shadowBaseStaticShown_.end(), chunk.begin(), chunk.end());
+                shadow_.baseStaticShown.insert(shadow_.baseStaticShown.end(), chunk.begin(), chunk.end());
             }
-            shadowBaseStaticKey_ = std::move(key);
+            shadow_.baseStaticKey = std::move(key);
             if (pass.profile != nullptr) pass.profile->Count("static selections");
         }
-        for (const std::uint32_t index : shadowBaseStaticShown_) {
+        for (const std::uint32_t index : shadow_.baseStaticShown) {
             pass.staticShadowCasters.push_back(&baseRecords[index]);
         }
     }
@@ -1264,7 +1264,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
     // instance's cached leaf box. (The few prefiltered ones in small
     // chunks, so that the workers share them.)
     const std::size_t ChunkCandidates = cascade != 0u && prefilterPssm && ShadowPrefilterMode() == 1 ? 16u : 256u;
-    const std::size_t selectionCount = cascade == 0u ? shadowBaseOthers_.size() : pssmCandidates.size();
+    const std::size_t selectionCount = cascade == 0u ? shadow_.baseOthers.size() : pssmCandidates.size();
     // Overlapping rectangles (a vehicle's parts) restore as one.
     const auto mergeBaseRects = [](std::vector<std::array<std::int32_t, 4>> &rects) {
         for (std::size_t first = 0u; first < rects.size(); ++first) {
@@ -1290,16 +1290,16 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
     // restore (the same merged rectangles as below): the casters the full
     // selection's draws would keep. The full selection runs otherwise,
     // and makes the cache.
-    ShadowBaseSelectionCache &baseCache = shadowBaseSelectionCache_;
+    ShadowBaseSelectionCache &baseCache = shadow_.baseSelectionCache;
     bool baseFast = false;
-    if (cascade == 0u && trackBase && shadowBaseKept_ && !pass.staticShadowCasters.empty() && baseCache.valid &&
-        baseCache.generation == shadowBaseOthersGeneration_ && baseCache.rasterStamp == shadowBaseRasterStamp_ &&
+    if (cascade == 0u && trackBase && shadow_.baseKept && !pass.staticShadowCasters.empty() && baseCache.valid &&
+        baseCache.generation == shadow_.baseOthersGeneration && baseCache.rasterStamp == shadow_.baseRasterStamp &&
         CACHED_GETENV("FOREVERVIEWER_NO_BASE_SELECTION_CACHE") == nullptr) {
         ShadowSelection selection;
         std::vector<std::pair<std::uint32_t, ShadowCaster>> chosen;
         bool bounded = true;
         for (const std::uint32_t candidate : baseCache.everyFrame) {
-            const ShadowCaster &built = *builtCasters[shadowBaseOthers_[candidate]];
+            const ShadowCaster &built = *builtCasters[shadow_.baseOthers[candidate]];
             if (!casterVisible(built)) continue;
             ShadowCaster caster = built;
             if (caster.baseKind == ShadowCaster::BaseRedraw || !casterRect(caster, caster.baseRect) ||
@@ -1310,10 +1310,10 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
             selection.baseMoving.push_back(caster.baseRect);
             chosen.emplace_back(candidate, caster);
         }
-        std::vector<std::array<std::int32_t, 4>> restored = shadowBaseMoving_;
+        std::vector<std::array<std::int32_t, 4>> restored = shadow_.baseMoving;
         restored.insert(restored.end(), selection.baseMoving.begin(), selection.baseMoving.end());
         mergeBaseRects(restored);
-        if (bounded && restored.size() <= 64u && shadowBaseStable_ == baseCache.stableInstances) {
+        if (bounded && restored.size() <= 64u && shadow_.baseStable == baseCache.stableInstances) {
             if (++baseCache.mark == 0u) {
                 std::fill(baseCache.marks.begin(), baseCache.marks.end(), 0u);
                 baseCache.mark = 1u;
@@ -1331,7 +1331,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
                             if (!(other[0] < rect[2] && rect[0] < other[2] && other[1] < rect[3] &&
                                   rect[1] < other[3])) continue;
                             baseCache.marks[at] = baseCache.mark;
-                            ShadowCaster caster = *builtCasters[shadowBaseOthers_[baseCache.stable[at]]];
+                            ShadowCaster caster = *builtCasters[shadow_.baseOthers[baseCache.stable[at]]];
                             caster.baseRect = other;
                             chosen.emplace_back(baseCache.stable[at], caster);
                         }
@@ -1341,7 +1341,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
             std::sort(chosen.begin(), chosen.end(),
                       [](const auto &a, const auto &b) { return a.first < b.first; });
             for (auto &entry : chosen) selection.casters.push_back(std::move(entry.second));
-            for (const std::uint32_t instance : baseCache.stableInstances) shadowBaseSeen_[instance] = baseFrameMark;
+            for (const std::uint32_t instance : baseCache.stableInstances) shadow_.baseSeen[instance] = baseFrameMark;
             selection.baseStable = baseCache.stableInstances;
             pass.shadowSelections.assign(1u, std::move(selection));
             baseFast = true;
@@ -1361,7 +1361,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
             }
             continue;
         }
-        const ShadowCaster &built = *builtCasters[shadowBaseOthers_[candidateIndex]];
+        const ShadowCaster &built = *builtCasters[shadow_.baseOthers[candidateIndex]];
         if (!casterVisible(built)) continue;
         ShadowCaster caster = built;
         const auto shadowInstanceIndex = static_cast<std::size_t>(caster.instance - scene_->instances.data());
@@ -1371,8 +1371,8 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
             } else if (caster.baseKind == ShadowCaster::BaseMoving) {
                 selection.baseMoving.push_back(caster.baseRect);
             } else {
-                if (shadowBaseSeen_[shadowInstanceIndex] != baseLastFrame) selection.baseCame.push_back(caster.baseRect);
-                shadowBaseSeen_[shadowInstanceIndex] = baseFrameMark;
+                if (shadow_.baseSeen[shadowInstanceIndex] != baseLastFrame) selection.baseCame.push_back(caster.baseRect);
+                shadow_.baseSeen[shadowInstanceIndex] = baseFrameMark;
                 selection.baseStable.push_back(static_cast<std::uint32_t>(shadowInstanceIndex));
             }
         }
@@ -1388,8 +1388,8 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
             baseCache.stable.clear();
             baseCache.stableInstances.clear();
             baseCache.stableRects.clear();
-            for (std::uint32_t candidate = 0u; candidate < shadowBaseOthers_.size(); ++candidate) {
-                const ShadowCaster &built = *builtCasters[shadowBaseOthers_[candidate]];
+            for (std::uint32_t candidate = 0u; candidate < shadow_.baseOthers.size(); ++candidate) {
+                const ShadowCaster &built = *builtCasters[shadow_.baseOthers[candidate]];
                 if (built.baseKind != ShadowCaster::BaseStable || built.instance->dynamicVehicle) {
                     baseCache.everyFrame.push_back(candidate);
                     continue;
@@ -1420,8 +1420,8 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
             }
             baseCache.marks.assign(baseCache.stable.size(), 0u);
             baseCache.mark = 0u;
-            baseCache.generation = shadowBaseOthersGeneration_;
-            baseCache.rasterStamp = shadowBaseRasterStamp_;
+            baseCache.generation = shadow_.baseOthersGeneration;
+            baseCache.rasterStamp = shadow_.baseRasterStamp;
             baseCache.valid = true;
         }
     }
@@ -1438,7 +1438,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
     }
     if (deferredClear && pass.staticShadowCasters.empty()) {
         plan.clearWhole = true;
-        shadowBaseKept_ = false;
+        shadow_.baseKept = false;
     }
     if (cascade == 0u && !pass.staticShadowCasters.empty()) {
         // The base cascade's static casters keep their depth while the
@@ -1460,7 +1460,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
         addKey(glm::value_ptr(casterLightViewProjection), 16u * sizeof(float));
         addKey(pass.frame.shadows.views[cascade].data(), sizeof pass.frame.shadows.views[cascade]);
         addKey(pass.frame.shadows.frusta[cascade].values.data(), sizeof pass.frame.shadows.frusta[cascade].values);
-        addKey(sunDirection_, 3u * sizeof(float));
+        addKey(mood_.sunDirection, 3u * sizeof(float));
         addKey(&directionalShadowBias_.slope, sizeof(float));
         addKey(&directionalShadowBias_.extra, sizeof(float));
         const float biasUnits = pass.nativeShadowBiasUnits.value_or(0.32768f);
@@ -1468,26 +1468,26 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
         for (const ShadowCaster *caster : pass.staticShadowCasters) {
             key.push_back(static_cast<std::uint32_t>(caster->instance - scene_->instances.data()));
         }
-        if (shadowStaticTexture_ == 0u || shadowStaticSize_ != shadowSize) {
+        if (shadow_.staticTexture == 0u || shadow_.staticSize != shadowSize) {
             if (SideThread::OnSideThread()) throw std::runtime_error("A texture made on the side thread");
-            if (shadowStaticTexture_ != 0u) gpu_->DestroyTexture(shadowStaticTexture_);
-            shadowStaticTexture_ = CreateRenderTexture(
+            if (shadow_.staticTexture != 0u) gpu_->DestroyTexture(shadow_.staticTexture);
+            shadow_.staticTexture = CreateRenderTexture(
                     *gpu_, VK_FORMAT_D16_UNORM, static_cast<std::uint32_t>(shadowSize),
                     static_cast<std::uint32_t>(shadowSize), VK_FILTER_NEAREST,
                     VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, "static shadow casters");
-            shadowStaticSize_ = shadowSize;
-            shadowStaticKey_.clear();
+            shadow_.staticSize = shadowSize;
+            shadow_.staticKey.clear();
         }
-        const bool staticRebuilt = key != shadowStaticKey_;
+        const bool staticRebuilt = key != shadow_.staticKey;
         if (baseFast && staticRebuilt) {
             // The whole map redraws: every caster the full selection
             // keeps (the cache's, which stand, and the moving ones).
-            std::vector<std::uint8_t> isStable(shadowBaseOthers_.size(), 0u);
+            std::vector<std::uint8_t> isStable(shadow_.baseOthers.size(), 0u);
             for (std::uint32_t at = 0u; at < baseCache.stable.size(); ++at) isStable[baseCache.stable[at]] = 1u;
             std::vector<ShadowCaster> all;
             std::uint32_t stableAt = 0u;
-            for (std::uint32_t candidate = 0u; candidate < shadowBaseOthers_.size(); ++candidate) {
-                const ShadowCaster &built = *builtCasters[shadowBaseOthers_[candidate]];
+            for (std::uint32_t candidate = 0u; candidate < shadow_.baseOthers.size(); ++candidate) {
+                const ShadowCaster &built = *builtCasters[shadow_.baseOthers[candidate]];
                 if (isStable[candidate] != 0u) {
                     ShadowCaster caster = built;
                     caster.baseRect = baseCache.stableRects[stableAt++];
@@ -1507,7 +1507,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
             plan.staticCasters.casters = pass.staticShadowCasters;
             PrepareShadowCasters(pass, plan.staticCasters, cascade, shadowSize, nativePackedShadowPass,
                                  casterLightViewProjection);
-            shadowStaticKey_ = std::move(key);
+            shadow_.staticKey = std::move(key);
         }
         if (pass.profile != nullptr) pass.profile->Count("static casters", static_cast<long>(pass.staticShadowCasters.size()));
         // The map is kept from the last frame, which drew the static
@@ -1525,7 +1525,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
         bool bounded = orthographic;
         std::vector<std::array<std::int32_t, 4>> dirty;
         std::vector<std::array<std::int32_t, 4>> moving;
-        std::vector<std::uint32_t> &stable = shadowBaseNextStable_;
+        std::vector<std::uint32_t> &stable = shadow_.baseNextStable;
         stable.clear();
         for (const ShadowSelection &selection : pass.shadowSelections) {
             bounded = bounded && !selection.baseUnbounded;
@@ -1533,12 +1533,12 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
             moving.insert(moving.end(), selection.baseMoving.begin(), selection.baseMoving.end());
             stable.insert(stable.end(), selection.baseStable.begin(), selection.baseStable.end());
         }
-        bool redraw = staticRebuilt || !shadowBaseKept_ || !bounded;
+        bool redraw = staticRebuilt || !shadow_.baseKept || !bounded;
         if (!redraw) {
-            for (const std::uint32_t instanceIndex : shadowBaseStable_) {
-                if (shadowBaseSeen_[instanceIndex] != baseFrameMark) dirty.push_back(shadowBaseRects_[instanceIndex]);
+            for (const std::uint32_t instanceIndex : shadow_.baseStable) {
+                if (shadow_.baseSeen[instanceIndex] != baseFrameMark) dirty.push_back(shadow_.baseRects[instanceIndex]);
             }
-            dirty.insert(dirty.end(), shadowBaseMoving_.begin(), shadowBaseMoving_.end());
+            dirty.insert(dirty.end(), shadow_.baseMoving.begin(), shadow_.baseMoving.end());
             dirty.insert(dirty.end(), moving.begin(), moving.end());
             mergeBaseRects(dirty);
             if (dirty.size() > 64u) redraw = true;
@@ -1558,9 +1558,9 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
             pass.shadowCasters.swap(reaching);
             if (pass.profile != nullptr) pass.profile->Count("base kept");
         }
-        shadowBaseKept_ = bounded;
-        shadowBaseStable_.swap(stable);
-        shadowBaseMoving_ = std::move(moving);
+        shadow_.baseKept = bounded;
+        shadow_.baseStable.swap(stable);
+        shadow_.baseMoving = std::move(moving);
         pass.staticShadowCasters.clear();
     }
     plan.casters.owned.swap(pass.shadowCasters);
@@ -1570,7 +1570,7 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
     if (prefilterPssm && ShadowPrefilterMode() == 2) {
         for (std::size_t index = 0u; index < plan.casters.casters.size(); ++index) {
             const auto record = static_cast<std::size_t>(plan.casters.casters[index] - pssmRecords.data());
-            if (record >= pssmRecords.size() || !shadowPrefilter_.LeftOut(record) ||
+            if (record >= pssmRecords.size() || !shadow_.prefilter.LeftOut(record) ||
                 plan.casters.outside[index] != 0u) continue;
             std::fprintf(stderr, "shadow prefilter: cascade %zu caster %zu (scene %u) left out but draws\n", cascade,
                          index, plan.casters.casters[index]->sceneIndex);
@@ -1603,42 +1603,42 @@ void Renderer::RecordShadowCascades(vk::DrawState &ds, DrawProfile *const profil
     pass.disableShadowCulling = CACHED_GETENV("FOREVERVIEWER_NO_SHADOW_CULLING") != nullptr;
     pass.shadowStaticCacheEnabled = CACHED_GETENV("FOREVERVIEWER_NO_SHADOW_CACHE") == nullptr;
     // The base cascade's static casters, in the base built list.
-    if (!shadowCasterCandidatesReady_) {
-        shadowCasterCandidates_.clear();
+    if (!shadow_.casterCandidatesReady) {
+        shadow_.casterCandidates.clear();
         for (const sandbox::PhysicsSandboxRenderInstance &instance :
              scene_->instances) {
             if (!CastsWhileShown(instance) || !instance.castsShadows ||
-                instance.meshIndex >= meshes_.size() ||
+                instance.meshIndex >= geometry_.meshes.size() ||
                 instance.materialIndex >= scene_->materials.size() ||
                 !CastsInShadowPass(
                         scene_->materials[instance.materialIndex]) ||
                 NativeShadowShaderUnconditionallyRejected(instance.shaderVisibleId) ||
                 !NativeShadowMaterialCasts(
                         scene_->materials[instance.materialIndex].shaderFlags) ||
-                materialShadowShaders_[instance.materialIndex].kind == NativeShadowShaderKind::Rejected) {
+                materials_.shadowShaders[instance.materialIndex].kind == NativeShadowShaderKind::Rejected) {
                 continue;
             }
-            shadowCasterCandidates_.push_back(static_cast<std::uint32_t>(
+            shadow_.casterCandidates.push_back(static_cast<std::uint32_t>(
                     &instance - scene_->instances.data()));
         }
-        shadowCasterCandidatesReady_ = true;
+        shadow_.casterCandidatesReady = true;
     }
     // The PSSM cascades share one light view. Results that depend only on
     // that view are computed once per frame and reused: same inputs, same
     // arithmetic, same values.
-    if (++shadowKeptStamp_ == 0u) {
-        std::fill(shadowKeptStamps_.begin(), shadowKeptStamps_.end(), 0u);
-        shadowKeptStamp_ = 1u;
+    if (++shadow_.keptStamp == 0u) {
+        std::fill(shadow_.keptStamps.begin(), shadow_.keptStamps.end(), 0u);
+        shadow_.keptStamp = 1u;
     }
-    if (++shadowSharedStamp_ == 0u) {
-        std::fill(shadowSharedLocationStamps_.begin(), shadowSharedLocationStamps_.end(), 0u);
-        std::fill(shadowSharedLeafStamps_.begin(), shadowSharedLeafStamps_.end(), 0u);
-        shadowSharedStamp_ = 1u;
+    if (++shadow_.sharedStamp == 0u) {
+        std::fill(shadow_.sharedLocationStamps.begin(), shadow_.sharedLocationStamps.end(), 0u);
+        std::fill(shadow_.sharedLeafStamps.begin(), shadow_.sharedLeafStamps.end(), 0u);
+        shadow_.sharedStamp = 1u;
     }
-    shadowSharedLocations_.resize(scene_->instances.size());
-    shadowSharedLeafBoxes_.resize(scene_->instances.size());
-    shadowSharedLocationStamps_.resize(scene_->instances.size(), 0u);
-    shadowSharedLeafStamps_.resize(scene_->instances.size(), 0u);
+    shadow_.sharedLocations.resize(scene_->instances.size());
+    shadow_.sharedLeafBoxes.resize(scene_->instances.size());
+    shadow_.sharedLocationStamps.resize(scene_->instances.size(), 0u);
+    shadow_.sharedLeafStamps.resize(scene_->instances.size(), 0u);
     pass.cascadeSharesPssmView = std::array<bool, ShadowCascadeCount>{};
     for (std::size_t cascade = 1u; cascade < ShadowCascadeCount; ++cascade) {
         pass.cascadeSharesPssmView[cascade] = std::memcmp(frame.shadows.views[cascade].data(), frame.shadows.pssmView.data(),
@@ -1651,15 +1651,15 @@ void Renderer::RecordShadowCascades(vk::DrawState &ds, DrawProfile *const profil
     // The candidates in the order casters draw in (see recordShadowCasters):
     // runs of equal state, then material and mesh, then the scene's order.
     // A frame's selection keeps it, and needs no sort.
-    if (!shadowCasterCandidatesSorted_) {
+    if (!shadow_.casterCandidatesSorted) {
         std::vector<std::pair<std::array<std::uint64_t, 4>, std::uint32_t>> keys;
-        keys.reserve(shadowCasterCandidates_.size());
-        for (const std::uint32_t candidate : shadowCasterCandidates_) {
+        keys.reserve(shadow_.casterCandidates.size());
+        for (const std::uint32_t candidate : shadow_.casterCandidates) {
             const auto &instance = scene_->instances[candidate];
             ShadowCaster probe;
             probe.instance = &instance;
             const ShadowCasterMaterial material = ResolveShadowCasterMaterial(probe);
-            const auto shadowShader = materialShadowShaders_[instance.materialIndex];
+            const auto shadowShader = materials_.shadowShaders[instance.materialIndex];
             const bool cullDisabled = shadowShader.kind != NativeShadowShaderKind::Unknown
                     ? shadowShader.doubleSided
                     : NativeDirectionalShadowDisablesFaceCulling(
@@ -1677,8 +1677,8 @@ void Renderer::RecordShadowCascades(vk::DrawState &ds, DrawProfile *const profil
         }
         std::stable_sort(keys.begin(), keys.end(),
                          [](const auto &left, const auto &right) { return left.first < right.first; });
-        for (std::size_t index = 0u; index < keys.size(); ++index) shadowCasterCandidates_[index] = keys[index].second;
-        shadowCasterCandidatesSorted_ = true;
+        for (std::size_t index = 0u; index < keys.size(); ++index) shadow_.casterCandidates[index] = keys[index].second;
+        shadow_.casterCandidatesSorted = true;
     }
     // The packed cascades' native plane sources (NativeWorldPlaneSources:
     // the registered sources rejected but those of the objects found
@@ -1689,9 +1689,9 @@ void Renderer::RecordShadowCascades(vk::DrawState &ds, DrawProfile *const profil
     pass.registeredSources = nullptr;
     if (pass.pssmHasNativeState && pass.pssmUsesStaticTrees) {
         pass.registeredSources = &NativeWorldPlaneRegisteredSources(*worldPlaneCullScene_, true);
-        if (++shadowSourceStamp_ == 0u) {
-            for (auto &stamps : shadowSourceStamps_) std::fill(stamps.begin(), stamps.end(), 0u);
-            shadowSourceStamp_ = 1u;
+        if (++shadow_.sourceStamp == 0u) {
+            for (auto &stamps : shadow_.sourceStamps) std::fill(stamps.begin(), stamps.end(), 0u);
+            shadow_.sourceStamp = 1u;
         }
     }
     pass.lazyPssm = ShadowPrefilterMode() == 1 && !pass.disableShadowCulling;
@@ -1711,7 +1711,7 @@ void Renderer::RecordShadowCascades(vk::DrawState &ds, DrawProfile *const profil
         const std::int32_t shadowSize = static_cast<std::int32_t>(
                 cascade == 0u ? baseWorldShadowMapSize_ : 1280u);
         const ShadowCascadePlan &plan = pass.cascadePlans[cascade];
-        const vk::PassTarget cascadeTarget = TextureTarget(*gpu_, 0u, shadowDepthTextures_[cascade]);
+        const vk::PassTarget cascadeTarget = TextureTarget(*gpu_, 0u, shadow_.depthTextures[cascade]);
         const auto wholeViewport = [&]() {
             ds.Viewport(0.0f, 0.0f, static_cast<float>(shadowSize), static_cast<float>(shadowSize));
         };
@@ -1722,15 +1722,15 @@ void Renderer::RecordShadowCascades(vk::DrawState &ds, DrawProfile *const profil
         // An inactive cascade's map is read as cleared (lit): cleared once,
         // it stays so until a frame draws it again.
         if (!frame.shadows.active[cascade]) {
-            if (!shadowCascadeCleared_[cascade]) {
+            if (!shadow_.cascadeCleared[cascade]) {
                 gpu_->SetTarget(cascadeTarget);
                 wholeViewport();
                 ds.ClearDepthStencil(true, 1.0f);
-                shadowCascadeCleared_[cascade] = true;
+                shadow_.cascadeCleared[cascade] = true;
             }
             continue;
         }
-        shadowCascadeCleared_[cascade] = false;
+        shadow_.cascadeCleared[cascade] = false;
         gpu_->SetTarget(cascadeTarget);
         wholeViewport();
         const bool deferredClear = cascade == 0u && pass.shadowStaticCacheEnabled;
@@ -1738,14 +1738,14 @@ void Renderer::RecordShadowCascades(vk::DrawState &ds, DrawProfile *const profil
         casterViewport();
         if (plan.staticCopy) {
             if (plan.staticRebuild) {
-                gpu_->SetTarget(TextureTarget(*gpu_, 0u, shadowStaticTexture_));
+                gpu_->SetTarget(TextureTarget(*gpu_, 0u, shadow_.staticTexture));
                 wholeViewport();
                 ds.ClearDepthStencil(true, 1.0f);
                 casterViewport();
                 RecordShadowCasters(pass, plan.staticCasters);
             }
-            vk::Image &staticDepth = gpu_->ImageOf(shadowStaticTexture_);
-            vk::Image &cascadeDepth = gpu_->ImageOf(shadowDepthTextures_[cascade]);
+            vk::Image &staticDepth = gpu_->ImageOf(shadow_.staticTexture);
+            vk::Image &cascadeDepth = gpu_->ImageOf(shadow_.depthTextures[cascade]);
             if (plan.restoreWhole) {
                 gpu_->Blit(staticDepth, 0, 0, shadowSize, shadowSize, cascadeDepth, 0, 0, shadowSize, shadowSize,
                            VK_FILTER_NEAREST, VK_IMAGE_ASPECT_DEPTH_BIT);

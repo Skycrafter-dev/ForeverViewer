@@ -40,12 +40,12 @@ namespace sandbox = forevervalidator::experimental;
 
 // The scene's meshes into the shared vertex and index buffers.
 bool Renderer::UploadSceneMeshes(SceneUpload &upload) {
-    meshes_.resize(scene_->meshes.size());
+    geometry_.meshes.resize(scene_->meshes.size());
     const auto nativeUnitVectorMeshes = NativeWorldUnitVectorCompressionMeshes(
             *scene_, upload.systemDisplay.shaderQuality, upload.decorationMood.remappedTime);
     const auto nativePrelightWrappedMeshes = NativeWorldPrelightWrappedMeshes(
             *scene_, upload.systemDisplay.shaderQuality, upload.decorationMood.remappedTime);
-    meshVertexColorIsPrelight_.assign(scene_->meshes.size(), false);
+    geometry_.meshVertexColorIsPrelight.assign(scene_->meshes.size(), false);
     std::vector<bool> coastRoadMeshes(scene_->meshes.size(), false);
     if (upload.environment == "Coast" && upload.moodName == "Sunset") {
         for (const auto &instance : scene_->instances) {
@@ -80,7 +80,7 @@ bool Renderer::UploadSceneMeshes(SceneUpload &upload) {
                 std::fabs(source.boundsMax.x - 12.0f) < 1e-5f &&
                 std::fabs(source.boundsMax.y - 0.9f) < 1e-5f &&
                 std::fabs(source.boundsMax.z - 16.0f) < 1e-5f;
-        meshVertexColorIsPrelight_[index] = coastRoadPrelight;
+        geometry_.meshVertexColorIsPrelight[index] = coastRoadPrelight;
         const bool nativeClassicColor = !nativePrelightWrappedMeshes[index] &&
                 !coastRoadPrelight && source.vertexColorUpload !=
                         sandbox::PhysicsSandboxVertexColorUpload::Unspecified;
@@ -135,7 +135,7 @@ bool Renderer::UploadSceneMeshes(SceneUpload &upload) {
                     source.vertexColorUpload ==
                             sandbox::PhysicsSandboxVertexColorUpload::ClassicDynamic));
         }
-        Mesh &mesh = meshes_[index];
+        Mesh &mesh = geometry_.meshes[index];
         if (!source.vertices.empty()) {
             glm::vec3 low(std::numeric_limits<float>::max()), high(std::numeric_limits<float>::lowest());
             for (const auto &vertex : source.vertices) {
@@ -280,41 +280,41 @@ bool Renderer::UploadSceneMeshes(SceneUpload &upload) {
     }
 
     if (!sharedVertices.empty()) {
-        sharedVertexBuffer_ = gpu_->CreateBuffer(sharedVertices.size() * sizeof(GpuVertex),
+        geometry_.sharedVertexBuffer = gpu_->CreateBuffer(sharedVertices.size() * sizeof(GpuVertex),
                                                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vk::MemoryUse::Device,
                                                  sharedVertices.data());
-        sharedIndexBuffer_ = gpu_->CreateBuffer(sharedIndices.size() * sizeof(std::uint32_t),
+        geometry_.sharedIndexBuffer = gpu_->CreateBuffer(sharedIndices.size() * sizeof(std::uint32_t),
                                                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT, vk::MemoryUse::Device,
                                                 sharedIndices.data());
         for (const bool packedColor : {false, true}) {
-            vk::VertexInputState &input = sharedVertexInputs_[packedColor];
+            vk::VertexInputState &input = geometry_.sharedVertexInputs[packedColor];
             input.Clear();
-            input.Binding(VertexBinding, gpu_->Handle(sharedVertexBuffer_), 0u, sizeof(GpuVertex));
+            input.Binding(VertexBinding, gpu_->Handle(geometry_.sharedVertexBuffer), 0u, sizeof(GpuVertex));
             SetGpuVertexAttributes(input, VertexBinding, packedColor);
-            input.indexBuffer = gpu_->Handle(sharedIndexBuffer_);
+            input.indexBuffer = gpu_->Handle(geometry_.sharedIndexBuffer);
             input.indexType = VK_INDEX_TYPE_UINT32;
         }
         if (!sharedUnitVectors.empty()) {
             // The same packed words and declarations, at each mesh's shared
             // base vertex, let compressed-normal draws use the shared geometry.
             sharedUnitVectors.resize(sharedVertices.size());
-            sharedNativeUnitVectorBuffer_ = gpu_->CreateBuffer(
+            geometry_.sharedNativeUnitVectorBuffer = gpu_->CreateBuffer(
                     sharedUnitVectors.size() * sizeof(sharedUnitVectors[0]), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                     vk::MemoryUse::Device, sharedUnitVectors.data());
             for (const bool packedColor : {false, true}) {
-                sharedNativeUnitVectorInputs_[packedColor] = sharedVertexInputs_[packedColor];
-                SetUnitVectorAttributes(sharedNativeUnitVectorInputs_[packedColor],
-                                        gpu_->Handle(sharedNativeUnitVectorBuffer_));
+                geometry_.sharedNativeUnitVectorInputs[packedColor] = geometry_.sharedVertexInputs[packedColor];
+                SetUnitVectorAttributes(geometry_.sharedNativeUnitVectorInputs[packedColor],
+                                        gpu_->Handle(geometry_.sharedNativeUnitVectorBuffer));
             }
         }
         // Batched prepared sprites read the shared vertices through the
         // frame's sorted sprite indices (bound when they draw).
         for (const bool packedColor : {false, true}) {
-            spriteVertexInputs_[packedColor] = sharedVertexInputs_[packedColor];
-            spriteVertexInputs_[packedColor].indexBuffer = VK_NULL_HANDLE;
+            geometry_.spriteVertexInputs[packedColor] = geometry_.sharedVertexInputs[packedColor];
+            geometry_.spriteVertexInputs[packedColor].indexBuffer = VK_NULL_HANDLE;
         }
     } else {
-        for (Mesh &mesh : meshes_) mesh.shared = mesh.spriteShared = false;
+        for (Mesh &mesh : geometry_.meshes) mesh.shared = mesh.spriteShared = false;
     }
     return true;
 }
@@ -332,7 +332,7 @@ void Renderer::PrepareSceneTextures() {
         Texture &texture = textures_[index];
         // This fallback generates GPU mips rather than uploading the archived
         // chain. Only its unchanged top level has proven image-format metadata.
-        if (textureMipSkipCount_ == 0u || source.width <= 64u || source.height <= 64u) {
+        if (options_.textureMipSkipCount == 0u || source.width <= 64u || source.height <= 64u) {
             texture.nativeBlendFromOpacityEligible = source.nativeBlendFromOpacityEligible;
         }
         // The texture itself is made when a material first uses it
@@ -358,13 +358,13 @@ void Renderer::UploadVehicleBox() {
             0, 1, 2, 2, 3, 0, 5, 4, 7, 7, 6, 5,
             4, 0, 3, 3, 7, 4, 1, 5, 6, 6, 2, 1,
             3, 2, 6, 6, 7, 3, 4, 5, 1, 1, 0, 4}};
-    vehicleVertexBuffer_ = gpu_->CreateBuffer(sizeof(vehicleVertices), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+    geometry_.vehicleVertexBuffer = gpu_->CreateBuffer(sizeof(vehicleVertices), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                                               vk::MemoryUse::Device, vehicleVertices.data());
-    vehicleIndexBuffer_ = gpu_->CreateBuffer(sizeof(vehicleIndices), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+    geometry_.vehicleIndexBuffer = gpu_->CreateBuffer(sizeof(vehicleIndices), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
                                              vk::MemoryUse::Device, vehicleIndices.data());
-    vk::VertexInputState &vehicle = vehicleVertexInput_;
+    vk::VertexInputState &vehicle = geometry_.vehicleVertexInput;
     vehicle.Clear();
-    vehicle.Binding(VertexBinding, gpu_->Handle(vehicleVertexBuffer_), 0u, sizeof(GpuVertex));
+    vehicle.Binding(VertexBinding, gpu_->Handle(geometry_.vehicleVertexBuffer), 0u, sizeof(GpuVertex));
     vehicle.Attribute(0u, VertexBinding, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GpuVertex, position));
     vehicle.Attribute(1u, VertexBinding, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GpuVertex, normal));
     vehicle.Attribute(2u, VertexBinding, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(GpuVertex, color));
@@ -373,7 +373,7 @@ void Renderer::UploadVehicleBox() {
     vehicle.Constant(5u, 0.0f, 0.0f, 0.0f, 1.0f);
     vehicle.Constant(6u, 0.0f, 0.0f, 0.0f, 1.0f);
     vehicle.Constant(7u, 0.0f, 0.0f, 0.0f, 1.0f);
-    vehicle.indexBuffer = gpu_->Handle(vehicleIndexBuffer_);
+    vehicle.indexBuffer = gpu_->Handle(geometry_.vehicleIndexBuffer);
     vehicle.indexType = VK_INDEX_TYPE_UINT32;
 }
 
@@ -391,11 +391,11 @@ bool Renderer::UploadScene(
         const std::string &avatarPath,
         std::string *error) {
     // A new scene: the resident windows' trial again.
-    residentChoice_.decided = false;
-    residentChoice_.slower = false;
-    residentChoice_.frame = 0u;
-    residentChoice_.trialStart = 0u;
-    for (auto &samples : residentChoice_.samples) samples.clear();
+    resident_.choice.decided = false;
+    resident_.choice.slower = false;
+    resident_.choice.frame = 0u;
+    resident_.choice.trialStart = 0u;
+    for (auto &samples : resident_.choice.samples) samples.clear();
     if (!scene) {
         if (error != nullptr) {
             *error = "render scene is empty";
@@ -440,7 +440,7 @@ bool Renderer::UploadScene(
     upload.loadMarks.Next("vertex prelight");
     FinishPipelinePrewarm(earlyPipelines);
     upload.loadMarks.Next("pipelines");
-    frameClock_.Reset();
+    clock_.frameClock.Reset();
     return true;
 }
 

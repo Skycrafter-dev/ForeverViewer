@@ -27,7 +27,7 @@ namespace sandbox = forevervalidator::experimental;
 // Whether this frame draws through the resident windows, from trials of
 // both ways' frame times (FOREVERVIEWER_RESIDENT=0/1 forces it).
 void Renderer::ChooseResidentDrawing() {
-    ResidentChoice &choice = residentChoice_;
+    ResidentChoice &choice = resident_.choice;
     static const int forced = [] {
         const char *value = std::getenv("FOREVERVIEWER_RESIDENT");
         return value == nullptr || *value == '\0' ? -1 : std::strcmp(value, "0") != 0 ? 1 : 0;
@@ -101,39 +101,39 @@ void Renderer::ChooseResidentDrawing() {
 // shader), in order, which per-frame loops go through rather than
 // every instance.
 void Renderer::UpdateSceneLists() {
-    if (sceneListsScene_ != scene_.get() || sceneListsCount_ != scene_->instances.size() ||
-        highMipBranchOrder_.size() != scene_->highMipBranches.size()) {
-        vehicleInstances_.clear();
-        lowQualitySpriteInstances_.clear();
-        cloudInstances_.clear();
-        cloudSlots_.assign(scene_->instances.size(), NoCloudSlot);
+    if (lists_.sceneListsScene != scene_.get() || lists_.sceneListsCount != scene_->instances.size() ||
+        branches_.highMipBranchOrder.size() != scene_->highMipBranches.size()) {
+        lists_.vehicleInstances.clear();
+        lists_.lowQualitySpriteInstances.clear();
+        lists_.cloudInstances.clear();
+        lists_.cloudSlots.assign(scene_->instances.size(), NoCloudSlot);
         for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
             const auto &instance = scene_->instances[index];
-            if (instance.dynamicVehicle) vehicleInstances_.push_back(static_cast<std::uint32_t>(index));
+            if (instance.dynamicVehicle) lists_.vehicleInstances.push_back(static_cast<std::uint32_t>(index));
             if (instance.dynamicCloud && instance.meshIndex < scene_->meshes.size()) {
-                cloudSlots_[index] = static_cast<std::uint32_t>(cloudInstances_.size());
-                cloudInstances_.push_back(static_cast<std::uint32_t>(index));
+                lists_.cloudSlots[index] = static_cast<std::uint32_t>(lists_.cloudInstances.size());
+                lists_.cloudInstances.push_back(static_cast<std::uint32_t>(index));
             }
             if (instance.materialIndex < scene_->materials.size() &&
                 NativeLowQualityWorldSpriteShader(scene_->materials[instance.materialIndex].shaderPath)) {
-                lowQualitySpriteInstances_.push_back(static_cast<std::uint32_t>(index));
+                lists_.lowQualitySpriteInstances.push_back(static_cast<std::uint32_t>(index));
             }
         }
-        captureDrawableMaterials_.clear();
-        captureCullEntries_.clear();
-        ++captureCullVersion_;
+        capture_.drawableMaterials.clear();
+        capture_.cullEntries.clear();
+        ++capture_.cullVersion;
         instanceTable_.Clear();
-        highMipBranchWorldBoxes_.resize(scene_->highMipBranches.size());
-        branchPoseRanges_.assign(scene_->highMipBranches.size(), BranchPoses{});
-        branchPoses_.clear();
+        branches_.highMipBranchWorldBoxes.resize(scene_->highMipBranches.size());
+        branches_.poseRanges.assign(scene_->highMipBranches.size(), BranchPoses{});
+        branches_.poses.clear();
         for (std::size_t branchIndex = 0u; branchIndex < scene_->highMipBranches.size(); ++branchIndex) {
             const auto &branch = scene_->highMipBranches[branchIndex];
-            BranchPoses &range = branchPoseRanges_[branchIndex];
-            range.first = static_cast<std::uint32_t>(branchPoses_.size());
-            branchPoses_.push_back(NativeVisualWorldPose(ToMatrix(branch.parentTransform)));
+            BranchPoses &range = branches_.poseRanges[branchIndex];
+            range.first = static_cast<std::uint32_t>(branches_.poses.size());
+            branches_.poses.push_back(NativeVisualWorldPose(ToMatrix(branch.parentTransform)));
             for (const auto &transform : branch.parentLocalTransforms)
-                branchPoses_.push_back(NativeVisualWorldPose(ToMatrix(transform)));
-            range.count = static_cast<std::uint32_t>(branchPoses_.size()) - range.first;
+                branches_.poses.push_back(NativeVisualWorldPose(ToMatrix(transform)));
+            range.count = static_cast<std::uint32_t>(branches_.poses.size()) - range.first;
             range.box = {branch.boundsCenter.x, branch.boundsCenter.y, branch.boundsCenter.z,
                          branch.boundsHalfExtents.x, branch.boundsHalfExtents.y, branch.boundsHalfExtents.z};
             const auto toDouble = [](const NativeVisualTransform::Pose &pose) {
@@ -159,7 +159,7 @@ void Renderer::UpdateSceneLists() {
             const std::array<double, 3> center{branch.boundsCenter.x, branch.boundsCenter.y, branch.boundsCenter.z};
             const std::array<double, 3> half{branch.boundsHalfExtents.x, branch.boundsHalfExtents.y,
                                              branch.boundsHalfExtents.z};
-            auto &box = highMipBranchWorldBoxes_[branchIndex];
+            auto &box = branches_.highMipBranchWorldBoxes[branchIndex];
             for (std::size_t row = 0u; row < 3u; ++row) {
                 box[row] = pose[row * 3u] * center[0] + pose[row * 3u + 1u] * center[1] +
                         pose[row * 3u + 2u] * center[2] + pose[9u + row];
@@ -167,9 +167,9 @@ void Renderer::UpdateSceneLists() {
                         std::abs(pose[row * 3u + 2u]) * half[2];
             }
         }
-        highMipBranchOrder_.resize(scene_->highMipBranches.size());
-        std::iota(highMipBranchOrder_.begin(), highMipBranchOrder_.end(), 0u);
-        std::stable_sort(highMipBranchOrder_.begin(), highMipBranchOrder_.end(),
+        branches_.highMipBranchOrder.resize(scene_->highMipBranches.size());
+        std::iota(branches_.highMipBranchOrder.begin(), branches_.highMipBranchOrder.end(), 0u);
+        std::stable_sort(branches_.highMipBranchOrder.begin(), branches_.highMipBranchOrder.end(),
                          [&](std::uint32_t left, std::uint32_t right) {
                              return scene_->highMipBranches[left].firstInstanceIndex <
                                      scene_->highMipBranches[right].firstInstanceIndex;
@@ -193,23 +193,23 @@ void Renderer::UpdateSceneLists() {
                 if (a.firstInstanceIndex != b.firstInstanceIndex) return a.firstInstanceIndex < b.firstInstanceIndex;
                 return endOf(left) > endOf(right);
             });
-            branchesNest_ = true;
-            branchParent_.assign(scene_->highMipBranches.size(), ~0u);
-            instanceBranch_.assign(instances, ~0u);
+            branches_.nest = true;
+            branches_.parent.assign(scene_->highMipBranches.size(), ~0u);
+            branches_.instanceBranch.assign(instances, ~0u);
             std::vector<std::uint32_t> open;
             for (const std::uint32_t branch : order) {
                 const std::size_t first = scene_->highMipBranches[branch].firstInstanceIndex;
                 while (!open.empty() && endOf(open.back()) <= first) open.pop_back();
-                if (!open.empty() && endOf(branch) > endOf(open.back())) branchesNest_ = false;
-                branchParent_[branch] = open.empty() ? ~0u : open.back();
+                if (!open.empty() && endOf(branch) > endOf(open.back())) branches_.nest = false;
+                branches_.parent[branch] = open.empty() ? ~0u : open.back();
                 open.push_back(branch);
                 // (Those it holds come after: they fill theirs again.)
-                std::fill(instanceBranch_.begin() + static_cast<std::ptrdiff_t>(first),
-                          instanceBranch_.begin() + static_cast<std::ptrdiff_t>(endOf(branch)), branch);
+                std::fill(branches_.instanceBranch.begin() + static_cast<std::ptrdiff_t>(first),
+                          branches_.instanceBranch.begin() + static_cast<std::ptrdiff_t>(endOf(branch)), branch);
             }
         }
-        sceneListsScene_ = scene_.get();
-        sceneListsCount_ = scene_->instances.size();
+        lists_.sceneListsScene = scene_.get();
+        lists_.sceneListsCount = scene_->instances.size();
     }
 }
 
@@ -218,32 +218,32 @@ void Renderer::UpdateSceneLists() {
 void Renderer::UpdateDrawFacts() {
     if (drawFactsScene_ != scene_.get()) {
         drawFactsScene_ = scene_.get();
-        mainOpaqueInput_.clear();
-        mainOpaqueMaster_.clear();
+        resident_.mainOpaqueInput.clear();
+        resident_.mainOpaqueMaster.clear();
         *instanceDerived_ = {};
         instanceDerived_->Reserve(scene_->instances.size());
         // Draws of one placed block form a chain whose order is kept when
         // opaque draws are grouped by material.
         {
             std::unordered_map<std::uint64_t, std::uint32_t> chains;
-            instanceChains_.resize(scene_->instances.size());
+            lists_.instanceChains.resize(scene_->instances.size());
             for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
                 const auto &provenance = scene_->instances[index].provenance;
                 const std::uint64_t key = provenance.placementIdentity
                         ? (*provenance.placementIdentity & ((1ull << 62) - 1u)) | (1ull << 62)
                         : provenance.blockInstanceId ? *provenance.blockInstanceId | (2ull << 62)
                         : index | (3ull << 62);
-                instanceChains_[index] = chains.emplace(key, static_cast<std::uint32_t>(chains.size()))
+                lists_.instanceChains[index] = chains.emplace(key, static_cast<std::uint32_t>(chains.size()))
                         .first->second;
             }
-            chainPositions_.assign(chains.size(), 0u);
-            opaqueOrderInput_.clear();
+            lists_.chainPositions.assign(chains.size(), 0u);
+            lists_.opaqueOrderInput.clear();
         }
         static constexpr std::uint32_t DefaultEnvironmentCubeUv = 0x000f8009u;
-        materialDrawFacts_.assign(scene_->materials.size(), {});
+        materials_.drawFacts.assign(scene_->materials.size(), {});
         for (std::size_t index = 0u; index < scene_->materials.size(); ++index) {
             const auto &material = scene_->materials[index];
-            auto &facts = materialDrawFacts_[index];
+            auto &facts = materials_.drawFacts[index];
             facts.raceColorDrawable = !IsRaceColorHiddenMaterial(material) &&
                     HasRaceColorMaterialDefinition(material);
             facts.lowQualityWorldSprite = NativeLowQualityWorldSpriteShader(material.shaderPath);
@@ -289,20 +289,20 @@ void Renderer::UpdateDrawFacts() {
                               shaderPasses[0].pixelProgram.skippedSamplers.end(), "FakeSpec") !=
                             shaderPasses[0].pixelProgram.skippedSamplers.end();
         }
-        materialDrawsOnFrameThread_.assign(scene_->materials.size(), 0u);
+        materials_.drawsOnFrameThread.assign(scene_->materials.size(), 0u);
         for (std::size_t index = 0u; index < scene_->materials.size(); ++index) {
             // 2: authored shaders (their pipelines draw through the frame
             // thread's state). Point-filtered adverts draw anywhere: their
             // filter is a sampler description of the draw.
             std::uint8_t needsGl = 0u;
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
-            if ((index < materialAuthoredWorld_.size() && materialAuthoredWorld_[index]) ||
-                (index < materialAuthoredPreLight_.size() && materialAuthoredPreLight_[index]) ||
-                (index < materialAuthoredTSelfI_.size() && materialAuthoredTSelfI_[index])) {
+            if ((index < materials_.authoredWorld.size() && materials_.authoredWorld[index]) ||
+                (index < materials_.authoredPreLight.size() && materials_.authoredPreLight[index]) ||
+                (index < materials_.authoredTSelfI.size() && materials_.authoredTSelfI[index])) {
                 needsGl |= 2u;
             }
 #endif
-            materialDrawsOnFrameThread_[index] = needsGl;
+            materials_.drawsOnFrameThread[index] = needsGl;
         }
         instanceStartRoadBorder_.assign(scene_->instances.size(), 0u);
         for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
@@ -332,10 +332,10 @@ void Renderer::UpdateDrawFacts() {
             if (!(half.x >= 0.0f && half.y >= 0.0f && half.z >= 0.0f)) continue;
             instanceWorldBoxes_[index] = {center.x, center.y, center.z, half.x, half.y, half.z};
         }
-        meshSpriteNormalsFlat_.assign(scene_->meshes.size(), 0u);
+        geometry_.meshSpriteNormalsFlat.assign(scene_->meshes.size(), 0u);
         for (std::size_t index = 0u; index < scene_->meshes.size(); ++index) {
             const auto &mesh = scene_->meshes[index];
-            meshSpriteNormalsFlat_[index] = std::none_of(
+            geometry_.meshSpriteNormalsFlat[index] = std::none_of(
                     mesh.vertices.begin(), mesh.vertices.end(),
                     [](const auto &vertex) { return vertex.normal.y != 0.0f; });
         }

@@ -61,29 +61,29 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
         return basic || (material.shaderFlags & 0x200000u) == 0u;
     };
     std::vector<const sandbox::PhysicsSandboxRenderInstance *> nativeOpaque;
-    for (const auto *instance : classifiedLists_.worldOpaque) {
+    for (const auto *instance : lists_.classifiedLists.worldOpaque) {
         if (NativeWorldBinding(*instance) != nullptr && mainOpaqueVisible(*instance) &&
             prepassEligible(*instance)) nativeOpaque.push_back(instance);
     }
-    for (const auto *instance : drawFrameLists_.worldOutputAlpha) {
+    for (const auto *instance : lists_.drawFrameLists.worldOutputAlpha) {
         if (!MainWorldGeometryRejected(culling, frame, *instance) && prepassEligible(*instance)) nativeOpaque.push_back(instance);
     }
     std::vector<const sandbox::PhysicsSandboxRenderInstance *> vehiclePrepass;
-    for (const auto *instance : drawFrameLists_.vehicleOpaque) {
+    for (const auto *instance : lists_.drawFrameLists.vehicleOpaque) {
         if (frame.visibility.DrawEligible(*instance)) vehiclePrepass.push_back(instance);
     }
-    if (deferredMasterSource_ != mainOpaqueVersion_) {
-        deferredMaster_.clear();
-        for (const auto *instance : mainOpaqueMaster_) {
-            if (prepassEligible(*instance)) deferredMaster_.push_back(instance);
+    if (resident_.deferredMasterSource != resident_.mainOpaqueVersion) {
+        resident_.deferredMaster.clear();
+        for (const auto *instance : resident_.mainOpaqueMaster) {
+            if (prepassEligible(*instance)) resident_.deferredMaster.push_back(instance);
         }
-        deferredMasterSource_ = mainOpaqueVersion_;
-        ++deferredMasterVersion_;
+        resident_.deferredMasterSource = resident_.mainOpaqueVersion;
+        ++resident_.deferredMasterVersion;
     }
     const auto drawPrepass = [&](const vk::DrawState::DepthOnlyRule &rule) {
         // (Authored native draws take the world program here: the rule
         // forces its pre-pass outputs.)
-        deferredPrepassActive_ = true;
+        deferred_.prepassActive = true;
         gpu_->DepthOnly(&rule);
         drawMainWindow();
         DrawInstances(frame, vehiclePrepass);
@@ -91,24 +91,24 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
         DrawInstances(frame, nativeOpaque);
         frame.pass.nativeWorld = false;
         gpu_->DepthOnly(nullptr);
-        deferredPrepassActive_ = false;
+        deferred_.prepassActive = false;
     };
     // (Native draws the two in turn; one pass with both targets writes
     // the same values.)
-    vk::PassTarget prepassTarget = TextureTarget(*gpu_, deferredDepthTexture_, deferredDepthStencil_);
-    prepassTarget.colors[1] = &gpu_->ImageOf(deferredNormalTexture_);
+    vk::PassTarget prepassTarget = TextureTarget(*gpu_, deferred_.depthTexture, deferred_.depthStencil);
+    prepassTarget.colors[1] = &gpu_->ImageOf(deferred_.normalTexture);
     prepassTarget.colorCount = 2u;
     gpu_->SetTarget(prepassTarget);
     // The window's commands written by the GPU, before its pass.
     if (gpu_->CurrentPass() == nullptr && gpu_->GetDevice().Capabilities().bufferDeviceAddress) {
-        if (!residentDeferredCommands_) residentDeferredCommands_ = std::make_unique<vk::ResidentCommands>(*gpu_);
-        residentDeferredCommands_->Reserve();
+        if (!resident_.deferredCommands) resident_.deferredCommands = std::make_unique<vk::ResidentCommands>(*gpu_);
+        resident_.deferredCommands->Reserve();
     }
     ds.Viewport(0.0f, 0.0f, static_cast<float>(frame.width), static_cast<float>(frame.height));
     ds.ClearColor(1.0f, 1.0f, 1.0f, 1.0f, 0u);
     ds.ClearColor(127.0f / 255.0f, 127.0f / 255.0f, 0.0f, 0.0f, 1u);
     ds.ClearDepthStencil(true, 1.0f);
-    drawPrepass(deferredDepthRule_);
+    drawPrepass(deferred_.depthRule);
     // The native chain keeps its targets top row first: copy the two.
     const auto flipInto = [&](vk::TextureId destination, vk::TextureId source) {
         gpu_->SetTarget(TextureTarget(*gpu_, destination));
@@ -123,8 +123,8 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
         ds.SetTexture(worldProgram_.deferredFlipSourceSlot, source, point);
         ds.Draw(3u);
     };
-    flipInto(deferredDepthTopTexture_, deferredDepthTexture_);
-    flipInto(deferredNormalTopTexture_, deferredNormalTexture_);
+    flipInto(deferred_.depthTopTexture, deferred_.depthTexture);
+    flipInto(deferred_.normalTopTexture, deferred_.normalTexture);
     // DeferredShadowPssm, OccZCmp and BlurHV_Depth into the light mask.
     {
         const auto W = static_cast<std::uint32_t>(frame.width), H = static_cast<std::uint32_t>(frame.height);
@@ -132,7 +132,7 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
         const auto frustum = NativeDeferredPerspectiveFrustum(frame.camera.fieldOfViewDegrees, static_cast<float>(frame.width) / frame.height,
                                                              frame.camera.nearDistance, frame.camera.farDistance);
         NativeDeferredEffectGeometry quad;
-        quad.vertices = &deferredQuadInput_;
+        quad.vertices = &deferred_.quadInput;
         quad.count = 6u;
         NativeDeferredEffectRaster raster;
         // DXVK's D3D9 rasterization: the pixel grid half a pixel off the
@@ -166,7 +166,7 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
             if (cascade > 0u)
                 splitWeights.push_back({{shadows.splitWeights[cascade - 1u].x, shadows.splitWeights[cascade - 1u].y}});
         }
-        gpu_->SetTarget(TextureTarget(*gpu_, deferredShadowTextures_[0]));
+        gpu_->SetTarget(TextureTarget(*gpu_, deferred_.shadowTextures[0]));
         ds.ClearColor(1.0f, 1.0f, 1.0f, 1.0f);
         // The world programs shade their own shadow lookups (the same
         // values): the resolve only runs for a dump of the mask.
@@ -180,15 +180,15 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
                                    {{0.0f, 0.0f, 0.5f, 0.5f}}, {{0.0f, 0.0f, 0.0f, 1.0f}}}};
             resolve.depthTexCoord = {{{{1.0f, 0.0f, 0.0f, halfX}}, {{0.0f, -1.0f, 0.0f, 1.0f + halfY}}}};
             resolve.constants = *constants;
-            resolve.depth = {deferredDepthTopTexture_, pointSampler(deferredDepthTopTexture_)};
+            resolve.depth = {deferred_.depthTopTexture, pointSampler(deferred_.depthTopTexture)};
             for (unsigned i = 0; i < shadowCount; ++i)
-                resolve.shadows[i] = {shadowDepthTextures_[activeCascades[i]],
-                                      gpu_->Sampling(shadowDepthTextures_[activeCascades[i]])};
+                resolve.shadows[i] = {shadow_.depthTextures[activeCascades[i]],
+                                      gpu_->Sampling(shadow_.depthTextures[activeCascades[i]])};
             raster.colorMask = 7u;
-            deferredEffects_->DrawHardwareShadow(quad, resolve, raster);
+            deferred_.effects->DrawHardwareShadow(quad, resolve, raster);
         }
         // OccZCmp: occlusion into the alpha.
-        const float radius = moodAmbientSettings_.parameters.radius;
+        const float radius = mood_.ambientSettings.parameters.radius;
         const auto occlusion = BuildNativeDeferredOcclusionConstants(frustum, W, H, true, true, radius);
         NativeDeferredEffectParameters ao;
         ao.effect = NativeDeferredEffect::Occlusion;
@@ -207,14 +207,14 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
                 {{-b, -a, c, 0}}, {{-a, -b, -c, 0}}, {{b, a, c, 0}}, {{a, -b, c, 0}}, {{-b, a, -c, 0}}}};
         for (std::size_t i = 0; i < 8u; ++i) ao.pixel[i] = sphere[i];
         for (std::size_t i = 0; i < 4u; ++i) ao.pixel[8u + i] = occlusion.pixel[i];
-        ao.textures[0] = {deferredDepthTopTexture_, pointSampler(deferredDepthTopTexture_)};
-        ao.textures[1] = {deferredNormalTopTexture_, pointSampler(deferredNormalTopTexture_)};
-        ao.textures[2] = {deferredRandomTexture_, gpu_->Sampling(deferredRandomTexture_)};
+        ao.textures[0] = {deferred_.depthTopTexture, pointSampler(deferred_.depthTopTexture)};
+        ao.textures[1] = {deferred_.normalTopTexture, pointSampler(deferred_.normalTopTexture)};
+        ao.textures[2] = {deferred_.randomTexture, gpu_->Sampling(deferred_.randomTexture)};
         raster.colorMask = 8u;
-        deferredEffects_->Draw(quad, ao, raster);
+        deferred_.effects->Draw(quad, ao, raster);
         if (const char *prefix = CACHED_GETENV("FOREVERVIEWER_DEFERRED_DUMP")) {
             gpu_->EndPass();
-            vk::Image &image = gpu_->ImageOf(deferredShadowTextures_[0]);
+            vk::Image &image = gpu_->ImageOf(deferred_.shadowTextures[0]);
             const auto bytes = gpu_->Read(image, 0u, 0u, 0, 0, image.Width(), image.Height());
             std::ofstream out(std::string(prefix) + "-resolve.raw", std::ios::binary);
             out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -222,7 +222,7 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
         // BlurHV_Depth with the mood's tap count (odd, rounded up) and
         // final power: horizontal into the scratch, vertical back into
         // the light mask's alpha.
-        const std::uint32_t taps = moodAmbientSettings_.parameters.blurTapCount | 1u;
+        const std::uint32_t taps = mood_.ambientSettings.parameters.blurTapCount | 1u;
         for (const bool vertical : {false, true}) {
             if (taps != 15u && taps != 21u) break;
             NativeDeferredEffectParameters blur;
@@ -236,23 +236,23 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
             blur.vertex[6] = {{1.0f, 0.0f, 0.0f, halfX}};
             blur.vertex[7] = {{0.0f, -1.0f, 0.0f, 1.0f - halfY}};
             const auto rows = BuildNativeDeferredBlurConstants(taps, W, H, frame.camera.farDistance, 0.1f,
-                    moodAmbientSettings_.parameters.power, vertical);
+                    mood_.ambientSettings.parameters.power, vertical);
             for (std::size_t i = 0; i < rows.size() && i < blur.pixel.size(); ++i) blur.pixel[i] = rows[i];
-            blur.textures[0] = {deferredDepthTopTexture_, pointSampler(deferredDepthTopTexture_)};
-            const vk::TextureId source = deferredShadowTextures_[vertical ? 1 : 0];
+            blur.textures[0] = {deferred_.depthTopTexture, pointSampler(deferred_.depthTopTexture)};
+            const vk::TextureId source = deferred_.shadowTextures[vertical ? 1 : 0];
             blur.textures[1] = {source, pointSampler(source)};
-            gpu_->SetTarget(TextureTarget(*gpu_, deferredShadowTextures_[vertical ? 0 : 1]));
+            gpu_->SetTarget(TextureTarget(*gpu_, deferred_.shadowTextures[vertical ? 0 : 1]));
             // The scratch takes every channel; only the occlusion returns
             // (the shadow RGB stays the resolve's, unblurred).
             raster.colorMask = vertical ? 8u : 15u;
-            deferredEffects_->Draw(quad, blur, raster);
+            deferred_.effects->Draw(quad, blur, raster);
         }
     }
     if (const char *prefix = CACHED_GETENV("FOREVERVIEWER_DEFERRED_DUMP")) {
         gpu_->EndPass();
-        for (const auto &[texture, name] : {std::pair{deferredDepthTexture_, "depth"},
-                                            std::pair{deferredNormalTexture_, "normal"},
-                                            std::pair{deferredShadowTextures_[0], "mask"}}) {
+        for (const auto &[texture, name] : {std::pair{deferred_.depthTexture, "depth"},
+                                            std::pair{deferred_.normalTexture, "normal"},
+                                            std::pair{deferred_.shadowTextures[0], "mask"}}) {
             vk::Image &image = gpu_->ImageOf(texture);
             const auto bytes = gpu_->Read(image, 0u, 0u, 0, 0, image.Width(), image.Height());
             std::ofstream out(std::string(prefix) + "-" + name + ".raw", std::ios::binary);
@@ -261,9 +261,9 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
     }
     gpu_->SetTarget(sceneTarget);
     main.RestoreFrom(*occluderStart_, deferredSaved);
-    vk::SamplerDesc maskSampler = gpu_->Sampling(deferredShadowTextures_[0]);
-    ds.SetTexture(worldProgram_.deferredMaskSlot, deferredShadowTextures_[0], maskSampler);
-    deferredMaskReady_ = true;
+    vk::SamplerDesc maskSampler = gpu_->Sampling(deferred_.shadowTextures[0]);
+    ds.SetTexture(worldProgram_.deferredMaskSlot, deferred_.shadowTextures[0], maskSampler);
+    deferred_.maskReady = true;
 }
 
 }  // namespace foreverviewer

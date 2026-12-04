@@ -65,10 +65,10 @@ void Renderer::PrepareMainViewCulling(MainViewCulling &culling, const FrameConte
 // its box through its parent's model-view).
 bool Renderer::MainBranchRejected(const MainViewCulling &culling, const FrameContext &frame,
                                   std::size_t branchIndex) const {
-    const BranchPoses &range = branchPoseRanges_[branchIndex];
+    const BranchPoses &range = branches_.poseRanges[branchIndex];
     const NativeCloudVisibility::Box box{
             range.box[0], range.box[1], range.box[2], range.box[3], range.box[4], range.box[5]};
-    const auto *pose = branchPoses_.data() + range.first;
+    const auto *pose = branches_.poses.data() + range.first;
     // Decided in binary64 when clearly so (see MainBranchFilterMode()).
     const int filter = MainBranchFilterMode();
     std::optional<bool> filtered;
@@ -105,7 +105,7 @@ bool Renderer::MainInRejectedBranch(MainViewCulling &culling, const FrameContext
     // Outermost first: a rejected branch spares testing those it holds.
     std::array<std::uint32_t, 64> chain;
     std::size_t depth = 0u;
-    for (std::uint32_t branch = instanceBranch_[scene]; branch != ~0u; branch = branchParent_[branch]) {
+    for (std::uint32_t branch = branches_.instanceBranch[scene]; branch != ~0u; branch = branches_.parent[branch]) {
         if (depth == chain.size()) {
             // (Deeper than kept: the rest innermost first.)
             std::atomic<std::uint8_t> &known = culling.branchKnown[branch];

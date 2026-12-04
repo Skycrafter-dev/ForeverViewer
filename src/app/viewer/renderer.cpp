@@ -158,16 +158,16 @@ void Renderer::ConfigureGhostTrajectory(
         std::vector<std::array<float, 4u>> rotations,
         std::uint32_t fixedStepMs,
         std::vector<float> brakeInputs) {
-    ghostTrajectoryPositions_ = std::move(positions);
-    ghostTrajectoryRotations_ = std::move(rotations);
-    ghostTrajectoryBrakeInputs_ = std::move(brakeInputs);
-    ghostTrajectoryStepMs_ = fixedStepMs;
-    flarePresentation_.Reset();
+    ghost_.trajectoryPositions = std::move(positions);
+    ghost_.trajectoryRotations = std::move(rotations);
+    ghost_.trajectoryBrakeInputs = std::move(brakeInputs);
+    ghost_.trajectoryStepMs = fixedStepMs;
+    vehicle_.flarePresentation.Reset();
 }
 
 Renderer::~Renderer() {
     DestroyGpuResources();
-    window_.Close();
+    host_.window.Close();
 }
 
 void Renderer::ApplyDefaultState() {
@@ -227,21 +227,21 @@ bool Renderer::BuildAllPrograms(std::string *error) {
 }
 
 bool Renderer::BuildDebugOverlay(std::string *error) {
-    if (!debugOverlay_.Build(*gpu_, error)) return false;
-    debugOverlay_.SetMode(DebugOverlay::ModeFromEnvironment());
-    debugOverlay_.SetInfo(gpu_->GetDevice().Name() + (headless_ || external_ ? "" : "  vsync"));
+    if (!host_.debugOverlay.Build(*gpu_, error)) return false;
+    host_.debugOverlay.SetMode(DebugOverlay::ModeFromEnvironment());
+    host_.debugOverlay.SetInfo(gpu_->GetDevice().Name() + (host_.headless || host_.external ? "" : "  vsync"));
     return true;
 }
 
 bool Renderer::CreateGpu(const vk::DeviceOptions &options, std::string *error) {
     try {
-        ownedDevice_ = std::make_unique<vk::Device>(options);
-        ownedContext_ = std::make_unique<vk::Context>(*ownedDevice_, RecordingThreads());
-        ownedGpu_ = std::make_unique<vk::Gpu>(*ownedContext_);
-        gpu_ = ownedGpu_.get();
-        if (!gpuCacheDirectory_.empty()) ownedContext_->SetCacheDirectory(gpuCacheDirectory_);
+        host_.ownedDevice = std::make_unique<vk::Device>(options);
+        host_.ownedContext = std::make_unique<vk::Context>(*host_.ownedDevice, RecordingThreads());
+        host_.ownedGpu = std::make_unique<vk::Gpu>(*host_.ownedContext);
+        gpu_ = host_.ownedGpu.get();
+        if (!gpuCacheDirectory_.empty()) host_.ownedContext->SetCacheDirectory(gpuCacheDirectory_);
         if (RenderDiagnostics::Get().diagnostics) {
-            std::fprintf(stderr, "Vulkan device: %s\n", ownedDevice_->Name().c_str());
+            std::fprintf(stderr, "Vulkan device: %s\n", host_.ownedDevice->Name().c_str());
         }
         return true;
     } catch (const std::exception &failure) {
@@ -252,18 +252,18 @@ bool Renderer::CreateGpu(const vk::DeviceOptions &options, std::string *error) {
 
 bool Renderer::Open(int width, int height, const char *title,
                       std::string *error) {
-    if (!window_.Open(width, height, title, error)) return false;
+    if (!host_.window.Open(width, height, title, error)) return false;
     vk::DeviceOptions options;
-    options.instanceExtensions = window_.InstanceExtensions();
-    options.createSurface = [this](VkInstance instance) { return window_.CreateSurface(instance); };
+    options.instanceExtensions = host_.window.InstanceExtensions();
+    options.createSurface = [this](VkInstance instance) { return host_.window.CreateSurface(instance); };
     if (!CreateGpu(options, error)) {
-        window_.Close();
+        host_.window.Close();
         return false;
     }
     int framebufferWidth = 0, framebufferHeight = 0;
-    window_.FramebufferSize(&framebufferWidth, &framebufferHeight);
+    host_.window.FramebufferSize(&framebufferWidth, &framebufferHeight);
     try {
-        presenter_ = std::make_unique<vk::Presenter>(*gpu_, static_cast<std::uint32_t>(framebufferWidth),
+        host_.presenter = std::make_unique<vk::Presenter>(*gpu_, static_cast<std::uint32_t>(framebufferWidth),
                                                      static_cast<std::uint32_t>(framebufferHeight), true);
     } catch (const std::exception &failure) {
         if (error != nullptr) *error = failure.what();
@@ -282,9 +282,9 @@ bool Renderer::OpenHeadless(int width, int height, std::string *error) {
         return false;
     }
     if (!CreateGpu(vk::DeviceOptions{}, error)) return false;
-    headless_ = true;
-    headlessWidth_ = width;
-    headlessHeight_ = height;
+    host_.headless = true;
+    host_.headlessWidth = width;
+    host_.headlessHeight = height;
     if (!CreatePresentationTarget(width, height, error)) return false;
     ApplyDefaultState();
     return BuildAllPrograms(error);
@@ -292,32 +292,32 @@ bool Renderer::OpenHeadless(int width, int height, std::string *error) {
 
 bool Renderer::OpenExternal(vk::Gpu &gpu, std::string *error) {
     gpu_ = &gpu;
-    external_ = true;
+    host_.external = true;
     ApplyDefaultState();
     return BuildAllPrograms(error);
 }
 
 void Renderer::SetExternalTarget(vk::Image *color, int width, int height) {
-    externalColor_ = color;
-    externalWidth_ = width;
-    externalHeight_ = height;
+    host_.externalColor = color;
+    host_.externalWidth = width;
+    host_.externalHeight = height;
 }
 
 bool Renderer::CreatePresentationTarget(int width, int height,
                                           std::string *error) {
-    if (presentationColorTexture_ != 0u) gpu_->DestroyTexture(presentationColorTexture_);
-    if (presentationDepthTexture_ != 0u) gpu_->DestroyTexture(presentationDepthTexture_);
+    if (targets_.presentationColorTexture != 0u) gpu_->DestroyTexture(targets_.presentationColorTexture);
+    if (targets_.presentationDepthTexture != 0u) gpu_->DestroyTexture(targets_.presentationDepthTexture);
     try {
         vk::ImageDesc color;
         color.format = VK_FORMAT_R8G8B8A8_UNORM;
         color.width = static_cast<std::uint32_t>(width);
         color.height = static_cast<std::uint32_t>(height);
         color.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        presentationColorTexture_ = gpu_->CreateTexture(color, "presentation color");
-        vk::SamplerDesc &sampling = gpu_->Sampling(presentationColorTexture_);
+        targets_.presentationColorTexture = gpu_->CreateTexture(color, "presentation color");
+        vk::SamplerDesc &sampling = gpu_->Sampling(targets_.presentationColorTexture);
         sampling.minFilter = sampling.magFilter = VK_FILTER_NEAREST;
         sampling.mipmaps = false;
-        presentationDepthTexture_ = CreateNativeSceneDepthTexture(
+        targets_.presentationDepthTexture = CreateNativeSceneDepthTexture(
                 *gpu_, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height),
                 "presentation depth");
     } catch (const std::exception &failure) {
@@ -342,54 +342,54 @@ std::uint32_t Renderer::RecordingThreads() {
 }
 
 void Renderer::FinishOwnFrame() {
-    if (presenter_ && presentationColorTexture_ != 0u) {
-        presenter_->Present(gpu_->ImageOf(presentationColorTexture_));
+    if (host_.presenter && targets_.presentationColorTexture != 0u) {
+        host_.presenter->Present(gpu_->ImageOf(targets_.presentationColorTexture));
     } else {
         gpu_->EndFrame();
     }
-    debugOverlay_.FrameFinished();
+    host_.debugOverlay.FrameFinished();
 }
 
 vk::PassTarget Renderer::PresentationTarget() {
     vk::PassTarget target;
     target.colorCount = 1u;
-    if (external_) {
-        target.colors[0] = externalColor_;
+    if (host_.external) {
+        target.colors[0] = host_.externalColor;
         return target;
     }
-    target.colors[0] = &gpu_->ImageOf(presentationColorTexture_);
-    target.depth = &gpu_->ImageOf(presentationDepthTexture_);
+    target.colors[0] = &gpu_->ImageOf(targets_.presentationColorTexture);
+    target.depth = &gpu_->ImageOf(targets_.presentationDepthTexture);
     return target;
 }
 
 bool Renderer::EnsureVDepTarget(int width, int height) {
     if (width <= 0 || height <= 0) return false;
-    if (width == vdepTargetWidth_ && height == vdepTargetHeight_) return true;
+    if (width == vdep_.targetWidth && height == vdep_.targetHeight) return true;
     const auto w = static_cast<std::uint32_t>(width), h = static_cast<std::uint32_t>(height);
-    for (vk::TextureId *texture : {&vdepColorTexture_, &vdepGutterTexture_, &vdepDepthTexture_}) {
+    for (vk::TextureId *texture : {&vdep_.colorTexture, &vdep_.gutterTexture, &vdep_.depthTexture}) {
         if (*texture != 0u) gpu_->DestroyTexture(*texture);
     }
-    vdepColorTexture_ = CreateRenderTexture(*gpu_, VK_FORMAT_R8G8B8A8_UNORM, w, h, VK_FILTER_LINEAR,
+    vdep_.colorTexture = CreateRenderTexture(*gpu_, VK_FORMAT_R8G8B8A8_UNORM, w, h, VK_FILTER_LINEAR,
                                             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, "vdep color");
-    vdepGutterTexture_ = CreateRenderTexture(*gpu_, VK_FORMAT_R8G8B8A8_UNORM, w, h, VK_FILTER_LINEAR,
+    vdep_.gutterTexture = CreateRenderTexture(*gpu_, VK_FORMAT_R8G8B8A8_UNORM, w, h, VK_FILTER_LINEAR,
                                              VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, "vdep gutter");
-    vdepDepthTexture_ = CreateRenderTexture(*gpu_, Depth24Format(gpu_->GetDevice()), w, h, VK_FILTER_NEAREST,
+    vdep_.depthTexture = CreateRenderTexture(*gpu_, Depth24Format(gpu_->GetDevice()), w, h, VK_FILTER_NEAREST,
                                             VK_SAMPLER_ADDRESS_MODE_REPEAT, "vdep depth");
-    vdepTargetWidth_ = width;
-    vdepTargetHeight_ = height;
+    vdep_.targetWidth = width;
+    vdep_.targetHeight = height;
     return true;
 }
 
 bool Renderer::EnsureFrameTargets(int width, int height) {
-    if (width == frameTargetWidth_ && height == frameTargetHeight_) {
+    if (width == targets_.frameTargetWidth && height == targets_.frameTargetHeight) {
         return true;
     }
     const auto w = static_cast<std::uint32_t>(width), h = static_cast<std::uint32_t>(height);
-    for (vk::TextureId *texture : {&sceneColorTexture_, &sceneDepthTexture_, &backgroundDepthTexture_, &fogTexture_,
-                                   &depthOfFieldTexture_, &depthBlurTexture_, &colorsTexture_, &bloomTextures_[0],
-                                   &bloomTextures_[1], &deferredDepthTexture_, &deferredNormalTexture_,
-                                   &deferredDepthStencil_, &deferredShadowTextures_[0], &deferredShadowTextures_[1],
-                                   &deferredDepthTopTexture_, &deferredNormalTopTexture_}) {
+    for (vk::TextureId *texture : {&targets_.sceneColorTexture, &targets_.sceneDepthTexture, &targets_.backgroundDepthTexture, &targets_.fogTexture,
+                                   &depthOfField_.texture, &targets_.depthBlurTexture, &targets_.colorsTexture, &targets_.bloomTextures[0],
+                                   &targets_.bloomTextures[1], &deferred_.depthTexture, &deferred_.normalTexture,
+                                   &deferred_.depthStencil, &deferred_.shadowTextures[0], &deferred_.shadowTextures[1],
+                                   &deferred_.depthTopTexture, &deferred_.normalTopTexture}) {
         if (*texture != 0u) gpu_->DestroyTexture(*texture);
     }
     // CSceneFxDepthOfField::CreateBitmaps marks every full-color scene-FX
@@ -400,11 +400,11 @@ bool Renderer::EnsureFrameTargets(int width, int height) {
         return CreateRenderTexture(*gpu_, VK_FORMAT_R8G8B8A8_UNORM, targetWidth, targetHeight, VK_FILTER_LINEAR,
                                    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, name);
     };
-    sceneColorTexture_ = color("scene color", w, h);
-    sceneDepthTexture_ = CreateNativeSceneDepthTexture(*gpu_, w, h, "scene depth");
-    backgroundDepthTexture_ = CreateNativeSceneDepthTexture(*gpu_, w, h, "background depth");
-    fogTexture_ = color("fog", w, h);
-    depthOfFieldTexture_ = color("depth of field", w, h);
+    targets_.sceneColorTexture = color("scene color", w, h);
+    targets_.sceneDepthTexture = CreateNativeSceneDepthTexture(*gpu_, w, h, "scene depth");
+    targets_.backgroundDepthTexture = CreateNativeSceneDepthTexture(*gpu_, w, h, "background depth");
+    targets_.fogTexture = color("fog", w, h);
+    depthOfField_.texture = color("depth of field", w, h);
     // CSceneFxDepthOfField::CreateBitmaps calls GenRender(..., 2) for the
     // DepthBlur image and applies WantedColorDepth=2: two normalized 8-bit
     // channels. The MRT technique's two CPlugBitmapSampler instances both
@@ -418,18 +418,18 @@ bool Renderer::EnsureFrameTargets(int width, int height) {
     depthBlur.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     depthBlur.swizzle = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_ZERO,
                          VK_COMPONENT_SWIZZLE_ONE};
-    depthBlurTexture_ = gpu_->CreateTexture(depthBlur, "depth blur");
-    vk::SamplerDesc &depthBlurSampling = gpu_->Sampling(depthBlurTexture_);
+    targets_.depthBlurTexture = gpu_->CreateTexture(depthBlur, "depth blur");
+    vk::SamplerDesc &depthBlurSampling = gpu_->Sampling(targets_.depthBlurTexture);
     depthBlurSampling.minFilter = depthBlurSampling.magFilter = VK_FILTER_NEAREST;
     depthBlurSampling.mipmaps = false;
     depthBlurSampling.addressU = depthBlurSampling.addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    colorsTexture_ = color("colors", w, h);
+    targets_.colorsTexture = color("colors", w, h);
     const int bloomWidth = std::max(1, width / 4);
     const int bloomHeight = std::max(1, height / 4);
-    for (vk::TextureId &texture : bloomTextures_) {
+    for (vk::TextureId &texture : targets_.bloomTextures) {
         texture = color("bloom", static_cast<std::uint32_t>(bloomWidth), static_cast<std::uint32_t>(bloomHeight));
     }
-    if (deferredImageSpace_) {
+    if (deferred_.imageSpace) {
         // The deferred viewport's targets: BitmapDeferredZ (R32F),
         // BitmapDeferredFaceNormalInC (A2B10G10R10) and the shared light
         // mask (A8R8G8B8, shadow RGB and occlusion alpha) with its blur
@@ -438,25 +438,25 @@ bool Renderer::EnsureFrameTargets(int width, int height) {
             return CreateRenderTexture(*gpu_, format, w, h, VK_FILTER_NEAREST,
                                        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, name);
         };
-        deferredDepthTexture_ = target(VK_FORMAT_R32_SFLOAT, "deferred depth");
-        deferredNormalTexture_ = target(VK_FORMAT_A2B10G10R10_UNORM_PACK32, "deferred normals");
-        deferredDepthStencil_ = CreateNativeSceneDepthTexture(*gpu_, w, h, "deferred depth stencil");
-        deferredDepthTopTexture_ = target(VK_FORMAT_R32_SFLOAT, "deferred depth (top row)");
-        deferredNormalTopTexture_ = target(VK_FORMAT_A2B10G10R10_UNORM_PACK32, "deferred normals (top row)");
-        deferredShadowTextures_[0] = target(VK_FORMAT_R8G8B8A8_UNORM, "deferred light mask");
-        deferredShadowTextures_[1] = target(VK_FORMAT_R8G8B8A8_UNORM, "deferred light mask blur");
+        deferred_.depthTexture = target(VK_FORMAT_R32_SFLOAT, "deferred depth");
+        deferred_.normalTexture = target(VK_FORMAT_A2B10G10R10_UNORM_PACK32, "deferred normals");
+        deferred_.depthStencil = CreateNativeSceneDepthTexture(*gpu_, w, h, "deferred depth stencil");
+        deferred_.depthTopTexture = target(VK_FORMAT_R32_SFLOAT, "deferred depth (top row)");
+        deferred_.normalTopTexture = target(VK_FORMAT_A2B10G10R10_UNORM_PACK32, "deferred normals (top row)");
+        deferred_.shadowTextures[0] = target(VK_FORMAT_R8G8B8A8_UNORM, "deferred light mask");
+        deferred_.shadowTextures[1] = target(VK_FORMAT_R8G8B8A8_UNORM, "deferred light mask blur");
     }
-    frameTargetWidth_ = width;
-    frameTargetHeight_ = height;
-    bloomTargetWidth_ = bloomWidth;
-    bloomTargetHeight_ = bloomHeight;
+    targets_.frameTargetWidth = width;
+    targets_.frameTargetHeight = height;
+    targets_.bloomTargetWidth = bloomWidth;
+    targets_.bloomTargetHeight = bloomHeight;
     return true;
 }
 
 bool Renderer::UpdateClassicDynamicVertices(std::uint32_t meshIndex,
         const std::vector<sandbox::PhysicsSandboxRenderVertex> &vertices) {
-    if (!scene_ || meshIndex >= scene_->meshes.size() || meshIndex >= meshes_.size() ||
-            !meshes_[meshIndex].classicDynamic ||
+    if (!scene_ || meshIndex >= scene_->meshes.size() || meshIndex >= geometry_.meshes.size() ||
+            !geometry_.meshes[meshIndex].classicDynamic ||
             vertices.size() != scene_->meshes[meshIndex].vertices.size()) return false;
     std::vector<GpuVertex> upload;
     upload.reserve(vertices.size());
@@ -466,14 +466,14 @@ bool Renderer::UpdateClassicDynamicVertices(std::uint32_t meshIndex,
     }
     // UploadScene owns this clone. Keep CPU geometry in step with the stream,
     // but leave the installed all-key box and index buffer untouched.
-    if (lightMapBakeJob_) {
+    if (lightMap_.bakeJob) {
         // A background bake reads the scene: its copy waits for the bake.
-        deferredClassicDynamicVertices_.emplace_back(meshIndex, vertices);
+        geometry_.deferredClassicDynamicVertices.emplace_back(meshIndex, vertices);
     } else {
         auto scene = std::const_pointer_cast<sandbox::PhysicsSandboxRenderScene>(scene_);
         scene->meshes[meshIndex].vertices = vertices;
     }
-    gpu_->UpdateBuffer(meshes_[meshIndex].vertexBuffer, 0u, upload.data(), upload.size() * sizeof(GpuVertex));
+    gpu_->UpdateBuffer(geometry_.meshes[meshIndex].vertexBuffer, 0u, upload.data(), upload.size() * sizeof(GpuVertex));
     return true;
 }
 
@@ -497,8 +497,8 @@ void Renderer::BuildInstanceFrustumBoxes() {
     instanceFrustumBoxes_.assign(scene_->instances.size(), {});
     for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
         const auto &instance = scene_->instances[index];
-        const int materialMode = instance.materialIndex < materialModes_.size()
-                ? materialModes_[instance.materialIndex] : -1;
+        const int materialMode = instance.materialIndex < materials_.modes.size()
+                ? materials_.modes[instance.materialIndex] : -1;
         if (index >= staticLightInteractions_.size() || !staticLightInteractions_[index].valid ||
             instance.meshIndex >= scene_->meshes.size() || scene_->meshes[instance.meshIndex].sprite ||
             materialMode == 37) {
@@ -522,13 +522,13 @@ vk::SamplerDesc Renderer::SharedWorldSampler(const NativeWorldSamplerState &stat
 
 void Renderer::ApplyInstalledTextureFiltering() {
     const auto &capabilities = gpu_->GetDevice().Capabilities();
-    if (anisotropicSampleCount_ <= 1u || !capabilities.samplerAnisotropy) {
+    if (options_.anisotropicSampleCount <= 1u || !capabilities.samplerAnisotropy) {
         return;
     }
     const float maximum = capabilities.maxAnisotropy;
     const float samples = NativeRaceHudFontAnisotropy(
-            anisotropicSampleCount_, maximum);
-    vehicleParticleLineSampler_.anisotropy = NativeVehicleParticleLineAnisotropy(anisotropicSampleCount_, maximum);
+            options_.anisotropicSampleCount, maximum);
+    vehicleParticle_.lineSampler.anisotropy = NativeVehicleParticleLineAnisotropy(options_.anisotropicSampleCount, maximum);
     const auto apply = [&](std::uint32_t texture) {
         if (texture != 0u) gpu_->Sampling(texture).anisotropy = samples;
     };
@@ -536,10 +536,10 @@ void Renderer::ApplyInstalledTextureFiltering() {
     // scene-material samplers were promoted while their bitmaps were loaded.
     // Native HUD events 2650/2656/2659/2665 bind the same installed 4x
     // anisotropic sampler for both LED and United bitmap-font pages.
-    apply(vehicleSkinTexture_);
-    apply(ghostVehicleSkinTexture_);
-    apply(ledFontTexture_);
-    for (const std::uint32_t texture : unitedFontTextures_) {
+    apply(sceneTextures_.vehicleSkinTexture);
+    apply(ghost_.vehicleSkinTexture);
+    apply(sceneTextures_.ledFontTexture);
+    for (const std::uint32_t texture : sceneTextures_.unitedFontTextures) {
         apply(texture);
     }
     for (Texture &texture : textures_) {
@@ -556,7 +556,7 @@ void Renderer::ApplyInstalledTextureFiltering() {
                 // D3DTEXF_ANISOTROPIC stages: the game sets
                 // D3DSAMP_MAXANISOTROPY to the configured sample count.
                 gpu_->Sampling(texture.name).anisotropy =
-                        std::min(static_cast<float>(anisotropicSampleCount_), maximum);
+                        std::min(static_cast<float>(options_.anisotropicSampleCount), maximum);
             } else {
                 apply(texture.name);
             }
@@ -580,7 +580,7 @@ bool Renderer::FullQuality() const {
         const char *value = std::getenv("FOREVERVIEWER_QUALITY");
         return value != nullptr && std::strcmp(value, "full") == 0;
     }();
-    return fullQuality_ || environment;
+    return options_.fullQuality || environment;
 }
 
 // RecordingOffScene (renderer_shared.h) is set while the off-scene passes
@@ -592,8 +592,8 @@ bool Renderer::FullQuality() const {
 // Water reflections left out (FOREVERVIEWER_WATER_STAND_IN): a 1x1 texture of the capture's clear colour
 // (ARGB, as the capture pass clears) stands for the capture's image.
 vk::TextureId Renderer::WaterReflectionStandIn(std::uint32_t argb) {
-    const auto found = waterReflectionStandIns_.find(argb);
-    if (found != waterReflectionStandIns_.end()) return found->second;
+    const auto found = water_.reflectionStandIns.find(argb);
+    if (found != water_.reflectionStandIns.end()) return found->second;
     vk::ImageDesc desc;
     desc.format = VK_FORMAT_R8G8B8A8_UNORM;
     desc.width = 1u;
@@ -605,7 +605,7 @@ vk::TextureId Renderer::WaterReflectionStandIn(std::uint32_t argb) {
     vk::SamplerDesc &sampling = gpu_->Sampling(texture);
     sampling.minFilter = sampling.magFilter = VK_FILTER_NEAREST;
     sampling.addressU = sampling.addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    waterReflectionStandIns_.emplace(argb, texture);
+    water_.reflectionStandIns.emplace(argb, texture);
     return texture;
 }
 
@@ -616,10 +616,10 @@ const NativeWorldRenderState *Renderer::NativeWorldBindingOf(
         const sandbox::PhysicsSandboxRenderInstance &instance) const {
     if (instance.dynamicCloud ||
             instance.renderLayer != sandbox::PhysicsSandboxRenderLayer::World ||
-            instance.materialIndex >= materialNativeWorldStates_.size() ||
+            instance.materialIndex >= materials_.nativeWorldStates.size() ||
             instance.meshIndex >= scene_->meshes.size() ||
             scene_->materials[instance.materialIndex].water) return nullptr;
-    const auto &state = materialNativeWorldStates_[instance.materialIndex];
+    const auto &state = materials_.nativeWorldStates[instance.materialIndex];
     if (!state) return nullptr;
     const auto &mesh = scene_->meshes[instance.meshIndex];
     const auto &material = scene_->materials[instance.materialIndex];
@@ -640,13 +640,13 @@ const NativeWorldRenderState *Renderer::NativeWorldBindingOf(
 
 void Renderer::UpdateNativeWorldBindings() {
     if (nativeWorldBindingsScene_ == scene_.get() && nativeWorldBindings_.size() == scene_->instances.size() &&
-        nativeWorldBindingsStates_ == materialNativeWorldStates_.data()) return;
+        nativeWorldBindingsStates_ == materials_.nativeWorldStates.data()) return;
     nativeWorldBindings_.resize(scene_->instances.size());
     for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
         nativeWorldBindings_[index] = NativeWorldBindingOf(scene_->instances[index]);
     }
     nativeWorldBindingsScene_ = scene_.get();
-    nativeWorldBindingsStates_ = materialNativeWorldStates_.data();
+    nativeWorldBindingsStates_ = materials_.nativeWorldStates.data();
 }
 
 const NativeWorldRenderState *Renderer::NativeWorldBinding(
@@ -694,8 +694,8 @@ std::pair<std::int32_t, float> Renderer::MeshDrawFrame(const Mesh &mesh, std::ui
     float weight = 0.0f;
     std::uint32_t frame = 0u;
     const bool animated = allowAnimation &&
-            materialIndex < materialModes_.size() &&
-            materialModes_[materialIndex] == 37;
+            materialIndex < materials_.modes.size() &&
+            materials_.modes[materialIndex] == 37;
     if (animated && mesh.subVisualCount > 1u &&
         mesh.subVisualVertexCount > 0u) {
         // Stadium Warp authors a distinct CFuncPlug period and initial
@@ -716,16 +716,16 @@ bool Renderer::PackedWorldSpriteSupported(const sandbox::PhysicsSandboxRenderIns
     const auto &mesh = scene_->meshes[instance.meshIndex];
     if (!mesh.sprite || mesh.spriteRecordStride != 28u) return true;
     const auto &material = scene_->materials[instance.materialIndex];
-    const std::int32_t texture = materialTextureIndices_[instance.materialIndex];
+    const std::int32_t texture = materials_.textureIndices[instance.materialIndex];
     return NativeWorldSpriteShader(material.shaderPath) &&
             texture >= 0 && static_cast<std::size_t>(texture) < textures_.size() &&
             textures_[static_cast<std::size_t>(texture)].name != 0u &&
-            cloudTexture_ != 0u &&
+            sceneTextures_.cloudTexture != 0u &&
             NativeOrdinaryWorldSpriteParameters(mesh.spriteFlags,
                     mesh.spritePivotPoint.x, mesh.spritePivotPoint.y) &&
-            materialCloudUvCaches_[instance.materialIndex].Value().has_value() &&
+            materials_.cloudUvCaches[instance.materialIndex].Value().has_value() &&
             ((mesh.spriteFlags & 0x40u) != 0u ||
-             meshSpriteNormalsFlat_[instance.meshIndex] != 0u);
+             geometry_.meshSpriteNormalsFlat[instance.meshIndex] != 0u);
 }
 
 // Whether the water capture pass `water` leaves the instance undrawn (shader
@@ -735,8 +735,8 @@ bool Renderer::PackedWorldSpriteSupported(const sandbox::PhysicsSandboxRenderIns
 // through the replacement shader.
 bool Renderer::CaptureOmits(const sandbox::PhysicsSandboxRenderInstance &instance, const WaterPassState &water,
                             bool *maskReplacement) const {
-    if (water.bitmap != nullptr && instance.materialIndex < materialNativeShaders_.size()) {
-        auto *shader = materialNativeShaders_[instance.materialIndex];
+    if (water.bitmap != nullptr && instance.materialIndex < materials_.nativeShaders.size()) {
+        auto *shader = materials_.nativeShaders[instance.materialIndex];
         const auto *render = water.bitmap->RenderPayload();
         // The base-plane capture has a null replacement shader. A forced
         // shader bypasses feedback wrapping (00991e30, 009a0590).
@@ -773,7 +773,7 @@ bool Renderer::CaptureOmits(const sandbox::PhysicsSandboxRenderInstance &instanc
 void Renderer::MarkRejectedBranches(const std::vector<std::uint8_t> &branchRejected,
                                     std::vector<std::uint8_t> &instanceRejected) const {
     std::size_t covered = 0u;
-    for (const std::uint32_t branchIndex : highMipBranchOrder_) {
+    for (const std::uint32_t branchIndex : branches_.highMipBranchOrder) {
         const auto &branch = scene_->highMipBranches[branchIndex];
         const std::size_t end = std::size_t(branch.firstInstanceIndex) + branch.instanceCount;
         if (branchRejected[branchIndex] == 0u || end <= covered) continue;
@@ -806,7 +806,7 @@ void Renderer::DrawMeshElements(const Mesh &mesh, std::uint32_t materialIndex, c
 
 void Renderer::DrawWithModel(ModelDraws &queue, const sandbox::PhysicsSandboxRenderInstance &instance,
                              const glm::mat4 &model, std::uint64_t spriteFrame, float subVisualTimeSeconds) {
-    const Mesh &mesh = meshes_[instance.meshIndex];
+    const Mesh &mesh = geometry_.meshes[instance.meshIndex];
     vk::DrawState &state = MainState();
     state.SetMatrix4(queue.modelLocation, glm::value_ptr(model), 1, false);
     UseMeshInput(state, mesh, spriteFrame);
@@ -840,8 +840,8 @@ void Renderer::Draw(
         }
     };
     const RenderDiagnostics &diagnostics = RenderDiagnostics::Get();
-    if (!external_) gpu_->BeginFrame();
-    const OwnFrame ownFrame{external_ ? nullptr : this};
+    if (!host_.external) gpu_->BeginFrame();
+    const OwnFrame ownFrame{host_.external ? nullptr : this};
     // The resident windows' trial (see ResidentChoice): this frame's way,
     // and its time once drawn (the GPU's comes two frames later).
     struct ResidentTiming {
@@ -856,21 +856,21 @@ void Renderer::Draw(
         }
     };
     ChooseResidentDrawing();
-    const ResidentTiming residentTiming{residentChoice_, *gpu_};
+    const ResidentTiming residentTiming{resident_.choice, *gpu_};
     const bool fullQuality = FullQuality();
     if (pendingLightMapBake_) {
-        lightMapBakeJob_ = std::make_unique<LightMapBakeJob>(std::move(*pendingLightMapBake_));
+        lightMap_.bakeJob = std::make_unique<LightMapBakeJob>(std::move(*pendingLightMapBake_));
         pendingLightMapBake_.reset();
     }
-    if (lightMapBakeJob_) PumpLightMapBake();
+    if (lightMap_.bakeJob) PumpLightMapBake();
     vk::DrawState &ds = MainState();
     const bool anisotropicFilteringSupported = gpu_->GetDevice().Capabilities().samplerAnisotropy;
     auto effectsState = vehicleEffectsState != nullptr
             ? *vehicleEffectsState : state;
     auto waterEmitterState = particleEmitterState != nullptr
             ? *particleEmitterState : effectsState;
-    if (deferredVehicleParticlePreparedDrawCount_ == 0u &&
-        vehicleParticlePreparedDrawCount_ == 0u) {
+    if (vehicle_.deferredVehicleParticlePreparedDrawCount == 0u &&
+        vehicleParticle_.preparedDrawCount == 0u) {
         ApplyWaterPresentation(effectsState);
         waterEmitterState.car.continuousWaterSplashActive =
                 effectsState.car.continuousWaterSplashActive;
@@ -884,27 +884,27 @@ void Renderer::Draw(
         waterEmitterState.car.waterSplashEventPositionValid = effectsState.car.waterSplashEventPositionValid;
     }
     if (particleEmitterState != nullptr) particleEmitterState = &waterEmitterState;
-    const auto &flarePresentation = flarePresentation_.Value();
+    const auto &flarePresentation = vehicle_.flarePresentation.Value();
     ObservePresentationState(effectsState);
     ObserveDirectionalFlareCameraPosition(state.timeMs, camera);
     UpdateVideoTextures();
     int width = 0;
     int height = 0;
-    if (headless_) {
-        width = headlessWidth_;
-        height = headlessHeight_;
-    } else if (external_) {
-        width = externalWidth_;
-        height = externalHeight_;
+    if (host_.headless) {
+        width = host_.headlessWidth;
+        height = host_.headlessHeight;
+    } else if (host_.external) {
+        width = host_.externalWidth;
+        height = host_.externalHeight;
     } else {
-        window_.FramebufferSize(&width, &height);
-        const vk::Image *presented = presentationColorTexture_ != 0u
-                ? &gpu_->ImageOf(presentationColorTexture_) : nullptr;
+        host_.window.FramebufferSize(&width, &height);
+        const vk::Image *presented = targets_.presentationColorTexture != 0u
+                ? &gpu_->ImageOf(targets_.presentationColorTexture) : nullptr;
         if (width > 0 && height > 0 &&
             (presented == nullptr || presented->Width() != static_cast<std::uint32_t>(width) ||
              presented->Height() != static_cast<std::uint32_t>(height))) {
             if (!CreatePresentationTarget(width, height, nullptr)) return;
-            presenter_->Resize(static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height));
+            host_.presenter->Resize(static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height));
         }
     }
     if (width <= 0 || height <= 0) {
@@ -913,25 +913,25 @@ void Renderer::Draw(
     if (!EnsureFrameTargets(width, height)) {
         return;
     }
-    if (requestedVDepTargetWidth_ > 0 && requestedVDepTargetHeight_ > 0 &&
-        !EnsureVDepTarget(requestedVDepTargetWidth_,
-                          requestedVDepTargetHeight_)) {
+    if (vdep_.requestedVDepTargetWidth > 0 && vdep_.requestedVDepTargetHeight > 0 &&
+        !EnsureVDepTarget(vdep_.requestedVDepTargetWidth,
+                          vdep_.requestedVDepTargetHeight)) {
         return;
     }
-    vehicleWaterPresentation_.PublishCorpus(state);
-    const FrameTimes frameTimes = frameClock_.Advance(
-            animationClockSeconds_,
+    vehicle_.vehicleWaterPresentation.PublishCorpus(state);
+    const FrameTimes frameTimes = clock_.frameClock.Advance(
+            clock_.animationClockSeconds,
             ResolveLocalSceneAdapterTimeMs(presentationAdapterTimeMs_, state.racePresentationTimeMs,
-                                           scenePrestartDurationMs_),
-            scenePrestartDurationMs_);
+                                           clock_.scenePrestartDurationMs),
+            clock_.scenePrestartDurationMs);
     DrawProfile *const profile = DrawProfile::Get();
     if (profile != nullptr) profile->BeginFrame();
-    debugOverlay_.BeginFrame();
+    host_.debugOverlay.BeginFrame();
     const std::uint64_t spriteFrame = SortedSpriteIndices::NextFrame();
     if (!instanceDerived_) instanceDerived_ = std::make_unique<InstanceDerivedValues>();
-    lightFromMapAsync_ = true;
-    ++lightFromMapReadFrame_;
-    lightFromMapReadRequest_ = 0u;
+    lightFromMap_.async = true;
+    ++lightFromMap_.readFrame;
+    lightFromMap_.readRequest = 0u;
     UpdateSceneLists();
     const unsigned drawThreads = RecordingThreads() - 1u;
     // Tracing switches print from inside draws, in order: one thread.
@@ -949,14 +949,14 @@ void Renderer::Draw(
         sideWorkers_ = std::make_unique<RenderWorkers>(drawThreads, false);
     if (!drawRecording) sideWorkers_.reset();
     UpdateDrawFacts();
-    gpu_->SetTarget(TextureTarget(*gpu_, sceneColorTexture_, sceneDepthTexture_));
+    gpu_->SetTarget(TextureTarget(*gpu_, targets_.sceneColorTexture, targets_.sceneDepthTexture));
     ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(width), static_cast<float>(height));
     ClearNativeSceneTarget(ds, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height));
 
     const FrameCamera frameCamera = MakeFrameCamera(camera, width, height);
     const VehicleCameraView vehicleCameraView = MakeVehicleCameraView(frameCamera, vehicleCamera, width, height);
-    bool hasGhostPose = !ghostTrajectoryPositions_.empty() ||
-            heldGhostPose_.has_value();
+    bool hasGhostPose = !ghost_.trajectoryPositions.empty() ||
+            vehicle_.heldGhostPose.has_value();
     glm::vec3 ghostPosition(0.0f);
     glm::quat ghostRotation(1.0f, 0.0f, 0.0f, 0.0f);
     SampleGhostPose(state.racePresentationTimeMs, ghostPosition, ghostRotation);
@@ -964,11 +964,11 @@ void Renderer::Draw(
     glm::quat flareGhostRotation = ghostRotation;
     // VisualUpdateAsync reads the current replay state, not the delayed pose
     // registered for flare projection. Captures can supply that engine clock.
-    const float flareGhostBrakeInput = heldGhostPose_
-            ? heldGhostPose_->brake
+    const float flareGhostBrakeInput = vehicle_.heldGhostPose
+            ? vehicle_.heldGhostPose->brake
             : NativeGhostBrakeInput(
-                      ghostTrajectoryBrakeInputs_, ghostTrajectoryStepMs_,
-                      presentationVehicleStateTimeMs_.value_or(
+                      ghost_.trajectoryBrakeInputs, ghost_.trajectoryStepMs,
+                      clock_.presentationVehicleStateTimeMs.value_or(
                               state.racePresentationTimeMs));
     if (flarePresentation) {
         SampleGhostPose(flarePresentation->ghostRaceTimeMs,
@@ -999,18 +999,18 @@ void Renderer::Draw(
     // Main color and forced-low water captures retain separate level gates.
     // Light/shadow and automatic-MIP captures keep their existing selection.
     PassState passState;
-    instanceTable_.Update(*scene_, meshes_.size(), [&](std::uint32_t material) {
-        return material < materialDrawFacts_.size() && materialDrawFacts_[material].raceColorDrawable;
+    instanceTable_.Update(*scene_, geometry_.meshes.size(), [&](std::uint32_t material) {
+        return material < materials_.drawFacts.size() && materials_.drawFacts[material].raceColorDrawable;
     });
-    const std::uint32_t activeVehicleLod = activeVehicleVisualIndex_;
+    const std::uint32_t activeVehicleLod = vehicle_.activeVehicleVisualIndex;
     const auto materialRaceColorDrawable = [&](std::uint32_t material) {
-        return materialDrawFacts_[material].raceColorDrawable;
+        return materials_.drawFacts[material].raceColorDrawable;
     };
-    const InstanceVisibility visibility(*scene_, instanceTable_, mips, passState, meshes_.size(),
+    const InstanceVisibility visibility(*scene_, instanceTable_, mips, passState, geometry_.meshes.size(),
                                         materialRaceColorDrawable, activeVehicleLod,
-                                        worldMipRuntime_ ? &*worldMipRuntime_ : nullptr);
+                                        mipPacked_.worldMipRuntime ? &*mipPacked_.worldMipRuntime : nullptr);
     const auto nativeVdepProjection = NativeFrustumMath::Projection(false,
-            NativeVDepPerspectiveFrustum(vdepCameraFlags_, frameCamera.frustum), true, 1u);
+            NativeVDepPerspectiveFrustum(vdep_.cameraFlags, frameCamera.frustum), true, 1u);
     const glm::mat4 vdepProjection = NativeCameraOpenGlProjection(nativeVdepProjection);
     const glm::mat4 vdepViewProjection = vdepProjection * frameCamera.view;
     if (profile != nullptr) profile->Mark("mip-select");
@@ -1022,56 +1022,56 @@ void Renderer::Draw(
     std::vector<std::array<WaterCapture *, 2>> materialWaterCaptures(scene_->materials.size());
     if (!CollectWaterCaptures(frameCamera, waterPlane, waterCaptures, materialWaterCaptures)) return;
 
-    const float vehicleBodyPitch = VehicleTurboBodyPitch(effectsState, vehicleVisualRandomState_);
+    const float vehicleBodyPitch = VehicleTurboBodyPitch(effectsState, vehicle_.vehicleVisualRandomState);
 
-    const float cloudTravel = NativeCloudMotion::Travel(frameTimes.cloudMotionTimeMs, cloudFunction_.speed);
+    const float cloudTravel = NativeCloudMotion::Travel(frameTimes.cloudMotionTimeMs, mood_.cloudFunction.speed);
     const InstancePoses instancePoses(
             *scene_, state, vehicleBodyPitch, frameTimes.presentationAdapterTimeMs,
             GhostCarPose{hasGhostPose, ghostPosition, ghostRotation},
-            CloudField{&cloudFunction_, cloudTravel, frameCamera.position, frameCamera.farDistance, &cloudSlots_, &cloudPoses_});
+            CloudField{&mood_.cloudFunction, cloudTravel, frameCamera.position, frameCamera.farDistance, &lists_.cloudSlots, &lists_.cloudPoses});
     // Each cloud's local pose, made once a frame in parallel: draws, tests
     // and sort keys ask for it many times.
-    cloudPoses_.resize(cloudInstances_.size());
-    scheduler.Chunks(cloudInstances_.size(), 32u, [&](std::size_t, std::size_t first, std::size_t last) {
+    lists_.cloudPoses.resize(lists_.cloudInstances.size());
+    scheduler.Chunks(lists_.cloudInstances.size(), 32u, [&](std::size_t, std::size_t first, std::size_t last) {
         for (std::size_t slot = first; slot < last; ++slot) {
-            cloudPoses_[slot] = instancePoses.ComputeCloudLocalPose(scene_->instances[cloudInstances_[slot]]);
+            lists_.cloudPoses[slot] = instancePoses.ComputeCloudLocalPose(scene_->instances[lists_.cloudInstances[slot]]);
         }
     });
     const auto &car = state.car;
     if (profile != nullptr) profile->Mark("sprites+materials");
     const VehicleFrame vehicleFrame = MakeVehicleFrame(
-            *scene_, vehicleInstances_, activeVehicleLod, state, effectsState,
+            *scene_, lists_.vehicleInstances, activeVehicleLod, state, effectsState,
             flarePresentation ? &flarePresentation->vehicle : nullptr, instancePoses, diagnostics.diagnostics);
     if (profile != nullptr) profile->Mark("instance-transforms");
     UpdateLightFromMapParameters(diagnostics.diagnostics);
-    const std::uint32_t lightFromMapAtlasGrid = lightFromMapAtlasGrid_;
+    const std::uint32_t lightFromMapAtlasGrid = lightFromMap_.atlasGrid;
     const LightFromMapCamera lightFromMapCamera =
-            MakeLightFromMapCamera(vehicleFrame, lightFromMapAtlasGrid_, lightFromMapObjectYRange_);
+            MakeLightFromMapCamera(vehicleFrame, lightFromMap_.atlasGrid, lightFromMap_.objectYRange);
     // CPlugBitmapRenderLightFromMap builds this per-object render target from
     // nearby zone geometry.  The zone's baked light-map object only chooses
     // the RGB versus ambient/directional remap; it is not an input texture and
     // may be absent (CVisionViewportDx9::TexRender_LightFromMap, 0x9909F0).
-    const bool hasLightFromMap = lightFromMapEnabled_ && vehicleFrame.hasBounds &&
-            lightFromMapColorTexture_ != 0u &&
+    const bool hasLightFromMap = lightFromMap_.enabled && vehicleFrame.hasBounds &&
+            lightFromMap_.colorTexture != 0u &&
             CACHED_GETENV("FOREVERVIEWER_SKIP_LIGHT_FROM_MAP") == nullptr;
     // A map without a light map (every environment but Stadium) gives the
     // vehicle nothing to read: its shaders run their plain mood lighting.
     // (The pass itself still runs: its results feed more than the shaders.)
-    const bool vehicleReadsLightFromMap = hasLightFromMap && lightMapTexture_ != 0u;
+    const bool vehicleReadsLightFromMap = hasLightFromMap && lightMap_.texture != 0u;
     if (CACHED_GETENV("FOREVERVIEWER_LIGHT_FROM_MAP_DIAGNOSTICS") != nullptr) {
         std::fprintf(stderr,
                      "LightFromMap gate enabled=%u bounds=%u collision=%u framebuffer=%u result=%u\n",
-                     lightFromMapEnabled_ ? 1u : 0u,
+                     lightFromMap_.enabled ? 1u : 0u,
                      vehicleFrame.hasBounds ? 1u : 0u,
                      vehicleFrame.hasCollisionBounds ? 1u : 0u,
-                     lightFromMapColorTexture_ != 0u ? 1u : 0u,
+                     lightFromMap_.colorTexture != 0u ? 1u : 0u,
                      hasLightFromMap ? 1u : 0u);
     }
     if (profile != nullptr) profile->Mark("lightfrommap-setup");
     const glm::vec3 sunDirection = glm::normalize(
-            glm::make_vec3(sunDirection_));
+            glm::make_vec3(mood_.sunDirection));
     const glm::mat3 specularLightRotation =
-            NativeWorldSpecularLightRotation(glm::make_vec3(sunDirection_));
+            NativeWorldSpecularLightRotation(glm::make_vec3(mood_.sunDirection));
     const ShadowCascades shadowCascades = PlanShadowCascades(
             frameCamera, instancePoses, visibility, activeVehicleLod, car,
             GhostCarPose{hasGhostPose, ghostPosition, ghostRotation});
@@ -1109,8 +1109,8 @@ void Renderer::Draw(
     glm::mat4 legacyCloudLightOccProjection(1.0f);
     UpdateLightGrid();
     const VehicleLights vehicleLightSet = SelectVehicleLights(
-            *scene_, !vehicleInstances_.empty(), vehicleFrame.lightPosition, vehicleFrame.lightLocalHalf,
-            diagnostics.localLightSubset, moodIsNight_);
+            *scene_, !lists_.vehicleInstances.empty(), vehicleFrame.lightPosition, vehicleFrame.lightLocalHalf,
+            diagnostics.localLightSubset, mood_.isNight);
     // An implementation limit: one query serves every draw.
     float maximumAnisotropy = 1.0f;
     if (anisotropicFilteringSupported) maximumAnisotropy = gpu_->GetDevice().Capabilities().maxAnisotropy;
@@ -1127,14 +1127,14 @@ void Renderer::Draw(
                 capabilities.drawIndirectCount && capabilities.multiDrawIndirect;
     }();
     static std::array<std::atomic<long>, 6> worldCullReasons{};
-    if (worldPacketsScene_ != scene_.get() || worldPacketStamps_.size() != scene_->instances.size()) {
-        worldPackets_.clear();
-        worldPacketsScene_ = scene_.get();
-        worldPacketStamps_.assign(scene_->instances.size(), 0u);
+    if (packetCache_.scene != scene_.get() || packetCache_.stamps.size() != scene_->instances.size()) {
+        packetCache_.packets.clear();
+        packetCache_.scene = scene_.get();
+        packetCache_.stamps.assign(scene_->instances.size(), 0u);
     }
     const bool packetsUsable = InstanceRecording::PacketsEnabled() && diagnostics.instanceInclude == nullptr && diagnostics.instanceExclude == nullptr &&
             diagnostics.materialFilter == nullptr && diagnostics.materialDebug == nullptr && diagnostics.instanceInfo == nullptr;
-    packetWindowOrdinals_.clear();
+    packetCache_.packetWindowOrdinals.clear();
     InstanceRecording recording{scheduler, packetsUsable};
     FrameContext frame{diagnostics, profile, width, height, spriteFrame, state, effectsState, particleEmitterState,
                        vehicleCamera, frameTimes, frameCamera,
@@ -1152,7 +1152,7 @@ void Renderer::Draw(
     // Draws the instances of master that visible(instance) keeps, in
     // order, as drawInstancesAfter does.
     // The frame's instance lists keep their storage from frame to frame.
-    drawFrameLists_.Clear();
+    lists_.drawFrameLists.Clear();
     // The main opaque window recorded once and drawn from its recording,
     // in ranges of its master list. A range is recorded
     // (vk::ResidentWindow) once every instance of it has its packet; then
@@ -1172,7 +1172,7 @@ void Renderer::Draw(
         const char *value = std::getenv("FOREVERVIEWER_RESIDENT_GPU_ITEMS");
         return value == nullptr || std::strcmp(value, "0") != 0;
     }();
-    const bool residentGpuItems = residentGpuPoses && branchesNest_ && residentGpuItemsAllowed;
+    const bool residentGpuItems = residentGpuPoses && branches_.nest && residentGpuItemsAllowed;
     // What the windows need of this frame (see DrawResidentWindow).
     ResidentWindowFrame residentFrame{frame, residentGpuPoses, residentGpuItems};
     // A window (DrawResidentWindow), drawn by its packets instead should it fail.
@@ -1191,19 +1191,19 @@ void Renderer::Draw(
     const bool disableCaptureCulling =
             CACHED_GETENV("FOREVERVIEWER_NO_CAPTURE_CULLING") != nullptr;
     if (profile != nullptr) profile->Mark("frustum");
-    if (vdepTargetWidth_ > 0 && vdepTargetHeight_ > 0) {
+    if (vdep_.targetWidth > 0 && vdep_.targetHeight > 0) {
         RecordVdepCapture(ds, frame, residentFrame, disableVdepCulling);
     }
     // This frame's captures queue their textures' mips (FlushWaterMips).
-    pendingWaterMips_.clear();
-    ++waterCaptureFrame_;
+    lists_.pendingWaterMips.clear();
+    ++water_.captureFrame;
     const bool amortizeWaterCaptures = CACHED_GETENV("FOREVERVIEWER_NO_CAPTURE_AMORTIZATION") == nullptr &&
-            presentationFrameDeltaSeconds_ && *presentationFrameDeltaSeconds_ > 0.0f &&
-            *presentationFrameDeltaSeconds_ <= 0.008f;
+            clock_.presentationFrameDeltaSeconds && *clock_.presentationFrameDeltaSeconds > 0.0f &&
+            *clock_.presentationFrameDeltaSeconds <= 0.008f;
     // How many frames in a row a capture may be kept: one, or above 333
     // frames a second as many as keep it no older than 4 ms.
     const std::uint32_t keptCaptureFrames = amortizeWaterCaptures
-            ? std::max(1u, static_cast<std::uint32_t>(0.004f / *presentationFrameDeltaSeconds_ + 1e-3f)) : 1u;
+            ? std::max(1u, static_cast<std::uint32_t>(0.004f / *clock_.presentationFrameDeltaSeconds + 1e-3f)) : 1u;
     const bool waterCaptureCopies = CACHED_GETENV("FOREVERVIEWER_NO_CAPTURE_COPIES") == nullptr;
     // Background lists may draw after the opaque world where it left the
     // target as cleared, marked by a zero stencil (see the main pass); this
@@ -1214,7 +1214,7 @@ void Renderer::Draw(
     WaterCaptureFrame waterCaptureFrame{frame, residentFrame, waterPlane, {}, {}, 0u, disableCaptureCulling,
                                         amortizeWaterCaptures, keptCaptureFrames, waterCaptureCopies, reorderBackground};
     if (profile != nullptr) profile->Mark("vdep+water-setup");
-    if (!classifiedLists_.water.empty() && !waterCaptures.empty()) {
+    if (!lists_.classifiedLists.water.empty() && !waterCaptures.empty()) {
         DrawWaterCaptures(ds, frame, waterCaptures, waterCaptureFrame);
     }
     if (profile != nullptr) profile->Mark("water-captures");
@@ -1233,11 +1233,11 @@ void Renderer::Draw(
             DrawParticlesAndFog(ds, frame, flareFrame, particleDeferral.standardParticles,
                                 particleDeferral.vehicleMarks);
     if (profile != nullptr) profile->Mark("particles+fog");
-    DumpFrameStage("scene", sceneColorTexture_, state.timeMs);
+    DumpFrameStage("scene", targets_.sceneColorTexture, state.timeMs);
     DumpFrameStage("fog", foggedSceneTexture, state.timeMs);
     const SceneFxOutput sceneFx = DrawSceneFx(ds, frame, camera, foggedSceneTexture);
     DumpFrameStage("scenefx-input", sceneFx.texture, state.timeMs);
-    if (sceneFx.colorsComposite) DumpFrameStage("colors", colorsTexture_, state.timeMs);
+    if (sceneFx.colorsComposite) DumpFrameStage("colors", targets_.colorsTexture, state.timeMs);
     if (profile != nullptr) profile->Mark("scenefx");
     DrawFinalComposite(ds, frame, sceneFx);
     if (profile != nullptr) profile->Mark("composite+hud");
@@ -1245,9 +1245,9 @@ void Renderer::Draw(
 }
 
 void Renderer::UpdateVideoTextures() {
-    const std::uint64_t elapsedMilliseconds = animationClockSeconds_
+    const std::uint64_t elapsedMilliseconds = clock_.animationClockSeconds
             ? static_cast<std::uint64_t>(
-                      std::max(*animationClockSeconds_ * 1000.0, 0.0))
+                      std::max(*clock_.animationClockSeconds * 1000.0, 0.0))
             : static_cast<std::uint64_t>(std::chrono::duration_cast<
                       std::chrono::milliseconds>(ProcessUptime()).count());
     for (Texture &texture : textures_) {
@@ -1259,7 +1259,7 @@ void Renderer::UpdateVideoTextures() {
         }
         std::string error;
         std::size_t frame = 0u;
-        if (animationClockSeconds_) {
+        if (clock_.animationClockSeconds) {
             // Preserve the public race-relative offline clock. It does not
             // supply native global load/decoder origins, so do not mix epochs.
             texture.video->DisableNativeClock();
@@ -1316,36 +1316,36 @@ void Renderer::UpdateVideoTextures() {
 
 void Renderer::ResetRacePresentation() {
     ResetVehicleParticleSimulation();
-    vehicleParticleTimeline_.Reset();
-    vehicleWaterPresentation_.Reset();
-    flarePresentation_.Reset();
-    directionalVehicleShadowCenterHistory_.Reset();
-    racePresentationReset_ = true;
+    vehicleParticle_.timeline.Reset();
+    vehicle_.vehicleWaterPresentation.Reset();
+    vehicle_.flarePresentation.Reset();
+    vehicle_.directionalVehicleShadowCenterHistory.Reset();
+    clock_.racePresentationReset = true;
 }
 
 std::optional<glm::vec2> Renderer::ProjectToLastFrame(
         const glm::vec3 &point) const {
-    if (!lastFrameViewProjection_) return std::nullopt;
-    const glm::vec4 clip = *lastFrameViewProjection_ * glm::vec4(point, 1.0f);
+    if (!lastFrame_.viewProjection) return std::nullopt;
+    const glm::vec4 clip = *lastFrame_.viewProjection * glm::vec4(point, 1.0f);
     if (clip.w <= 1e-4f) return std::nullopt;
     const glm::vec2 ndc = glm::vec2(clip) / clip.w;
-    return glm::vec2((ndc.x * 0.5f + 0.5f) * lastFrameSize_.x,
-                     (0.5f - ndc.y * 0.5f) * lastFrameSize_.y);
+    return glm::vec2((ndc.x * 0.5f + 0.5f) * lastFrame_.size.x,
+                     (0.5f - ndc.y * 0.5f) * lastFrame_.size.y);
 }
 
 std::optional<std::pair<glm::vec3, glm::vec3>> Renderer::RayThroughLastFrame(
         const glm::vec2 &pixel) const {
-    if (!lastFrameViewProjection_ || lastFrameSize_.x <= 0.0f ||
-        lastFrameSize_.y <= 0.0f) {
+    if (!lastFrame_.viewProjection || lastFrame_.size.x <= 0.0f ||
+        lastFrame_.size.y <= 0.0f) {
         return std::nullopt;
     }
-    const glm::mat4 inverse = glm::inverse(*lastFrameViewProjection_);
-    const float x = pixel.x / lastFrameSize_.x * 2.0f - 1.0f;
-    const float y = 1.0f - pixel.y / lastFrameSize_.y * 2.0f;
+    const glm::mat4 inverse = glm::inverse(*lastFrame_.viewProjection);
+    const float x = pixel.x / lastFrame_.size.x * 2.0f - 1.0f;
+    const float y = 1.0f - pixel.y / lastFrame_.size.y * 2.0f;
     // Any depth inside the view volume lies on the ray in front of the eye.
     const glm::vec4 inside = inverse * glm::vec4(x, y, 0.5f, 1.0f);
     if (std::fabs(inside.w) < 1e-9f) return std::nullopt;
-    const glm::vec3 origin = lastFrameEye_;
+    const glm::vec3 origin = lastFrame_.eye;
     const glm::vec3 direction = glm::vec3(inside) / inside.w - origin;
     if (glm::length(direction) < 1e-9f) return std::nullopt;
     return std::make_pair(origin, glm::normalize(direction));
@@ -1353,18 +1353,18 @@ std::optional<std::pair<glm::vec3, glm::vec3>> Renderer::RayThroughLastFrame(
 
 void Renderer::ObserveState(
         const sandbox::PhysicsSandboxStateView &state) {
-    vehicleWaterPresentation_.ObservePhysics(state);
+    vehicle_.vehicleWaterPresentation.ObservePhysics(state);
     // Shadow_ComputeWorldPrVolume reads its distance-plane center from a
     // 50 ms vehicle cache advanced by runtime state, not only by paints that
     // survive to the display. Keep direct capture, offline video, and live
     // playback independent from how many intermediate frames are discarded.
-    if (directionalVehicleShadowProjectorEnabled_ && scene_) {
+    if (options_.directionalVehicleShadowProjectorEnabled && scene_) {
         // The scene's vehicle instances, in order (Draw's list, once it
         // is this scene's; until then every instance).
-        const bool listed = sceneListsScene_ == scene_.get() && sceneListsCount_ == scene_->instances.size();
-        const std::size_t count = listed ? vehicleInstances_.size() : scene_->instances.size();
+        const bool listed = lists_.sceneListsScene == scene_.get() && lists_.sceneListsCount == scene_->instances.size();
+        const std::size_t count = listed ? lists_.vehicleInstances.size() : scene_->instances.size();
         for (std::size_t at = 0u; at < count; ++at) {
-            const auto &instance = scene_->instances[listed ? vehicleInstances_[at] : at];
+            const auto &instance = scene_->instances[listed ? lists_.vehicleInstances[at] : at];
             if (!instance.dynamicVehicle ||
                 instance.dynamicVehicleIndex != 0u ||
                 !instance.hasVehicleShadowBounds) {
@@ -1384,83 +1384,83 @@ void Renderer::ObserveState(
             const glm::vec3 center = glm::vec3{
                     car.position.x, car.position.y, car.position.z} +
                     rotation * localCenter;
-            directionalVehicleShadowCenterHistory_.Observe(
+            vehicle_.directionalVehicleShadowCenterHistory.Observe(
                     state.timeMs, center);
             break;
         }
     }
     if (scene_ && !scene_->vehicleParticleEmitters.empty() &&
         !scene_->vehicleParticleModels.empty() &&
-        vehicleParticleTimeline_.Observe(state.timeMs)) {
+        vehicleParticle_.timeline.Observe(state.timeMs)) {
         ResetVehicleParticleSimulation();
     }
-    const bool raceRewound = state.tick < observedRaceTick_ ||
-            state.timeMs < observedRaceTimeMs_ || racePresentationReset_;
-    racePresentationReset_ = false;
+    const bool raceRewound = state.tick < clock_.observedRaceTick ||
+            state.timeMs < clock_.observedRaceTimeMs || clock_.racePresentationReset;
+    clock_.racePresentationReset = false;
     if (raceRewound) {
-        observedFinish_ = false;
-        observedRespawnCount_ = 0u;
-        hudDistance_.Reset();
-        hudInputSpeed_.Reset();
-        hudDisplayedDistanceSpeedTime_ = 0.0f;
-        hudDisplayedSpeed_ = 0.0f;
-        hudCheckpointValueLatchMs_.reset();
-        hudSplit_ = {};
+        clock_.observedFinish = false;
+        clock_.observedRespawnCount = 0u;
+        hud_.distance.Reset();
+        hud_.inputSpeed.Reset();
+        hud_.displayedDistanceSpeedTime = 0.0f;
+        hud_.displayedSpeed = 0.0f;
+        hud_.checkpointValueLatchMs.reset();
+        hud_.split = {};
     }
-    if (state.respawnCount > observedRespawnCount_) {
+    if (state.respawnCount > clock_.observedRespawnCount) {
         // CTrackManiaRace::ResetPlayer clears its float distance accumulator.
-        hudDistance_.Reset();
-        hudInputSpeed_.Reset();
-        hudDisplayedDistanceSpeedTime_ = 0.0f;
-        hudDisplayedSpeed_ = 0.0f;
-        hudCheckpointValueLatchMs_.reset();
+        hud_.distance.Reset();
+        hud_.inputSpeed.Reset();
+        hud_.displayedDistanceSpeedTime = 0.0f;
+        hud_.displayedSpeed = 0.0f;
+        hud_.checkpointValueLatchMs.reset();
         // PlayerOnReset immediately hides FrameCheckPointInfo and all of its
         // entries rather than waiting for the ordinary 2000 ms timeout.
-        hudSplit_.ClearOnPlayerReset();
+        hud_.split.ClearOnPlayerReset();
     }
-    if (!raceRewound && state.timeMs >= observedRaceTimeMs_) {
+    if (!raceRewound && state.timeMs >= clock_.observedRaceTimeMs) {
         // InputRace accumulates ActualSizeMs * PlayerInfo.SpeedDisplay in a
         // binary32 field. SpeedDisplay is abs(GetSpeed()) in km/h; the bound
         // CarDistanceDisplay property divides this accumulator by 3600.
-        const std::uint64_t elapsedMs = state.timeMs - observedRaceTimeMs_;
+        const std::uint64_t elapsedMs = state.timeMs - clock_.observedRaceTimeMs;
         if (elapsedMs != 0u) {
-            hudDistance_.Advance(
+            hud_.distance.Advance(
                     static_cast<std::uint32_t>(elapsedMs),
-                    static_cast<float>(hudInputSpeed_.Value()),
-                    observedFinish_);
+                    static_cast<float>(hud_.inputSpeed.Value()),
+                    clock_.observedFinish);
         }
     }
     // InternalOnCheckpoint includes each lap line in the player's event
     // count, even when OnFinishLine keeps the race active for another lap.
     const std::uint32_t checkpointEventCount =
             state.checkpointsCollected + state.completedLaps;
-    const bool checkpointReached = hudSplit_.ObserveCheckpoint(
+    const bool checkpointReached = hud_.split.ObserveCheckpoint(
             checkpointEventCount, state.lastCheckpointTimeMs, state.timeMs);
     const bool finishReached =
-            state.finishTimeMs.has_value() && !observedFinish_;
+            state.finishTimeMs.has_value() && !clock_.observedFinish;
     if (finishReached) {
-        hudSplit_.timeMs = state.raceFinishTimeMs.value_or(*state.finishTimeMs);
-        hudSplit_.observedAtMs = state.timeMs;
-        hudSplit_.isFinish = true;
+        hud_.split.timeMs = state.raceFinishTimeMs.value_or(*state.finishTimeMs);
+        hud_.split.observedAtMs = state.timeMs;
+        hud_.split.isFinish = true;
     }
     if (checkpointReached || finishReached) {
-        hudSplit_.deltaMs = RaceHudCheckpointDelta(
-                *hudSplit_.timeMs, hudComparison_,
+        hud_.split.deltaMs = RaceHudCheckpointDelta(
+                *hud_.split.timeMs, hud_.comparison,
                 checkpointEventCount);
         // InternalOnCheckpoint stores the host frame's timer, not the
         // checkpoint's simulation tick. UpdateAsync retains both published
         // values for 1000 ms while InputRace keeps advancing the accumulator.
-        hudCheckpointValueLatchMs_ = hudPresentationTimeMs_;
+        hud_.checkpointValueLatchMs = hud_.presentationTimeMs;
     }
-    observedRaceTick_ = state.tick;
-    observedRaceTimeMs_ = state.timeMs;
-    observedFinish_ = state.finishTimeMs.has_value();
-    observedRespawnCount_ = state.respawnCount;
+    clock_.observedRaceTick = state.tick;
+    clock_.observedRaceTimeMs = state.timeMs;
+    clock_.observedFinish = state.finishTimeMs.has_value();
+    clock_.observedRespawnCount = state.respawnCount;
 }
 
 void Renderer::ObserveDirectionalFlarePresentationTime(
         std::uint64_t presentationTimeMs) {
-    directionalFlarePresentationTimeMs_ = presentationTimeMs;
+    directionalFlare_.presentationTimeMs = presentationTimeMs;
 }
 
 void Renderer::ObserveDirectionalFlareCameraPosition(
@@ -1469,18 +1469,18 @@ void Renderer::ObserveDirectionalFlareCameraPosition(
     const std::array<float, 3> position{
             camera.transform.position.x, camera.transform.position.y,
             camera.transform.position.z};
-    if (!directionalFlareCameraPositionHistory_.empty() &&
-        directionalFlareCameraPositionHistory_.back().raceTimeMs ==
+    if (!directionalFlare_.cameraPositionHistory.empty() &&
+        directionalFlare_.cameraPositionHistory.back().raceTimeMs ==
                 raceTimeMs) {
-        directionalFlareCameraPositionHistory_.back().position = position;
+        directionalFlare_.cameraPositionHistory.back().position = position;
         return;
     }
-    if (!directionalFlareCameraPositionHistory_.empty() &&
-        directionalFlareCameraPositionHistory_.back().raceTimeMs >
+    if (!directionalFlare_.cameraPositionHistory.empty() &&
+        directionalFlare_.cameraPositionHistory.back().raceTimeMs >
                 raceTimeMs) {
-        directionalFlareCameraPositionHistory_.clear();
+        directionalFlare_.cameraPositionHistory.clear();
     }
-    directionalFlareCameraPositionHistory_.push_back({raceTimeMs, position});
+    directionalFlare_.cameraPositionHistory.push_back({raceTimeMs, position});
 }
 
 void Renderer::ObservePresentationState(
@@ -1490,27 +1490,27 @@ void Renderer::ObservePresentationState(
     // InputRace integrates the longitudinal speed cached by UpdateAsync.
     // Draw also observes interpolated vehicle effects, so retain the race
     // publication rather than feeding that visual blend into the next tick.
-    hudInputSpeed_.Update(std::fabs(state.raceHudSignedSpeed) * 3.6f);
-    const bool valuesLatched = hudCheckpointValueLatchMs_.has_value() &&
+    hud_.inputSpeed.Update(std::fabs(state.raceHudSignedSpeed) * 3.6f);
+    const bool valuesLatched = hud_.checkpointValueLatchMs.has_value() &&
             RaceHudSpeedDistanceValuesRemainLatched(
-                    static_cast<std::uint32_t>(*hudCheckpointValueLatchMs_),
-                    hudPresentationTimeMs_);
-    hudDisplayedDistanceSpeedTime_ = SelectRaceHudDistancePublication(
-            hudDisplayedDistanceSpeedTime_,
-            hudDistance_.Value(), valuesLatched);
+                    static_cast<std::uint32_t>(*hud_.checkpointValueLatchMs),
+                    hud_.presentationTimeMs);
+    hud_.displayedDistanceSpeedTime = SelectRaceHudDistancePublication(
+            hud_.displayedDistanceSpeedTime,
+            hud_.distance.Value(), valuesLatched);
     if (!valuesLatched) {
         // Vanilla UpdateAsync copies PlayerInfo.SpeedDisplay. TMInterface's
         // optional real-speed override uses vector magnitude instead.
-        hudDisplayedSpeed_ = static_cast<float>(hudInputSpeed_.Value());
-        hudCheckpointValueLatchMs_.reset();
+        hud_.displayedSpeed = static_cast<float>(hud_.inputSpeed.Value());
+        hud_.checkpointValueLatchMs.reset();
     }
 }
 
 void Renderer::ApplyWaterPresentation(
         sandbox::PhysicsSandboxStateView &state) {
-    if (!vehicleWaterQuery_) return;
-    const auto source = vehicleWaterPresentation_.Evaluate(state.timeMs);
-    const auto water = vehicleWaterQuery_(source.frame, source.velocity);
+    if (!vehicle_.vehicleWaterQuery) return;
+    const auto source = vehicle_.vehicleWaterPresentation.Evaluate(state.timeMs);
+    const auto water = vehicle_.vehicleWaterQuery(source.frame, source.velocity);
     state.car.continuousWaterSplashActive = water.active;
     state.car.continuousWaterSplashPosition = water.position;
     state.car.continuousWaterSplashVelocity = source.velocity;
@@ -1549,7 +1549,7 @@ void Renderer::DrawVehicle(
     ds.SetFloats(worldProgram_.tintSlot, glm::value_ptr(tint), 4u, 1);
     ds.Set(worldProgram_.useAlphaSlot, false);
     ds.Set(worldProgram_.debugInstanceSlot, false);
-    ds.Set(worldProgram_.receivesShadowsSlot, worldShadowMapsEnabled_ && directionalLightCastsShadows_ &&
+    ds.Set(worldProgram_.receivesShadowsSlot, options_.worldShadowMapsEnabled && mood_.directionalLightCastsShadows &&
                         !lowSunWithoutWorldShadows_ ? true : false);
     ds.Set(worldProgram_.hasNormalTextureSlot, false);
     ds.Set(worldProgram_.hasSpecularTextureSlot, false);
@@ -1572,45 +1572,45 @@ void Renderer::DrawVehicle(
     ds.Set(worldProgram_.hasEnvironmentTextureSlot, false);
     ds.Set(worldProgram_.localLightCountSlot, 0);
     ds.Set(worldProgram_.hasTextureSlot, false);
-    ds.Vertices() = vehicleVertexInput_;
+    ds.Vertices() = geometry_.vehicleVertexInput;
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     ds.DrawIndexed(36u);
 }
 
 void Renderer::PollEvents() {
-    if (!window_.IsOpen()) {
+    if (!host_.window.IsOpen()) {
         return;
     }
     // Frames are presented as Draw ends.
-    window_.PollEvents();
+    host_.window.PollEvents();
     for (int index = 0; index < 3; ++index) {
-        const bool down = window_.KeyDown(static_cast<RenderWindow::Key>(
+        const bool down = host_.window.KeyDown(static_cast<RenderWindow::Key>(
                 static_cast<int>(RenderWindow::Key::Digit1) + index));
-        if (down && !cameraKeysDown_[index]) {
-            pendingCameraSelection_ = static_cast<std::uint32_t>(index);
+        if (down && !host_.cameraKeysDown[index]) {
+            host_.pendingCameraSelection = static_cast<std::uint32_t>(index);
         }
-        cameraKeysDown_[index] = down;
+        host_.cameraKeysDown[index] = down;
     }
-    const bool overlayDown = window_.KeyDown(RenderWindow::Key::F3);
-    if (overlayDown && !overlayKeyDown_) debugOverlay_.CycleMode();
-    overlayKeyDown_ = overlayDown;
-    const bool vsyncDown = window_.KeyDown(RenderWindow::Key::V);
-    if (vsyncDown && !vsyncKeyDown_) SetVsync(!vsync_);
-    vsyncKeyDown_ = vsyncDown;
+    const bool overlayDown = host_.window.KeyDown(RenderWindow::Key::F3);
+    if (overlayDown && !host_.overlayKeyDown) host_.debugOverlay.CycleMode();
+    host_.overlayKeyDown = overlayDown;
+    const bool vsyncDown = host_.window.KeyDown(RenderWindow::Key::V);
+    if (vsyncDown && !host_.vsyncKeyDown) SetVsync(!host_.vsync);
+    host_.vsyncKeyDown = vsyncDown;
 }
 
 void Renderer::SetVsync(bool vsync) {
-    vsync_ = vsync;
-    if (presenter_) presenter_->SetVsync(vsync);
-    debugOverlay_.SetInfo(gpu_->GetDevice().Name() + (vsync ? "  vsync" : "  no vsync"));
+    host_.vsync = vsync;
+    if (host_.presenter) host_.presenter->SetVsync(vsync);
+    host_.debugOverlay.SetInfo(gpu_->GetDevice().Name() + (vsync ? "  vsync" : "  no vsync"));
 }
 
 bool Renderer::ShouldClose() const {
-    return window_.ShouldClose();
+    return host_.window.ShouldClose();
 }
 
 void Renderer::NoteResidentFailure(const char *what) {
-    ResidentChoice &choice = residentChoice_;
+    ResidentChoice &choice = resident_.choice;
     ++choice.failures;
     // A few failures in a run turn the resident windows off for good.
     constexpr int MostFailures = 3;
@@ -1623,23 +1623,23 @@ void Renderer::NoteResidentFailure(const char *what) {
 void Renderer::SetTitle(const std::string &title) {
     // (Drawn on the CPU because no GPU could: said where it shows.)
     const bool software = gpu_ != nullptr && gpu_->GetDevice().Software();
-    window_.SetTitle(software ? title + " (no usable GPU: drawn by the CPU)" : title);
+    host_.window.SetTitle(software ? title + " (no usable GPU: drawn by the CPU)" : title);
 }
 
 void Renderer::SetAnimationClock(
         std::optional<double> secondsSinceRaceStart) {
-    animationClockSeconds_ = secondsSinceRaceStart;
+    clock_.animationClockSeconds = secondsSinceRaceStart;
 }
 
 void Renderer::UpdateShaderFunctions(std::uint32_t selectedAdapterTimeMs) {
     shaderFunctionAdapterTimeMs_ = selectedAdapterTimeMs;
-    for (auto &cache : materialCloudUvCaches_) {
+    for (auto &cache : materials_.cloudUvCaches) {
         cache.Update(selectedAdapterTimeMs);
     }
 }
 
 void Renderer::SetScenePrestartDurationMs(std::uint32_t durationMs) {
-    scenePrestartDurationMs_ = durationMs;
+    clock_.scenePrestartDurationMs = durationMs;
 }
 
 bool Renderer::ReadFramePixels(std::vector<unsigned char> *rgbTopDown,
@@ -1647,20 +1647,20 @@ bool Renderer::ReadFramePixels(std::vector<unsigned char> *rgbTopDown,
                                  std::string *error) const {
     int width = 0;
     int height = 0;
-    if (headless_) {
-        width = headlessWidth_;
-        height = headlessHeight_;
-    } else if (external_) {
-        width = externalWidth_;
-        height = externalHeight_;
+    if (host_.headless) {
+        width = host_.headlessWidth;
+        height = host_.headlessHeight;
+    } else if (host_.external) {
+        width = host_.externalWidth;
+        height = host_.externalHeight;
     } else {
-        if (!window_.IsOpen()) {
+        if (!host_.window.IsOpen()) {
             if (error != nullptr) {
                 *error = "capture requested without a window";
             }
             return false;
         }
-        window_.FramebufferSize(&width, &height);
+        host_.window.FramebufferSize(&width, &height);
     }
     if (width <= 0 || height <= 0) {
         if (error != nullptr) {
@@ -1668,8 +1668,8 @@ bool Renderer::ReadFramePixels(std::vector<unsigned char> *rgbTopDown,
         }
         return false;
     }
-    vk::Image *image = external_ ? externalColor_
-                                 : (presentationColorTexture_ != 0u ? &gpu_->ImageOf(presentationColorTexture_)
+    vk::Image *image = host_.external ? host_.externalColor
+                                 : (targets_.presentationColorTexture != 0u ? &gpu_->ImageOf(targets_.presentationColorTexture)
                                                                     : nullptr);
     if (image == nullptr) {
         if (error != nullptr) {
@@ -1748,10 +1748,10 @@ bool Renderer::CaptureFrame(const std::string &path,
 }
 
 void Renderer::PumpLightMapBake() {
-    if (std::optional<LightMapBakeOutput> output = lightMapBakeJob_->Take()) {
+    if (std::optional<LightMapBakeOutput> output = lightMap_.bakeJob->Take()) {
         // Same texture, new texels: draws and their packets keep their
         // bindings. The upload is ordered after earlier frames' reads.
-        vk::Image &lightMapImage = gpu_->ImageOf(lightMapTexture_);
+        vk::Image &lightMapImage = gpu_->ImageOf(lightMap_.texture);
         if (output->textureLevels && output->textureLevels->LevelCount() == lightMapImage.Desc().mipLevels &&
             output->instanceMappings == preLightMappings_) {
             // Encoded on the device: copied once the encode's semaphore is
@@ -1767,7 +1767,7 @@ void Renderer::PumpLightMapBake() {
             output->instanceMappings == preLightMappings_) {
             for (std::size_t level = 0u; level < output->levels.size(); ++level) {
                 const auto size = std::max(output->atlasSize >> level, 1u);
-                gpu_->Upload(lightMapTexture_, static_cast<std::uint32_t>(level), 0u, 0u, 0u, size, size,
+                gpu_->Upload(lightMap_.texture, static_cast<std::uint32_t>(level), 0u, 0u, 0u, size, size,
                              output->levels[level].data(), output->levels[level].size());
             }
         } else {
@@ -1779,283 +1779,283 @@ void Renderer::PumpLightMapBake() {
                          output->bakeSeconds, output->compressSeconds, output->backend.c_str());
         }
     }
-    if (!lightMapBakeJob_->Finished()) return;
+    if (!lightMap_.bakeJob->Finished()) return;
     std::string failure;
-    if (lightMapBakeJob_->Failed(&failure)) {
+    if (lightMap_.bakeJob->Failed(&failure)) {
         std::fprintf(stderr, "background light-map bake failed: %s\n", failure.c_str());
     }
-    lightMapBakeJob_.reset();
-    if (!deferredClassicDynamicVertices_.empty()) {
+    lightMap_.bakeJob.reset();
+    if (!geometry_.deferredClassicDynamicVertices.empty()) {
         auto scene = std::const_pointer_cast<sandbox::PhysicsSandboxRenderScene>(scene_);
-        for (auto &[meshIndex, vertices] : deferredClassicDynamicVertices_) {
+        for (auto &[meshIndex, vertices] : geometry_.deferredClassicDynamicVertices) {
             scene->meshes[meshIndex].vertices = std::move(vertices);
         }
-        deferredClassicDynamicVertices_.clear();
+        geometry_.deferredClassicDynamicVertices.clear();
     }
 }
 
 void Renderer::DestroyGpuResources() {
     pendingLightMapBake_.reset();
-    lightMapBakeJob_.reset();
-    deferredClassicDynamicVertices_.clear();
+    lightMap_.bakeJob.reset();
+    geometry_.deferredClassicDynamicVertices.clear();
     if (gpu_ == nullptr) {
         return;
     }
     gpu_->Vulkan().Drain();
-    debugOverlay_.Release();
-    materialAuthoredPreLight_.clear();
-    materialAuthoredTSelfI_.clear();
-    materialAuthoredWorld_.clear();
-    particleAuthoredPasses_.clear();
-    particleBitmapBindings_.clear();
-    materialNativeWaterTargets_.clear();
-    materialNativeShaders_.clear();
+    host_.debugOverlay.Release();
+    materials_.authoredPreLight.clear();
+    materials_.authoredTSelfI.clear();
+    materials_.authoredWorld.clear();
+    materials_.particleAuthoredPasses.clear();
+    materials_.particleBitmapBindings.clear();
+    materials_.nativeWaterTargets.clear();
+    materials_.nativeShaders.clear();
     nativeWorldResources_.reset();
-    materialAuthoredTSelfISamplers_.clear();
+    materials_.authoredTSelfISamplers.clear();
     ;
     ;
-    gpu_->DestroyBuffer(sharedNativeUnitVectorBuffer_);
-    sharedNativeUnitVectorBuffer_ = 0u;
+    gpu_->DestroyBuffer(geometry_.sharedNativeUnitVectorBuffer);
+    geometry_.sharedNativeUnitVectorBuffer = 0u;
     ;
-    gpu_->DestroyBuffer(sharedVertexBuffer_);
-    gpu_->DestroyBuffer(sharedIndexBuffer_);
-    sharedVertexBuffer_ = sharedIndexBuffer_ = 0u;
-    for (Mesh &mesh : meshes_) {
+    gpu_->DestroyBuffer(geometry_.sharedVertexBuffer);
+    gpu_->DestroyBuffer(geometry_.sharedIndexBuffer);
+    geometry_.sharedVertexBuffer = geometry_.sharedIndexBuffer = 0u;
+    for (Mesh &mesh : geometry_.meshes) {
         gpu_->DestroyBuffer(mesh.indexBuffer);
         gpu_->DestroyBuffer(mesh.vertexBuffer);
         gpu_->DestroyBuffer(mesh.spritePointsBuffer);
         gpu_->DestroyBuffer(mesh.nativeUnitVectorBuffer);
     }
-    meshes_.clear();
-    gpu_->DestroyBuffer(worldVertexPrelightBuffer_);
-    worldVertexPrelightBuffer_ = 0u;
-    worldVertexPrelightOffsets_.clear();
-    worldPackedInstances_.clear();
-    worldIdentityPackedInstances_.clear();
-    gpu_->DestroyBuffer(worldPackedPositionBuffer_);
-    worldPackedPositionBuffer_ = 0u;
-    worldPackedPositionOffsets_.clear();
-    worldPackedSpriteCenters_.clear();
-    worldPackedSpriteOffsets_.clear();
-    worldPackedPositionFrames_.clear();
+    geometry_.meshes.clear();
+    gpu_->DestroyBuffer(geometry_.worldVertexPrelightBuffer);
+    geometry_.worldVertexPrelightBuffer = 0u;
+    geometry_.worldVertexPrelightOffsets.clear();
+    worldPacked_.instances.clear();
+    geometry_.worldIdentityPackedInstances.clear();
+    gpu_->DestroyBuffer(worldPacked_.positionBuffer);
+    worldPacked_.positionBuffer = 0u;
+    worldPacked_.positionOffsets.clear();
+    worldPacked_.spriteCenters.clear();
+    worldPacked_.spriteOffsets.clear();
+    worldPacked_.positionFrames.clear();
     worldShadowPhysicalSources_.clear();
-    gpu_->DestroyBuffer(tunnelPackedNormalBuffer_);
-    tunnelPackedNormalBuffer_ = 0u;
-    tunnelPackedNormalOffsets_.clear();
-    materialNativeTunnelReflection_.clear();
-    materialTunnelReflectionXy_.clear();
-    worldMipRefreshCells_.clear();
+    gpu_->DestroyBuffer(geometry_.tunnelPackedNormalBuffer);
+    geometry_.tunnelPackedNormalBuffer = 0u;
+    geometry_.tunnelPackedNormalOffsets.clear();
+    materials_.nativeTunnelReflection.clear();
+    materials_.tunnelReflectionXy.clear();
+    mipPacked_.worldMipRefreshCells.clear();
     worldPlaneCullScene_.reset();
     worldOutsideOnlySources_.clear();
     worldBaseFrameCache_ = {}
     ;
-    worldMipRuntime_.reset();
+    mipPacked_.worldMipRuntime.reset();
     preLightMappings_.clear();
     for (Texture &texture : textures_) {
         gpu_->DestroyTexture(texture.name);
     }
     textures_.clear();
-    materialShadowSamplers_.clear();
-    materialWaterFogAlphaSamplers_.clear();
-    materialGeneratedSpecularSamplers_.clear();
-    materialEnvironmentCubeSamplers_.clear();
-    materialSkyCloudFunctions_.clear();
-    materialClassicSamplers_.clear();
-    materialSurfaceSamplers_.clear();
-    materialWaterSamplers_.clear();
-    vehicleFlareStates_.clear();
-    flarePresentation_.Reset();
-    ghostVehicleFlareStates_.clear();
-    directionalFlareState_ = {}
+    materials_.shadowSamplers.clear();
+    materials_.waterFogAlphaSamplers.clear();
+    materials_.generatedSpecularSamplers.clear();
+    materials_.environmentCubeSamplers.clear();
+    materials_.skyCloudFunctions.clear();
+    materials_.classicSamplers.clear();
+    materials_.surfaceSamplers.clear();
+    materials_.waterSamplers.clear();
+    vehicleFlare_.states.clear();
+    vehicle_.flarePresentation.Reset();
+    ghost_.vehicleFlareStates.clear();
+    directionalFlare_.state = {}
     ;
-    gpu_->DestroyTexture(skyTexture_);
-    skyTexture_ = 0u;
-    gpu_->DestroyTexture(skyCeilingTexture_);
-    skyCeilingTexture_ = 0u;
-    gpu_->DestroyTexture(skyColorTexture_);
-    skyColorTexture_ = 0u;
-    gpu_->DestroyTexture(sunFlareTexture_);
-    sunFlareTexture_ = 0u;
-    gpu_->DestroyTexture(moonFlareTexture_);
-    moonFlareTexture_ = 0u;
-    gpu_->DestroyTexture(defaultFlareTexture_);
-    defaultFlareTexture_ = 0u;
-    gpu_->DestroyTexture(vehicleFlareTexture_);
-    vehicleFlareTexture_ = 0u;
-    gpu_->DestroyTexture(environmentTexture_);
-    environmentTexture_ = 0u;
-    gpu_->DestroyTexture(environmentTextureFromLevel3_);
-    environmentTextureFromLevel3_ = 0u;
-    gpu_->DestroyTexture(softEnvironmentTexture_);
-    softEnvironmentTexture_ = 0u;
-    gpu_->DestroyTexture(materialEnvironmentTexture_);
-    materialEnvironmentTexture_ = 0u;
-    gpu_->DestroyTexture(ambientCubeTexture_);
-    ambientCubeTexture_ = 0u;
-    gpu_->DestroyTexture(cloudTexture_);
-    cloudTexture_ = 0u;
-    gpu_->DestroyTexture(nativeCloudTexture_);
-    nativeCloudTexture_ = 0u;
-    gpu_->DestroyTexture(vehicleCloudTexture_);
-    vehicleCloudTexture_ = 0u;
-    gpu_->DestroyTexture(lightMapTexture_);
-    lightMapTexture_ = 0u;
-    lightMapTexturePackedAd_ = false;
-    gpu_->DestroyTexture(vehicleSkinTexture_);
-    vehicleSkinTexture_ = 0u;
-    gpu_->DestroyTexture(ghostVehicleSkinTexture_);
-    ghostVehicleSkinTexture_ = 0u;
+    gpu_->DestroyTexture(sceneTextures_.skyTexture);
+    sceneTextures_.skyTexture = 0u;
+    gpu_->DestroyTexture(sceneTextures_.skyCeilingTexture);
+    sceneTextures_.skyCeilingTexture = 0u;
+    gpu_->DestroyTexture(sceneTextures_.skyColorTexture);
+    sceneTextures_.skyColorTexture = 0u;
+    gpu_->DestroyTexture(sceneTextures_.sunFlareTexture);
+    sceneTextures_.sunFlareTexture = 0u;
+    gpu_->DestroyTexture(sceneTextures_.moonFlareTexture);
+    sceneTextures_.moonFlareTexture = 0u;
+    gpu_->DestroyTexture(sceneTextures_.defaultFlareTexture);
+    sceneTextures_.defaultFlareTexture = 0u;
+    gpu_->DestroyTexture(vehicleFlare_.texture);
+    vehicleFlare_.texture = 0u;
+    gpu_->DestroyTexture(sceneTextures_.environmentTexture);
+    sceneTextures_.environmentTexture = 0u;
+    gpu_->DestroyTexture(sceneTextures_.environmentTextureFromLevel3);
+    sceneTextures_.environmentTextureFromLevel3 = 0u;
+    gpu_->DestroyTexture(sceneTextures_.softEnvironmentTexture);
+    sceneTextures_.softEnvironmentTexture = 0u;
+    gpu_->DestroyTexture(sceneTextures_.materialEnvironmentTexture);
+    sceneTextures_.materialEnvironmentTexture = 0u;
+    gpu_->DestroyTexture(sceneTextures_.ambientCubeTexture);
+    sceneTextures_.ambientCubeTexture = 0u;
+    gpu_->DestroyTexture(sceneTextures_.cloudTexture);
+    sceneTextures_.cloudTexture = 0u;
+    gpu_->DestroyTexture(sceneTextures_.nativeCloudTexture);
+    sceneTextures_.nativeCloudTexture = 0u;
+    gpu_->DestroyTexture(sceneTextures_.vehicleCloudTexture);
+    sceneTextures_.vehicleCloudTexture = 0u;
+    gpu_->DestroyTexture(lightMap_.texture);
+    lightMap_.texture = 0u;
+    lightMap_.texturePackedAd = false;
+    gpu_->DestroyTexture(sceneTextures_.vehicleSkinTexture);
+    sceneTextures_.vehicleSkinTexture = 0u;
+    gpu_->DestroyTexture(ghost_.vehicleSkinTexture);
+    ghost_.vehicleSkinTexture = 0u;
     skyProgram_.program.reset();
-    for (vk::TextureId texture : unitedFontTextures_) gpu_->DestroyTexture(texture);
-    unitedFontTextures_.clear();
-    gpu_->DestroyTexture(ledFontTexture_);
-    gpu_->DestroyTexture(hudBottomTexture_);
-    gpu_->DestroyTexture(hudRaceTimerTexture_);
-    gpu_->DestroyTexture(hudCountdownTexture_);
-    gpu_->DestroyTexture(hudChallengeTexture_);
-    gpu_->DestroyTexture(hudBgs1Texture_);
-    gpu_->DestroyTexture(hudIconsTexture_);
-    gpu_->DestroyTexture(hudPlayerCardTexture_);
-    gpu_->DestroyTexture(hudPlayerCardSecondaryTexture_);
-    gpu_->DestroyTexture(silverMedalTexture_);
-    gpu_->DestroyTexture(goldMedalTexture_);
-    gpu_->DestroyTexture(authorMedalTexture_);
-    gpu_->DestroyTexture(avatarTexture_);
-    ledFontTexture_ = 0u;
-    hudBottomTexture_ = 0u;
-    hudRaceTimerTexture_ = 0u;
-    hudCountdownTexture_ = 0u;
-    hudChallengeTexture_ = 0u;
-    hudBgs1Texture_ = 0u;
-    hudIconsTexture_ = 0u;
-    hudPlayerCardTexture_ = 0u;
-    hudPlayerCardSecondaryTexture_ = 0u;
-    silverMedalTexture_ = 0u;
-    goldMedalTexture_ = 0u;
-    authorMedalTexture_ = 0u;
-    avatarTexture_ = 0u;
+    for (vk::TextureId texture : sceneTextures_.unitedFontTextures) gpu_->DestroyTexture(texture);
+    sceneTextures_.unitedFontTextures.clear();
+    gpu_->DestroyTexture(sceneTextures_.ledFontTexture);
+    gpu_->DestroyTexture(hud_.bottomTexture);
+    gpu_->DestroyTexture(hud_.raceTimerTexture);
+    gpu_->DestroyTexture(hud_.countdownTexture);
+    gpu_->DestroyTexture(hud_.challengeTexture);
+    gpu_->DestroyTexture(hud_.bgs1Texture);
+    gpu_->DestroyTexture(hud_.iconsTexture);
+    gpu_->DestroyTexture(hud_.playerCardTexture);
+    gpu_->DestroyTexture(hud_.playerCardSecondaryTexture);
+    gpu_->DestroyTexture(sceneTextures_.silverMedalTexture);
+    gpu_->DestroyTexture(sceneTextures_.goldMedalTexture);
+    gpu_->DestroyTexture(sceneTextures_.authorMedalTexture);
+    gpu_->DestroyTexture(sceneTextures_.avatarTexture);
+    sceneTextures_.ledFontTexture = 0u;
+    hud_.bottomTexture = 0u;
+    hud_.raceTimerTexture = 0u;
+    hud_.countdownTexture = 0u;
+    hud_.challengeTexture = 0u;
+    hud_.bgs1Texture = 0u;
+    hud_.iconsTexture = 0u;
+    hud_.playerCardTexture = 0u;
+    hud_.playerCardSecondaryTexture = 0u;
+    sceneTextures_.silverMedalTexture = 0u;
+    sceneTextures_.goldMedalTexture = 0u;
+    sceneTextures_.authorMedalTexture = 0u;
+    sceneTextures_.avatarTexture = 0u;
     hudProgram_.program.reset();
-    gpu_->DestroyTexture(hemiNormalTexture_);
-    hemiNormalTexture_ = 0u;
-    gpu_->DestroyTexture(hemiSpecTexture_);
-    hemiSpecTexture_ = 0u;
+    gpu_->DestroyTexture(hemi_.normalTexture);
+    hemi_.normalTexture = 0u;
+    gpu_->DestroyTexture(hemi_.specTexture);
+    hemi_.specTexture = 0u;
     hemiProgram_.program.reset();
-    for (vk::TextureId *texture : {&deferredRandomTexture_, &deferredDepthTexture_, &deferredNormalTexture_,
-                                   &deferredDepthStencil_, &deferredShadowTextures_[0], &deferredShadowTextures_[1],
-                                   &deferredDepthTopTexture_, &deferredNormalTopTexture_}) {
+    for (vk::TextureId *texture : {&deferred_.randomTexture, &deferred_.depthTexture, &deferred_.normalTexture,
+                                   &deferred_.depthStencil, &deferred_.shadowTextures[0], &deferred_.shadowTextures[1],
+                                   &deferred_.depthTopTexture, &deferred_.normalTopTexture}) {
         if (*texture != 0u) gpu_->DestroyTexture(*texture);
         *texture = 0u;
     }
-    deferredEffects_.reset();
+    deferred_.effects.reset();
     worldProgram_.deferredFlipProgram.reset();
-    if (deferredQuadBuffer_ != 0u) gpu_->DestroyBuffer(deferredQuadBuffer_);
-    deferredQuadBuffer_ = 0u;
-    gpu_->DestroyTexture(lightFromMapDepthTexture_);
-    lightFromMapDepthTexture_ = 0u;
-    gpu_->DestroyTexture(lightFromMapColorTexture_);
-    gpu_->DestroyTexture(lightFromMapBackupTexture_);
-    lightFromMapBackupTexture_ = 0u;
-    lightFromMapReads_.clear();
-    lightFromMapColorTexture_ = 0u;
-    gpu_->DestroyTexture(lightFromMapMipTexture_);
-    lightFromMapMipTexture_ = 0u;
+    if (deferred_.quadBuffer != 0u) gpu_->DestroyBuffer(deferred_.quadBuffer);
+    deferred_.quadBuffer = 0u;
+    gpu_->DestroyTexture(lightFromMap_.depthTexture);
+    lightFromMap_.depthTexture = 0u;
+    gpu_->DestroyTexture(lightFromMap_.colorTexture);
+    gpu_->DestroyTexture(lightFromMap_.backupTexture);
+    lightFromMap_.backupTexture = 0u;
+    lightFromMap_.reads.clear();
+    lightFromMap_.colorTexture = 0u;
+    gpu_->DestroyTexture(lightFromMap_.mipTexture);
+    lightFromMap_.mipTexture = 0u;
     lightFromMapProgram_.mipProgram.reset();
     lightFromMapProgram_.program.reset();
-    gpu_->DestroyTexture(cloudLightOccTexture_);
-    cloudLightOccTexture_ = 0u;
+    gpu_->DestroyTexture(cloudLightOcc_.texture);
+    cloudLightOcc_.texture = 0u;
     cloudLightOccProgram_.copyProgram.reset();
     cloudLightOccProgram_.program.reset();
-    for (vk::TextureId texture : shadowDepthTextures_) gpu_->DestroyTexture(texture);
-    shadowDepthTextures_.fill(0u);
-    lightFromMapColorsPending_ = false;
-    gpu_->DestroyTexture(shadowStaticTexture_);
-    shadowStaticTexture_ = 0u;
-    shadowStaticSize_ = 0;
-    for (const auto &standIn : waterReflectionStandIns_) gpu_->DestroyTexture(standIn.second);
-    waterReflectionStandIns_.clear();
-    shadowStaticKey_.clear();
+    for (vk::TextureId texture : shadow_.depthTextures) gpu_->DestroyTexture(texture);
+    shadow_.depthTextures.fill(0u);
+    lightFromMap_.colorsPending = false;
+    gpu_->DestroyTexture(shadow_.staticTexture);
+    shadow_.staticTexture = 0u;
+    shadow_.staticSize = 0;
+    for (const auto &standIn : water_.reflectionStandIns) gpu_->DestroyTexture(standIn.second);
+    water_.reflectionStandIns.clear();
+    shadow_.staticKey.clear();
     shadowPrograms_.program.reset();
     shadowPrograms_.opaqueProgram.reset();
     shadowPrograms_.spriteProgram.reset();
     shadowPrograms_.opaqueSpriteProgram.reset();
-    gpu_->DestroyTexture(vehicleShadowScratchTexture_);
-    vehicleShadowScratchTexture_ = 0u;
-    gpu_->DestroyTexture(vehicleShadowDistanceRampTexture_);
-    vehicleShadowDistanceRampTexture_ = 0u;
-    for (vk::TextureId texture : vehicleShadowTextures_) gpu_->DestroyTexture(texture);
-    vehicleShadowTextures_.fill(0u);
+    gpu_->DestroyTexture(vehicleShadow_.scratchTexture);
+    vehicleShadow_.scratchTexture = 0u;
+    gpu_->DestroyTexture(vehicleShadow_.distanceRampTexture);
+    vehicleShadow_.distanceRampTexture = 0u;
+    for (vk::TextureId texture : vehicleShadow_.textures) gpu_->DestroyTexture(texture);
+    vehicleShadow_.textures.fill(0u);
     vehicleShadowPrograms_.receiverProgram.reset();
     vehicleShadowPrograms_.blurProgram.reset();
     vehicleShadowPrograms_.casterProgram.reset();
-    gpu_->DestroyTexture(vehicleProjectorTexture_);
-    vehicleProjectorTexture_ = 0u;
-    gpu_->DestroyTexture(headlightTexture_);
-    headlightTexture_ = 0u;
+    gpu_->DestroyTexture(sceneTextures_.vehicleProjectorTexture);
+    sceneTextures_.vehicleProjectorTexture = 0u;
+    gpu_->DestroyTexture(sceneTextures_.headlightTexture);
+    sceneTextures_.headlightTexture = 0u;
     vehicleProjectorProgram_.program.reset();
-    gpu_->DestroyBuffer(vehicleFlareVertexBuffer_);
-    vehicleFlareVertexBuffer_ = 0u;
+    gpu_->DestroyBuffer(vehicleFlare_.vertexBuffer);
+    vehicleFlare_.vertexBuffer = 0u;
     vehicleFlareProgram_.program.reset();
     vehicleFlareProgram_.occlusionProgram.reset();
-    gpu_->DestroyBuffer(vehicleParticleVertexBuffer_);
-    vehicleParticleVertexBuffer_ = 0u;
+    gpu_->DestroyBuffer(vehicleParticle_.vertexBuffer);
+    vehicleParticle_.vertexBuffer = 0u;
     vehicleParticleProgram_.program.reset();
-    vehicleParticles_.clear();
-    vehicleParticlePriorPreparedParticles_.clear();
-    vehicleParticlePriorPreparedPresentationTimeMs_.reset();
-    vehicleParticleEmissionAccumulators_.clear();
-    vehicleParticleEmitterLastPositions_.clear();
-    vehicleParticleEmitterLastEmissionTimes_.clear();
-    vehicleParticleEmitterScheduleStates_.clear();
-    vehicleParticleGroupNextSlots_.clear();
-    vehicleParticleGroupBirthSequences_.clear();
-    vehicleParticleEmitterBirthSequences_.clear();
-    gpu_->DestroyTexture(sceneDepthTexture_);
-    sceneDepthTexture_ = 0u;
-    gpu_->DestroyTexture(backgroundDepthTexture_);
-    backgroundDepthTexture_ = 0u;
-    gpu_->DestroyTexture(sceneColorTexture_);
-    sceneColorTexture_ = 0u;
-    gpu_->DestroyTexture(depthOfFieldTexture_);
-    depthOfFieldTexture_ = 0u;
-    gpu_->DestroyTexture(depthBlurTexture_);
-    depthBlurTexture_ = 0u;
-    waterTargets_.reset();
-    waterSupportedSamples_.clear();
-    waterResolveState_ = 0u;
-    waterResolve_.reset();
-    waterTexturePost_.reset();
-    waterStencil_.reset();
-    waterTargetViewportWidth_ = 0;
-    waterTargetViewportHeight_ = 0;
-    gpu_->DestroyTexture(vdepDepthTexture_);
-    gpu_->DestroyTexture(vdepColorTexture_);
-    gpu_->DestroyTexture(vdepGutterTexture_);
+    vehicleParticle_.particles.clear();
+    vehicleParticle_.priorPreparedParticles.clear();
+    vehicleParticle_.priorPreparedPresentationTimeMs.reset();
+    vehicleParticle_.emissionAccumulators.clear();
+    vehicleParticle_.emitterLastPositions.clear();
+    vehicleParticle_.emitterLastEmissionTimes.clear();
+    vehicleParticle_.emitterScheduleStates.clear();
+    vehicleParticle_.groupNextSlots.clear();
+    vehicleParticle_.groupBirthSequences.clear();
+    vehicleParticle_.emitterBirthSequences.clear();
+    gpu_->DestroyTexture(targets_.sceneDepthTexture);
+    targets_.sceneDepthTexture = 0u;
+    gpu_->DestroyTexture(targets_.backgroundDepthTexture);
+    targets_.backgroundDepthTexture = 0u;
+    gpu_->DestroyTexture(targets_.sceneColorTexture);
+    targets_.sceneColorTexture = 0u;
+    gpu_->DestroyTexture(depthOfField_.texture);
+    depthOfField_.texture = 0u;
+    gpu_->DestroyTexture(targets_.depthBlurTexture);
+    targets_.depthBlurTexture = 0u;
+    water_.targets.reset();
+    water_.supportedSamples.clear();
+    water_.resolveState = 0u;
+    water_.resolve.reset();
+    water_.texturePost.reset();
+    water_.stencil.reset();
+    water_.targetViewportWidth = 0;
+    water_.targetViewportHeight = 0;
+    gpu_->DestroyTexture(vdep_.depthTexture);
+    gpu_->DestroyTexture(vdep_.colorTexture);
+    gpu_->DestroyTexture(vdep_.gutterTexture);
     vdepGutterProgram_.program.reset();
     depthResetProgram_.reset();
     racePath_.Release();
     raceHolograms_.Release();
-    vdepDepthTexture_ = 0u;
-    vdepColorTexture_ = 0u;
-    vdepGutterTexture_ = 0u;
-    vdepTargetWidth_ = 0;
-    vdepTargetHeight_ = 0;
+    vdep_.depthTexture = 0u;
+    vdep_.colorTexture = 0u;
+    vdep_.gutterTexture = 0u;
+    vdep_.targetWidth = 0;
+    vdep_.targetHeight = 0;
     postProgram_.program.reset();
     postProgram_.depthBlurProgram.reset();
-    gpu_->DestroyTexture(fogTexture_);
-    fogTexture_ = 0u;
+    gpu_->DestroyTexture(targets_.fogTexture);
+    targets_.fogTexture = 0u;
     fogProgram_.program.reset();
-    for (vk::TextureId texture : bloomTextures_) gpu_->DestroyTexture(texture);
-    bloomTextures_[0] = 0u;
-    bloomTextures_[1] = 0u;
+    for (vk::TextureId texture : targets_.bloomTextures) gpu_->DestroyTexture(texture);
+    targets_.bloomTextures[0] = 0u;
+    targets_.bloomTextures[1] = 0u;
     postProgram_.bloomProgram.reset();
-    gpu_->DestroyTexture(colorsTexture_);
-    colorsTexture_ = 0u;
+    gpu_->DestroyTexture(targets_.colorsTexture);
+    targets_.colorsTexture = 0u;
     postProgram_.colorsProgram.reset();
-    colorsTilePixels_.clear();
-    colorsTileWidth_ = 0u;
-    colorsTileHeight_ = 0u;
-    gpu_->DestroyBuffer(vehicleIndexBuffer_);
-    gpu_->DestroyBuffer(vehicleVertexBuffer_);
+    colorsTile_.pixels.clear();
+    colorsTile_.width = 0u;
+    colorsTile_.height = 0u;
+    gpu_->DestroyBuffer(geometry_.vehicleIndexBuffer);
+    gpu_->DestroyBuffer(geometry_.vehicleVertexBuffer);
     if (worldProgram_.residentVariant.valid()) worldProgram_.residentVariant.wait();
     worldProgram_.program.reset();
 }

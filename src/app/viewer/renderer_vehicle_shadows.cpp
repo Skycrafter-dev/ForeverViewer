@@ -217,7 +217,7 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
     ds.ColorMask(true, true, true, true);
     ds.TopOrigin(false);
     ds.DepthRange(0.0f, 1.0f);
-    for (const std::uint32_t vehicleInstance : vehicleInstances_) {
+    for (const std::uint32_t vehicleInstance : lists_.vehicleInstances) {
         const auto &instance = scene_->instances[vehicleInstance];
         if (instance.dynamicVehicle && instance.dynamicVehicleIndex == 0u &&
             instance.hasVehicleShadowBounds) {
@@ -228,9 +228,9 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
     // Native quality four retains the directional vehicle receiver
     // alongside PSSM, but omits the nearby spot-light projectors. Treating
     // those two paths as one legacy switch removed the long sunset car shadow.
-    if (((directionalVehicleShadowProjectorEnabled_ &&
-          directionalLightCastsShadows_) ||
-         positionalVehicleShadowProjectorsEnabled_) &&
+    if (((options_.directionalVehicleShadowProjectorEnabled &&
+          mood_.directionalLightCastsShadows) ||
+         options_.positionalVehicleShadowProjectorsEnabled) &&
         vehicleCorpus != nullptr &&
         CACHED_GETENV("FOREVERVIEWER_NO_LIVE_VEHICLE_SHADOWS") == nullptr) {
         const NativeShadowBox localCaster =
@@ -239,7 +239,7 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
                 localCaster, frame.vehicle.effectToWorld);
         NativeShadowBox cachedAuthoredWorldCaster = authoredWorldCaster;
         cachedAuthoredWorldCaster.center =
-                directionalVehicleShadowCenterHistory_.Observe(
+                vehicle_.directionalVehicleShadowCenterHistory.Observe(
                         frame.state.timeMs, authoredWorldCaster.center);
         NativeShadowBox worldCaster = authoredWorldCaster;
         // Shadow_ComputeWorldPrVolume receives the selected tree's live box.
@@ -300,10 +300,10 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
                          casterBoundsMaximum.y, casterBoundsMaximum.z,
                          casterCenter.x, casterCenter.y, casterCenter.z);
         }
-        if (directionalVehicleShadowProjectorEnabled_ &&
-            directionalLightCastsShadows_) {
+        if (options_.directionalVehicleShadowProjectorEnabled &&
+            mood_.directionalLightCastsShadows) {
             const glm::vec3 direction = glm::normalize(
-                    glm::make_vec3(sunDirection_));
+                    glm::make_vec3(mood_.sunDirection));
             glm::vec3 right = glm::cross(
                     direction, glm::vec3(0.0f, 1.0f, 0.0f));
             if (glm::dot(right, right) < 1e-8f) {
@@ -314,12 +314,12 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
             const glm::vec3 up = glm::normalize(
                     glm::cross(right, direction));
             for (std::uint32_t layerIndex = 0u;
-                 layerIndex < directionalVehicleShadowLayerCount_;
+                 layerIndex < options_.directionalVehicleShadowLayerCount;
                  ++layerIndex) {
                 const NativeShadowBox &layerCaster =
                         NativeDirectionalVehicleShadowLayerCaster(
                                 worldCaster, collisionCorpusCaster,
-                                directionalVehicleShadowLayerCount_,
+                                options_.directionalVehicleShadowLayerCount,
                                 layerIndex);
                 const glm::vec3 layerCenter = layerCaster.center;
                 glm::mat4 lightView(1.0f);
@@ -367,21 +367,21 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
                 // sampled sun color) scaled by the mood's car shadow strength.
                 // A single shadow keeps the directional pass's fixed factor.
                 glm::vec3 sunShadowFactor(NativeDirectionalVehicleShadowFactor);
-                if (scene_->directionalLight && moodAmbientSettings_.vehicleShadowCount > 1u) {
+                if (scene_->directionalLight && mood_.ambientSettings.vehicleShadowCount > 1u) {
                     const auto &sun = *scene_->directionalLight;
                     const GmVec3 factor = ComputeNativeDirectionalShadowFactor(
-                            {sunColor_[0] * sun.intensity, sunColor_[1] * sun.intensity,
-                             sunColor_[2] * sun.intensity},
+                            {mood_.sunColor[0] * sun.intensity, mood_.sunColor[1] * sun.intensity,
+                             mood_.sunColor[2] * sun.intensity},
                             sun.shadowIntensity,
                             {sun.shadowColor[0], sun.shadowColor[1], sun.shadowColor[2]},
-                            moodAmbientSettings_.vehicleShadowStrength);
+                            mood_.ambientSettings.vehicleShadowStrength);
                     sunShadowFactor = glm::vec3(factor.x, factor.y, factor.z);
                 }
                 if (RenderDiagnostics::Get().diagnostics) {
                     std::fprintf(stderr, "live vehicle sun shadow factor=%g,%g,%g color=%g,%g,%g strength=%g\n",
                                  sunShadowFactor.x, sunShadowFactor.y, sunShadowFactor.z,
-                                 sunColor_[0], sunColor_[1], sunColor_[2],
-                                 moodAmbientSettings_.vehicleShadowStrength);
+                                 mood_.sunColor[0], mood_.sunColor[1], mood_.sunColor[2],
+                                 mood_.ambientSettings.vehicleShadowStrength);
                 }
                 frame.liveVehicleShadows.push_back(LiveVehicleShadow{
                         projection * lightView,
@@ -419,9 +419,9 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
                     (corner & 4u) != 0u ? half.z : -half.z);
         }
         for (const auto &light : scene_->lights) {
-            if (!positionalVehicleShadowProjectorsEnabled_) break;
+            if (!options_.positionalVehicleShadowProjectorsEnabled) break;
             if (!light.visible || light.dynamicVehicle ||
-                (positionalVehicleShadowFaded_ && light.nightOnly && !moodIsNight_) ||
+                (options_.positionalVehicleShadowFaded && light.nightOnly && !mood_.isNight) ||
                 light.type != sandbox::PhysicsSandboxRenderLightType::Spot ||
                 !NativeLightIsShadowGenerator(light.flags) ||
                 !(light.shadowRadius > 0.0f) ||
@@ -512,7 +512,7 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
             const GmVec3 factor = ComputeNativePositionalShadowFactor(
                     sample,
                     {spotCasterCenter.x, spotCasterCenter.y, spotCasterCenter.z},
-                    moodAmbientSettings_.vehicleShadowStrength);
+                    mood_.ambientSettings.vehicleShadowStrength);
             frame.liveVehicleShadows.push_back({
                     projection * lightView,
                     glm::vec3(factor.x, factor.y, factor.z),
@@ -523,7 +523,7 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
                     // 009b1ee0 takes the lights in order of distance over
                     // shadow radius (squared here: the sort's key).
                     distanceSquared / (light.shadowRadius * light.shadowRadius)});
-            if (positionalVehicleShadowFaded_) {
+            if (options_.positionalVehicleShadowFaded) {
                 // Unclipped; fades along the projector axis from the
                 // caster's nearest depth over 23.5 m.
                 const glm::vec3 axis = -glm::vec3(lightView[0][2], lightView[1][2], lightView[2][2]);
@@ -542,7 +542,7 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
         // for the car, the sun's first: Day moods keep the sun's alone, Sunset
         // and Night moods add up to three positional lights.
         const bool hasSun = !frame.liveVehicleShadows.empty() && frame.liveVehicleShadows.front().distanceSquared < 0.0f;
-        const std::uint32_t moodCount = moodAmbientSettings_.vehicleShadowCount;
+        const std::uint32_t moodCount = mood_.ambientSettings.vehicleShadowCount;
         std::size_t positionalAllowed = moodCount > (hasSun ? 1u : 0u)
                 ? moodCount - (hasSun ? 1u : 0u) : 0u;
         frame.liveVehicleShadows.erase(
@@ -554,7 +554,7 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
                                    return false;
                                }),
                 frame.liveVehicleShadows.end());
-        const std::size_t shadowCap = positionalVehicleShadowFaded_ ? 4u : 2u;
+        const std::size_t shadowCap = options_.positionalVehicleShadowFaded ? 4u : 2u;
         if (frame.liveVehicleShadows.size() > shadowCap) {
             frame.liveVehicleShadows.resize(shadowCap);
         }
@@ -562,7 +562,7 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
     for (std::size_t shadowIndex = 0u;
          shadowIndex < frame.liveVehicleShadows.size(); ++shadowIndex) {
         const LiveVehicleShadow &shadow = frame.liveVehicleShadows[shadowIndex];
-        gpu_->SetTarget(TextureTarget(*gpu_, vehicleShadowTextures_[shadowIndex], vehicleShadowDepthTexture_));
+        gpu_->SetTarget(TextureTarget(*gpu_, vehicleShadow_.textures[shadowIndex], vehicleShadow_.depthTexture));
         constexpr std::int32_t ShadowSize = static_cast<std::int32_t>(
                 NativeDirectionalVehicleShadowTextureSize);
         constexpr std::int32_t ShadowInset = static_cast<std::int32_t>(
@@ -581,25 +581,25 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
         ds.SetMatrix4(vehicleShadowPrograms_.casterViewProjectionSlot, glm::value_ptr(shadow.projector), 1, false);
         ds.SetFloats(vehicleShadowPrograms_.casterFactorSlot, glm::value_ptr(shadow.factor), 3u, 1);
         // The first vehicle's casting instances, found once per scene.
-        if (vehicleShadowCastersScene_ != scene_.get() || vehicleShadowCastersCount_ != scene_->instances.size()) {
-            vehicleShadowCasters_.clear();
-            vehicleShadowCastersCount_ = scene_->instances.size();
+        if (vehicleShadow_.castersScene != scene_.get() || vehicleShadow_.castersCount != scene_->instances.size()) {
+            vehicleShadow_.casters.clear();
+            vehicleShadow_.castersCount = scene_->instances.size();
             for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
                 const auto &instance = scene_->instances[index];
                 if (instance.dynamicVehicle && instance.dynamicVehicleIndex == 0u && instance.castsShadows) {
-                    vehicleShadowCasters_.push_back(static_cast<std::uint32_t>(index));
+                    vehicleShadow_.casters.push_back(static_cast<std::uint32_t>(index));
                 }
             }
-            vehicleShadowCastersScene_ = scene_.get();
+            vehicleShadow_.castersScene = scene_.get();
         }
         ModelDraws casterDraws;
         casterDraws.modelLocation = vehicleShadowPrograms_.casterModelSlot;
         casterDraws.weightLocation = vehicleShadowPrograms_.casterSubVisualWeightSlot;
-        for (const std::uint32_t index : vehicleShadowCasters_) {
+        for (const std::uint32_t index : vehicleShadow_.casters) {
             const auto &instance = scene_->instances[index];
             if (!instance.visible ||
                 !frame.visibility.LodActive(instance, frame.activeVehicleLod) ||
-                instance.meshIndex >= meshes_.size()) {
+                instance.meshIndex >= geometry_.meshes.size()) {
                 continue;
             }
             DrawWithModel(casterDraws, instance, frame.poses.ModelForState(instance, frame.effectsState), frame.spriteFrame,
@@ -607,15 +607,15 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
         }
         ds.DepthTest(false);
         ds.UseProgram(vehicleShadowPrograms_.blurProgram.get());
-        ds.Vertices() = vehicleShadowVertexInput_;
+        ds.Vertices() = vehicleShadow_.vertexInput;
         ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-        gpu_->SetTarget(TextureTarget(*gpu_, vehicleShadowScratchTexture_));
+        gpu_->SetTarget(TextureTarget(*gpu_, vehicleShadow_.scratchTexture));
         ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(ShadowSize), static_cast<float>(ShadowSize));
-        ds.SetTexture(vehicleShadowPrograms_.blurTextureSlot, vehicleShadowTextures_[shadowIndex]);
+        ds.SetTexture(vehicleShadowPrograms_.blurTextureSlot, vehicleShadow_.textures[shadowIndex]);
         ds.Set(vehicleShadowPrograms_.blurDirectionSlot, 1.0f / static_cast<float>(ShadowSize), 0.0f);
         ds.Draw(3u);
-        gpu_->SetTarget(TextureTarget(*gpu_, vehicleShadowTextures_[shadowIndex], vehicleShadowDepthTexture_));
-        ds.SetTexture(vehicleShadowPrograms_.blurTextureSlot, vehicleShadowScratchTexture_);
+        gpu_->SetTarget(TextureTarget(*gpu_, vehicleShadow_.textures[shadowIndex], vehicleShadow_.depthTexture));
+        ds.SetTexture(vehicleShadowPrograms_.blurTextureSlot, vehicleShadow_.scratchTexture);
         ds.Set(vehicleShadowPrograms_.blurDirectionSlot, 0.0f, 1.0f / static_cast<float>(ShadowSize));
         ds.Draw(3u);
         if (const char *capturePath = CACHED_GETENV(
@@ -623,7 +623,7 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
             std::vector<unsigned char> pixels(
                     NativeDirectionalVehicleShadowTextureSize *
                     NativeDirectionalVehicleShadowTextureSize * 3u);
-            const auto texels = gpu_->Read(gpu_->ImageOf(vehicleShadowTextures_[shadowIndex]), 0u, 0u, 0, 0,
+            const auto texels = gpu_->Read(gpu_->ImageOf(vehicleShadow_.textures[shadowIndex]), 0u, 0u, 0, 0,
                                            ShadowSize, ShadowSize);
             for (std::size_t texel = 0u; texel < pixels.size() / 3u; ++texel) {
                 std::memcpy(pixels.data() + texel * 3u, texels.data() + texel * 4u, 3u);
@@ -650,7 +650,7 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
     }
     ds.Restore(beforeVehicleShadowMaps);
     gpu_->SetTarget(targetBeforeVehicleShadowMaps);
-    if (!frame.deferred) ds.RestoreFrom(*offSceneStart_, frame.saved);
+    if (!frame.deferred) ds.RestoreFrom(*offScene_.start, frame.saved);
 }
 
 void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
@@ -693,7 +693,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
     // vehicleShadowsPart_: 0 everything; 1 the water and the state the
     // receivers leave, without drawing them; 2 the shadows only (drawn
     // after the headlight pass and the lamp reflections).
-    const int part = vehicleShadowsPart_;
+    const int part = vehicleShadow_.sPart;
     if (!frame.liveVehicleShadows.empty()) {
         const bool reuseSceneDepth = VehicleGroundEffectCanReuseSceneDepth(
                 context.raceVehicleCamera != nullptr);
@@ -717,23 +717,23 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                                 : nullptr);
         ds.SetMatrix4(vehicleShadowPrograms_.receiverViewProjectionSlot, glm::value_ptr(groundEffectViewProjection), 1, false);
         ds.Set(vehicleShadowPrograms_.receiverInverseViewportSlot, 1.0f / static_cast<float>(context.width), 1.0f / static_cast<float>(context.height));
-        ds.SetTexture(vehicleShadowPrograms_.receiverDistanceRampTextureSlot, vehicleShadowDistanceRampTexture_);
-        if (receiverWorldBoxes_.size() != scene_->instances.size() ||
-            receiverWorldBoxesScene_ != scene_.get()) {
-            receiverWorldBoxes_.assign(scene_->instances.size(), NativeShadowBox{});
-            receiverWorldBoxReady_.assign(scene_->instances.size(), 0u);
+        ds.SetTexture(vehicleShadowPrograms_.receiverDistanceRampTextureSlot, vehicleShadow_.distanceRampTexture);
+        if (receivers_.worldBoxes.size() != scene_->instances.size() ||
+            receivers_.worldBoxesScene != scene_.get()) {
+            receivers_.worldBoxes.assign(scene_->instances.size(), NativeShadowBox{});
+            receivers_.worldBoxReady.assign(scene_->instances.size(), 0u);
             // Whether an instance may receive, but for its visibility and
             // mip level. Generated arena geometry is absent from the native
             // item receiver list; it is still rendered in the opaque scene.
-            receiverEligible_.assign(scene_->instances.size(), 0u);
+            receivers_.eligible.assign(scene_->instances.size(), 0u);
             for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
                 const auto &instance = scene_->instances[index];
-                receiverEligible_[index] = !instance.dynamicVehicle && !instance.dynamicCloud &&
+                receivers_.eligible[index] = !instance.dynamicVehicle && !instance.dynamicCloud &&
                         instance.purpose != sandbox::PhysicsSandboxScenePurpose::Generated &&
-                        instance.meshIndex < meshes_.size() && instance.materialIndex < scene_->materials.size() &&
+                        instance.meshIndex < geometry_.meshes.size() && instance.materialIndex < scene_->materials.size() &&
                         HasRaceColorMaterialDefinition(scene_->materials[instance.materialIndex]);
             }
-            receiverWorldBoxesScene_ = scene_.get();
+            receivers_.worldBoxesScene = scene_.get();
         }
         // Per chunk of the opaque instances, those each shadow reaches,
         // with their models, in order. A receiver may be eligible (the
@@ -743,8 +743,8 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
         // its own instance's box, so chunks run in parallel.
         constexpr std::size_t ChunkReceivers = 512u;
         const std::size_t shadowCount = frame.liveVehicleShadows.size();
-        std::vector<std::vector<std::pair<std::uint32_t, glm::mat4>>> &receiverHits = receiverHits_;
-        const std::size_t receiverChunks = (classifiedLists_.worldOpaque.size() + ChunkReceivers - 1u) / ChunkReceivers;
+        std::vector<std::vector<std::pair<std::uint32_t, glm::mat4>>> &receiverHits = receivers_.hits;
+        const std::size_t receiverChunks = (lists_.classifiedLists.worldOpaque.size() + ChunkReceivers - 1u) / ChunkReceivers;
         // One more list per shadow after the opaque chunks: the +415
         // output-alpha receivers, drawn after the opaque ones.
         const std::size_t hitChunks = receiverChunks + 1u;
@@ -759,16 +759,16 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
         const auto testInstance = [&](const sandbox::PhysicsSandboxRenderInstance *instance, const auto &hit) {
             const std::size_t receiverIndex = static_cast<std::size_t>(
                     instance - scene_->instances.data());
-            if (receiverEligible_[receiverIndex] == 0u) return;
+            if (receivers_.eligible[receiverIndex] == 0u) return;
             std::uint32_t reached = 0u;
-            if (receiverWorldBoxReady_[receiverIndex]) {
+            if (receivers_.worldBoxReady[receiverIndex]) {
                 for (std::size_t shadowIndex = 0u; shadowIndex < shadowCount; ++shadowIndex) {
-                    if (reaches(receiverWorldBoxes_[receiverIndex], shadowIndex)) reached |= 1u << shadowIndex;
+                    if (reaches(receivers_.worldBoxes[receiverIndex], shadowIndex)) reached |= 1u << shadowIndex;
                 }
                 if (reached == 0u) return;
             }
             if (!context.visibility.VisibleMipsActive(*instance)) return;
-            if (!receiverWorldBoxReady_[receiverIndex]) {
+            if (!receivers_.worldBoxReady[receiverIndex]) {
                 // Static receivers' world boxes are the same in every
                 // frame: model and mesh bounds come from the scene.
                 const auto &boundsMesh = scene_->meshes[instance->meshIndex];
@@ -778,13 +778,13 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                 const glm::vec3 boundsMaximum{
                         boundsMesh.boundsMax.x, boundsMesh.boundsMax.y,
                         boundsMesh.boundsMax.z};
-                receiverWorldBoxes_[receiverIndex] = TransformNativeShadowBox(
+                receivers_.worldBoxes[receiverIndex] = TransformNativeShadowBox(
                         NativeShadowBox{0.5f * (boundsMinimum + boundsMaximum),
                                         0.5f * (boundsMaximum - boundsMinimum)},
                         context.poses.Model(*instance));
-                receiverWorldBoxReady_[receiverIndex] = 1u;
+                receivers_.worldBoxReady[receiverIndex] = 1u;
                 for (std::size_t shadowIndex = 0u; shadowIndex < shadowCount; ++shadowIndex) {
-                    if (reaches(receiverWorldBoxes_[receiverIndex], shadowIndex)) reached |= 1u << shadowIndex;
+                    if (reaches(receivers_.worldBoxes[receiverIndex], shadowIndex)) reached |= 1u << shadowIndex;
                 }
                 if (reached == 0u) return;
             }
@@ -800,9 +800,9 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                     0.5f * (localMinimum + localMaximum),
                     0.5f * (localMaximum - localMinimum)};
             const int materialMode =
-                    instance->materialIndex < materialModes_.size()
-                    ? materialModes_[instance->materialIndex] : 0;
-            const Mesh &mesh = meshes_[instance->meshIndex];
+                    instance->materialIndex < materials_.modes.size()
+                    ? materials_.modes[instance->materialIndex] : 0;
+            const Mesh &mesh = geometry_.meshes[instance->meshIndex];
             // Procedural and subvisual vertices may move beyond the
             // archived mesh box; leave those draws to GPU clipping.
             if (!mesh.sprite && materialMode != 22 &&
@@ -815,7 +815,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                 if ((reached & (1u << shadowIndex)) != 0u) hit(shadowIndex, static_cast<std::uint32_t>(receiverIndex), model);
             }
         };
-        const auto testReceiver = [&](std::size_t opaque, const auto &hit) { testInstance(classifiedLists_.worldOpaque[opaque], hit); };
+        const auto testReceiver = [&](std::size_t opaque, const auto &hit) { testInstance(lists_.classifiedLists.worldOpaque[opaque], hit); };
         const auto clearHits = [&](std::size_t chunk) {
             for (std::size_t shadowIndex = 0u; shadowIndex < shadowCount; ++shadowIndex) {
                 receiverHits[chunk * shadowCount + shadowIndex].clear();
@@ -826,30 +826,30 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
         // shadow's footprint leaves all its receivers out, as their own
         // tests would (NativeVehicleShadowReceiverClearlyOutsideFootprint on
         // a box holding theirs). The others are tested in list order.
-        if (receiverCells_.generation != classifiedGeneration_ || receiverCells_.scene != scene_.get()) {
+        if (receivers_.cells.generation != lists_.classifiedGeneration || receivers_.cells.scene != scene_.get()) {
             // Static receivers: a box from the mesh bounds and the world
             // transform, the one the receiver test builds (instanceModel is
             // that transform for them).
-            BuildOpaqueCells(receiverCells_, classifiedLists_.worldOpaque, classifiedGeneration_, scene_.get(), [&](std::size_t position, NativeShadowBox *box) {
-                const std::size_t index = static_cast<std::size_t>(classifiedLists_.worldOpaque[position] - scene_->instances.data());
-                if (receiverEligible_[index] == 0u) return 0;
-                if (!receiverWorldBoxReady_[index]) {
+            BuildOpaqueCells(receivers_.cells, lists_.classifiedLists.worldOpaque, lists_.classifiedGeneration, scene_.get(), [&](std::size_t position, NativeShadowBox *box) {
+                const std::size_t index = static_cast<std::size_t>(lists_.classifiedLists.worldOpaque[position] - scene_->instances.data());
+                if (receivers_.eligible[index] == 0u) return 0;
+                if (!receivers_.worldBoxReady[index]) {
                     const auto &instance = scene_->instances[index];
                     const auto &mesh = scene_->meshes[instance.meshIndex];
                     const glm::vec3 minimum{mesh.boundsMin.x, mesh.boundsMin.y, mesh.boundsMin.z};
                     const glm::vec3 maximum{mesh.boundsMax.x, mesh.boundsMax.y, mesh.boundsMax.z};
-                    receiverWorldBoxes_[index] = TransformNativeShadowBox(
+                    receivers_.worldBoxes[index] = TransformNativeShadowBox(
                             NativeShadowBox{0.5f * (minimum + maximum), 0.5f * (maximum - minimum)},
                             context.poses.Model(instance));
-                    receiverWorldBoxReady_[index] = 1u;
+                    receivers_.worldBoxReady[index] = 1u;
                 }
-                *box = receiverWorldBoxes_[index];
+                *box = receivers_.worldBoxes[index];
                 return 1;
             });
         }
         for (std::size_t chunk = 0u; chunk < hitChunks; ++chunk) clearHits(chunk);
-        std::vector<std::uint32_t> &candidates = opaqueCandidates_;
-        OpaqueCandidates(receiverCells_, &candidates, [&](const NativeShadowBox &cellBox) {
+        std::vector<std::uint32_t> &candidates = lists_.opaqueCandidates;
+        OpaqueCandidates(receivers_.cells, &candidates, [&](const NativeShadowBox &cellBox) {
             for (std::size_t shadowIndex = 0u; shadowIndex < shadowCount; ++shadowIndex) {
                 if (!NativeVehicleShadowReceiverClearlyOutsideFootprint(cellBox, frame.liveVehicleShadows[shadowIndex].projector))
                     return false;
@@ -861,7 +861,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
         // the order a serial pass gives.
         constexpr std::size_t RangeCandidates = 128u;
         const std::size_t ranges = (candidates.size() + RangeCandidates - 1u) / RangeCandidates;
-        auto &rangeHits = receiverRangeHits_;
+        auto &rangeHits = receivers_.rangeHits;
         if (rangeHits.size() < ranges) rangeHits.resize(ranges);
         context.scheduler.Chunks(ranges, 1u, [&](std::size_t, std::size_t first, std::size_t last) {
             for (std::size_t range = first; range < last; ++range) {
@@ -880,7 +880,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
         for (std::size_t range = 0u; range < ranges; ++range) {
             for (const auto &hit : rangeHits[range]) receiverHits[hit.list].emplace_back(hit.receiver, hit.model);
         }
-        for (const auto *instance : drawFrameLists_.worldOutputAlpha) {
+        for (const auto *instance : lists_.drawFrameLists.worldOutputAlpha) {
             testInstance(instance, [&](std::size_t shadowIndex, std::uint32_t receiver, const glm::mat4 &model) {
                 receiverHits[receiverChunks * shadowCount + shadowIndex].emplace_back(receiver, model);
             });
@@ -902,7 +902,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                                                 boundsMaximum), 3u, 1);
             ds.Set(vehicleShadowPrograms_.receiverClipVolumeSlot, frame.liveVehicleShadows[shadowIndex].clipVolume
                                 ? true : false);
-            ds.SetTexture(vehicleShadowPrograms_.receiverTextureSlot, vehicleShadowTextures_[shadowIndex]);
+            ds.SetTexture(vehicleShadowPrograms_.receiverTextureSlot, vehicleShadow_.textures[shadowIndex]);
             // The receivers in order, each through its slot (see
             // VehicleShadowReceiverVertexShader); consecutive receivers with
             // the same vertex input draw as one indirect draw, which keeps
@@ -913,9 +913,9 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                 count += receiverHits[chunk * shadowCount + shadowIndex].size();
             }
             if (count == 0u) continue;
-            std::vector<std::uint32_t> &slotWords = receiverSlotWords_;
-            std::vector<VkDrawIndexedIndirectCommand> &commands = receiverCommands_;
-            std::vector<std::uint32_t> &meshOf = receiverMeshes_;
+            std::vector<std::uint32_t> &slotWords = receivers_.slotWords;
+            std::vector<VkDrawIndexedIndirectCommand> &commands = receivers_.commands;
+            std::vector<std::uint32_t> &meshOf = receivers_.meshes;
             slotWords.assign((count + 1u) * SlotWords, 0u);
             commands.resize(count);
             meshOf.resize(count);
@@ -923,7 +923,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
             for (std::size_t chunk = 0u; chunk < hitChunks; ++chunk) {
                 for (const auto &[receiver, model] : receiverHits[chunk * shadowCount + shadowIndex]) {
                     const auto *instance = &scene_->instances[receiver];
-                    const Mesh &mesh = meshes_[instance->meshIndex];
+                    const Mesh &mesh = geometry_.meshes[instance->meshIndex];
                     const auto [frameBaseVertex, frameWeight] = MeshDrawFrame(mesh, instance->materialIndex, true, context.times.subVisualTimeSeconds);
                     std::uint32_t *words = slotWords.data() + (next + 1u) * SlotWords;
                     std::memcpy(words, glm::value_ptr(model), sizeof model);
@@ -952,9 +952,9 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
                 std::size_t last = first + 1u;
                 while (last < count && meshOf[last] == meshOf[first]) ++last;
                 if (meshOf[first] == ~0u) {
-                    ds.Vertices() = sharedVertexInputs_[0];
+                    ds.Vertices() = geometry_.sharedVertexInputs[0];
                 } else {
-                    UseMeshInput(ds, meshes_[meshOf[first]], context.spriteFrame);
+                    UseMeshInput(ds, geometry_.meshes[meshOf[first]], context.spriteFrame);
                 }
                 if (part != 1)
                 ds.DrawIndexedIndirect(commandSpan.buffer,
@@ -974,13 +974,13 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
     }
     ds.BlendEnable(false);
     ds.DepthWrite(true);
-    if (part != 2) DrawInstances(context, classifiedLists_.water);
-    if (part != 1 && vehicleContactShadowProjectorEnabled_ &&
-        vehicleProjectorTexture_ != 0u &&
+    if (part != 2) DrawInstances(context, lists_.classifiedLists.water);
+    if (part != 1 && options_.vehicleContactShadowProjectorEnabled &&
+        sceneTextures_.vehicleProjectorTexture != 0u &&
         CACHED_GETENV("FOREVERVIEWER_NO_PROJECTOR") == nullptr) {
         const sandbox::PhysicsSandboxRenderLight *projector = nullptr;
         for (const auto &light : scene_->lights) {
-            if (light.dynamicVehicle && light.visible && localVehicleVisible_ &&
+            if (light.dynamicVehicle && light.visible && vehicle_.localVehicleVisible &&
                 light.lodLevel == context.activeVehicleLod &&
                 light.type ==
                         sandbox::PhysicsSandboxRenderLightType::Frustum &&
@@ -1034,7 +1034,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
             ds.SetFloats(vehicleProjectorProgram_.depthCenterHalfSlot, glm::value_ptr(depthCenterHalf), 2u, 1);
             ds.SetFloats(vehicleProjectorProgram_.depthScaleOffsetSlot, glm::value_ptr(depthScaleOffset), 2u, 1);
             ds.SetFloats(vehicleProjectorProgram_.uvScaleOffsetSlot, glm::value_ptr(projectorUvScaleOffset), 4u, 1);
-            ds.SetTexture(vehicleProjectorProgram_.textureSlot, vehicleProjectorTexture_);
+            ds.SetTexture(vehicleProjectorProgram_.textureSlot, sceneTextures_.vehicleProjectorTexture);
             ds.BlendEnable(true);
             // GxLightFrustum archives one of the four native projector
             // blend pairs in flags bits 7..10.
@@ -1080,16 +1080,16 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
             };
             // Whether an instance may receive, but for its visibility, mip
             // level and place: the scene's.
-            if (projectorEligibleScene_ != scene_.get() || projectorEligible_.size() != scene_->instances.size()) {
-                projectorEligible_.assign(scene_->instances.size(), 0u);
+            if (receivers_.projectorEligibleScene != scene_.get() || receivers_.projectorEligible.size() != scene_->instances.size()) {
+                receivers_.projectorEligible.assign(scene_->instances.size(), 0u);
                 for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
                     const auto &instance = scene_->instances[index];
-                    projectorEligible_[index] = !instance.dynamicVehicle && !instance.dynamicCloud &&
-                            instance.meshIndex < meshes_.size() &&
+                    receivers_.projectorEligible[index] = !instance.dynamicVehicle && !instance.dynamicCloud &&
+                            instance.meshIndex < geometry_.meshes.size() &&
                             instance.materialIndex < scene_->materials.size() &&
                             HasRaceColorMaterialDefinition(scene_->materials[instance.materialIndex]);
                 }
-                projectorEligibleScene_ = scene_.get();
+                receivers_.projectorEligibleScene = scene_.get();
             }
             // The receivers, tested in parallel (each test reads only its
             // instance; the compact arrays first), draw in order.
@@ -1097,24 +1097,24 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
             // cell of them outside the projector's box leaves all out, as
             // their own tests would (see BuildOpaqueCells); the others are
             // tested in list order.
-            if (projectorCells_.generation != classifiedGeneration_ || projectorCells_.scene != scene_.get()) {
-                BuildOpaqueCells(projectorCells_, classifiedLists_.worldOpaque, classifiedGeneration_, scene_.get(), [&](std::size_t position, NativeShadowBox *box) {
-                    const std::size_t index = static_cast<std::size_t>(classifiedLists_.worldOpaque[position] - scene_->instances.data());
-                    if (projectorEligible_[index] == 0u) return 0;
+            if (receivers_.projectorCells.generation != lists_.classifiedGeneration || receivers_.projectorCells.scene != scene_.get()) {
+                BuildOpaqueCells(receivers_.projectorCells, lists_.classifiedLists.worldOpaque, lists_.classifiedGeneration, scene_.get(), [&](std::size_t position, NativeShadowBox *box) {
+                    const std::size_t index = static_cast<std::size_t>(lists_.classifiedLists.worldOpaque[position] - scene_->instances.data());
+                    if (receivers_.projectorEligible[index] == 0u) return 0;
                     const auto &bounds = instanceWorldBoxes_[index];
                     if (bounds[3] < 0.0f) return 2;
                     *box = {glm::vec3(bounds[0], bounds[1], bounds[2]), glm::vec3(bounds[3], bounds[4], bounds[5])};
                     return 1;
                 });
             }
-            std::vector<std::uint32_t> &projectorCandidates = opaqueCandidates_;
-            OpaqueCandidates(projectorCells_, &projectorCandidates, [&](const NativeShadowBox &cellBox) {
+            std::vector<std::uint32_t> &projectorCandidates = lists_.opaqueCandidates;
+            OpaqueCandidates(receivers_.projectorCells, &projectorCandidates, [&](const NativeShadowBox &cellBox) {
                 return outsideProjectorBox(cellBox.center, cellBox.half);
             });
             std::vector<std::uint8_t> projectorReceives(projectorCandidates.size(), 0u);
             context.scheduler.Chunks(projectorCandidates.size(), 1024u, [&](std::size_t, std::size_t first, std::size_t last) {
                 for (std::size_t candidate = first; candidate < last; ++candidate) {
-                    const sandbox::PhysicsSandboxRenderInstance *instance = classifiedLists_.worldOpaque[projectorCandidates[candidate]];
+                    const sandbox::PhysicsSandboxRenderInstance *instance = lists_.classifiedLists.worldOpaque[projectorCandidates[candidate]];
                     projectorReceives[candidate] = !outsideProjector(*instance) && context.visibility.VisibleMipsActive(*instance);
                 }
             });
@@ -1165,7 +1165,7 @@ void Renderer::DrawVehicleShadows(VehicleShadowsFrame &frame) {
             projectorDraws.weightLocation = vehicleProjectorProgram_.subVisualWeightSlot;
             for (std::size_t candidate = 0u; candidate < projectorCandidates.size(); ++candidate) {
                 if (projectorReceives[candidate] == 0u) continue;
-                const sandbox::PhysicsSandboxRenderInstance *instance = classifiedLists_.worldOpaque[projectorCandidates[candidate]];
+                const sandbox::PhysicsSandboxRenderInstance *instance = lists_.classifiedLists.worldOpaque[projectorCandidates[candidate]];
                 const glm::mat4 model = context.poses.Model(*instance);
                 if (const char *value =
                             RenderDiagnostics::Get().instanceInfo) {

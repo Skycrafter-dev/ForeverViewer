@@ -57,26 +57,26 @@ void Renderer::RecordOffScene(vk::DrawState &ds, DrawProfile *const profile, con
 void Renderer::StartOffScene(OffSceneRun &run, vk::DrawState &ds, DrawProfile *profile, const OffSceneFrame &frame,
                              OffSceneMode mode) {
     run.frame = &frame;
-    if (!offSceneStart_) offSceneStart_ = std::make_unique<vk::DrawState>(*gpu_);
-    offSceneStart_->KeepValuesOf(ds);
+    if (!offScene_.start) offScene_.start = std::make_unique<vk::DrawState>(*gpu_);
+    offScene_.start->KeepValuesOf(ds);
     const bool threaded = mode == OffSceneMode::Threaded && !vk::StateAudit::On();
     if (threaded) {
         // The textures they may make, made here: textures are made and
         // dropped on the frame thread only.
-        if (frame.hasLightFromMap && lightFromMapBackupTexture_ == 0u) {
-            lightFromMapBackupTexture_ = CreateRenderTexture(
+        if (frame.hasLightFromMap && lightFromMap_.backupTexture == 0u) {
+            lightFromMap_.backupTexture = CreateRenderTexture(
                     *gpu_, VK_FORMAT_R8G8B8A8_UNORM, VehicleLightFromMapAtlasSize, VehicleLightFromMapAtlasSize,
                     VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, "light from map backup",
                     VehicleLightFromMapMipCount);
         }
         const auto baseSize = static_cast<std::int32_t>(baseWorldShadowMapSize_);
-        if (frame.shadows.active[0] && (shadowStaticTexture_ == 0u || shadowStaticSize_ != baseSize)) {
-            if (shadowStaticTexture_ != 0u) gpu_->DestroyTexture(shadowStaticTexture_);
-            shadowStaticTexture_ = CreateRenderTexture(
+        if (frame.shadows.active[0] && (shadow_.staticTexture == 0u || shadow_.staticSize != baseSize)) {
+            if (shadow_.staticTexture != 0u) gpu_->DestroyTexture(shadow_.staticTexture);
+            shadow_.staticTexture = CreateRenderTexture(
                     *gpu_, VK_FORMAT_D16_UNORM, baseWorldShadowMapSize_, baseWorldShadowMapSize_, VK_FILTER_NEAREST,
                     VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, "static shadow casters");
-            shadowStaticSize_ = baseSize;
-            shadowStaticKey_.clear();
+            shadow_.staticSize = baseSize;
+            shadow_.staticKey.clear();
         }
     }
     if (frame.deferred) {
@@ -89,32 +89,32 @@ void Renderer::StartOffScene(OffSceneRun &run, vk::DrawState &ds, DrawProfile *p
     run.target = gpu_->CurrentTarget();
     if (!frame.deferred) RecordOffScene(ds, profile, frame);
     if (run.slot != nullptr && threaded) {
-        if (!offSceneThread_) offSceneThread_ = std::make_unique<SideThread>();
+        if (!offScene_.thread) offScene_.thread = std::make_unique<SideThread>();
         run.started = std::chrono::steady_clock::now();
-        offSceneThread_->Start([this, &run] {
+        offScene_.thread->Start([this, &run] {
             RecordOffSceneInSlot(run, nullptr);
             run.recordUs = static_cast<long>(std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - run.started).count());
         });
-        run.thread = offSceneThread_.get();
+        run.thread = offScene_.thread.get();
     }
 }
 
 // Records the deferred passes in their slot, with a state that starts as
 // main's did there, in their lane.
 void Renderer::RecordOffSceneInSlot(OffSceneRun &run, DrawProfile *const regionProfile) {
-    if (!offSceneState_) {
-        offSceneState_ = std::make_unique<vk::DrawState>(*gpu_);
-        offSceneState_->Derive(&noDiscardFlag_);
+    if (!offScene_.state) {
+        offScene_.state = std::make_unique<vk::DrawState>(*gpu_);
+        offScene_.state->Derive(&noDiscardFlag_);
     }
-    vk::DrawState &state = *offSceneState_;
-    state.CopyStateFrom(*offSceneStart_);
+    vk::DrawState &state = *offScene_.state;
+    state.CopyStateFrom(*offScene_.start);
     state.Restore(run.frame->saved);
-    offSceneLane_ = {};
-    offSceneLane_.target = run.target;
-    offSceneLane_.state = &state;
+    offScene_.lane = {};
+    offScene_.lane.target = run.target;
+    offScene_.lane.state = &state;
     vk::Frame &frame = *gpu_->CurrentFrame();
-    gpu_->EnterLane(&offSceneLane_, run.slot);
+    gpu_->EnterLane(&offScene_.lane, run.slot);
     RecordingOffScene() = true;
     try {
         RecordOffScene(state, regionProfile, *run.frame);
@@ -137,7 +137,7 @@ void Renderer::FinishOffScene(OffSceneRun &run, DrawProfile *profile, const char
     if (run.thread != nullptr) {
         const auto waitStart = std::chrono::steady_clock::now();
         run.thread = nullptr;
-        offSceneThread_->Wait();
+        offScene_.thread->Wait();
         if (profile != nullptr) {
             const auto now = std::chrono::steady_clock::now();
             profile->Count("offscene us", static_cast<long>(

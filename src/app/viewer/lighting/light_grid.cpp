@@ -16,11 +16,11 @@ namespace foreverviewer {
 // covers: a query returns, in order, every such light whose box
 // reaches a corpus box's cells, which the tests then select from.
 void Renderer::UpdateLightGrid() {
-    if (lightGridScene_ != scene_.get() || lightGridCount_ != scene_->lights.size()) {
-        lightGridScene_ = scene_.get();
-        lightGridCount_ = scene_->lights.size();
-        lightGridStarts_.clear();
-        lightGridIndices_.clear();
+    if (lightGrid_.scene != scene_.get() || lightGrid_.count != scene_->lights.size()) {
+        lightGrid_.scene = scene_.get();
+        lightGrid_.count = scene_->lights.size();
+        lightGrid_.starts.clear();
+        lightGrid_.indices.clear();
         glm::vec2 minimum(std::numeric_limits<float>::max()), maximum(std::numeric_limits<float>::lowest());
         std::size_t gridded = 0u;
         for (const auto &light : scene_->lights) {
@@ -31,11 +31,11 @@ void Renderer::UpdateLightGrid() {
         }
         if (gridded >= 16u && glm::all(glm::lessThan(minimum, maximum))) {
             constexpr int Cells = 64;
-            lightGridOrigin_ = minimum;
-            lightGridCellSize_ = glm::max((maximum - minimum) / static_cast<float>(Cells), glm::vec2(1.0f));
-            lightGridDimensions_ = glm::ivec2(glm::ceil((maximum - minimum) / lightGridCellSize_)) + 1;
+            lightGrid_.origin = minimum;
+            lightGrid_.cellSize = glm::max((maximum - minimum) / static_cast<float>(Cells), glm::vec2(1.0f));
+            lightGrid_.dimensions = glm::ivec2(glm::ceil((maximum - minimum) / lightGrid_.cellSize)) + 1;
             std::vector<std::vector<std::uint32_t>> cells(
-                    static_cast<std::size_t>(lightGridDimensions_.x) * lightGridDimensions_.y);
+                    static_cast<std::size_t>(lightGrid_.dimensions.x) * lightGrid_.dimensions.y);
             for (std::size_t index = 0u; index < scene_->lights.size(); ++index) {
                 const auto &light = scene_->lights[index];
                 if (light.dynamicVehicle || !(light.radius > 0.0f) || !std::isfinite(light.radius)) continue;
@@ -45,15 +45,15 @@ void Renderer::UpdateLightGrid() {
                                                                 light.position.z + light.radius));
                 for (int z = first.y; z <= last.y; ++z) {
                     for (int x = first.x; x <= last.x; ++x) {
-                        cells[static_cast<std::size_t>(z) * lightGridDimensions_.x + x].push_back(
+                        cells[static_cast<std::size_t>(z) * lightGrid_.dimensions.x + x].push_back(
                                 static_cast<std::uint32_t>(index));
                     }
                 }
             }
-            lightGridStarts_.push_back(0u);
+            lightGrid_.starts.push_back(0u);
             for (const auto &cell : cells) {
-                lightGridIndices_.insert(lightGridIndices_.end(), cell.begin(), cell.end());
-                lightGridStarts_.push_back(static_cast<std::uint32_t>(lightGridIndices_.size()));
+                lightGrid_.indices.insert(lightGrid_.indices.end(), cell.begin(), cell.end());
+                lightGrid_.starts.push_back(static_cast<std::uint32_t>(lightGrid_.indices.size()));
             }
         }
     }

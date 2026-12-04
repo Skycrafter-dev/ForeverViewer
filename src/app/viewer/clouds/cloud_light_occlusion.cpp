@@ -33,7 +33,7 @@ namespace foreverviewer {
 // in parallel.
 CloudCull Renderer::BuildCloudCull(const FrameScheduler &scheduler, const InstancePoses &instancePoses) const {
     std::size_t cloudLeafCount = 0u;
-    for (const auto *instance : drawFrameLists_.clouds) {
+    for (const auto *instance : lists_.drawFrameLists.clouds) {
         if (instance->meshIndex >= scene_->meshes.size() ||
             instance->cloudRootIndex >= NativeCloudVisibility::RootCount) break;
         const auto &mesh = scene_->meshes[instance->meshIndex];
@@ -44,7 +44,7 @@ CloudCull Renderer::BuildCloudCull(const FrameScheduler &scheduler, const Instan
     cull.leaves.resize(cloudLeafCount);
     scheduler.Chunks(cloudLeafCount, 32u, [&](std::size_t, std::size_t firstCloud, std::size_t lastCloud) {
         for (std::size_t cloudIndex = firstCloud; cloudIndex < lastCloud; ++cloudIndex) {
-            const auto *instance = drawFrameLists_.clouds[cloudIndex];
+            const auto *instance = lists_.drawFrameLists.clouds[cloudIndex];
             const auto &mesh = scene_->meshes[instance->meshIndex];
             const auto &center = *mesh.boundsCenter;
             const auto &half = *mesh.boundsHalfExtents;
@@ -53,7 +53,7 @@ CloudCull Renderer::BuildCloudCull(const FrameScheduler &scheduler, const Instan
                     instancePoses.CloudLocalPose(*instance)};
         }
     });
-    if (!drawFrameLists_.clouds.empty() && cull.leaves.size() == drawFrameLists_.clouds.size()) {
+    if (!lists_.drawFrameLists.clouds.empty() && cull.leaves.size() == lists_.drawFrameLists.clouds.size()) {
         cull.hierarchy = NativeCloudVisibility::Build(cull.leaves);
     }
     return cull;
@@ -64,16 +64,16 @@ CloudCull Renderer::BuildCloudCull(const FrameScheduler &scheduler, const Instan
 bool Renderer::CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext &frame, const FrameScheduler &scheduler,
                                           const CloudCull &cloudCull) {
     bool cloudLightOccReady = false;
-    if (!drawFrameLists_.clouds.empty() && cloudLightOccTexture_ != 0u) {
-        const auto *firstCloud = drawFrameLists_.clouds.front();
+    if (!lists_.drawFrameLists.clouds.empty() && cloudLightOcc_.texture != 0u) {
+        const auto *firstCloud = lists_.drawFrameLists.clouds.front();
         const std::int32_t maskIndex =
                 firstCloud->materialIndex <
-                        materialOcclusionTextureIndices_.size()
-                ? materialOcclusionTextureIndices_[firstCloud->materialIndex]
+                        materials_.occlusionTextureIndices.size()
+                ? materials_.occlusionTextureIndices[firstCloud->materialIndex]
                 : -1;
         const std::int32_t atlasIndex =
-                firstCloud->materialIndex < materialTextureIndices_.size()
-                ? materialTextureIndices_[firstCloud->materialIndex] : -1;
+                firstCloud->materialIndex < materials_.textureIndices.size()
+                ? materials_.textureIndices[firstCloud->materialIndex] : -1;
         NativeCloudLightOccParameters lightOccParameters;
         if (firstCloud->materialIndex < scene_->materials.size()) {
             const auto &material =
@@ -94,14 +94,14 @@ bool Renderer::CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext 
                         lightOccParameters.projectionExtentDegrees);
         const auto lightCamera = NativeCloudLightOcc::MakeCamera(
                 NativeCloudLightOcc::LightOrientation(
-                        {sunDirection_[0], sunDirection_[1], sunDirection_[2]}),
+                        {mood_.sunDirection[0], mood_.sunDirection[1], mood_.sunDirection[2]}),
                 {frame.camera.position.x, frame.camera.position.y, frame.camera.position.z},
                 lightOccParameters.projectionExtentDegrees, frame.camera.frustum);
         if (maskIndex >= 0 && atlasIndex >= 0 &&
             static_cast<std::size_t>(maskIndex) < textures_.size() &&
             static_cast<std::size_t>(atlasIndex) < textures_.size()) {
-            gpu_->SetTarget(TextureTarget(*gpu_, cloudLightOccTexture_));
-            ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(cloudLightOccTargetSize_), static_cast<float>(cloudLightOccTargetSize_));
+            gpu_->SetTarget(TextureTarget(*gpu_, cloudLightOcc_.texture));
+            ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(cloudLightOcc_.targetSize), static_cast<float>(cloudLightOcc_.targetSize));
             ds.ColorMask(true, true, true, true);
             ds.DepthTest(false);
             ds.DepthWrite(false);
@@ -111,7 +111,7 @@ bool Renderer::CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext 
             ds.ClearColor(1.0f, 1.0f, 1.0f, 1.0f);
 
             const glm::vec3 lightForward = glm::normalize(
-                    glm::make_vec3(sunDirection_));
+                    glm::make_vec3(mood_.sunDirection));
             glm::vec3 lightRight = glm::cross(
                     lightForward, glm::vec3(0.0f, 1.0f, 0.0f));
             if (glm::dot(lightRight, lightRight) < 1e-8f) {
@@ -122,7 +122,7 @@ bool Renderer::CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext 
             const glm::vec3 lightUp = glm::normalize(
                     glm::cross(lightRight, lightForward));
             ds.UseProgram(cloudLightOccProgram_.program.get());
-            ds.Set(cloudLightOccProgram_.inverseViewportSlot, 1.0f / static_cast<float>(cloudLightOccTargetSize_), 1.0f / static_cast<float>(cloudLightOccTargetSize_));
+            ds.Set(cloudLightOccProgram_.inverseViewportSlot, 1.0f / static_cast<float>(cloudLightOcc_.targetSize), 1.0f / static_cast<float>(cloudLightOcc_.targetSize));
             ds.SetFloats(cloudLightOccProgram_.cameraPositionSlot, glm::value_ptr(frame.camera.position), 3u, 1);
             // TexRender_LightOcc expands the point clouds with the light
             // camera's billboard basis, not the race camera's view basis.
@@ -155,21 +155,21 @@ bool Renderer::CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext 
                 NativeVisualTransform::Pose modelView{};
                 NativeVisualTransform::Matrix clip{};
             };
-            std::vector<CloudLightOccDraw> cloudLightOccDraws(drawFrameLists_.clouds.size());
+            std::vector<CloudLightOccDraw> cloudLightOccDraws(lists_.drawFrameLists.clouds.size());
             // Each prepared cloud's sprite sort keys, made with its bounds.
-            std::vector<std::vector<float>> &cloudLightOccKeys = cloudLightOccSortKeys_;
-            if (cloudLightOccKeys.size() < drawFrameLists_.clouds.size()) cloudLightOccKeys.resize(drawFrameLists_.clouds.size());
-            scheduler.Chunks(drawFrameLists_.clouds.size(), 16u, [&](std::size_t, std::size_t firstCloud, std::size_t lastCloud) {
+            std::vector<std::vector<float>> &cloudLightOccKeys = cloudLightOcc_.sortKeys;
+            if (cloudLightOccKeys.size() < lists_.drawFrameLists.clouds.size()) cloudLightOccKeys.resize(lists_.drawFrameLists.clouds.size());
+            scheduler.Chunks(lists_.drawFrameLists.clouds.size(), 16u, [&](std::size_t, std::size_t firstCloud, std::size_t lastCloud) {
             for (std::size_t cloudIndex = firstCloud; cloudIndex < lastCloud; ++cloudIndex) {
-                const auto *instance = drawFrameLists_.clouds[cloudIndex];
-                if (instance->meshIndex >= meshes_.size()) {
+                const auto *instance = lists_.drawFrameLists.clouds[cloudIndex];
+                if (instance->meshIndex >= geometry_.meshes.size()) {
                     continue;
                 }
-                const Mesh &mesh = meshes_[instance->meshIndex];
+                const Mesh &mesh = geometry_.meshes[instance->meshIndex];
                 const glm::mat4 model = frame.poses.Model(*instance);
                 const auto &sourceMesh = scene_->meshes[instance->meshIndex];
                 const bool preparedSprite = mesh.spritePositionStream;
-                const bool nativeVisibility = preparedSprite && cloudVisibility.size() == drawFrameLists_.clouds.size();
+                const bool nativeVisibility = preparedSprite && cloudVisibility.size() == lists_.drawFrameLists.clouds.size();
                 if (nativeVisibility && !cloudVisibility[cloudIndex]) continue;
                 std::array<glm::vec3, 8u> lightBounds{};
                 glm::vec3 lightMinimum(std::numeric_limits<float>::max());
@@ -306,11 +306,11 @@ bool Renderer::CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext 
                 }
             }
             });
-            for (std::size_t cloudIndex = 0; cloudIndex < drawFrameLists_.clouds.size(); ++cloudIndex) {
+            for (std::size_t cloudIndex = 0; cloudIndex < lists_.drawFrameLists.clouds.size(); ++cloudIndex) {
                 const CloudLightOccDraw &draw = cloudLightOccDraws[cloudIndex];
                 if (!draw.drawn) continue;
-                const auto *instance = drawFrameLists_.clouds[cloudIndex];
-                const Mesh &mesh = meshes_[instance->meshIndex];
+                const auto *instance = lists_.drawFrameLists.clouds[cloudIndex];
+                const Mesh &mesh = geometry_.meshes[instance->meshIndex];
                 const auto &sourceMesh = scene_->meshes[instance->meshIndex];
                 const glm::mat4 &model = draw.model;
                 const bool preparedSprite = mesh.spritePositionStream;
@@ -343,7 +343,7 @@ bool Renderer::CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext 
                         }
                     }
                     const auto &keys = cloudLightOccKeys[cloudIndex];
-                    UploadSortedSprites(ds, &meshes_[instance->meshIndex], scene_->meshes[instance->meshIndex],
+                    UploadSortedSprites(ds, &geometry_.meshes[instance->meshIndex], scene_->meshes[instance->meshIndex],
                                         keys.data(), keys.size(), frame.spriteFrame);
                     UseMeshInput(ds, mesh, frame.spriteFrame);
                     if (!spriteExpand) {
@@ -362,7 +362,7 @@ bool Renderer::CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext 
             }
             ds.UseProgram(cloudLightOccProgram_.copyProgram.get());
             ds.SetTexture(cloudLightOccProgram_.copyTextureSlot, textures_[maskIndex].name);
-            ds.Vertices() = cloudLightOccVertexInput_;
+            ds.Vertices() = cloudLightOcc_.vertexInput;
             ds.BlendEnable(true);
             ds.BlendFunc(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO);
             ds.Draw(3u);
@@ -370,8 +370,8 @@ bool Renderer::CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext 
             if (const char *capturePath = CACHED_GETENV(
                         "FOREVERVIEWER_CLOUD_LIGHT_OCC_CAPTURE")) {
                 const std::size_t Size =
-                        static_cast<std::size_t>(cloudLightOccTargetSize_);
-                const auto texels = gpu_->Read(gpu_->ImageOf(cloudLightOccTexture_), 0u, 0u, 0, 0,
+                        static_cast<std::size_t>(cloudLightOcc_.targetSize);
+                const auto texels = gpu_->Read(gpu_->ImageOf(cloudLightOcc_.texture), 0u, 0u, 0, 0,
                                                static_cast<std::uint32_t>(Size), static_cast<std::uint32_t>(Size));
                 std::vector<unsigned char> pixels(Size * Size * 3u);
                 for (std::size_t texel = 0u; texel < Size * Size; ++texel) {
@@ -415,7 +415,7 @@ bool Renderer::CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext 
             textureBias[3][1] = lightOccTextureBias[3];
             frame.legacyCloudLightOccProjection = textureBias * clip;
             frame.cloudLightOccWorldProjection = NativeCloudLightOcc::WorldProjection(lightCamera);
-            gpu_->SetTarget(TextureTarget(*gpu_, sceneColorTexture_, sceneDepthTexture_));
+            gpu_->SetTarget(TextureTarget(*gpu_, targets_.sceneColorTexture, targets_.sceneDepthTexture));
             ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(frame.width), static_cast<float>(frame.height));
             ds.DepthTest(true);
             ds.DepthWrite(true);
@@ -425,7 +425,7 @@ bool Renderer::CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext 
             ds.SetMatrix4(worldProgram_.cloudLightOccProjectionSlot, glm::value_ptr(frame.legacyCloudLightOccProjection), 1, false);
             // Constant 47 reads the active directional light's base RGB and
             // retained weather parameter, with factor 1 (009ba060).
-            ds.SetFloats(worldProgram_.cloudLightOccColorSlot, cloudLightOccColor_, 3u, 1);
+            ds.SetFloats(worldProgram_.cloudLightOccColorSlot, cloudLightOcc_.color, 3u, 1);
         }
     }
     return cloudLightOccReady;

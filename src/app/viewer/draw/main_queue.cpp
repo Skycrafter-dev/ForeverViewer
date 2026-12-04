@@ -39,8 +39,8 @@ void Renderer::SortTransparent(const FrameContext &frame, const MainQueueLists &
 
 float Renderer::CloudDistanceSquared(const FrameContext &frame, const sandbox::PhysicsSandboxRenderInstance *instance) const {
     const auto &mesh = scene_->meshes[instance->meshIndex];
-    if (mesh.boundsCenter && instance->meshIndex < meshes_.size() &&
-            meshes_[instance->meshIndex].spritePositionStream) {
+    if (mesh.boundsCenter && instance->meshIndex < geometry_.meshes.size() &&
+            geometry_.meshes[instance->meshIndex].spritePositionStream) {
         // RenderVisual (009a4870) measures the stored provider center
         // through SVisualLocation's retained camera pose with PC24 math.
         const auto &center = *mesh.boundsCenter;
@@ -107,8 +107,8 @@ void Renderer::CullClouds(const FrameContext &frame, const MainQueueLists &lists
     for (std::size_t index = 0; index < clouds.size(); ++index) {
         const auto *instance = clouds[index];
         const bool nativeVisibility = mainCloudVisibility.size() == clouds.size() &&
-                instance->meshIndex < meshes_.size() &&
-                meshes_[instance->meshIndex].spritePositionStream;
+                instance->meshIndex < geometry_.meshes.size() &&
+                geometry_.meshes[instance->meshIndex].spritePositionStream;
         if (nativeVisibility ? mainCloudVisibility[index] != 0u : !CloudOutsideFrustum(frame, instance)) {
             clouds[visibleCloudCount++] = instance;
         }
@@ -124,7 +124,7 @@ bool Renderer::MainRealKey(const sandbox::PhysicsSandboxRenderInstance &instance
     if (const auto *binding = NativeWorldBinding(instance))
         return binding->delayedBuffer == NativeWorldMainDelayedBuffer::Distance424;
     const auto &material = scene_->materials[instance.materialIndex];
-    return NativeDeferredUsesRealKey(materialPreparedShaderRequirements_[instance.materialIndex].value_or(
+    return NativeDeferredUsesRealKey(materials_.preparedShaderRequirements[instance.materialIndex].value_or(
             material.effectiveShaderRequirementFlags.value_or(material.shaderRequirementFlags)));
 }
 
@@ -165,7 +165,7 @@ bool Renderer::AppendMainRealCorpus(const FrameContext &frame, const std::vector
         // Additional vehicle corpuses need their native category/lifetime
         // order transported before they can participate in this queue.
         if ((vehicle && instance->dynamicVehicleIndex != 0u) || !mesh.boundsCenter || (instance->dynamicCloud &&
-                !meshes_[instance->meshIndex].spritePositionStream)) {
+                !geometry_.meshes[instance->meshIndex].spritePositionStream)) {
             return false;
         }
         if (providers == nullptr) continue;
@@ -185,7 +185,7 @@ void Renderer::CheckRealSupport(const FrameContext &frame, const MainQueueLists 
     const auto &clouds = *lists.clouds;
     bool &mainRealSupported = *lists.supported;
     if (!mainRealSupported) return;
-    if (!AppendMainRealCorpus(frame, drawFrameLists_.vehicleDistance, true, nullptr) || !AppendMainRealCorpus(frame, clouds, false, nullptr)) {
+    if (!AppendMainRealCorpus(frame, lists_.drawFrameLists.vehicleDistance, true, nullptr) || !AppendMainRealCorpus(frame, clouds, false, nullptr)) {
         mainRealSupported = false;
         return;
     }
@@ -193,21 +193,21 @@ void Renderer::CheckRealSupport(const FrameContext &frame, const MainQueueLists 
     // the mixed sort. Retain the old path until those producers are supported.
     // Which world instances of those lists take a real key without a native
     // binding depends on the scene only: found with the lists.
-    if (realKeyUnboundKey_ != classifiedKey_) {
-        realKeyUnbound_.clear();
-        for (const auto *instances : {&classifiedLists_.worldOpaque, &classifiedLists_.additive, &classifiedLists_.alphaAdditive}) {
+    if (lists_.realKeyUnboundKey != lists_.classifiedKey) {
+        lists_.realKeyUnbound.clear();
+        for (const auto *instances : {&lists_.classifiedLists.worldOpaque, &lists_.classifiedLists.additive, &lists_.classifiedLists.alphaAdditive}) {
             for (const auto *instance : *instances) {
                 if (MainRealKey(*instance) && NativeWorldBinding(*instance) == nullptr)
-                    realKeyUnbound_.push_back(instance);
+                    lists_.realKeyUnbound.push_back(instance);
             }
         }
-        realKeyUnboundKey_ = classifiedKey_;
+        lists_.realKeyUnboundKey = lists_.classifiedKey;
     }
-    if (std::any_of(realKeyUnbound_.begin(), realKeyUnbound_.end(),
+    if (std::any_of(lists_.realKeyUnbound.begin(), lists_.realKeyUnbound.end(),
                     [&](const auto *instance) { return frame.visibility.DrawEligible(*instance); })) {
         mainRealSupported = false;
     }
-    for (const auto *instances : {&drawFrameLists_.vehicleOpaque, &drawFrameLists_.vehicleAdditive, &drawFrameLists_.vehicleAlphaAdditive}) {
+    for (const auto *instances : {&lists_.drawFrameLists.vehicleOpaque, &lists_.drawFrameLists.vehicleAdditive, &lists_.drawFrameLists.vehicleAlphaAdditive}) {
         if (std::any_of(instances->begin(), instances->end(), [&](const auto *instance) {
             return MainRealKey(*instance) && NativeWorldBinding(*instance) == nullptr &&
                     frame.visibility.DrawEligible(*instance);
@@ -237,7 +237,7 @@ void Renderer::BuildRealQueue(const FrameContext &frame, const MainQueueLists &l
     auto &mainRealProviders = *lists.providers;
     auto &mainRealQueue = *lists.queue;
     if (!mainRealSupported) return;
-    AppendMainRealCorpus(frame, drawFrameLists_.vehicleDistance, true, &mainRealProviders);
+    AppendMainRealCorpus(frame, lists_.drawFrameLists.vehicleDistance, true, &mainRealProviders);
     AppendMainRealCorpus(frame, clouds, false, &mainRealProviders);
     for (std::uint32_t index = 0u; index < mainRealProviders.size(); ++index) {
         const auto &provider = mainRealProviders[index];

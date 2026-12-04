@@ -254,949 +254,1092 @@ const int residentCountSet = [] {
 }();
 constexpr std::size_t ResidentCapturesPerFrame = 2048u;
 
+// The values the GPU writes, by draw record (RecordValues) and by
+// constant block (BlockValues); a GPU-posed instance's block key:
+// the values of its blocks are those of every instance of the key
+// (requirements, its material for the water captures' projections,
+// the block values it has).
+using V = WorldDynamicValues;
+constexpr std::uint32_t RecordValues = V::VisualProjection | V::FogPlane | V::CloudPhase |
+        V::MaterialAnimation | V::SlotEye | V::VDepTreeMipMaxZ | V::CloudUvRows | V::SubVisual;
+constexpr std::uint32_t BlockValues = V::ViewProjection | V::CameraPosition |
+        V::VDepViewProjection | V::TunnelEye | V::WaterReflectionProjection |
+        V::WaterRefractionProjection;
+
+using Instance = sandbox::PhysicsSandboxRenderInstance;
+
 }  // namespace
 
-void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resident, vk::DrawState &main,
-                                  std::uint64_t masterVersion, vk::ResidentCommands *commands, bool testsOnGpu,
-                                  const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &master,
-                                  InstanceTest visible, InstanceTest visibleButBox, InstanceTest boxed,
-                                  bool fencesCulled, const std::array<glm::vec4, 6u> *planes,
-                                  const std::vector<std::uint8_t> *planeVisibility,
-                                  const std::vector<std::uint8_t> *branchRejected,
-                                  const std::vector<std::uint32_t> *order) {
-    const FrameContext &context = frame.context;
-    const bool residentCounted = residentCountSet >= 0 ? residentCountSet == 1
+inline std::uint8_t Renderer::ResidentExactKept(ResidentWindowRun &win, std::size_t index) {
+    if (!win.gpuCommands) return win.kept[index];
+    std::uint8_t &known = win.resident.exact[index];
+    if (known == 0u) {
+        const auto &instance = *win.master[index];
+        known = static_cast<std::uint8_t>(1u + (!win.visible(instance) ? 0u : win.context.visibility.DrawEligible(instance) ? 2u : 1u));
+    }
+    return static_cast<std::uint8_t>(known - 1u);
+}
+
+// Every part of the window starts from the state the window starts
+// with, as the usual way's chunks do: taken back after anything drew
+// through main.
+// (Taken where the window's draw-state work begins: the work before
+// it, up to the ranges' commands, reads neither main nor the pass.
+// Captures and recordings, when any, begin it earlier.)
+inline void Renderer::TakeResidentState(ResidentWindowRun &win) {
+    if (win.stateTaken) return;
+    win.stateTaken = true;
+    win.windowSaved = win.main.Save();
+    if (!win.resident.start) win.resident.start = std::make_unique<vk::DrawState>(*gpu_);
+    win.resident.start->KeepValuesOf(win.main);
+}
+
+inline vk::Pass & Renderer::BeginResidentWork(ResidentWindowRun &win) {
+    TakeResidentState(win);
+    if (win.windowPass == nullptr) win.windowPass = &gpu_->EnsurePass();
+    return *win.windowPass;
+}
+
+inline void Renderer::RestartResidentMain(ResidentWindowRun &win) {
+    if (!win.mainMoved) return;
+    win.main.RestoreFrom(*win.resident.start, win.windowSaved);
+    win.mainMoved = false;
+}
+
+// Without packets (FOREVERVIEWER_PACKETS=0, the instance filters):
+// every visible instance by its code; without resident windows (see
+// ResidentChoice), by its packets.
+// An ordered window's instances by their packets, in its order.
+inline void Renderer::DrawResidentInOrder(ResidentWindowRun &win) {
+    lists_.drawFrameLists.visibleInstances.clear();
+    for (const std::uint32_t at : *win.order) {
+        if (ResidentExactKept(win, at) != 0u) lists_.drawFrameLists.visibleInstances.push_back(win.master[at]);
+    }
+    DrawInstances(win.context, lists_.drawFrameLists.visibleInstances);
+}
+
+inline std::size_t Renderer::ResidentPacketScene(ResidentWindowRun &win, std::size_t index) {
+    return static_cast<std::size_t>(win.master[index] - scene_->instances.data());
+}
+
+// The instances' boxes for the GPU's test (made once per master list).
+void Renderer::MakeResidentBoxes(ResidentWindowRun &win) {
+    win.resident.boxes = std::make_unique<vk::Arena>(gpu_->Vulkan(), std::max<std::size_t>(win.master.size(), 1u) * 32u,
+                                                 win.deviceArenas);
+    const vk::RingSpan span = win.resident.boxes->Allocate(std::max<std::size_t>(win.master.size(), 1u) * 32u, 16u);
+    auto *out = reinterpret_cast<float *>(span.data);
+    for (std::size_t index = 0u; index < win.master.size(); ++index) {
+        const std::size_t scene = static_cast<std::size_t>(win.master[index] - scene_->instances.data());
+        float *box = out + index * 8u;
+        std::fill(box, box + 8, 0.0f);
+        if (!win.boxed(*win.master[index])) continue;
+        const InstanceFrustumBox &frustumBox = instanceFrustumBoxes_[scene];
+        std::copy(frustumBox.center.begin(), frustumBox.center.end(), box);
+        box[3] = 1.0f;
+        std::copy(frustumBox.half.begin(), frustumBox.half.end(), box + 4);
+    }
+    win.resident.boxes->Flush();
+    // The tests' tables (see ResidentCommands' Tested).
+    constexpr std::size_t EntryWords = 8u;
+    std::vector<std::uint32_t> entries(std::max<std::size_t>(win.master.size(), 1u) * EntryWords, 0u);
+    win.resident.cpuTested.clear();
+    win.resident.mayEver.assign(win.master.size(), 0u);
+    // Fences' deformed boxes (see ResidentCommands' FenceOutside):
+    // per fence (entry word 6) its model's columns, its inverse's
+    // rows x and z, its class; per class (mesh, far distance) its
+    // mesh's bounds.
+    std::vector<std::uint32_t> fences, classes;
+    win.resident.fenceFar.clear();
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> classOf;
+    const auto floatWord = [](float value) {
+        std::uint32_t word;
+        std::memcpy(&word, &value, 4u);
+        return word;
+    };
+    // The GPU's high-MIP tests (residentGpuItems): an item per branch,
+    // then per leaf of the list (8 words: first pose, pose count, box
+    // center and half extents), their poses (12 words each).
+    std::vector<std::uint32_t> items, itemPoses;
+    const auto addItem = [&](const float *poses, std::uint32_t count, const float *box) {
+        const std::uint32_t first = static_cast<std::uint32_t>(itemPoses.size() / 12u);
+        itemPoses.resize(itemPoses.size() + 12u * count);
+        std::memcpy(itemPoses.data() + 12u * first, poses, 48u * count);
+        items.push_back(first);
+        items.push_back(count);
+        for (int k = 0; k < 6; ++k) {
+            std::uint32_t bits;
+            std::memcpy(&bits, box + k, 4u);
+            items.push_back(bits);
+        }
+        return static_cast<std::uint32_t>(items.size() / 8u - 1u);
+    };
+    if (win.frame.residentGpuItems && win.mainTests) {
+        for (const BranchPoses &range : branches_.poseRanges) {
+            addItem(branches_.poses[range.first].data(), range.count, range.box.data());
+        }
+    }
+    for (std::size_t index = 0u; index < win.master.size(); ++index) {
+        const auto &instance = *win.master[index];
+        const std::size_t scene = static_cast<std::size_t>(&instance - scene_->instances.data());
+        if (win.context.visibility.DrawEligibleAnyLevel(instance)) win.resident.mayEver[index] = 2u;
+        const InstanceHot *hot = win.context.visibility.Entry(instance);
+        const std::size_t box = scene;
+        const bool fence = box < instanceFrustumBoxes_.size() &&
+                instanceFrustumBoxes_[box].kind == InstanceFrustumBox::Fence;
+        std::uint32_t *entry = entries.data() + index * EntryWords;
+        entry[0] = static_cast<std::uint32_t>(scene);
+        entry[4] = entry[5] = ~0u;
+        if (!win.mainTests) {
+            // (As raceDrawEligible outside the main pass's
+            // window.)
+            if (hot == nullptr || (hot->flags & InstanceHot::Vehicle) != 0u) {
+                entry[1] = 8u;
+                win.resident.cpuTested.push_back(static_cast<std::uint32_t>(index));
+                continue;
+            }
+            entry[1] = (hot->flags & InstanceHot::Drawable) != 0u &&
+                    !(win.context.pass.mainSceneColor && (hot->flags & InstanceHot::MainRejected) != 0u) ? 1u : 0u;
+            entry[2] = hot->mipFirst;
+            entry[3] = hot->mipCount;
+            continue;
+        }
+        const std::uint8_t cpuFlags = InstanceHot::Vehicle | (win.frame.residentGpuItems ? 0u : InstanceHot::HighMipLeaf);
+        // (With the GPU's items, a fence's tests are the GPU's, its
+        // deformed box too: flag 32.)
+        if (hot == nullptr || (hot->flags & cpuFlags) != 0u || (fence && !win.frame.residentGpuItems)) {
+            entry[1] = 8u;
+            win.resident.cpuTested.push_back(static_cast<std::uint32_t>(index));
+            continue;
+        }
+        std::uint32_t flags = 0u;
+        if (fence && win.fencesCulled) {
+            flags |= 32u;
+            entry[6] = static_cast<std::uint32_t>(fences.size() / 21u);
+            const glm::mat4 model = ToMatrix(instance.worldTransform);
+            const glm::mat4 inverse = glm::inverse(model);
+            for (int column = 0; column < 4; ++column) {
+                for (int row = 0; row < 3; ++row) fences.push_back(floatWord(model[column][row]));
+            }
+            for (int row : {0, 2}) {
+                for (int column = 0; column < 4; ++column) fences.push_back(floatWord(inverse[column][row]));
+            }
+            const auto key = std::make_pair(instance.meshIndex, floatWord(instance.lodFarDistance));
+            const auto found = classOf.emplace(key, static_cast<std::uint32_t>(win.resident.fenceFar.size()));
+            if (found.second) {
+                const auto &mesh = scene_->meshes[instance.meshIndex];
+                for (const float value : {mesh.boundsMin.x, mesh.boundsMax.x, mesh.boundsMin.y, mesh.boundsMax.y,
+                                          mesh.boundsMin.z, mesh.boundsMax.z, 0.0f, 0.0f}) {
+                    classes.push_back(floatWord(value));
+                }
+                win.resident.fenceFar.push_back(instance.lodFarDistance);
+            }
+            fences.push_back(found.first->second);
+        }
+        if ((hot->flags & InstanceHot::Drawable) != 0u && (hot->flags & InstanceHot::MainRejected) == 0u) flags |= 1u;
+        if (!instance.dynamicVehicle && !instance.dynamicCloud && !instance.funcTreeAnimation &&
+            instance.renderLayer == sandbox::PhysicsSandboxRenderLayer::World) {
+            flags |= 2u;
+            if (instance.staticVisionCorpus) flags |= 4u;
+            if (win.frame.residentGpuItems && instance.staticVisionCorpus) {
+                entry[5] = branches_.instanceBranch[scene];
+                if (instance.highMipLeaf) {
+                    // (As mainWorldGeometryTest: its box through its
+                    // parent's model-view.)
+                    const auto &leaf = *instance.highMipLeaf;
+                    const auto pose = NativeVisualWorldPose(ToMatrix(leaf.parentTransform));
+                    const float box[6] = {leaf.boundsCenter.x, leaf.boundsCenter.y, leaf.boundsCenter.z,
+                                          leaf.boundsHalfExtents.x, leaf.boundsHalfExtents.y,
+                                          leaf.boundsHalfExtents.z};
+                    entry[4] = addItem(pose.data(), 1u, box);
+                    flags |= 16u;
+                }
+            }
+        }
+        entry[1] = flags;
+        entry[2] = hot->mipFirst;
+        entry[3] = hot->mipCount;
+    }
+    const std::size_t mipWords = std::max<std::size_t>(instanceTable_.AllMips().size(), 1u) * 2u;
+    if (items.empty()) items.assign(8u, 0u);
+    if (itemPoses.empty()) itemPoses.assign(12u, 0u);
+    std::vector<std::uint32_t> parents = win.frame.residentGpuItems ? branches_.parent : std::vector<std::uint32_t>{};
+    if (parents.empty()) parents.push_back(~0u);
+    if (fences.empty()) fences.assign(21u, 0u);
+    if (classes.empty()) classes.assign(8u, 0u);
+    win.resident.fences = static_cast<std::uint32_t>(win.resident.fenceFar.empty() ? 0u : fences.size() / 21u);
+    win.resident.items = static_cast<std::uint32_t>(win.frame.residentGpuItems && win.mainTests ? items.size() / 8u : 0u);
+    win.resident.tests = std::make_unique<vk::Arena>(
+            gpu_->Vulkan(), (entries.size() + mipWords + items.size() + itemPoses.size() + parents.size() +
+                             fences.size() + classes.size()) * 4u + 192u, win.deviceArenas);
+    const vk::RingSpan entrySpan = win.resident.tests->Allocate(entries.size() * 4u, 16u);
+    std::memcpy(entrySpan.data, entries.data(), entries.size() * 4u);
+    const vk::RingSpan mipSpan = win.resident.tests->Allocate(mipWords * 4u, 16u);
+    for (std::size_t mip = 0u; mip < instanceTable_.AllMips().size(); ++mip) {
+        const std::uint32_t pair[2] = {instanceTable_.AllMips()[mip].selector, instanceTable_.AllMips()[mip].level};
+        std::memcpy(mipSpan.data + mip * 8u, pair, 8u);
+    }
+    const auto put = [&](const std::vector<std::uint32_t> &words) {
+        const vk::RingSpan span = win.resident.tests->Allocate(words.size() * 4u, 16u);
+        std::memcpy(span.data, words.data(), words.size() * 4u);
+        return win.commands->Address(win.resident.tests->Handle(), span.offset);
+    };
+    win.resident.testItems = put(items);
+    win.resident.testItemPoses = put(itemPoses);
+    win.resident.testParents = put(parents);
+    win.resident.testFences = put(fences);
+    win.resident.testFenceClasses = put(classes);
+    win.resident.tests->Flush();
+    win.resident.testEntries = win.commands->Address(win.resident.tests->Handle(), entrySpan.offset);
+    win.resident.testMips = win.commands->Address(win.resident.tests->Handle(), mipSpan.offset);
+}
+
+// An instance's eye poses (see ResidentCommands' WriteValues): the
+// specular frame's inverse, the terrain world's inverse, its terrain
+// layers (count, bit 8 + layer: rebased) and per layer its uv rows
+// before the rebase. Its words: none without either value.
+inline std::size_t Renderer::ResidentEyePoseWords(ResidentWindowRun &win, std::size_t index) {
+    const WorldPacket &packet = (*win.packets)[ResidentPacketScene(win, index)];
+    if (!win.frame.residentGpuPoses || !packet.inputs || (packet.hot.set & (V::Specular | V::TerrainUvRows)) == 0u) return 0u;
+    return 25u + 8u * packet.inputs->terrainLayerCount;
+}
+
+inline void Renderer::WriteResidentEyePoses(ResidentWindowRun &win, std::size_t index, std::uint32_t *out) {
+    const WorldPacket &packet = (*win.packets)[ResidentPacketScene(win, index)];
+    const InstanceReplayInputs &hot = packet.hot;
+    const InstanceDynamics &in = *packet.inputs;
+    std::fill(out, out + ResidentEyePoseWords(win, index), 0u);
+    if ((hot.set & V::Specular) != 0u) {
+        const NativeWorldSpecularFrame &frame = instanceDerived_->SpecularFrame(
+                hot.instanceIndex, in.worldSpaceSpecular ? glm::mat4(1.0f) : hot.model, win.context.specularLightRotation);
+        std::memcpy(out, frame.inverse.data(), 48u);
+    }
+    if ((hot.set & V::TerrainUvRows) == 0u) return;
+    const auto inverse = NativeShaderTransform::Inverse(in.terrainWorld);
+    std::memcpy(out + 12, inverse.data(), 48u);
+    std::uint32_t layers = static_cast<std::uint32_t>(in.terrainLayerCount);
+    for (std::size_t layer = 0; layer < in.terrainLayerCount; ++layer) {
+        const auto &bitmap = *in.terrainBitmaps[layer];
+        const auto address = NativeWorldSamplerAddress(bitmap.archivedSamplerFlags, bitmap.archivedFlags4c);
+        const auto flags = (bitmap.archivedSamplerFlags & ~0x78u) | (address[0] << 3u) | (address[1] << 5u);
+        if ((flags & 0x78u) == 0u) layers |= 256u << layer;
+        const auto rows = NativeTerrainUvRows(in.terrainWorld, bitmap.textureCoordinateTransform,
+                                              {0.0f, 0.0f, 0.0f}, flags, false);
+        std::memcpy(out + 25 + 8 * layer, rows[0].data(), 16u);
+        std::memcpy(out + 29 + 8 * layer, rows[1].data(), 16u);
+    }
+    out[24] = layers;
+}
+
+inline std::array<std::uint32_t, 3> Renderer::ResidentSpanKey(ResidentWindowRun &win, std::size_t index) {
+    const InstanceReplayInputs &hot = (*win.packets)[ResidentPacketScene(win, index)].hot;
+    const bool water = (hot.set & (V::WaterReflectionProjection | V::WaterRefractionProjection)) != 0u;
+    return std::array<std::uint32_t, 3>{hot.requirements, water ? win.master[index]->materialIndex : ~0u,
+                                        hot.set & BlockValues};
+}
+
+// With GPU-written commands: whether a recorded instance may draw
+// (a run of its draws may).
+inline bool Renderer::ResidentCandidate(ResidentWindowRun &win, std::size_t index) {
+    if (win.kept[index] != 2u || win.resident.firstDraw[index] == ~0u) return false;
+    const auto &entry = win.resident.ranges[index / ResidentRangeInstances];
+    const auto &recording = entry.window->Recording(0u);
+    for (std::uint32_t at = 0u; at < win.resident.drawCount[index]; ++at) {
+        if (entry.mayDraw[recording.draws[win.resident.firstDraw[index] + at].run] != 0u) return true;
+    }
+    return false;
+}
+
+// Packets that no longer fit the frame (their values cannot be made
+// now) are captured again, and their ranges record again, this frame.
+inline void Renderer::MarkResidentUnfit(ResidentWindowRun &win, std::size_t index) {
+    WorldPacket &packet = (*win.packets)[ResidentPacketScene(win, index)];
+    if (packet.stale) return;
+    packet.stale = true;
+    CountResidentPacketChange(packet);
+    win.unfit.store(true, std::memory_order_relaxed);
+}
+
+// A block key whose values cannot be made: its instances.
+inline void Renderer::MarkResidentKeyUnfit(ResidentWindowRun &win, std::size_t key) {
+    bool any = false;
+    for (std::size_t index = 0u; index < win.master.size(); ++index) {
+        if (win.resident.firstDraw[index] == ~0u || win.resident.gpuValues[index] == 0u ||
+            ResidentSpanKey(win, index) != win.resident.spanKeys[key]) continue;
+        MarkResidentUnfit(win, index);
+        any = true;
+    }
+    // (None: no instance has the key any longer.)
+    if (!any) win.resident.spanKeyInstance[key] = ~0u;
+}
+
+inline bool Renderer::ResidentRecordable(ResidentWindowRun &win, const WorldPacket &packet) {
+    if (!packet.valid || packet.draws.empty() || packet.draws.front().generation != win.generation) return false;
+    for (const auto &draw : packet.draws) {
+        if (!vk::DrawState::ResidentBatchable(draw)) return false;
+    }
+    return true;
+}
+
+// Instances whose capture at a level they draw at drew nothing draw
+// nothing (a capture of an instance left out for its level says
+// nothing of other levels).
+inline bool Renderer::ResidentDrawsNothing(ResidentWindowRun &win, std::size_t index) {
+    const WorldPacket &packet = (*win.packets)[ResidentPacketScene(win, index)];
+    return !packet.valid && packet.drewNothingEligible;
+}
+
+// Instances to capture (at any level) before their range records:
+// not captured yet, captured for other resources or no longer
+// fitting the frame.
+inline bool Renderer::ResidentToCapture(ResidentWindowRun &win, std::size_t index) {
+    const WorldPacket &packet = (*win.packets)[ResidentPacketScene(win, index)];
+    return win.resident.repeated[index] == 0u && !DrawNeedsFrameThread(win.context, *win.master[index]) &&
+            win.context.visibility.DrawEligibleAnyLevel(*win.master[index]) &&
+            (packet.captures == 0u || packet.stale ||
+             (packet.valid && packet.draws.front().generation != win.generation) ||
+             (!packet.valid && packet.drewNothing && !ResidentDrawsNothing(win, index)));
+}
+
+// Whether a range's recording covers what it draws now.
+// (With the GPU's tests the instances that may draw are the same
+// every frame: then a range's answer holds until a packet is
+// captured again or the window records.)
+inline bool Renderer::ResidentRangeCovered(ResidentWindowRun &win, std::size_t range) {
+    auto &entry = win.resident.ranges[range];
+    if (!entry.window || !entry.window->Valid()) return false;
+    if (win.gpuTests && entry.coveredCaptures == win.capturesNow && entry.coveredBuild == entry.window->Build()) {
+        return entry.coveredResult;
+    }
+    entry.coveredCaptures = win.capturesNow;
+    entry.coveredBuild = entry.window->Build();
+    entry.coveredResult = false;
+    const std::size_t first = range * ResidentRangeInstances;
+    const std::size_t last = std::min(win.master.size(), first + ResidentRangeInstances);
+    const auto instanceCovered = [&](std::size_t index) {
+        const std::size_t scene = ResidentPacketScene(win, index);
+        const WorldPacket &packet = (*win.packets)[scene];
+        if (win.resident.firstDraw[index] != ~0u) {
+            return packet.valid && !packet.stale && packet.captures == win.resident.captures[index];
+        }
+        return win.resident.boundaryOf[index] != ~0u || ResidentDrawsNothing(win, index);
+    };
+    // With the CPU's tests the kept instances change every frame, but
+    // are among those that may ever draw: when the recording covers all
+    // of them it covers the frame's (checked again only after captures
+    // or a new recording).
+    if (!win.gpuTests && win.resident.mayEver.size() == win.master.size()) {
+        if (entry.everCapturesKey != win.capturesNow || entry.everBuild != entry.window->Build()) {
+            entry.everCapturesKey = win.capturesNow;
+            entry.everBuild = entry.window->Build();
+            entry.everCovered = true;
+            for (std::size_t index = first; index < last && entry.everCovered; ++index) {
+                if (win.resident.mayEver[index] == 2u && !instanceCovered(index)) entry.everCovered = false;
+            }
+        }
+        if (entry.everCovered) {
+            entry.coveredResult = true;
+            return true;
+        }
+    }
+    for (std::size_t index = first; index < last; ++index) {
+        if (win.kept[index] != 2u) continue;
+        const std::size_t scene = ResidentPacketScene(win, index);
+        const WorldPacket &packet = (*win.packets)[scene];
+        if (win.resident.firstDraw[index] != ~0u) {
+            if (!packet.valid || packet.stale || packet.captures != win.resident.captures[index]) return false;
+        } else if (win.resident.boundaryOf[index] == ~0u && !ResidentDrawsNothing(win, index)) {
+            return false;
+        }
+    }
+    entry.coveredResult = true;
+    return true;
+}
+
+// Records a range: every instance of it with a packet, in order;
+// those drawn now without one are drawn by the frame thread between
+// the recording's parts.
+// (Several ranges record at once, each on one thread: the window was
+// cleared before, on the frame thread; a failed recording is cleared
+// after.)
+bool Renderer::RecordResidentRange(ResidentWindowRun &win, std::size_t range) {
+    auto &entry = win.resident.ranges[range];
+    entry.boundaries.clear();
+    entry.boundaryMaster.clear();
+    const std::size_t first = range * ResidentRangeInstances;
+    const std::size_t last = std::min(win.master.size(), first + ResidentRangeInstances);
+    for (std::size_t index = first; index < last; ++index) {
+        const std::size_t scene = ResidentPacketScene(win, index);
+        win.resident.firstDraw[index] = ~0u;
+        win.resident.boundaryOf[index] = ~0u;
+        const WorldPacket &packet = (*win.packets)[scene];
+        // Those that cannot be recorded but may draw (uncacheable,
+        // drawn by the frame thread, not batchable) are drawn by their
+        // code where they are, in any frame that draws them. Those
+        // whose capture drew nothing draw nothing.
+        // (Instances that draw at no level of detail are not.)
+        if (!win.context.visibility.DrawEligibleAnyLevel(*win.master[index])) continue;
+        // (Animated sub-visuals draw at the frame of the time: their
+        // vertex offsets follow it, so they are drawn by their code.)
+        // (Recorded only where the GPU writes the commands and values.)
+        const bool animated = packet.valid && (packet.hot.set & WorldDynamicValues::SubVisual) != 0u &&
+                win.resident.subVisualBoundary[index] != 0u;
+        if (win.resident.repeated[index] != 0u || DrawNeedsFrameThread(win.context, *win.master[index]) || animated ||
+            (packet.captures != 0u && !ResidentRecordable(win, packet) && !ResidentDrawsNothing(win, index))) {
+            // FOREVERVIEWER_RESIDENT_BY_CODE: why each is.
+            static const bool explain = std::getenv("FOREVERVIEWER_RESIDENT_BY_CODE") != nullptr;
+            if (explain) {
+                std::fprintf(stderr, "resident by code: window of %zu, material %u:%s%s%s%s\n", win.master.size(),
+                             win.master[index]->materialIndex, win.resident.repeated[index] != 0u ? " repeated" : "",
+                             DrawNeedsFrameThread(win.context, *win.master[index]) ? " frame-thread" : "", animated ? " animated" : "",
+                             packet.captures != 0u && !ResidentRecordable(win, packet) ? (packet.valid ? " unbatchable" : " uncacheable") : "");
+            }
+            win.resident.boundaryOf[index] = static_cast<std::uint32_t>(entry.boundaries.size());
+            entry.boundaries.push_back(scene);
+            entry.boundaryMaster.push_back(static_cast<std::uint32_t>(index));
+        }
+    }
+    // Slot 0 records; the others take a copy (ResidentWindow::End).
+    for (std::uint32_t slot = 0u; slot < 1u; ++slot) {
+        if (entry.arenaBytes == 0u) entry.arenaBytes = ResidentArenaBytes;
+        vk::DrawState &state = entry.window->Begin(slot, win.main, entry.arenaBytes);
+        BindStreams(state, true);
+        std::uint32_t draws = 0u;
+        for (std::size_t index = first; index < last; ++index) {
+            const std::size_t scene = ResidentPacketScene(win, index);
+            if (win.resident.boundaryOf[index] != ~0u) {
+                // Drawn between this part and the next.
+                entry.window->Split(slot);
+                BindStreams(state, true);
+                continue;
+            }
+            const WorldPacket &packet = (*win.packets)[scene];
+            if (!ResidentRecordable(win, packet)) continue;
+            WorldDynamicValues values;
+            if (!EvaluateInstanceDynamics(win.context, packet, values)) {
+                // (Captured again, then the range records again.)
+                MarkResidentUnfit(win, index);
+                BindStreams(state, false);
+                entry.window->End();
+                return false;
+            }
+            std::uint32_t real = 0u;
+            for (const auto &captureDraw : packet.draws) {
+                if (captureDraw.end) {
+                    state.ReplayEnd(captureDraw);
+                    continue;
+                }
+                state.Replay(captureDraw, [&](vk::DrawState &into) { ApplyInstanceDynamics(into, values); });
+                ++real;
+            }
+            if (slot == 0u) {
+                win.resident.firstDraw[index] = draws;
+                win.resident.drawCount[index] = static_cast<std::uint8_t>(std::min(real, 255u));
+                win.resident.captures[index] = packet.captures;
+            }
+            draws += real;
+        }
+        BindStreams(state, false);
+    }
+    const bool recorded = entry.window->End();
+    entry.linked = win.linked;
+    if (!recorded) {
+        for (std::size_t index = first; index < last; ++index) win.resident.firstDraw[index] = ~0u;
+        if (entry.window->Full()) entry.arenaBytes *= 2u;
+        return false;
+    }
+    {
+        // For GPU-written commands: the draw table, each run's
+        // first draw and its instances' bounds.
+        const auto &recording = entry.window->Recording(0u);
+        const std::size_t runCount = recording.runs.size();
+        entry.runFirst.assign(runCount, 0u);
+        entry.runBounds.assign(runCount, {std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
+                                          std::numeric_limits<float>::max(), std::numeric_limits<float>::lowest(),
+                                          std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest()});
+        entry.runAlways.assign(runCount, 0u);
+        for (std::size_t draw = recording.draws.size(); draw-- > 0u;) entry.runFirst[recording.draws[draw].run] = static_cast<std::uint32_t>(draw);
+        constexpr std::uint32_t DrawWords = vk::ResidentCommands::DrawWords;
+        // The model-view chains the GPU composes (after the draws: per
+        // instance, its poses, first composed onto the camera's): an
+        // instance's own pose, or a high-mip leaf's parent and locals.
+        const auto chainOf = [&](std::size_t index, std::vector<NativeVisualTransform::Pose> &chain) {
+            chain.clear();
+            const auto &instanceRef = *win.master[index];
+            const InstanceReplayInputs &hot = (*win.packets)[ResidentPacketScene(win, index)].hot;
+            if (!win.frame.residentGpuPoses || hot.visualCoordinates != 1 || hot.preparedSprite ||
+                hot.packedLowQualitySprite || instanceRef.dynamicCloud) {
+                return false;
+            }
+            // (As evaluateInstanceDynamics: in the main scene pass and the
+            // water captures, a leaf's pose replaces its own.)
+            const bool nativeScenePass = win.context.pass.mainSceneColor || win.context.pass.water.viewProjection != nullptr;
+            if (nativeScenePass && instanceRef.staticVisionCorpus && instanceRef.highMipVisualPose &&
+                instanceRef.renderLayer == sandbox::PhysicsSandboxRenderLayer::World) {
+                const auto &pose = *instanceRef.highMipVisualPose;
+                chain.push_back(NativeVisualWorldPose(ToMatrix(pose.parentTransform)));
+                for (const auto &local : pose.localTransforms) chain.push_back(NativeVisualWorldPose(ToMatrix(local)));
+            } else {
+                chain.push_back(NativeVisualWorldPose(hot.model));
+            }
+            return chain.size() <= 0xffffffu / 12u;
+        };
+        // Then (after the chains) the eye poses of the instances
+        // with specular or terrain uv values the GPU may write (see
+        // eyePosesOf).
+        // Then the bits of the words each block's draws wrote (see
+        // ResidentCommands' blocks).
+        std::size_t chainWords = 0u, eyeWords = 0u, writtenWords = 0u;
+        {
+            std::vector<NativeVisualTransform::Pose> chain;
+            for (std::size_t index = first; index < last; ++index) {
+                if (win.resident.firstDraw[index] == ~0u) continue;
+                if (chainOf(index, chain)) chainWords += chain.size() * 12u;
+                eyeWords += ResidentEyePoseWords(win, index);
+            }
+            entry.spanWritten.assign(recording.spans.size(), 0u);
+            for (std::size_t span = 0u; span < recording.spans.size(); ++span) {
+                entry.spanWritten[span] = static_cast<std::uint32_t>(writtenWords);
+                writtenWords += (recording.spans[span].bytes / 4u + 31u) / 32u;
+            }
+        }
+        const std::size_t drawBytes = std::max<std::size_t>(recording.draws.size(), 1u) * DrawWords * 4u;
+        const vk::RingSpan table = entry.window->Table(drawBytes + (chainWords + eyeWords + writtenWords) * 4u);
+        if (table.data == nullptr) {
+            // No room: recorded again with a larger arena.
+            for (std::size_t index = first; index < last; ++index) win.resident.firstDraw[index] = ~0u;
+            entry.arenaBytes *= 2u;
+            return false;
+        }
+        {
+            auto *words = reinterpret_cast<std::uint32_t *>(table.data);
+            std::memset(words, 0, recording.draws.size() * DrawWords * 4u);
+            // The instances whose values the GPU may write: visual
+            // coordinates 2 (pose of the camera), values it knows,
+            // every value of theirs in their draws' records but
+            // those of their constant blocks, which every such
+            // instance of a block must give alike (same
+            // requirements and material).
+            std::vector<std::array<std::uint32_t, 3>> spanOwner(recording.spans.size(), {~0u, ~0u, ~0u});
+            std::vector<std::uint32_t> spanOwnerInstance(recording.spans.size(), ~0u);
+            const auto inRecord = [&](const vk::Program &program, const vk::Constant &slot, std::uint32_t bytes) {
+                if (!slot.Valid()) return ~0u;
+                for (const vk::RecordCopy &copy : program.RecordCopies()) {
+                    if (slot.offset >= copy.from && slot.offset + bytes <= copy.from + copy.size) {
+                        return copy.to + (slot.offset - copy.from);
+                    }
+                }
+                return ~0u;
+            };
+            std::vector<NativeVisualTransform::Pose> chain;
+            std::size_t chainAt = 0u, chainNext = 0u, eyeAt = 0u;
+            bool subVisualFailed = false;
+            const VkDeviceAddress chainAddress = win.commands
+                    ? win.commands->Address(entry.window->Buffer(0u), table.offset) + drawBytes : 0u;
+            for (std::size_t index = first; index < last; ++index) {
+                if (win.resident.firstDraw[index] == ~0u) continue;
+                chainAt = chainNext;
+                const std::size_t scene = ResidentPacketScene(win, index);
+                const bool hasBox = win.boxed(*win.master[index]);
+                const WorldPacket &packet = (*win.packets)[scene];
+                const InstanceReplayInputs &hot = packet.hot;
+                // Visual coordinates 1: the model's own pose, composed
+                // on the GPU (not clouds, not the high-mip poses,
+                // binary32-exact).
+                const bool ownPose = chainOf(index, chain);
+                bool gpu = packet.inputs && (hot.visualCoordinates == 2 || ownPose) &&
+                        !hot.preparedSprite && (hot.set & ~(win.gpuRecordValues | BlockValues)) == 0u &&
+                        (!(hot.set & V::CloudUvRows) || materials_.cloudUvCaches.size() > win.master[index]->materialIndex);
+                for (std::uint32_t at = 0u; gpu && at < win.resident.drawCount[index]; ++at) {
+                    const auto &recorded = recording.draws[win.resident.firstDraw[index] + at];
+                    const auto &span = recording.spans[recording.runs[recorded.run].span];
+                    const vk::Program *records = span.program->Resident();
+                    if (records == nullptr) {
+                        gpu = false;
+                        break;
+                    }
+                    const auto need = [&](std::uint32_t bit, const vk::Constant &slot, std::uint32_t bytes) {
+                        if ((hot.set & bit) != 0u && inRecord(*records, slot, bytes) == ~0u) gpu = false;
+                    };
+                    need(V::VisualProjection, worldProgram_.visualProjectionSlot, 64u);
+                    need(V::FogPlane, worldProgram_.nativeFogPlaneSlot, 16u);
+                    need(V::CloudUvRows, worldProgram_.cloudUvRowsSlot, 16u);
+                    need(V::MaterialAnimation, worldProgram_.materialAnimationSlot, 8u);
+                    need(V::CloudPhase, worldProgram_.cloudPhaseSlot, 4u);
+                    need(V::SlotEye, worldProgram_.vdepEyeVisualSlot, 12u);
+                    need(V::VDepTreeMipMaxZ, worldProgram_.vdepTreeMipMaxZSlot, 4u);
+                    need(V::SubVisual, worldProgram_.subVisualWeightSlot, 4u);
+                    need(V::Specular, worldProgram_.specularEyeVisualSlot, 12u);
+                    need(V::Specular, worldProgram_.specularLightDirectionVisualSlot, 12u);
+                    need(V::Specular, worldProgram_.specularVisualToLightSlot, 44u);
+                    need(V::TerrainUvRows, worldProgram_.terrainUvRowsSlot, 7u * worldProgram_.terrainUvRowsSlot.arrayStride + 16u);
+                    const std::uint32_t spanIndex = recording.runs[recorded.run].span;
+                    auto &owner = spanOwner[spanIndex];
+                    const std::array<std::uint32_t, 3> mine = ResidentSpanKey(win, index);
+                    if (spanOwnerInstance[spanIndex] == ~0u) {
+                        owner = mine;
+                        spanOwnerInstance[spanIndex] = static_cast<std::uint32_t>(index);
+                    } else if (owner != mine) {
+                        gpu = false;
+                    }
+                }
+                win.resident.gpuValues[index] = gpu ? 1u : 0u;
+                // (An animated sub-visual the GPU cannot write: drawn by its
+                // code, once the range records again.)
+                if (!gpu && packet.inputs && (hot.set & V::SubVisual) != 0u) {
+                    win.resident.subVisualBoundary[index] = 1u;
+                    subVisualFailed = true;
+                }
+                std::uint32_t subVisualKey = 0u;
+                std::uint32_t keys[5] = {0u, 0u, 0u, 0u, 0u};
+                if (gpu) {
+                    const InstanceDynamics &in = *packet.inputs;
+                    std::lock_guard<std::mutex> lock(win.resident.keysMutex);
+                    const auto intern = [](auto &list, const auto &value) {
+                        const auto found = std::find(list.begin(), list.end(), value);
+                        if (found != list.end()) return static_cast<std::uint32_t>(found - list.begin());
+                        list.push_back(value);
+                        return static_cast<std::uint32_t>(list.size() - 1u);
+                    };
+                    keys[0] = intern(win.resident.requirementKeys, hot.requirements);
+                    keys[1] = intern(win.resident.animationKeys, std::pair<float, int>{hot.signPeriod, hot.materialMode == 59 ? 1 : 0});
+                    keys[2] = intern(win.resident.farKeys, win.master[index]->lodFarDistance);
+                    keys[3] = in.coastRoadCloudPhase ? 1u : 0u;
+                    if ((hot.set & V::CloudUvRows) != 0u) keys[4] = intern(win.resident.cloudUvKeys, win.master[index]->materialIndex);
+                    if ((hot.set & V::SubVisual) != 0u) {
+                        const auto &sub = in.subVisual;
+                        subVisualKey = intern(win.resident.subVisualKeys,
+                                              std::array<float, 4>{sub.initialPhase, sub.period,
+                                                                   static_cast<float>(sub.frames),
+                                                                   static_cast<float>(sub.vertices)});
+                    }
+                    win.resident.valueKeys[index] = {keys[0], keys[1], keys[2], keys[3]};
+                }
+                if (gpu && ownPose) {
+                    std::memcpy(words + recording.draws.size() * DrawWords + chainAt, chain.data(), chain.size() * 48u);
+                    chainNext = chainAt + chain.size() * 12u;
+                }
+                const std::size_t eyes = ResidentEyePoseWords(win, index);
+                const std::size_t eyeFirst = eyeAt;
+                if (eyes != 0u) {
+                    WriteResidentEyePoses(win, index, words + recording.draws.size() * DrawWords + chainWords + eyeAt);
+                    eyeAt += eyes;
+                }
+                for (std::uint32_t at = 0u; at < win.resident.drawCount[index]; ++at) {
+                    const std::uint32_t draw = win.resident.firstDraw[index] + at;
+                    const auto &recorded = recording.draws[draw];
+                    std::uint32_t *out = words + draw * DrawWords;
+                    out[0] = static_cast<std::uint32_t>(index);
+                    out[1] = recorded.count;
+                    out[2] = recorded.first;
+                    std::memcpy(&out[3], &recorded.vertexOffset, 4u);
+                    if (gpu) {
+                        const InstanceDynamics &in = *packet.inputs;
+                        out[4] = ownPose ? 3u | static_cast<std::uint32_t>(chain.size() << 8u) : 1u;
+                        if (ownPose) {
+                            const VkDeviceAddress address = chainAddress + 4u * chainAt;
+                            out[10] = static_cast<std::uint32_t>(address);
+                            out[11] = static_cast<std::uint32_t>(address >> 32u);
+                        }
+                        if (eyes != 0u) {
+                            const VkDeviceAddress address = chainAddress + 4u * (chainWords + eyeFirst);
+                            out[40] = static_cast<std::uint32_t>(address);
+                            out[41] = static_cast<std::uint32_t>(address >> 32u);
+                        }
+                        out[5] = keys[0];
+                        out[6] = keys[1];
+                        out[7] = keys[2];
+                        out[8] = keys[3];
+                        out[9] = keys[4];
+                        std::memcpy(&out[12], glm::value_ptr(in.inverseModel), 64u);
+                        std::memcpy(&out[28], in.cloudWorld.data(), 48u);
+                        out[52] = hot.set;
+                        if ((hot.set & V::SubVisual) != 0u) {
+                            // Its vertex offset at frame 0 (the
+                            // recording's is the capture's frame).
+                            const auto &sub = in.subVisual;
+                            out[4] |= 16u;
+                            out[53] = subVisualKey;
+                            const std::int32_t frameZero = recorded.vertexOffset -
+                                    static_cast<std::int32_t>(sub.capturedFrame * sub.vertices);
+                            std::memcpy(&out[54], &frameZero, 4u);
+                        }
+                    }
+                    auto &bounds = entry.runBounds[recorded.run];
+                    if (!hasBox) {
+                        entry.runAlways[recorded.run] = 1u;
+                        continue;
+                    }
+                    const InstanceFrustumBox &box = instanceFrustumBoxes_[scene];
+                    for (unsigned axis = 0u; axis < 3u; ++axis) {
+                        bounds[axis] = std::min(bounds[axis], box.center[axis] - box.half[axis]);
+                        bounds[3u + axis] = std::max(bounds[3u + axis], box.center[axis] + box.half[axis]);
+                    }
+                }
+            }
+            // The blocks' keys.
+            entry.spanKey.assign(recording.spans.size(), ~0u);
+            {
+                std::lock_guard<std::mutex> lock(win.resident.keysMutex);
+                for (std::size_t span = 0u; span < recording.spans.size(); ++span) {
+                    if (spanOwnerInstance[span] == ~0u) continue;
+                    const auto found = std::find(win.resident.spanKeys.begin(), win.resident.spanKeys.end(), spanOwner[span]);
+                    if (found != win.resident.spanKeys.end()) {
+                        // (An instance of the key recorded now gives its values.)
+                        entry.spanKey[span] = static_cast<std::uint32_t>(found - win.resident.spanKeys.begin());
+                        win.resident.spanKeyInstance[entry.spanKey[span]] = spanOwnerInstance[span];
+                        continue;
+                    }
+                    win.resident.spanKeys.push_back(spanOwner[span]);
+                    win.resident.spanKeyInstance.push_back(spanOwnerInstance[span]);
+                    entry.spanKey[span] = static_cast<std::uint32_t>(win.resident.spanKeys.size() - 1u);
+                }
+            }
+            {
+                std::uint32_t *bits = words + recording.draws.size() * DrawWords + chainWords + eyeWords;
+                std::memset(bits, 0, writtenWords * 4u);
+                for (std::size_t span = 0u; span < recording.spans.size(); ++span) {
+                    const auto &written = recording.spans[span].written;
+                    const std::uint32_t spanWords = recording.spans[span].bytes / 4u;
+                    for (std::uint32_t word = 0u; word < spanWords; ++word) {
+                        if (word / 64u < written.size() && (written[word / 64u] >> (word % 64u) & 1u) != 0u) {
+                            bits[entry.spanWritten[span] + word / 32u] |= 1u << (word % 32u);
+                        }
+                    }
+                }
+            }
+            entry.window->Flush(0u);
+            entry.drawTable = win.commands
+                    ? win.commands->Address(entry.window->Buffer(0u), table.offset) : 0u;
+            entry.writtenTable = win.commands
+                    ? chainAddress + 4u * (chainWords + eyeWords) : 0u;
+            if (subVisualFailed) return false;
+        }
+    }
+    return true;
+}
+
+// (Each value's words marked written, for device arenas.)
+inline void Renderer::WriteResidentSpanValues(const vk::ResidentWindow &window, std::uint32_t slot, const vk::ResidentRecording::Span &span, const ResidentSpanValues &values) {
+    vk::RecordWriter block(window.Data(slot) + span.offset, span.bytes);
+    const auto touch = [&](const vk::Constant &field, std::uint32_t bytes) {
+        if (!field.Valid() || field.offset >= span.bytes) return;
+        window.Touch(slot, span.offset + field.offset, std::min<std::uint32_t>(bytes, span.bytes - field.offset));
+    };
+    const auto rows = [](const vk::Constant &field, std::uint32_t count) {
+        return (count - 1u) * std::max(field.arrayStride, 16u) + 16u;
+    };
+    using V = WorldDynamicValues;
+    if ((values.set & V::CameraPosition) != 0u) {
+        block.SetFloats(worldProgram_.cameraPositionSlot, values.cameraPosition.data(), 3u, 1);
+        touch(worldProgram_.cameraPositionSlot, 12u);
+    }
+    if ((values.set & V::WaterReflectionProjection) != 0u) {
+        block.SetFloats(worldProgram_.waterReflectionProjectionSlot, values.waterReflection.data(), 4u, 3);
+        touch(worldProgram_.waterReflectionProjectionSlot, rows(worldProgram_.waterReflectionProjectionSlot, 3u));
+    }
+    if ((values.set & V::WaterRefractionProjection) != 0u) {
+        block.SetFloats(worldProgram_.waterRefractionProjectionSlot, values.waterRefraction.data(), 4u, 3);
+        touch(worldProgram_.waterRefractionProjectionSlot, rows(worldProgram_.waterRefractionProjectionSlot, 3u));
+    }
+    if ((values.set & V::ViewProjection) != 0u) {
+        block.SetMatrix4(worldProgram_.viewProjectionSlot, values.viewProjection.data(), 1, false);
+        touch(worldProgram_.viewProjectionSlot, 3u * std::max(worldProgram_.viewProjectionSlot.matrixStride, 16u) + 16u);
+    }
+    if ((values.set & V::TunnelEye) != 0u) {
+        block.SetFloats(worldProgram_.tunnelEyeVisualSlot, values.tunnelEye.data(), 3u, 1);
+        touch(worldProgram_.tunnelEyeVisualSlot, 12u);
+    }
+    if ((values.set & V::VDepViewProjection) != 0u) {
+        block.SetMatrix4(worldProgram_.vdepViewProjectionSlot, values.vdepViewProjection.data(), 1, false);
+        touch(worldProgram_.vdepViewProjectionSlot, 3u * std::max(worldProgram_.vdepViewProjectionSlot.matrixStride, 16u) + 16u);
+    }
+}
+
+inline void Renderer::ResidentSpanValuesOf(const WorldDynamicValues &values, ResidentSpanValues &out) {
+    using V = WorldDynamicValues;
+    out = {};
+    out.set = values.set & (V::CameraPosition | V::WaterReflectionProjection | V::WaterRefractionProjection |
+                            V::ViewProjection | V::TunnelEye | V::VDepViewProjection);
+    if ((out.set & V::CameraPosition) != 0u) out.cameraPosition = values.cameraPosition;
+    if ((out.set & V::WaterReflectionProjection) != 0u) out.waterReflection = values.waterReflectionProjection;
+    if ((out.set & V::WaterRefractionProjection) != 0u) out.waterRefraction = values.waterRefractionProjection;
+    if ((out.set & V::ViewProjection) != 0u) out.viewProjection = values.viewProjection;
+    if ((out.set & V::TunnelEye) != 0u) out.tunnelEye = values.tunnelEye;
+    if ((out.set & V::VDepViewProjection) != 0u) out.vdepViewProjection = values.vdepViewProjection;
+}
+
+// An instance's per-frame values as the CPU writes them (records of
+// the instances it poses; constant blocks of those whose blocks no
+// key wrote this frame).
+inline void Renderer::ResidentInstanceDynamics(ResidentWindowRun &win, std::size_t index, WorldDynamicValues &values) {
+    if (win.kept[index] != 2u || win.resident.fromRecording[index / ResidentRangeInstances] == 0u) return;
+    if (win.gpuCommands && !ResidentCandidate(win, index)) return;
+    const std::size_t scene = ResidentPacketScene(win, index);
+    if (win.resident.firstDraw[index] == ~0u) return;
+    // (With the GPU's tests, the CPU's own instances pass them here
+    // first, as the GPU will.)
+    if (win.gpuTests && win.resident.gpuValues[index] == 0u &&
+        !(win.visibleButBox(*win.master[index]) && win.context.visibility.DrawEligible(*win.master[index]))) {
+        return;
+    }
+    const bool posedByGpu = win.gpuCommands && win.resident.gpuValues[index] != 0u;
+    if (posedByGpu) {
+        // The GPU writes its records; the CPU only its blocks'
+        // values, once a frame per block.
+        auto &entry = win.resident.ranges[index / ResidentRangeInstances];
+        const auto &recording = entry.window->Recording(0u);
+        bool blocksDone = entry.spanFrame.size() == recording.spans.size();
+        for (std::uint32_t at = 0u; blocksDone && at < win.resident.drawCount[index]; ++at) {
+            const auto &recorded = recording.draws[win.resident.firstDraw[index] + at];
+            blocksDone = entry.spanFrame[recording.runs[recorded.run].span] == win.frameNumber;
+        }
+        if (blocksDone) return;
+    }
+    const WorldPacket &packet = (*win.packets)[scene];
+    if (!EvaluateInstanceDynamics(win.context, packet, values)) {
+        MarkResidentUnfit(win, index);
+        return;
+    }
+    vk::ResidentWindow &window = *win.resident.ranges[index / ResidentRangeInstances].window;
+    const std::uint32_t slot = window.Slot();
+    std::byte *const data = window.Data(slot);
+    const auto &recording = window.Recording(slot);
+    std::uint32_t draw = win.resident.firstDraw[index];
+    for (const auto &captureDraw : packet.draws) {
+        if (captureDraw.end) continue;
+        const auto &recorded = recording.draws[draw++];
+        const auto &run = recording.runs[recorded.run];
+        const std::size_t recordAt = run.records + static_cast<std::size_t>(recorded.index) * run.recordBytes;
+        vk::RecordWriter writer(captureDraw.state->program->Resident()->RecordCopies(), data + recordAt);
+        ApplyInstanceDynamics(writer, values);
+        window.Touch(slot, recordAt, run.recordBytes);
+        // The values the same for a run's instances, in its
+        // constant block: written by the first instance drawn
+        // this frame; the others must have the same, else the
+        // range records again (its runs break where they differ).
+        ResidentSpanValues spanValues;
+        ResidentSpanValuesOf(values, spanValues);
+        auto &entry = win.resident.ranges[index / ResidentRangeInstances];
+        if (entry.spanFrame.size() != recording.spans.size()) {
+            entry.spanFrame.assign(recording.spans.size(), ~std::uint64_t(0));
+            entry.spanValues.resize(recording.spans.size());
+        }
+        if (entry.spanFrame[run.span] == win.frameNumber) {
+            if (std::memcmp(&entry.spanValues[run.span], &spanValues, sizeof spanValues) != 0) {
+                entry.spanMismatch = true;
+            }
+            continue;
+        }
+        entry.spanFrame[run.span] = win.frameNumber;
+        entry.spanValues[run.span] = spanValues;
+        WriteResidentSpanValues(window, slot, recording.spans[run.span], spanValues);
+    }
+}
+
+// With GPU-written commands: the instance whose state is left before
+// range `end` (the last recorded one drawn before it; null when the
+// frame thread drew after it, or none drew), found backwards (an
+// instance's exact visibility is known once tested).
+inline const sandbox::PhysicsSandboxRenderInstance * Renderer::ResidentLastBefore(ResidentWindowRun &win, std::size_t end) {
+    for (std::size_t range = end; range-- > 0u;) {
+        const std::size_t first = range * ResidentRangeInstances;
+        const std::size_t last = std::min(win.master.size(), first + ResidentRangeInstances);
+        if (win.resident.fromRecording[range] == 0u) continue;
+        for (std::size_t index = last; index-- > first;) {
+            if (ResidentExactKept(win, index) != 2u) continue;
+            if (win.resident.boundaryOf[index] != ~0u) return nullptr;
+            if (win.resident.firstDraw[index] != ~0u) return win.master[index];
+        }
+    }
+    return nullptr;
+}
+
+inline void Renderer::DrawResidentOrdered(ResidentWindowRun &win, vk::Recorder &segment, std::uint32_t index) {
+    const vk::ResidentWindow &window = *win.resident.ranges[index / ResidentRangeInstances].window;
+    const std::uint32_t slot = window.Slot();
+    const auto &recording = window.Recording(slot);
+    const std::uint32_t firstDraw = win.resident.firstDraw[index];
+    std::uint32_t lastRun = ~0u;
+    for (std::uint32_t at = 0u; at < win.resident.drawCount[index]; ++at) {
+        const std::uint32_t run = recording.draws[firstDraw + at].run;
+        if (run != lastRun) window.DrawRun(segment, slot, run, win.residentCounted);
+        lastRun = run;
+    }
+}
+
+// The window's start: its packets, commands and flags, and the visible and
+// eligible instances tested (on the CPU, or their bits for the GPU's tests).
+void Renderer::StartResidentWindow(ResidentWindowRun &win) {
+    win.residentCounted = residentCountSet >= 0 ? residentCountSet == 1
             : gpu_->GetDevice().Capabilities().residentCountedDraws;
-    const auto dt0 = std::chrono::steady_clock::now();
-    std::vector<WorldPacket> *const packets = WindowPackets(context, main, &resident);
+    win.dt0 = std::chrono::steady_clock::now();
+    win.packets = WindowPackets(win.context, win.main, &win.resident);
     // (Reserved here when it was not before the pass: the pass ends.)
-    if (commands != nullptr && !commands->Reserved()) commands->Reserve();
-    if (commands != nullptr) commands->Refresh();
-    const bool gpuCommands = commands != nullptr;
+    if (win.commands != nullptr && !win.commands->Reserved()) win.commands->Reserve();
+    if (win.commands != nullptr) win.commands->Refresh();
+    win.gpuCommands = win.commands != nullptr;
     // The window's recordings and tables in the GPU's memory alone
     // (Arena): what the CPU writes later is uploaded before the
     // commands (see uploadWindow). Mapped where its verification
     // reads them back.
-    const bool deviceArenas = gpuCommands && residentVerify == 0;
+    win.deviceArenas = win.gpuCommands && residentVerify == 0;
     // The main pass's tests (else only drawability at the window's level
     // of detail, and boxes).
-    const bool mainTests = planeVisibility != nullptr;
-    // (As evaluateInstanceDynamics: the water and VDep captures' own
-    // projection, view and eye.)
-    const auto &windowProjection = context.pass.water.viewProjection != nullptr ? context.pass.water.capture->nativeProjection
-            : context.pass.vdepCapture ? context.nativeVdepProjection : context.camera.nativeProjection;
-    const glm::mat4 &windowView = context.pass.water.viewProjection != nullptr ? *context.pass.water.view : context.camera.view;
-    const glm::vec3 &windowEye = context.pass.water.cameraPosition != nullptr ? *context.pass.water.cameraPosition : context.camera.position;
-    // Visible (1) and eligible (2) instances, tested in slices. With
-    // GPU-written commands: eligible and visible but for their box (2),
-    // their bits for the GPU; the exact result of an instance on demand.
-    std::vector<std::uint8_t> &kept = drawFrameLists_.visibleKept;
-    kept.assign(master.size(), 0u);
-    if (gpuCommands) {
-        resident.bits.assign((master.size() + 31u) / 32u, 0u);
-        resident.exact.assign(master.size(), 0u);
+    win.mainTests = win.planeVisibility != nullptr;
+    win.kept.assign(win.master.size(), 0u);
+    if (win.gpuCommands) {
+        win.resident.bits.assign((win.master.size() + 31u) / 32u, 0u);
+        win.resident.exact.assign(win.master.size(), 0u);
     }
     // (With the GPU's tests: the instances that may draw at all, and the
     // bits of those the CPU tests.)
-    if (resident.hotVersion != instanceTable_.Version()) {
+    if (win.resident.hotVersion != instanceTable_.Version()) {
         // (Its tests' tables are made of the instances' hot facts.)
-        resident.hotVersion = instanceTable_.Version();
-        if (resident.tests) {
-            auto held = std::shared_ptr<vk::Arena>(std::move(resident.tests));
+        win.resident.hotVersion = instanceTable_.Version();
+        if (win.resident.tests) {
+            auto held = std::shared_ptr<vk::Arena>(std::move(win.resident.tests));
             gpu_->Vulkan().Retire([held] {});
         }
-        if (resident.boxes) {
-            auto held = std::shared_ptr<vk::Arena>(std::move(resident.boxes));
+        if (win.resident.boxes) {
+            auto held = std::shared_ptr<vk::Arena>(std::move(win.resident.boxes));
             gpu_->Vulkan().Retire([held] {});
         }
-        resident.mayEver.clear();
+        win.resident.mayEver.clear();
     }
     // (Branches not tested by the CPU: the GPU's items must test them.)
-    const bool gpuTests = gpuCommands && testsOnGpu && resident.mayEver.size() == master.size() &&
-            (!mainTests || branchRejected != nullptr || resident.items != 0u);
-    if (gpuTests) {
-        kept = resident.mayEver;
-        for (const std::uint32_t index : resident.cpuTested) {
-            const auto &instance = *master[index];
-            if (visibleButBox(instance) && context.visibility.DrawEligible(instance)) resident.bits[index / 32u] |= 1u << (index % 32u);
+    win.gpuTests = win.gpuCommands && win.testsOnGpu && win.resident.mayEver.size() == win.master.size() &&
+            (!win.mainTests || win.branchRejected != nullptr || win.resident.items != 0u);
+    if (win.gpuTests) {
+        win.kept = win.resident.mayEver;
+        for (const std::uint32_t index : win.resident.cpuTested) {
+            const auto &instance = *win.master[index];
+            if (win.visibleButBox(instance) && win.context.visibility.DrawEligible(instance)) win.resident.bits[index / 32u] |= 1u << (index % 32u);
         }
     } else {
-        context.scheduler.Chunks(master.size(), VisibleChunk, [&](std::size_t, std::size_t first, std::size_t last) {
+        win.context.scheduler.Chunks(win.master.size(), VisibleChunk, [&](std::size_t, std::size_t first, std::size_t last) {
             for (std::size_t index = first; index < last; ++index) {
-                const auto &instance = *master[index];
-                if (gpuCommands) {
-                    if (visibleButBox(instance) && context.visibility.DrawEligible(instance)) {
-                        kept[index] = 2u;
-                        resident.bits[index / 32u] |= 1u << (index % 32u);
+                const auto &instance = *win.master[index];
+                if (win.gpuCommands) {
+                    if (win.visibleButBox(instance) && win.context.visibility.DrawEligible(instance)) {
+                        win.kept[index] = 2u;
+                        win.resident.bits[index / 32u] |= 1u << (index % 32u);
                     }
                     continue;
                 }
-                if (!visible(instance)) continue;
-                kept[index] = context.visibility.DrawEligible(instance) ? 2u : 1u;
+                if (!win.visible(instance)) continue;
+                win.kept[index] = win.context.visibility.DrawEligible(instance) ? 2u : 1u;
             }
         });
     }
-    const auto exactKept = [&](std::size_t index) -> std::uint8_t {
-        if (!gpuCommands) return kept[index];
-        std::uint8_t &known = resident.exact[index];
-        if (known == 0u) {
-            const auto &instance = *master[index];
-            known = static_cast<std::uint8_t>(1u + (!visible(instance) ? 0u : context.visibility.DrawEligible(instance) ? 2u : 1u));
-        }
-        return static_cast<std::uint8_t>(known - 1u);
-    };
-    const auto dt1 = std::chrono::steady_clock::now();
-    // Every part of the window starts from the state the window starts
-    // with, as the usual way's chunks do: taken back after anything drew
-    // through main.
-    // (Taken where the window's draw-state work begins: the work before
-    // it, up to the ranges' commands, reads neither main nor the pass.
-    // Captures and recordings, when any, begin it earlier.)
-    vk::DrawState::Saved windowSaved{};
-    bool stateTaken = false;
-    const auto takeState = [&] {
-        if (stateTaken) return;
-        stateTaken = true;
-        windowSaved = main.Save();
-        if (!resident.start) resident.start = std::make_unique<vk::DrawState>(*gpu_);
-        resident.start->KeepValuesOf(main);
-    };
-    vk::Pass *windowPass = nullptr;
-    const auto beginWork = [&]() -> vk::Pass & {
-        takeState();
-        if (windowPass == nullptr) windowPass = &gpu_->EnsurePass();
-        return *windowPass;
-    };
-    bool mainMoved = false;
-    const auto restartMain = [&] {
-        if (!mainMoved) return;
-        main.RestoreFrom(*resident.start, windowSaved);
-        mainMoved = false;
-    };
-    // Without packets (FOREVERVIEWER_PACKETS=0, the instance filters):
-    // every visible instance by its code; without resident windows (see
-    // ResidentChoice), by its packets.
-    // An ordered window's instances by their packets, in its order.
-    const auto drawInOrder = [&] {
-        drawFrameLists_.visibleInstances.clear();
-        for (const std::uint32_t at : *order) {
-            if (exactKept(at) != 0u) drawFrameLists_.visibleInstances.push_back(master[at]);
-        }
-        DrawInstances(context, drawFrameLists_.visibleInstances);
-    };
-    if (order != nullptr && (packets == nullptr || !residentChoice_.on || commands == nullptr)) {
-        drawInOrder();
-        return;
-    }
-    if (packets == nullptr || !residentChoice_.on) {
-        drawFrameLists_.visibleInstances.clear();
-        for (std::size_t index = 0u; index < master.size(); ++index) {
-            if (exactKept(index) != 0u) drawFrameLists_.visibleInstances.push_back(master[index]);
-        }
-        DrawInstances(context, drawFrameLists_.visibleInstances);
-        return;
-    }
-    const std::uint64_t generation = gpu_->ResourceGeneration();
+    win.dt1 = std::chrono::steady_clock::now();
+}
+
+// Recordings invalidated by what they depend on (packets, master list,
+// resources, pipelines, target): the window's ranges start again.
+void Renderer::ResetResidentRecordings(ResidentWindowRun &win) {
+    win.generation = gpu_->ResourceGeneration();
     // Pipelines destroyed invalidate recordings; pipelines replaced by
     // their optimized links are swapped into them (Relink).
     const std::uint64_t pipelines = gpu_->Vulkan().GetPipelines().Destroyed();
-    const std::uint64_t linked = gpu_->Vulkan().GetPipelines().Generation();
+    win.linked = gpu_->Vulkan().GetPipelines().Generation();
     // (The pass's target: the one EnsurePass begins it with.)
     const vk::PassTarget &target = gpu_->CurrentTarget();
     // What every recording depends on.
-    if (resident.packets != packets || resident.masterVersion != masterVersion ||
-        resident.generation != generation || resident.pipelines != pipelines || resident.width != target.width ||
-        resident.height != target.height || resident.firstDraw.size() != master.size()) {
+    if (win.resident.packets != win.packets || win.resident.masterVersion != win.masterVersion ||
+        win.resident.generation != win.generation || win.resident.pipelines != pipelines || win.resident.width != target.width ||
+        win.resident.height != target.height || win.resident.firstDraw.size() != win.master.size()) {
         if (residentStats) {
             std::fprintf(stderr, "resident: reset: packets %d master %d generation %d pipelines %d size %d\n",
-                         resident.packets != packets, resident.masterVersion != masterVersion,
-                         resident.generation != generation, resident.pipelines != pipelines,
-                         resident.width != target.width || resident.height != target.height);
+                         win.resident.packets != win.packets, win.resident.masterVersion != win.masterVersion,
+                         win.resident.generation != win.generation, win.resident.pipelines != pipelines,
+                         win.resident.width != target.width || win.resident.height != target.height);
         }
-        for (auto &range : resident.ranges) {
+        for (auto &range : win.resident.ranges) {
             if (range.window) range.window->Clear();
         }
-        resident.bundles.clear();
-        resident.ranges.clear();
-        resident.ranges.resize((master.size() + ResidentRangeInstances - 1u) / ResidentRangeInstances);
-        resident.firstDraw.assign(master.size(), ~0u);
-        resident.drawCount.assign(master.size(), 0u);
-        resident.captures.assign(master.size(), 0u);
-        resident.boundaryOf.assign(master.size(), ~0u);
-        resident.allCaptured = false;
-        resident.gpuValues.assign(master.size(), 0u);
-        resident.valueKeys.assign(master.size(), {});
-        resident.requirementKeys.clear();
-        resident.animationKeys.clear();
-        resident.farKeys.clear();
-        resident.cloudUvKeys.clear();
-        resident.subVisualKeys.clear();
-        resident.subVisualBoundary.assign(master.size(), 0u);
-        resident.spanKeys.clear();
-        resident.spanKeyInstance.clear();
+        win.resident.bundles.clear();
+        win.resident.ranges.clear();
+        win.resident.ranges.resize((win.master.size() + ResidentRangeInstances - 1u) / ResidentRangeInstances);
+        win.resident.firstDraw.assign(win.master.size(), ~0u);
+        win.resident.drawCount.assign(win.master.size(), 0u);
+        win.resident.captures.assign(win.master.size(), 0u);
+        win.resident.boundaryOf.assign(win.master.size(), ~0u);
+        win.resident.allCaptured = false;
+        win.resident.gpuValues.assign(win.master.size(), 0u);
+        win.resident.valueKeys.assign(win.master.size(), {});
+        win.resident.requirementKeys.clear();
+        win.resident.animationKeys.clear();
+        win.resident.farKeys.clear();
+        win.resident.cloudUvKeys.clear();
+        win.resident.subVisualKeys.clear();
+        win.resident.subVisualBoundary.assign(win.master.size(), 0u);
+        win.resident.spanKeys.clear();
+        win.resident.spanKeyInstance.clear();
         // An instance twice in the list draws the second time as the
         // usual way does: through its code (a boundary).
-        resident.repeated.assign(master.size(), 0u);
+        win.resident.repeated.assign(win.master.size(), 0u);
         {
             std::vector<std::uint8_t> seen(scene_->instances.size(), 0u);
-            for (std::size_t index = 0u; index < master.size(); ++index) {
-                const std::size_t scene = static_cast<std::size_t>(master[index] - scene_->instances.data());
-                if (seen[scene] != 0u) resident.repeated[index] = 1u;
+            for (std::size_t index = 0u; index < win.master.size(); ++index) {
+                const std::size_t scene = static_cast<std::size_t>(win.master[index] - scene_->instances.data());
+                if (seen[scene] != 0u) win.resident.repeated[index] = 1u;
                 seen[scene] = 1u;
             }
         }
         // The instances' boxes, for the GPU's test (the GPU may still
         // read the old ones).
-        if (resident.boxes) {
-            auto held = std::shared_ptr<vk::Arena>(std::move(resident.boxes));
+        if (win.resident.boxes) {
+            auto held = std::shared_ptr<vk::Arena>(std::move(win.resident.boxes));
             gpu_->Vulkan().Retire([held] {});
         }
-        if (resident.tests) {
-            auto held = std::shared_ptr<vk::Arena>(std::move(resident.tests));
+        if (win.resident.tests) {
+            auto held = std::shared_ptr<vk::Arena>(std::move(win.resident.tests));
             gpu_->Vulkan().Retire([held] {});
         }
-        resident.mayEver.clear();
-        resident.packets = packets;
-        resident.masterVersion = masterVersion;
-        resident.generation = generation;
-        resident.pipelines = pipelines;
-        resident.width = target.width;
-        resident.height = target.height;
+        win.resident.mayEver.clear();
+        win.resident.packets = win.packets;
+        win.resident.masterVersion = win.masterVersion;
+        win.resident.generation = win.generation;
+        win.resident.pipelines = pipelines;
+        win.resident.width = target.width;
+        win.resident.height = target.height;
     }
-    const auto sceneOf = [&](std::size_t index) {
-        return static_cast<std::size_t>(master[index] - scene_->instances.data());
-    };
-    // The instances' boxes for the GPU's test (made once per master list).
-    const auto makeBoxes = [&] {
-        resident.boxes = std::make_unique<vk::Arena>(gpu_->Vulkan(), std::max<std::size_t>(master.size(), 1u) * 32u,
-                                                     deviceArenas);
-        const vk::RingSpan span = resident.boxes->Allocate(std::max<std::size_t>(master.size(), 1u) * 32u, 16u);
-        auto *out = reinterpret_cast<float *>(span.data);
-        for (std::size_t index = 0u; index < master.size(); ++index) {
-            const std::size_t scene = static_cast<std::size_t>(master[index] - scene_->instances.data());
-            float *box = out + index * 8u;
-            std::fill(box, box + 8, 0.0f);
-            if (!boxed(*master[index])) continue;
-            const InstanceFrustumBox &frustumBox = instanceFrustumBoxes_[scene];
-            std::copy(frustumBox.center.begin(), frustumBox.center.end(), box);
-            box[3] = 1.0f;
-            std::copy(frustumBox.half.begin(), frustumBox.half.end(), box + 4);
-        }
-        resident.boxes->Flush();
-        // The tests' tables (see ResidentCommands' Tested).
-        constexpr std::size_t EntryWords = 8u;
-        std::vector<std::uint32_t> entries(std::max<std::size_t>(master.size(), 1u) * EntryWords, 0u);
-        resident.cpuTested.clear();
-        resident.mayEver.assign(master.size(), 0u);
-        // Fences' deformed boxes (see ResidentCommands' FenceOutside):
-        // per fence (entry word 6) its model's columns, its inverse's
-        // rows x and z, its class; per class (mesh, far distance) its
-        // mesh's bounds.
-        std::vector<std::uint32_t> fences, classes;
-        resident.fenceFar.clear();
-        std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> classOf;
-        const auto floatWord = [](float value) {
-            std::uint32_t word;
-            std::memcpy(&word, &value, 4u);
-            return word;
-        };
-        // The GPU's high-MIP tests (residentGpuItems): an item per branch,
-        // then per leaf of the list (8 words: first pose, pose count, box
-        // center and half extents), their poses (12 words each).
-        std::vector<std::uint32_t> items, itemPoses;
-        const auto addItem = [&](const float *poses, std::uint32_t count, const float *box) {
-            const std::uint32_t first = static_cast<std::uint32_t>(itemPoses.size() / 12u);
-            itemPoses.resize(itemPoses.size() + 12u * count);
-            std::memcpy(itemPoses.data() + 12u * first, poses, 48u * count);
-            items.push_back(first);
-            items.push_back(count);
-            for (int k = 0; k < 6; ++k) {
-                std::uint32_t bits;
-                std::memcpy(&bits, box + k, 4u);
-                items.push_back(bits);
-            }
-            return static_cast<std::uint32_t>(items.size() / 8u - 1u);
-        };
-        if (frame.residentGpuItems && mainTests) {
-            for (const BranchPoses &range : branchPoseRanges_) {
-                addItem(branchPoses_[range.first].data(), range.count, range.box.data());
-            }
-        }
-        for (std::size_t index = 0u; index < master.size(); ++index) {
-            const auto &instance = *master[index];
-            const std::size_t scene = static_cast<std::size_t>(&instance - scene_->instances.data());
-            if (context.visibility.DrawEligibleAnyLevel(instance)) resident.mayEver[index] = 2u;
-            const InstanceHot *hot = context.visibility.Entry(instance);
-            const std::size_t box = scene;
-            const bool fence = box < instanceFrustumBoxes_.size() &&
-                    instanceFrustumBoxes_[box].kind == InstanceFrustumBox::Fence;
-            std::uint32_t *entry = entries.data() + index * EntryWords;
-            entry[0] = static_cast<std::uint32_t>(scene);
-            entry[4] = entry[5] = ~0u;
-            if (!mainTests) {
-                // (As raceDrawEligible outside the main pass's
-                // window.)
-                if (hot == nullptr || (hot->flags & InstanceHot::Vehicle) != 0u) {
-                    entry[1] = 8u;
-                    resident.cpuTested.push_back(static_cast<std::uint32_t>(index));
-                    continue;
-                }
-                entry[1] = (hot->flags & InstanceHot::Drawable) != 0u &&
-                        !(context.pass.mainSceneColor && (hot->flags & InstanceHot::MainRejected) != 0u) ? 1u : 0u;
-                entry[2] = hot->mipFirst;
-                entry[3] = hot->mipCount;
-                continue;
-            }
-            const std::uint8_t cpuFlags = InstanceHot::Vehicle | (frame.residentGpuItems ? 0u : InstanceHot::HighMipLeaf);
-            // (With the GPU's items, a fence's tests are the GPU's, its
-            // deformed box too: flag 32.)
-            if (hot == nullptr || (hot->flags & cpuFlags) != 0u || (fence && !frame.residentGpuItems)) {
-                entry[1] = 8u;
-                resident.cpuTested.push_back(static_cast<std::uint32_t>(index));
-                continue;
-            }
-            std::uint32_t flags = 0u;
-            if (fence && fencesCulled) {
-                flags |= 32u;
-                entry[6] = static_cast<std::uint32_t>(fences.size() / 21u);
-                const glm::mat4 model = ToMatrix(instance.worldTransform);
-                const glm::mat4 inverse = glm::inverse(model);
-                for (int column = 0; column < 4; ++column) {
-                    for (int row = 0; row < 3; ++row) fences.push_back(floatWord(model[column][row]));
-                }
-                for (int row : {0, 2}) {
-                    for (int column = 0; column < 4; ++column) fences.push_back(floatWord(inverse[column][row]));
-                }
-                const auto key = std::make_pair(instance.meshIndex, floatWord(instance.lodFarDistance));
-                const auto found = classOf.emplace(key, static_cast<std::uint32_t>(resident.fenceFar.size()));
-                if (found.second) {
-                    const auto &mesh = scene_->meshes[instance.meshIndex];
-                    for (const float value : {mesh.boundsMin.x, mesh.boundsMax.x, mesh.boundsMin.y, mesh.boundsMax.y,
-                                              mesh.boundsMin.z, mesh.boundsMax.z, 0.0f, 0.0f}) {
-                        classes.push_back(floatWord(value));
-                    }
-                    resident.fenceFar.push_back(instance.lodFarDistance);
-                }
-                fences.push_back(found.first->second);
-            }
-            if ((hot->flags & InstanceHot::Drawable) != 0u && (hot->flags & InstanceHot::MainRejected) == 0u) flags |= 1u;
-            if (!instance.dynamicVehicle && !instance.dynamicCloud && !instance.funcTreeAnimation &&
-                instance.renderLayer == sandbox::PhysicsSandboxRenderLayer::World) {
-                flags |= 2u;
-                if (instance.staticVisionCorpus) flags |= 4u;
-                if (frame.residentGpuItems && instance.staticVisionCorpus) {
-                    entry[5] = instanceBranch_[scene];
-                    if (instance.highMipLeaf) {
-                        // (As mainWorldGeometryTest: its box through its
-                        // parent's model-view.)
-                        const auto &leaf = *instance.highMipLeaf;
-                        const auto pose = NativeVisualWorldPose(ToMatrix(leaf.parentTransform));
-                        const float box[6] = {leaf.boundsCenter.x, leaf.boundsCenter.y, leaf.boundsCenter.z,
-                                              leaf.boundsHalfExtents.x, leaf.boundsHalfExtents.y,
-                                              leaf.boundsHalfExtents.z};
-                        entry[4] = addItem(pose.data(), 1u, box);
-                        flags |= 16u;
-                    }
-                }
-            }
-            entry[1] = flags;
-            entry[2] = hot->mipFirst;
-            entry[3] = hot->mipCount;
-        }
-        const std::size_t mipWords = std::max<std::size_t>(instanceTable_.AllMips().size(), 1u) * 2u;
-        if (items.empty()) items.assign(8u, 0u);
-        if (itemPoses.empty()) itemPoses.assign(12u, 0u);
-        std::vector<std::uint32_t> parents = frame.residentGpuItems ? branchParent_ : std::vector<std::uint32_t>{};
-        if (parents.empty()) parents.push_back(~0u);
-        if (fences.empty()) fences.assign(21u, 0u);
-        if (classes.empty()) classes.assign(8u, 0u);
-        resident.fences = static_cast<std::uint32_t>(resident.fenceFar.empty() ? 0u : fences.size() / 21u);
-        resident.items = static_cast<std::uint32_t>(frame.residentGpuItems && mainTests ? items.size() / 8u : 0u);
-        resident.tests = std::make_unique<vk::Arena>(
-                gpu_->Vulkan(), (entries.size() + mipWords + items.size() + itemPoses.size() + parents.size() +
-                                 fences.size() + classes.size()) * 4u + 192u, deviceArenas);
-        const vk::RingSpan entrySpan = resident.tests->Allocate(entries.size() * 4u, 16u);
-        std::memcpy(entrySpan.data, entries.data(), entries.size() * 4u);
-        const vk::RingSpan mipSpan = resident.tests->Allocate(mipWords * 4u, 16u);
-        for (std::size_t mip = 0u; mip < instanceTable_.AllMips().size(); ++mip) {
-            const std::uint32_t pair[2] = {instanceTable_.AllMips()[mip].selector, instanceTable_.AllMips()[mip].level};
-            std::memcpy(mipSpan.data + mip * 8u, pair, 8u);
-        }
-        const auto put = [&](const std::vector<std::uint32_t> &words) {
-            const vk::RingSpan span = resident.tests->Allocate(words.size() * 4u, 16u);
-            std::memcpy(span.data, words.data(), words.size() * 4u);
-            return commands->Address(resident.tests->Handle(), span.offset);
-        };
-        resident.testItems = put(items);
-        resident.testItemPoses = put(itemPoses);
-        resident.testParents = put(parents);
-        resident.testFences = put(fences);
-        resident.testFenceClasses = put(classes);
-        resident.tests->Flush();
-        resident.testEntries = commands->Address(resident.tests->Handle(), entrySpan.offset);
-        resident.testMips = commands->Address(resident.tests->Handle(), mipSpan.offset);
-    };
+}
 
-    // The values the GPU writes, by draw record (RecordValues) and by
-    // constant block (BlockValues); a GPU-posed instance's block key:
-    // the values of its blocks are those of every instance of the key
-    // (requirements, its material for the water captures' projections,
-    // the block values it has).
-    using V = WorldDynamicValues;
-    constexpr std::uint32_t RecordValues = V::VisualProjection | V::FogPlane | V::CloudPhase |
-            V::MaterialAnimation | V::SlotEye | V::VDepTreeMipMaxZ | V::CloudUvRows | V::SubVisual;
-    constexpr std::uint32_t BlockValues = V::ViewProjection | V::CameraPosition |
-            V::VDepViewProjection | V::TunnelEye | V::WaterReflectionProjection |
-            V::WaterRefractionProjection;
+// The values the GPU writes this frame, and the check of a verification
+// made some frames before (its results read back).
+void Renderer::CheckResidentVerification(ResidentWindowRun &win) {
     // (The specular and terrain uv values too, where the GPU poses
     // with binary64: their eyes are computed so.)
-    const std::uint32_t gpuRecordValues = RecordValues | (frame.residentGpuPoses ? V::Specular | V::TerrainUvRows : 0u);
-    // An instance's eye poses (see ResidentCommands' WriteValues): the
-    // specular frame's inverse, the terrain world's inverse, its terrain
-    // layers (count, bit 8 + layer: rebased) and per layer its uv rows
-    // before the rebase. Its words: none without either value.
-    const auto eyePoseWords = [&](std::size_t index) -> std::size_t {
-        const WorldPacket &packet = (*packets)[sceneOf(index)];
-        if (!frame.residentGpuPoses || !packet.inputs || (packet.hot.set & (V::Specular | V::TerrainUvRows)) == 0u) return 0u;
-        return 25u + 8u * packet.inputs->terrainLayerCount;
-    };
-    const auto eyePosesOf = [&](std::size_t index, std::uint32_t *out) {
-        const WorldPacket &packet = (*packets)[sceneOf(index)];
-        const InstanceReplayInputs &hot = packet.hot;
-        const InstanceDynamics &in = *packet.inputs;
-        std::fill(out, out + eyePoseWords(index), 0u);
-        if ((hot.set & V::Specular) != 0u) {
-            const NativeWorldSpecularFrame &frame = instanceDerived_->SpecularFrame(
-                    hot.instanceIndex, in.worldSpaceSpecular ? glm::mat4(1.0f) : hot.model, context.specularLightRotation);
-            std::memcpy(out, frame.inverse.data(), 48u);
-        }
-        if ((hot.set & V::TerrainUvRows) == 0u) return;
-        const auto inverse = NativeShaderTransform::Inverse(in.terrainWorld);
-        std::memcpy(out + 12, inverse.data(), 48u);
-        std::uint32_t layers = static_cast<std::uint32_t>(in.terrainLayerCount);
-        for (std::size_t layer = 0; layer < in.terrainLayerCount; ++layer) {
-            const auto &bitmap = *in.terrainBitmaps[layer];
-            const auto address = NativeWorldSamplerAddress(bitmap.archivedSamplerFlags, bitmap.archivedFlags4c);
-            const auto flags = (bitmap.archivedSamplerFlags & ~0x78u) | (address[0] << 3u) | (address[1] << 5u);
-            if ((flags & 0x78u) == 0u) layers |= 256u << layer;
-            const auto rows = NativeTerrainUvRows(in.terrainWorld, bitmap.textureCoordinateTransform,
-                                                  {0.0f, 0.0f, 0.0f}, flags, false);
-            std::memcpy(out + 25 + 8 * layer, rows[0].data(), 16u);
-            std::memcpy(out + 29 + 8 * layer, rows[1].data(), 16u);
-        }
-        out[24] = layers;
-    };
-    const auto spanKeyOf = [&](std::size_t index) {
-        const InstanceReplayInputs &hot = (*packets)[sceneOf(index)].hot;
-        const bool water = (hot.set & (V::WaterReflectionProjection | V::WaterRefractionProjection)) != 0u;
-        return std::array<std::uint32_t, 3>{hot.requirements, water ? master[index]->materialIndex : ~0u,
-                                            hot.set & BlockValues};
-    };
+    win.gpuRecordValues = RecordValues | (win.frame.residentGpuPoses ? V::Specular | V::TerrainUvRows : 0u);
     // This frame: per range, drawn from its recording.
-    std::vector<std::uint8_t> &fromRecording = resident.fromRecording;
-    VkDeviceAddress frameValues = 0u;
-    // With GPU-written commands: whether a recorded instance may draw
-    // (a run of its draws may).
-    const auto candidate = [&](std::size_t index) {
-        if (kept[index] != 2u || resident.firstDraw[index] == ~0u) return false;
-        const auto &entry = resident.ranges[index / ResidentRangeInstances];
-        const auto &recording = entry.window->Recording(0u);
-        for (std::uint32_t at = 0u; at < resident.drawCount[index]; ++at) {
-            if (entry.mayDraw[recording.draws[resident.firstDraw[index] + at].run] != 0u) return true;
-        }
-        return false;
-    };
-    // Packets that no longer fit the frame (their values cannot be made
-    // now) are captured again, and their ranges record again, this frame.
-    std::atomic<bool> unfit{false};
-    const auto markUnfit = [&](std::size_t index) {
-        WorldPacket &packet = (*packets)[sceneOf(index)];
-        if (packet.stale) return;
-        packet.stale = true;
-        CountResidentPacketChange(packet);
-        unfit.store(true, std::memory_order_relaxed);
-    };
-    // A block key whose values cannot be made: its instances.
-    const auto unfitKey = [&](std::size_t key) {
-        bool any = false;
-        for (std::size_t index = 0u; index < master.size(); ++index) {
-            if (resident.firstDraw[index] == ~0u || resident.gpuValues[index] == 0u ||
-                spanKeyOf(index) != resident.spanKeys[key]) continue;
-            markUnfit(index);
-            any = true;
-        }
-        // (None: no instance has the key any longer.)
-        if (!any) resident.spanKeyInstance[key] = ~0u;
-    };
-    const auto recordable = [&](const WorldPacket &packet) {
-        if (!packet.valid || packet.draws.empty() || packet.draws.front().generation != generation) return false;
-        for (const auto &draw : packet.draws) {
-            if (!vk::DrawState::ResidentBatchable(draw)) return false;
-        }
-        return true;
-    };
-    // Instances whose capture at a level they draw at drew nothing draw
-    // nothing (a capture of an instance left out for its level says
-    // nothing of other levels).
-    const auto drawsNothing = [&](std::size_t index) {
-        const WorldPacket &packet = (*packets)[sceneOf(index)];
-        return !packet.valid && packet.drewNothingEligible;
-    };
-    // Instances to capture (at any level) before their range records:
-    // not captured yet, captured for other resources or no longer
-    // fitting the frame.
-    const auto toCapture = [&](std::size_t index) {
-        const WorldPacket &packet = (*packets)[sceneOf(index)];
-        return resident.repeated[index] == 0u && !DrawNeedsFrameThread(context, *master[index]) &&
-                context.visibility.DrawEligibleAnyLevel(*master[index]) &&
-                (packet.captures == 0u || packet.stale ||
-                 (packet.valid && packet.draws.front().generation != generation) ||
-                 (!packet.valid && packet.drewNothing && !drawsNothing(index)));
-    };
-    // Whether a range's recording covers what it draws now.
-    // (With the GPU's tests the instances that may draw are the same
-    // every frame: then a range's answer holds until a packet is
-    // captured again or the window records.)
-    std::uint64_t capturesNow = 0u;
-    const auto covered = [&](std::size_t range) {
-        auto &entry = resident.ranges[range];
-        if (!entry.window || !entry.window->Valid()) return false;
-        if (gpuTests && entry.coveredCaptures == capturesNow && entry.coveredBuild == entry.window->Build()) {
-            return entry.coveredResult;
-        }
-        entry.coveredCaptures = capturesNow;
-        entry.coveredBuild = entry.window->Build();
-        entry.coveredResult = false;
-        const std::size_t first = range * ResidentRangeInstances;
-        const std::size_t last = std::min(master.size(), first + ResidentRangeInstances);
-        const auto instanceCovered = [&](std::size_t index) {
-            const std::size_t scene = sceneOf(index);
-            const WorldPacket &packet = (*packets)[scene];
-            if (resident.firstDraw[index] != ~0u) {
-                return packet.valid && !packet.stale && packet.captures == resident.captures[index];
-            }
-            return resident.boundaryOf[index] != ~0u || drawsNothing(index);
-        };
-        // With the CPU's tests the kept instances change every frame, but
-        // are among those that may ever draw: when the recording covers all
-        // of them it covers the frame's (checked again only after captures
-        // or a new recording).
-        if (!gpuTests && resident.mayEver.size() == master.size()) {
-            if (entry.everCapturesKey != capturesNow || entry.everBuild != entry.window->Build()) {
-                entry.everCapturesKey = capturesNow;
-                entry.everBuild = entry.window->Build();
-                entry.everCovered = true;
-                for (std::size_t index = first; index < last && entry.everCovered; ++index) {
-                    if (resident.mayEver[index] == 2u && !instanceCovered(index)) entry.everCovered = false;
-                }
-            }
-            if (entry.everCovered) {
-                entry.coveredResult = true;
-                return true;
-            }
-        }
-        for (std::size_t index = first; index < last; ++index) {
-            if (kept[index] != 2u) continue;
-            const std::size_t scene = sceneOf(index);
-            const WorldPacket &packet = (*packets)[scene];
-            if (resident.firstDraw[index] != ~0u) {
-                if (!packet.valid || packet.stale || packet.captures != resident.captures[index]) return false;
-            } else if (resident.boundaryOf[index] == ~0u && !drawsNothing(index)) {
-                return false;
-            }
-        }
-        entry.coveredResult = true;
-        return true;
-    };
-    // Records a range: every instance of it with a packet, in order;
-    // those drawn now without one are drawn by the frame thread between
-    // the recording's parts.
-    // (Several ranges record at once, each on one thread: the window was
-    // cleared before, on the frame thread; a failed recording is cleared
-    // after.)
-    const auto record = [&](std::size_t range) {
-        auto &entry = resident.ranges[range];
-        entry.boundaries.clear();
-        entry.boundaryMaster.clear();
-        const std::size_t first = range * ResidentRangeInstances;
-        const std::size_t last = std::min(master.size(), first + ResidentRangeInstances);
-        for (std::size_t index = first; index < last; ++index) {
-            const std::size_t scene = sceneOf(index);
-            resident.firstDraw[index] = ~0u;
-            resident.boundaryOf[index] = ~0u;
-            const WorldPacket &packet = (*packets)[scene];
-            // Those that cannot be recorded but may draw (uncacheable,
-            // drawn by the frame thread, not batchable) are drawn by their
-            // code where they are, in any frame that draws them. Those
-            // whose capture drew nothing draw nothing.
-            // (Instances that draw at no level of detail are not.)
-            if (!context.visibility.DrawEligibleAnyLevel(*master[index])) continue;
-            // (Animated sub-visuals draw at the frame of the time: their
-            // vertex offsets follow it, so they are drawn by their code.)
-            // (Recorded only where the GPU writes the commands and values.)
-            const bool animated = packet.valid && (packet.hot.set & WorldDynamicValues::SubVisual) != 0u &&
-                    resident.subVisualBoundary[index] != 0u;
-            if (resident.repeated[index] != 0u || DrawNeedsFrameThread(context, *master[index]) || animated ||
-                (packet.captures != 0u && !recordable(packet) && !drawsNothing(index))) {
-                // FOREVERVIEWER_RESIDENT_BY_CODE: why each is.
-                static const bool explain = std::getenv("FOREVERVIEWER_RESIDENT_BY_CODE") != nullptr;
-                if (explain) {
-                    std::fprintf(stderr, "resident by code: window of %zu, material %u:%s%s%s%s\n", master.size(),
-                                 master[index]->materialIndex, resident.repeated[index] != 0u ? " repeated" : "",
-                                 DrawNeedsFrameThread(context, *master[index]) ? " frame-thread" : "", animated ? " animated" : "",
-                                 packet.captures != 0u && !recordable(packet) ? (packet.valid ? " unbatchable" : " uncacheable") : "");
-                }
-                resident.boundaryOf[index] = static_cast<std::uint32_t>(entry.boundaries.size());
-                entry.boundaries.push_back(scene);
-                entry.boundaryMaster.push_back(static_cast<std::uint32_t>(index));
-            }
-        }
-        // Slot 0 records; the others take a copy (ResidentWindow::End).
-        for (std::uint32_t slot = 0u; slot < 1u; ++slot) {
-            if (entry.arenaBytes == 0u) entry.arenaBytes = ResidentArenaBytes;
-            vk::DrawState &state = entry.window->Begin(slot, main, entry.arenaBytes);
-            BindStreams(state, true);
-            std::uint32_t draws = 0u;
-            for (std::size_t index = first; index < last; ++index) {
-                const std::size_t scene = sceneOf(index);
-                if (resident.boundaryOf[index] != ~0u) {
-                    // Drawn between this part and the next.
-                    entry.window->Split(slot);
-                    BindStreams(state, true);
-                    continue;
-                }
-                const WorldPacket &packet = (*packets)[scene];
-                if (!recordable(packet)) continue;
-                WorldDynamicValues values;
-                if (!EvaluateInstanceDynamics(context, packet, values)) {
-                    // (Captured again, then the range records again.)
-                    markUnfit(index);
-                    BindStreams(state, false);
-                    entry.window->End();
-                    return false;
-                }
-                std::uint32_t real = 0u;
-                for (const auto &captureDraw : packet.draws) {
-                    if (captureDraw.end) {
-                        state.ReplayEnd(captureDraw);
-                        continue;
-                    }
-                    state.Replay(captureDraw, [&](vk::DrawState &into) { ApplyInstanceDynamics(into, values); });
-                    ++real;
-                }
-                if (slot == 0u) {
-                    resident.firstDraw[index] = draws;
-                    resident.drawCount[index] = static_cast<std::uint8_t>(std::min(real, 255u));
-                    resident.captures[index] = packet.captures;
-                }
-                draws += real;
-            }
-            BindStreams(state, false);
-        }
-        const bool recorded = entry.window->End();
-        entry.linked = linked;
-        if (!recorded) {
-            for (std::size_t index = first; index < last; ++index) resident.firstDraw[index] = ~0u;
-            if (entry.window->Full()) entry.arenaBytes *= 2u;
-            return false;
-        }
-        {
-            // For GPU-written commands: the draw table, each run's
-            // first draw and its instances' bounds.
-            const auto &recording = entry.window->Recording(0u);
-            const std::size_t runCount = recording.runs.size();
-            entry.runFirst.assign(runCount, 0u);
-            entry.runBounds.assign(runCount, {std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
-                                              std::numeric_limits<float>::max(), std::numeric_limits<float>::lowest(),
-                                              std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest()});
-            entry.runAlways.assign(runCount, 0u);
-            for (std::size_t draw = recording.draws.size(); draw-- > 0u;) entry.runFirst[recording.draws[draw].run] = static_cast<std::uint32_t>(draw);
-            constexpr std::uint32_t DrawWords = vk::ResidentCommands::DrawWords;
-            // The model-view chains the GPU composes (after the draws: per
-            // instance, its poses, first composed onto the camera's): an
-            // instance's own pose, or a high-mip leaf's parent and locals.
-            const auto chainOf = [&](std::size_t index, std::vector<NativeVisualTransform::Pose> &chain) {
-                chain.clear();
-                const auto &instanceRef = *master[index];
-                const InstanceReplayInputs &hot = (*packets)[sceneOf(index)].hot;
-                if (!frame.residentGpuPoses || hot.visualCoordinates != 1 || hot.preparedSprite ||
-                    hot.packedLowQualitySprite || instanceRef.dynamicCloud) {
-                    return false;
-                }
-                // (As evaluateInstanceDynamics: in the main scene pass and the
-                // water captures, a leaf's pose replaces its own.)
-                const bool nativeScenePass = context.pass.mainSceneColor || context.pass.water.viewProjection != nullptr;
-                if (nativeScenePass && instanceRef.staticVisionCorpus && instanceRef.highMipVisualPose &&
-                    instanceRef.renderLayer == sandbox::PhysicsSandboxRenderLayer::World) {
-                    const auto &pose = *instanceRef.highMipVisualPose;
-                    chain.push_back(NativeVisualWorldPose(ToMatrix(pose.parentTransform)));
-                    for (const auto &local : pose.localTransforms) chain.push_back(NativeVisualWorldPose(ToMatrix(local)));
-                } else {
-                    chain.push_back(NativeVisualWorldPose(hot.model));
-                }
-                return chain.size() <= 0xffffffu / 12u;
-            };
-            // Then (after the chains) the eye poses of the instances
-            // with specular or terrain uv values the GPU may write (see
-            // eyePosesOf).
-            // Then the bits of the words each block's draws wrote (see
-            // ResidentCommands' blocks).
-            std::size_t chainWords = 0u, eyeWords = 0u, writtenWords = 0u;
-            {
-                std::vector<NativeVisualTransform::Pose> chain;
-                for (std::size_t index = first; index < last; ++index) {
-                    if (resident.firstDraw[index] == ~0u) continue;
-                    if (chainOf(index, chain)) chainWords += chain.size() * 12u;
-                    eyeWords += eyePoseWords(index);
-                }
-                entry.spanWritten.assign(recording.spans.size(), 0u);
-                for (std::size_t span = 0u; span < recording.spans.size(); ++span) {
-                    entry.spanWritten[span] = static_cast<std::uint32_t>(writtenWords);
-                    writtenWords += (recording.spans[span].bytes / 4u + 31u) / 32u;
-                }
-            }
-            const std::size_t drawBytes = std::max<std::size_t>(recording.draws.size(), 1u) * DrawWords * 4u;
-            const vk::RingSpan table = entry.window->Table(drawBytes + (chainWords + eyeWords + writtenWords) * 4u);
-            if (table.data == nullptr) {
-                // No room: recorded again with a larger arena.
-                for (std::size_t index = first; index < last; ++index) resident.firstDraw[index] = ~0u;
-                entry.arenaBytes *= 2u;
-                return false;
-            }
-            {
-                auto *words = reinterpret_cast<std::uint32_t *>(table.data);
-                std::memset(words, 0, recording.draws.size() * DrawWords * 4u);
-                // The instances whose values the GPU may write: visual
-                // coordinates 2 (pose of the camera), values it knows,
-                // every value of theirs in their draws' records but
-                // those of their constant blocks, which every such
-                // instance of a block must give alike (same
-                // requirements and material).
-                std::vector<std::array<std::uint32_t, 3>> spanOwner(recording.spans.size(), {~0u, ~0u, ~0u});
-                std::vector<std::uint32_t> spanOwnerInstance(recording.spans.size(), ~0u);
-                const auto inRecord = [&](const vk::Program &program, const vk::Constant &slot, std::uint32_t bytes) {
-                    if (!slot.Valid()) return ~0u;
-                    for (const vk::RecordCopy &copy : program.RecordCopies()) {
-                        if (slot.offset >= copy.from && slot.offset + bytes <= copy.from + copy.size) {
-                            return copy.to + (slot.offset - copy.from);
-                        }
-                    }
-                    return ~0u;
-                };
-                std::vector<NativeVisualTransform::Pose> chain;
-                std::size_t chainAt = 0u, chainNext = 0u, eyeAt = 0u;
-                bool subVisualFailed = false;
-                const VkDeviceAddress chainAddress = commands
-                        ? commands->Address(entry.window->Buffer(0u), table.offset) + drawBytes : 0u;
-                for (std::size_t index = first; index < last; ++index) {
-                    if (resident.firstDraw[index] == ~0u) continue;
-                    chainAt = chainNext;
-                    const std::size_t scene = sceneOf(index);
-                    const bool hasBox = boxed(*master[index]);
-                    const WorldPacket &packet = (*packets)[scene];
-                    const InstanceReplayInputs &hot = packet.hot;
-                    // Visual coordinates 1: the model's own pose, composed
-                    // on the GPU (not clouds, not the high-mip poses,
-                    // binary32-exact).
-                    const bool ownPose = chainOf(index, chain);
-                    bool gpu = packet.inputs && (hot.visualCoordinates == 2 || ownPose) &&
-                            !hot.preparedSprite && (hot.set & ~(gpuRecordValues | BlockValues)) == 0u &&
-                            (!(hot.set & V::CloudUvRows) || materialCloudUvCaches_.size() > master[index]->materialIndex);
-                    for (std::uint32_t at = 0u; gpu && at < resident.drawCount[index]; ++at) {
-                        const auto &recorded = recording.draws[resident.firstDraw[index] + at];
-                        const auto &span = recording.spans[recording.runs[recorded.run].span];
-                        const vk::Program *records = span.program->Resident();
-                        if (records == nullptr) {
-                            gpu = false;
-                            break;
-                        }
-                        const auto need = [&](std::uint32_t bit, const vk::Constant &slot, std::uint32_t bytes) {
-                            if ((hot.set & bit) != 0u && inRecord(*records, slot, bytes) == ~0u) gpu = false;
-                        };
-                        need(V::VisualProjection, worldProgram_.visualProjectionSlot, 64u);
-                        need(V::FogPlane, worldProgram_.nativeFogPlaneSlot, 16u);
-                        need(V::CloudUvRows, worldProgram_.cloudUvRowsSlot, 16u);
-                        need(V::MaterialAnimation, worldProgram_.materialAnimationSlot, 8u);
-                        need(V::CloudPhase, worldProgram_.cloudPhaseSlot, 4u);
-                        need(V::SlotEye, worldProgram_.vdepEyeVisualSlot, 12u);
-                        need(V::VDepTreeMipMaxZ, worldProgram_.vdepTreeMipMaxZSlot, 4u);
-                        need(V::SubVisual, worldProgram_.subVisualWeightSlot, 4u);
-                        need(V::Specular, worldProgram_.specularEyeVisualSlot, 12u);
-                        need(V::Specular, worldProgram_.specularLightDirectionVisualSlot, 12u);
-                        need(V::Specular, worldProgram_.specularVisualToLightSlot, 44u);
-                        need(V::TerrainUvRows, worldProgram_.terrainUvRowsSlot, 7u * worldProgram_.terrainUvRowsSlot.arrayStride + 16u);
-                        const std::uint32_t spanIndex = recording.runs[recorded.run].span;
-                        auto &owner = spanOwner[spanIndex];
-                        const std::array<std::uint32_t, 3> mine = spanKeyOf(index);
-                        if (spanOwnerInstance[spanIndex] == ~0u) {
-                            owner = mine;
-                            spanOwnerInstance[spanIndex] = static_cast<std::uint32_t>(index);
-                        } else if (owner != mine) {
-                            gpu = false;
-                        }
-                    }
-                    resident.gpuValues[index] = gpu ? 1u : 0u;
-                    // (An animated sub-visual the GPU cannot write: drawn by its
-                    // code, once the range records again.)
-                    if (!gpu && packet.inputs && (hot.set & V::SubVisual) != 0u) {
-                        resident.subVisualBoundary[index] = 1u;
-                        subVisualFailed = true;
-                    }
-                    std::uint32_t subVisualKey = 0u;
-                    std::uint32_t keys[5] = {0u, 0u, 0u, 0u, 0u};
-                    if (gpu) {
-                        const InstanceDynamics &in = *packet.inputs;
-                        std::lock_guard<std::mutex> lock(resident.keysMutex);
-                        const auto intern = [](auto &list, const auto &value) {
-                            const auto found = std::find(list.begin(), list.end(), value);
-                            if (found != list.end()) return static_cast<std::uint32_t>(found - list.begin());
-                            list.push_back(value);
-                            return static_cast<std::uint32_t>(list.size() - 1u);
-                        };
-                        keys[0] = intern(resident.requirementKeys, hot.requirements);
-                        keys[1] = intern(resident.animationKeys, std::pair<float, int>{hot.signPeriod, hot.materialMode == 59 ? 1 : 0});
-                        keys[2] = intern(resident.farKeys, master[index]->lodFarDistance);
-                        keys[3] = in.coastRoadCloudPhase ? 1u : 0u;
-                        if ((hot.set & V::CloudUvRows) != 0u) keys[4] = intern(resident.cloudUvKeys, master[index]->materialIndex);
-                        if ((hot.set & V::SubVisual) != 0u) {
-                            const auto &sub = in.subVisual;
-                            subVisualKey = intern(resident.subVisualKeys,
-                                                  std::array<float, 4>{sub.initialPhase, sub.period,
-                                                                       static_cast<float>(sub.frames),
-                                                                       static_cast<float>(sub.vertices)});
-                        }
-                        resident.valueKeys[index] = {keys[0], keys[1], keys[2], keys[3]};
-                    }
-                    if (gpu && ownPose) {
-                        std::memcpy(words + recording.draws.size() * DrawWords + chainAt, chain.data(), chain.size() * 48u);
-                        chainNext = chainAt + chain.size() * 12u;
-                    }
-                    const std::size_t eyes = eyePoseWords(index);
-                    const std::size_t eyeFirst = eyeAt;
-                    if (eyes != 0u) {
-                        eyePosesOf(index, words + recording.draws.size() * DrawWords + chainWords + eyeAt);
-                        eyeAt += eyes;
-                    }
-                    for (std::uint32_t at = 0u; at < resident.drawCount[index]; ++at) {
-                        const std::uint32_t draw = resident.firstDraw[index] + at;
-                        const auto &recorded = recording.draws[draw];
-                        std::uint32_t *out = words + draw * DrawWords;
-                        out[0] = static_cast<std::uint32_t>(index);
-                        out[1] = recorded.count;
-                        out[2] = recorded.first;
-                        std::memcpy(&out[3], &recorded.vertexOffset, 4u);
-                        if (gpu) {
-                            const InstanceDynamics &in = *packet.inputs;
-                            out[4] = ownPose ? 3u | static_cast<std::uint32_t>(chain.size() << 8u) : 1u;
-                            if (ownPose) {
-                                const VkDeviceAddress address = chainAddress + 4u * chainAt;
-                                out[10] = static_cast<std::uint32_t>(address);
-                                out[11] = static_cast<std::uint32_t>(address >> 32u);
-                            }
-                            if (eyes != 0u) {
-                                const VkDeviceAddress address = chainAddress + 4u * (chainWords + eyeFirst);
-                                out[40] = static_cast<std::uint32_t>(address);
-                                out[41] = static_cast<std::uint32_t>(address >> 32u);
-                            }
-                            out[5] = keys[0];
-                            out[6] = keys[1];
-                            out[7] = keys[2];
-                            out[8] = keys[3];
-                            out[9] = keys[4];
-                            std::memcpy(&out[12], glm::value_ptr(in.inverseModel), 64u);
-                            std::memcpy(&out[28], in.cloudWorld.data(), 48u);
-                            out[52] = hot.set;
-                            if ((hot.set & V::SubVisual) != 0u) {
-                                // Its vertex offset at frame 0 (the
-                                // recording's is the capture's frame).
-                                const auto &sub = in.subVisual;
-                                out[4] |= 16u;
-                                out[53] = subVisualKey;
-                                const std::int32_t frameZero = recorded.vertexOffset -
-                                        static_cast<std::int32_t>(sub.capturedFrame * sub.vertices);
-                                std::memcpy(&out[54], &frameZero, 4u);
-                            }
-                        }
-                        auto &bounds = entry.runBounds[recorded.run];
-                        if (!hasBox) {
-                            entry.runAlways[recorded.run] = 1u;
-                            continue;
-                        }
-                        const InstanceFrustumBox &box = instanceFrustumBoxes_[scene];
-                        for (unsigned axis = 0u; axis < 3u; ++axis) {
-                            bounds[axis] = std::min(bounds[axis], box.center[axis] - box.half[axis]);
-                            bounds[3u + axis] = std::max(bounds[3u + axis], box.center[axis] + box.half[axis]);
-                        }
-                    }
-                }
-                // The blocks' keys.
-                entry.spanKey.assign(recording.spans.size(), ~0u);
-                {
-                    std::lock_guard<std::mutex> lock(resident.keysMutex);
-                    for (std::size_t span = 0u; span < recording.spans.size(); ++span) {
-                        if (spanOwnerInstance[span] == ~0u) continue;
-                        const auto found = std::find(resident.spanKeys.begin(), resident.spanKeys.end(), spanOwner[span]);
-                        if (found != resident.spanKeys.end()) {
-                            // (An instance of the key recorded now gives its values.)
-                            entry.spanKey[span] = static_cast<std::uint32_t>(found - resident.spanKeys.begin());
-                            resident.spanKeyInstance[entry.spanKey[span]] = spanOwnerInstance[span];
-                            continue;
-                        }
-                        resident.spanKeys.push_back(spanOwner[span]);
-                        resident.spanKeyInstance.push_back(spanOwnerInstance[span]);
-                        entry.spanKey[span] = static_cast<std::uint32_t>(resident.spanKeys.size() - 1u);
-                    }
-                }
-                {
-                    std::uint32_t *bits = words + recording.draws.size() * DrawWords + chainWords + eyeWords;
-                    std::memset(bits, 0, writtenWords * 4u);
-                    for (std::size_t span = 0u; span < recording.spans.size(); ++span) {
-                        const auto &written = recording.spans[span].written;
-                        const std::uint32_t spanWords = recording.spans[span].bytes / 4u;
-                        for (std::uint32_t word = 0u; word < spanWords; ++word) {
-                            if (word / 64u < written.size() && (written[word / 64u] >> (word % 64u) & 1u) != 0u) {
-                                bits[entry.spanWritten[span] + word / 32u] |= 1u << (word % 32u);
-                            }
-                        }
-                    }
-                }
-                entry.window->Flush(0u);
-                entry.drawTable = commands
-                        ? commands->Address(entry.window->Buffer(0u), table.offset) : 0u;
-                entry.writtenTable = commands
-                        ? chainAddress + 4u * (chainWords + eyeWords) : 0u;
-                if (subVisualFailed) return false;
-            }
-        }
-        return true;
-    };
     // The recorded instances' per-frame record words, in slices.
-    const std::uint64_t frameNumber = gpu_->Vulkan().Current()->Number();
-    if (resident.verify.frame != ~std::uint64_t(0) && resident.verify.frame + vk::FramesInFlight <= frameNumber) {
-        auto &verify = resident.verify;
-        const std::uint32_t *checks = commands->Checks(verify.slot, verify.tested.size());
-        if (checks != nullptr && verify.frame + vk::FramesInFlight == frameNumber && verify.tested.size() == master.size()) {
+    win.frameNumber = gpu_->Vulkan().Current()->Number();
+    if (win.resident.verify.frame != ~std::uint64_t(0) && win.resident.verify.frame + vk::FramesInFlight <= win.frameNumber) {
+        auto &verify = win.resident.verify;
+        const std::uint32_t *checks = win.commands->Checks(verify.slot, verify.tested.size());
+        if (checks != nullptr && verify.frame + vk::FramesInFlight == win.frameNumber && verify.tested.size() == win.master.size()) {
             std::size_t tested = 0u, testDiffers = 0u, notInside = 0u, notVisible = 0u, records = 0u, recordDiffers = 0u;
             int shown = 0;
-            for (std::size_t index = 0u; index < master.size(); ++index) {
+            for (std::size_t index = 0u; index < win.master.size(); ++index) {
                 const std::uint32_t found = checks[index];
                 if ((found & 1u) == 0u) continue;
                 ++tested;
                 if (((found >> 1u) & 1u) != verify.tested[index]) {
                     ++testDiffers;
                     if (shown++ < 8) {
-                        const auto &instance = *master[index];
-                        const std::size_t scene = sceneOf(index);
-                        const InstanceHot *hot = context.visibility.Entry(instance);
+                        const auto &instance = *win.master[index];
+                        const std::size_t scene = ResidentPacketScene(win, index);
+                        const InstanceHot *hot = win.context.visibility.Entry(instance);
                         std::fprintf(stderr, "resident verify: entry %zu (scene %zu): GPU tests %u, CPU %u "
                                              "(now: eligible %d visible %d hot %d vehicle %d cloud %d layer %d static %d "
                                              "leaf %d planes %d branch %d box kind %d)\n", index,
-                                     scene, (found >> 1u) & 1u, verify.tested[index], (int)context.visibility.DrawEligible(instance),
-                                     (int)visibleButBox(instance), hot ? (int)hot->flags : -1, (int)instance.dynamicVehicle,
+                                     scene, (found >> 1u) & 1u, verify.tested[index], (int)win.context.visibility.DrawEligible(instance),
+                                     (int)win.visibleButBox(instance), hot ? (int)hot->flags : -1, (int)instance.dynamicVehicle,
                                      (int)instance.dynamicCloud, (int)instance.renderLayer, (int)instance.staticVisionCorpus,
                                      (int)instance.highMipLeaf.has_value(),
-                                     planeVisibility && planeVisibility->size() > scene ? (int)(*planeVisibility)[scene] : -1,
-                                     branchRejected && branchRejected->size() > scene ? (int)(*branchRejected)[scene] : -1,
+                                     win.planeVisibility && win.planeVisibility->size() > scene ? (int)(*win.planeVisibility)[scene] : -1,
+                                     win.branchRejected && win.branchRejected->size() > scene ? (int)(*win.branchRejected)[scene] : -1,
                                      scene < instanceFrustumBoxes_.size() ? (int)instanceFrustumBoxes_[scene].kind : -1);
                     }
                 }
@@ -1232,7 +1375,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                     std::memcpy(&fa, &a, 4u);
                     std::memcpy(&fb, &b, 4u);
                     std::fprintf(stderr, "resident verify: entry %u (scene %zu) record word %u: GPU %08x (%.9g) CPU %08x (%.9g)\n",
-                                 record.master, sceneOf(record.master), word, a, fa, b, fb);
+                                 record.master, ResidentPacketScene(win, record.master), word, a, fa, b, fb);
                 }
             }
             std::fprintf(stderr, "resident verify: frame %llu: %zu tested (%zu differ, %zu visible not inside, "
@@ -1245,194 +1388,79 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         }
         verify.frame = ~std::uint64_t(0);
     }
-    const bool verifyNow = residentVerify > 0 && gpuCommands &&
-            resident.verify.frame == ~std::uint64_t(0) && frameNumber % static_cast<std::uint64_t>(residentVerify) == 0u;
-    // (Each value's words marked written, for device arenas.)
-    const auto writeSpanValues = [&](const vk::ResidentWindow &window, std::uint32_t slot,
-                                     const vk::ResidentRecording::Span &span, const ResidentSpanValues &values) {
-        vk::RecordWriter block(window.Data(slot) + span.offset, span.bytes);
-        const auto touch = [&](const vk::Constant &field, std::uint32_t bytes) {
-            if (!field.Valid() || field.offset >= span.bytes) return;
-            window.Touch(slot, span.offset + field.offset, std::min<std::uint32_t>(bytes, span.bytes - field.offset));
-        };
-        const auto rows = [](const vk::Constant &field, std::uint32_t count) {
-            return (count - 1u) * std::max(field.arrayStride, 16u) + 16u;
-        };
-        using V = WorldDynamicValues;
-        if ((values.set & V::CameraPosition) != 0u) {
-            block.SetFloats(worldProgram_.cameraPositionSlot, values.cameraPosition.data(), 3u, 1);
-            touch(worldProgram_.cameraPositionSlot, 12u);
-        }
-        if ((values.set & V::WaterReflectionProjection) != 0u) {
-            block.SetFloats(worldProgram_.waterReflectionProjectionSlot, values.waterReflection.data(), 4u, 3);
-            touch(worldProgram_.waterReflectionProjectionSlot, rows(worldProgram_.waterReflectionProjectionSlot, 3u));
-        }
-        if ((values.set & V::WaterRefractionProjection) != 0u) {
-            block.SetFloats(worldProgram_.waterRefractionProjectionSlot, values.waterRefraction.data(), 4u, 3);
-            touch(worldProgram_.waterRefractionProjectionSlot, rows(worldProgram_.waterRefractionProjectionSlot, 3u));
-        }
-        if ((values.set & V::ViewProjection) != 0u) {
-            block.SetMatrix4(worldProgram_.viewProjectionSlot, values.viewProjection.data(), 1, false);
-            touch(worldProgram_.viewProjectionSlot, 3u * std::max(worldProgram_.viewProjectionSlot.matrixStride, 16u) + 16u);
-        }
-        if ((values.set & V::TunnelEye) != 0u) {
-            block.SetFloats(worldProgram_.tunnelEyeVisualSlot, values.tunnelEye.data(), 3u, 1);
-            touch(worldProgram_.tunnelEyeVisualSlot, 12u);
-        }
-        if ((values.set & V::VDepViewProjection) != 0u) {
-            block.SetMatrix4(worldProgram_.vdepViewProjectionSlot, values.vdepViewProjection.data(), 1, false);
-            touch(worldProgram_.vdepViewProjectionSlot, 3u * std::max(worldProgram_.vdepViewProjectionSlot.matrixStride, 16u) + 16u);
-        }
-    };
-    const auto spanValuesOf = [](const WorldDynamicValues &values, ResidentSpanValues &out) {
-        using V = WorldDynamicValues;
-        out = {};
-        out.set = values.set & (V::CameraPosition | V::WaterReflectionProjection | V::WaterRefractionProjection |
-                                V::ViewProjection | V::TunnelEye | V::VDepViewProjection);
-        if ((out.set & V::CameraPosition) != 0u) out.cameraPosition = values.cameraPosition;
-        if ((out.set & V::WaterReflectionProjection) != 0u) out.waterReflection = values.waterReflectionProjection;
-        if ((out.set & V::WaterRefractionProjection) != 0u) out.waterRefraction = values.waterRefractionProjection;
-        if ((out.set & V::ViewProjection) != 0u) out.viewProjection = values.viewProjection;
-        if ((out.set & V::TunnelEye) != 0u) out.tunnelEye = values.tunnelEye;
-        if ((out.set & V::VDepViewProjection) != 0u) out.vdepViewProjection = values.vdepViewProjection;
-    };
-    // An instance's per-frame values as the CPU writes them (records of
-    // the instances it poses; constant blocks of those whose blocks no
-    // key wrote this frame).
-    const auto instanceDynamics = [&](std::size_t index, WorldDynamicValues &values) {
-        if (kept[index] != 2u || fromRecording[index / ResidentRangeInstances] == 0u) return;
-        if (gpuCommands && !candidate(index)) return;
-        const std::size_t scene = sceneOf(index);
-        if (resident.firstDraw[index] == ~0u) return;
-        // (With the GPU's tests, the CPU's own instances pass them here
-        // first, as the GPU will.)
-        if (gpuTests && resident.gpuValues[index] == 0u &&
-            !(visibleButBox(*master[index]) && context.visibility.DrawEligible(*master[index]))) {
-            return;
-        }
-        const bool posedByGpu = gpuCommands && resident.gpuValues[index] != 0u;
-        if (posedByGpu) {
-            // The GPU writes its records; the CPU only its blocks'
-            // values, once a frame per block.
-            auto &entry = resident.ranges[index / ResidentRangeInstances];
-            const auto &recording = entry.window->Recording(0u);
-            bool blocksDone = entry.spanFrame.size() == recording.spans.size();
-            for (std::uint32_t at = 0u; blocksDone && at < resident.drawCount[index]; ++at) {
-                const auto &recorded = recording.draws[resident.firstDraw[index] + at];
-                blocksDone = entry.spanFrame[recording.runs[recorded.run].span] == frameNumber;
-            }
-            if (blocksDone) return;
-        }
-        const WorldPacket &packet = (*packets)[scene];
-        if (!EvaluateInstanceDynamics(context, packet, values)) {
-            markUnfit(index);
-            return;
-        }
-        vk::ResidentWindow &window = *resident.ranges[index / ResidentRangeInstances].window;
-        const std::uint32_t slot = window.Slot();
-        std::byte *const data = window.Data(slot);
-        const auto &recording = window.Recording(slot);
-        std::uint32_t draw = resident.firstDraw[index];
-        for (const auto &captureDraw : packet.draws) {
-            if (captureDraw.end) continue;
-            const auto &recorded = recording.draws[draw++];
-            const auto &run = recording.runs[recorded.run];
-            const std::size_t recordAt = run.records + static_cast<std::size_t>(recorded.index) * run.recordBytes;
-            vk::RecordWriter writer(captureDraw.state->program->Resident()->RecordCopies(), data + recordAt);
-            ApplyInstanceDynamics(writer, values);
-            window.Touch(slot, recordAt, run.recordBytes);
-            // The values the same for a run's instances, in its
-            // constant block: written by the first instance drawn
-            // this frame; the others must have the same, else the
-            // range records again (its runs break where they differ).
-            ResidentSpanValues spanValues;
-            spanValuesOf(values, spanValues);
-            auto &entry = resident.ranges[index / ResidentRangeInstances];
-            if (entry.spanFrame.size() != recording.spans.size()) {
-                entry.spanFrame.assign(recording.spans.size(), ~std::uint64_t(0));
-                entry.spanValues.resize(recording.spans.size());
-            }
-            if (entry.spanFrame[run.span] == frameNumber) {
-                if (std::memcmp(&entry.spanValues[run.span], &spanValues, sizeof spanValues) != 0) {
-                    entry.spanMismatch = true;
-                }
-                continue;
-            }
-            entry.spanFrame[run.span] = frameNumber;
-            entry.spanValues[run.span] = spanValues;
-            writeSpanValues(window, slot, recording.spans[run.span], spanValues);
-        }
-    };
-    // This frame: the ranges whose recording does not cover what they
-    // draw now capture what they lack and record, then the recorded
-    // instances' values are made; until every range draws from its
-    // recording. Instances of the window without a packet are captured
-    // ahead too (as drawn at their level of detail), a share per frame:
-    // so that what comes into view is mostly captured already.
-    const std::size_t ranges = resident.ranges.size();
-    std::vector<std::size_t> &toRecord = resident.toRecord;
-    std::vector<std::size_t> &pending = resident.pending;
-    std::size_t recordedNow = 0u, rangesDrawn = 0u;
-    auto dt2 = std::chrono::steady_clock::now(), dt3 = dt2;
+    win.verifyNow = residentVerify > 0 && win.gpuCommands &&
+            win.resident.verify.frame == ~std::uint64_t(0) && win.frameNumber % static_cast<std::uint64_t>(residentVerify) == 0u;
+}
+
+// This frame: the ranges whose recording does not cover what they
+// draw now capture what they lack and record, then the recorded
+// instances' values are made; until every range draws from its
+// recording. Instances of the window without a packet are captured
+// ahead too (as drawn at their level of detail), a share per frame:
+// so that what comes into view is mostly captured already.
+void Renderer::RecordResidentRanges(ResidentWindowRun &win) {
+    win.ranges = win.resident.ranges.size();
+    win.dt2 = std::chrono::steady_clock::now();
+    win.dt3 = win.dt2;
     constexpr int ResidentPasses = 4;
     for (int pass = 0;; ++pass) {
-        unfit.store(false, std::memory_order_relaxed);
-        capturesNow = packetCaptures_.load(std::memory_order_relaxed);
+        win.unfit.store(false, std::memory_order_relaxed);
+        win.capturesNow = capture_.packetCaptures.load(std::memory_order_relaxed);
         const auto recordStarted = std::chrono::steady_clock::now();
-        fromRecording.assign(ranges, 0u);
-        toRecord.clear();
-        for (std::size_t range = 0u; range < ranges; ++range) {
-            if (!covered(range)) {
-                toRecord.push_back(range);
+        win.resident.fromRecording.assign(win.ranges, 0u);
+        win.resident.toRecord.clear();
+        for (std::size_t range = 0u; range < win.ranges; ++range) {
+            if (!ResidentRangeCovered(win, range)) {
+                win.resident.toRecord.push_back(range);
                 continue;
             }
-            fromRecording[range] = 1u;
+            win.resident.fromRecording[range] = 1u;
             // Pipelines replaced by their optimized links: the recording
             // takes them (its bundles record again).
-            auto &entry = resident.ranges[range];
-            if (entry.linked != linked) {
+            auto &entry = win.resident.ranges[range];
+            if (entry.linked != win.linked) {
                 entry.window->Relink(gpu_->Vulkan().GetPipelines());
-                entry.linked = linked;
+                entry.linked = win.linked;
             }
         }
-        pending.clear();
-        for (const std::size_t range : toRecord) {
+        win.resident.pending.clear();
+        for (const std::size_t range : win.resident.toRecord) {
             const std::size_t first = range * ResidentRangeInstances;
-            const std::size_t last = std::min(master.size(), first + ResidentRangeInstances);
+            const std::size_t last = std::min(win.master.size(), first + ResidentRangeInstances);
             for (std::size_t index = first; index < last; ++index) {
-                if (toCapture(index)) pending.push_back(index);
+                if (ResidentToCapture(win, index)) win.resident.pending.push_back(index);
             }
         }
         if (pass == 0) {
             // (Once every instance was captured, only a reset or a
             // packet no longer fitting starts these again.)
             std::size_t ahead = 0u;
-            for (std::size_t index = resident.allCaptured ? master.size() : 0u;
-                 index < master.size() && ahead < ResidentCapturesPerFrame; ++index) {
-                if (fromRecording[index / ResidentRangeInstances] != 0u && toCapture(index)) {
-                    pending.push_back(index);
+            for (std::size_t index = win.resident.allCaptured ? win.master.size() : 0u;
+                 index < win.master.size() && ahead < ResidentCapturesPerFrame; ++index) {
+                if (win.resident.fromRecording[index / ResidentRangeInstances] != 0u && ResidentToCapture(win, index)) {
+                    win.resident.pending.push_back(index);
                     ++ahead;
                 }
             }
-            if (ahead == 0u) resident.allCaptured = true;
+            if (ahead == 0u) win.resident.allCaptured = true;
         }
-        if (!pending.empty()) {
-            beginWork();
-            if (!resident.scratch) resident.scratch = std::make_unique<vk::CaptureScratch>(*gpu_);
-            main.RecordInto(nullptr);
+        if (!win.resident.pending.empty()) {
+            BeginResidentWork(win);
+            if (!win.resident.scratch) win.resident.scratch = std::make_unique<vk::CaptureScratch>(*gpu_);
+            win.main.RecordInto(nullptr);
             // (On the workers, as drawInstancesAfter captures: those left
             // to the frame thread are not captured.)
-            context.scheduler.Chunks(pending.size(), 256u, [&](std::size_t, std::size_t first, std::size_t last) {
+            win.context.scheduler.Chunks(win.resident.pending.size(), 256u, [&](std::size_t, std::size_t first, std::size_t last) {
                 vk::DrawState &ds = gpu_->Worker(vk::Context::ThreadSlot());
-                ds.CopyStateFrom(main);
-                ds.RecordInto(&resident.scratch->Begin());
+                ds.CopyStateFrom(win.main);
+                ds.RecordInto(&win.resident.scratch->Begin());
                 BindStreams(ds, true);
                 ds.Batch(InstanceRecording::WorldBatching());
                 captureAnyLevel = true;
                 for (std::size_t at = first; at < last; ++at) {
-                    const std::size_t index = pending[at];
-                    WorldPacket &packet = (*packets)[sceneOf(index)];
-                    CapturePacket(context, packet, *master[index], ds);
+                    const std::size_t index = win.resident.pending[at];
+                    WorldPacket &packet = (*win.packets)[ResidentPacketScene(win, index)];
+                    CapturePacket(win.context, packet, *win.master[index], ds);
                 }
                 captureAnyLevel = false;
                 ds.Batch(false);
@@ -1440,60 +1468,60 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 ds.RecordInto(nullptr);
             });
         }
-        if (!toRecord.empty()) {
-            beginWork();
-            main.RecordInto(nullptr);
-            for (const std::size_t range : toRecord) {
-                auto &entry = resident.ranges[range];
-                if (!entry.window) entry.window = std::make_unique<vk::ResidentWindow>(*gpu_, deviceArenas);
+        if (!win.resident.toRecord.empty()) {
+            BeginResidentWork(win);
+            win.main.RecordInto(nullptr);
+            for (const std::size_t range : win.resident.toRecord) {
+                auto &entry = win.resident.ranges[range];
+                if (!entry.window) entry.window = std::make_unique<vk::ResidentWindow>(*gpu_, win.deviceArenas);
                 entry.window->Clear();
-                entry.window->RunPerDraw(order != nullptr);
+                entry.window->RunPerDraw(win.order != nullptr);
             }
             // (Recordings out of room record again at once, with twice
             // the room.)
-            std::vector<std::uint8_t> &recorded = resident.recorded;
-            std::vector<std::size_t> &recording = resident.recording;
-            recording = toRecord;
+            std::vector<std::uint8_t> &recorded = win.resident.recorded;
+            std::vector<std::size_t> &recording = win.resident.recording;
+            recording = win.resident.toRecord;
             while (!recording.empty()) {
                 recorded.assign(recording.size(), 0u);
-                context.scheduler.Chunks(recording.size(), 1u, [&](std::size_t, std::size_t first, std::size_t last) {
-                    for (std::size_t at = first; at < last; ++at) recorded[at] = record(recording[at]) ? 1u : 0u;
+                win.context.scheduler.Chunks(recording.size(), 1u, [&](std::size_t, std::size_t first, std::size_t last) {
+                    for (std::size_t at = first; at < last; ++at) recorded[at] = RecordResidentRange(win, recording[at]) ? 1u : 0u;
                 });
                 std::size_t full = 0u;
                 for (std::size_t at = 0u; at < recording.size(); ++at) {
                     const std::size_t range = recording[at];
-                    vk::ResidentWindow &window = *resident.ranges[range].window;
-                    ++resident.builds;
-                    ++recordedNow;
+                    vk::ResidentWindow &window = *win.resident.ranges[range].window;
+                    ++win.resident.builds;
+                    ++win.recordedNow;
                     const bool again = recorded[at] == 0u && window.Full();
                     if (recorded[at] == 0u) window.Clear();
                     if (again) recording[full++] = range;
-                    fromRecording[range] = recorded[at] != 0u && covered(range) ? 1u : 0u;
+                    win.resident.fromRecording[range] = recorded[at] != 0u && ResidentRangeCovered(win, range) ? 1u : 0u;
                 }
                 recording.resize(full);
             }
         }
-        rangesDrawn = 0u;
-        for (std::size_t range = 0u; range < ranges; ++range) rangesDrawn += fromRecording[range];
-        if (residentStats && (!toRecord.empty() || rangesDrawn != ranges)) {
+        win.rangesDrawn = 0u;
+        for (std::size_t range = 0u; range < win.ranges; ++range) win.rangesDrawn += win.resident.fromRecording[range];
+        if (residentStats && (!win.resident.toRecord.empty() || win.rangesDrawn != win.ranges)) {
             std::fprintf(stderr, "resident: frame %llu pass %d: %zu ranges, %zu captured, %zu recorded (%.1f ms), "
                                  "%zu not covered\n",
-                         static_cast<unsigned long long>(frameNumber), pass, ranges, pending.size(), toRecord.size(),
+                         static_cast<unsigned long long>(win.frameNumber), pass, win.ranges, win.resident.pending.size(), win.resident.toRecord.size(),
                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - recordStarted).count(),
-                         ranges - rangesDrawn);
+                         win.ranges - win.rangesDrawn);
         }
-        dt2 = std::chrono::steady_clock::now();
+        win.dt2 = std::chrono::steady_clock::now();
         // GPU-written commands: the runs that may draw (their instances'
         // bounds near the view; any run with an instance without a box).
-        if (gpuCommands) {
-            context.scheduler.Chunks(ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
+        if (win.gpuCommands) {
+            win.context.scheduler.Chunks(win.ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
                 for (std::size_t range = firstRange; range < lastRange; ++range) {
-                    if (fromRecording[range] == 0u) continue;
-                    auto &entry = resident.ranges[range];
+                    if (win.resident.fromRecording[range] == 0u) continue;
+                    auto &entry = win.resident.ranges[range];
                     const std::size_t runCount = entry.runBounds.size();
                     entry.mayDraw.assign(runCount, 0u);
                     for (std::size_t run = 0u; run < runCount; ++run) {
-                        bool may = entry.runAlways[run] != 0u || planes == nullptr;
+                        bool may = entry.runAlways[run] != 0u || win.planes == nullptr;
                         const auto &bounds = entry.runBounds[run];
                         if (!may && bounds[0] <= bounds[3]) {
                             const glm::vec3 center((bounds[0] + bounds[3]) * 0.5f, (bounds[1] + bounds[4]) * 0.5f,
@@ -1501,7 +1529,7 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                             const glm::vec3 half((bounds[3] - bounds[0]) * 0.5f, (bounds[4] - bounds[1]) * 0.5f,
                                                  (bounds[5] - bounds[2]) * 0.5f);
                             may = true;
-                            for (const glm::vec4 &plane : *planes) {
+                            for (const glm::vec4 &plane : *win.planes) {
                                 const glm::vec3 normal(plane);
                                 if (glm::dot(normal, center) + plane.w + glm::dot(glm::abs(normal), half) <
                                     -ResidentRunMargin) {
@@ -1515,32 +1543,32 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 }
             });
         }
-        dt3 = std::chrono::steady_clock::now();
-        if (gpuCommands) {
+        win.dt3 = std::chrono::steady_clock::now();
+        if (win.gpuCommands) {
             // The blocks of instances whose values the GPU writes: their
             // values once per key, which the GPU writes into every block
             // of the key that may draw (blockValues).
-            const std::size_t keys = resident.spanKeys.size();
-            resident.spanKeyValues.resize(keys);
-            resident.spanKeyValid.assign(keys, 0u);
-            context.scheduler.Chunks(keys, 64u, [&](std::size_t, std::size_t first, std::size_t last) {
+            const std::size_t keys = win.resident.spanKeys.size();
+            win.resident.spanKeyValues.resize(keys);
+            win.resident.spanKeyValid.assign(keys, 0u);
+            win.context.scheduler.Chunks(keys, 64u, [&](std::size_t, std::size_t first, std::size_t last) {
                 WorldDynamicValues values;
                 for (std::size_t key = first; key < last; ++key) {
-                    const std::uint32_t index = resident.spanKeyInstance[key];
+                    const std::uint32_t index = win.resident.spanKeyInstance[key];
                     if (index == ~0u) continue;
-                    const WorldPacket &packet = (*packets)[sceneOf(index)];
-                    if (!packet.valid || !packet.inputs || !EvaluateInstanceDynamics(context, packet, values)) continue;
-                    spanValuesOf(values, resident.spanKeyValues[key]);
-                    resident.spanKeyValid[key] = 1u;
+                    const WorldPacket &packet = (*win.packets)[ResidentPacketScene(win, index)];
+                    if (!packet.valid || !packet.inputs || !EvaluateInstanceDynamics(win.context, packet, values)) continue;
+                    ResidentSpanValuesOf(values, win.resident.spanKeyValues[key]);
+                    win.resident.spanKeyValid[key] = 1u;
                 }
             });
             for (std::size_t key = 0u; key < keys; ++key) {
-                if (resident.spanKeyValid[key] == 0u && resident.spanKeyInstance[key] != ~0u) unfitKey(key);
+                if (win.resident.spanKeyValid[key] == 0u && win.resident.spanKeyInstance[key] != ~0u) MarkResidentKeyUnfit(win, key);
             }
-            context.scheduler.Chunks(ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
+            win.context.scheduler.Chunks(win.ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
                 for (std::size_t range = firstRange; range < lastRange; ++range) {
-                    if (fromRecording[range] == 0u) continue;
-                    auto &entry = resident.ranges[range];
+                    if (win.resident.fromRecording[range] == 0u) continue;
+                    auto &entry = win.resident.ranges[range];
                     vk::ResidentWindow &window = *entry.window;
                     const std::uint32_t slot = window.Slot();
                     const auto &recording = window.Recording(slot);
@@ -1557,11 +1585,11 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                     }
                     for (std::size_t span = 0u; span < entry.spanKey.size() && span < recording.spans.size(); ++span) {
                         const std::uint32_t key = entry.spanKey[span];
-                        if (key == ~0u || resident.spanKeyValid[key] == 0u || drawing[span] == 0u) continue;
+                        if (key == ~0u || win.resident.spanKeyValid[key] == 0u || drawing[span] == 0u) continue;
                         // (Written by the GPU, see blockValues: noted for
                         // the CPU's instances of the block.)
-                        entry.spanFrame[span] = frameNumber;
-                        entry.spanValues[span] = resident.spanKeyValues[key];
+                        entry.spanFrame[span] = win.frameNumber;
+                        entry.spanValues[span] = win.resident.spanKeyValues[key];
                     }
                 }
             });
@@ -1569,23 +1597,23 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         // The frame's values by key for the GPU (before the CPU writes the
         // others' records: an instance the GPU cannot pose this frame is the
         // CPU's).
-        if (gpuCommands) {
+        if (win.gpuCommands) {
             {
                 const std::uint32_t requirementBase = 40u;
-                const std::uint32_t animationBase = requirementBase + 37u * static_cast<std::uint32_t>(resident.requirementKeys.size());
-                const std::uint32_t farBase = animationBase + 2u * static_cast<std::uint32_t>(resident.animationKeys.size());
-                const std::uint32_t uvBase = farBase + static_cast<std::uint32_t>(resident.farKeys.size());
-                const std::uint32_t subVisualBase = uvBase + 6u * static_cast<std::uint32_t>(resident.cloudUvKeys.size());
-                const std::uint32_t total = subVisualBase + 2u * static_cast<std::uint32_t>(resident.subVisualKeys.size());
+                const std::uint32_t animationBase = requirementBase + 37u * static_cast<std::uint32_t>(win.resident.requirementKeys.size());
+                const std::uint32_t farBase = animationBase + 2u * static_cast<std::uint32_t>(win.resident.animationKeys.size());
+                const std::uint32_t uvBase = farBase + static_cast<std::uint32_t>(win.resident.farKeys.size());
+                const std::uint32_t subVisualBase = uvBase + 6u * static_cast<std::uint32_t>(win.resident.cloudUvKeys.size());
+                const std::uint32_t total = subVisualBase + 2u * static_cast<std::uint32_t>(win.resident.subVisualKeys.size());
                 vk::Frame &frame = *gpu_->Vulkan().Current();
                 const vk::RingSpan span = frame.Data().Allocate(4u * std::max<std::uint32_t>(total, 1u), 16u);
                 auto *words = reinterpret_cast<std::uint32_t *>(span.data);
                 auto *floats = reinterpret_cast<float *>(span.data);
                 std::memset(words, 0, 4u * total);
-                std::memcpy(floats + 37, glm::value_ptr(windowEye), 12u);
-                floats[0] = context.camera.position.x;
-                floats[1] = context.camera.position.y;
-                floats[2] = context.camera.position.z;
+                std::memcpy(floats + 37, glm::value_ptr(win.windowEye), 12u);
+                floats[0] = win.context.camera.position.x;
+                floats[1] = win.context.camera.position.y;
+                floats[2] = win.context.camera.position.z;
                 // As NativeProjectedCloudUvRows's basis.
                 const float inverseSqrt2 = 1.0f / std::sqrt(2.0f);
                 const float inverseSqrt6 = 1.0f / std::sqrt(6.0f);
@@ -1594,13 +1622,13 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 std::memcpy(floats + 4, basis, sizeof basis);
                 // The camera's pose and the fog's range, for the instances
                 // posed on the GPU (NativeVisualClipMatrix, NativeWorldFogPlane).
-                const NativeVisualTransform::Pose viewPose = NativeVisualViewPose(windowView);
+                const NativeVisualTransform::Pose viewPose = NativeVisualViewPose(win.windowView);
                 std::memcpy(floats + 22, viewPose.data(), 48u);
                 floats[34] = static_cast<float>(NativeFloat::Divide(1.0,
-                        NativeFloat::Add(context.fog.end, -static_cast<double>(context.fog.start))));
-                floats[35] = context.fog.end;
-                for (std::size_t key = 0u; key < resident.requirementKeys.size(); ++key) {
-                    const auto applied = NativeShaderProjection::ApplyDepth(windowProjection, resident.requirementKeys[key]);
+                        NativeFloat::Add(win.context.fog.end, -static_cast<double>(win.context.fog.start))));
+                floats[35] = win.context.fog.end;
+                for (std::size_t key = 0u; key < win.resident.requirementKeys.size(); ++key) {
+                    const auto applied = NativeShaderProjection::ApplyDepth(win.windowProjection, win.resident.requirementKeys[key]);
                     std::memcpy(floats + requirementBase + 37u * key + 20u, applied.data(), 64u);
                 }
                 words[18] = requirementBase;
@@ -1609,46 +1637,46 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 words[21] = uvBase;
                 // The keys' values, as evaluateInstanceDynamics computes them
                 // (the window's view and projection).
-                for (std::size_t key = 0u; key < resident.requirementKeys.size(); ++key) {
-                    const glm::mat4 clip = NativeVisualClipMatrix(windowProjection, NativeVisualViewPose(windowView),
-                                                                  resident.requirementKeys[key]);
+                for (std::size_t key = 0u; key < win.resident.requirementKeys.size(); ++key) {
+                    const glm::mat4 clip = NativeVisualClipMatrix(win.windowProjection, NativeVisualViewPose(win.windowView),
+                                                                  win.resident.requirementKeys[key]);
                     std::memcpy(floats + requirementBase + 37u * key, glm::value_ptr(clip), 64u);
                     const auto fog = NativeWorldFogPlane({clip[0][3], clip[1][3], clip[2][3], clip[3][3]},
-                                                         context.fog.start, context.fog.end);
+                                                         win.context.fog.start, win.context.fog.end);
                     std::memcpy(floats + requirementBase + 37u * key + 16u, fog.data(), 16u);
                 }
-                for (std::size_t key = 0u; key < resident.animationKeys.size(); ++key) {
-                    auto animation = BaySignAnimationWithPeriod(resident.animationKeys[key].first, shaderFunctionAdapterTimeMs_);
-                    if (resident.animationKeys[key].second != 0) {
-                        animation[0] = NativeStadiumStartLightPhase(context.state.racePresentationTimeMs);
+                for (std::size_t key = 0u; key < win.resident.animationKeys.size(); ++key) {
+                    auto animation = BaySignAnimationWithPeriod(win.resident.animationKeys[key].first, shaderFunctionAdapterTimeMs_);
+                    if (win.resident.animationKeys[key].second != 0) {
+                        animation[0] = NativeStadiumStartLightPhase(win.context.state.racePresentationTimeMs);
                     }
                     std::memcpy(floats + animationBase + 2u * key, animation.data(), 8u);
                 }
-                for (std::size_t key = 0u; key < resident.farKeys.size(); ++key) {
-                    floats[farBase + key] = foreverviewer::NativeVDepMipMaximum(resident.farKeys[key], context.mips.projectionFactor);
+                for (std::size_t key = 0u; key < win.resident.farKeys.size(); ++key) {
+                    floats[farBase + key] = foreverviewer::NativeVDepMipMaximum(win.resident.farKeys[key], win.context.mips.projectionFactor);
                 }
                 // Animated sub-visuals: the frame's vertex offset (frame times
                 // vertices per frame) and blend weight.
                 words[36] = subVisualBase;
-                for (std::size_t key = 0u; key < resident.subVisualKeys.size(); ++key) {
-                    const auto &sub = resident.subVisualKeys[key];
+                for (std::size_t key = 0u; key < win.resident.subVisualKeys.size(); ++key) {
+                    const auto &sub = win.resident.subVisualKeys[key];
                     std::uint32_t frame = 0u;
                     float weight = 0.0f;
-                    SubVisualAt(context.times.subVisualTimeSeconds, sub[0], sub[1], static_cast<std::uint32_t>(sub[2]), frame, weight);
+                    SubVisualAt(win.context.times.subVisualTimeSeconds, sub[0], sub[1], static_cast<std::uint32_t>(sub[2]), frame, weight);
                     words[subVisualBase + 2u * key] = frame * static_cast<std::uint32_t>(sub[3]);
                     floats[subVisualBase + 2u * key + 1u] = weight;
                 }
                 {
                     constexpr float CoastRoadCloudInitialPhase = 0.406f;
-                    floats[16] = context.cloudPhase;
+                    floats[16] = win.context.cloudPhase;
                     floats[17] = std::fmod(CoastRoadCloudInitialPhase +
-                                                   0.001f * static_cast<float>(std::max(context.state.racePresentationTimeMs, 0)),
+                                                   0.001f * static_cast<float>(std::max(win.context.state.racePresentationTimeMs, 0)),
                                            1.0f);
                 }
-                for (std::size_t key = 0u; key < resident.cloudUvKeys.size(); ++key) {
-                    const std::uint32_t material = resident.cloudUvKeys[key];
+                for (std::size_t key = 0u; key < win.resident.cloudUvKeys.size(); ++key) {
+                    const std::uint32_t material = win.resident.cloudUvKeys[key];
                     if (material == ~0u) continue;
-                    const auto &cloudUv = materialCloudUvCaches_[material].Value();
+                    const auto &cloudUv = materials_.cloudUvCaches[material].Value();
                     if (cloudUv) {
                         std::memcpy(floats + uvBase + 6u * key, cloudUv->data(), 24u);
                         continue;
@@ -1656,43 +1684,43 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                     // Missing: the key's instances no longer fit the frame
                     // (none: no instance has the key any longer).
                     bool any = false;
-                    for (std::size_t index = 0u; index < master.size(); ++index) {
-                        if (resident.firstDraw[index] == ~0u || resident.gpuValues[index] == 0u ||
-                            master[index]->materialIndex != material) continue;
-                        const WorldPacket &packet = (*packets)[sceneOf(index)];
+                    for (std::size_t index = 0u; index < win.master.size(); ++index) {
+                        if (win.resident.firstDraw[index] == ~0u || win.resident.gpuValues[index] == 0u ||
+                            win.master[index]->materialIndex != material) continue;
+                        const WorldPacket &packet = (*win.packets)[ResidentPacketScene(win, index)];
                         if ((packet.hot.set & WorldDynamicValues::CloudUvRows) == 0u) continue;
-                        markUnfit(index);
+                        MarkResidentUnfit(win, index);
                         any = true;
                     }
-                    if (!any) resident.cloudUvKeys[key] = ~0u;
+                    if (!any) win.resident.cloudUvKeys[key] = ~0u;
                 }
-                frameValues = commands->Address(span.buffer, span.offset);
+                win.frameValues = win.commands->Address(span.buffer, span.offset);
             }
         }
         // The GPU-posed instances' blocks are all written (their spans have
         // keys), so only the CPU's own instances of each range need a look
         // (once every key's values were made: else the key's instances
         // capture again first).
-        if (gpuCommands && !unfit.load()) {
-            context.scheduler.Chunks(ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
+        if (win.gpuCommands && !win.unfit.load()) {
+            win.context.scheduler.Chunks(win.ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
                 WorldDynamicValues values;
                 for (std::size_t range = firstRange; range < lastRange; ++range) {
-                    if (fromRecording[range] == 0u) continue;
-                    auto &entry = resident.ranges[range];
+                    if (win.resident.fromRecording[range] == 0u) continue;
+                    auto &entry = win.resident.ranges[range];
                     if (entry.cpuValuedBuild != entry.window->Build()) {
                         entry.cpuValuedBuild = entry.window->Build();
                         entry.cpuValued.clear();
                         const std::size_t first = range * ResidentRangeInstances;
-                        const std::size_t last = std::min(master.size(), first + ResidentRangeInstances);
+                        const std::size_t last = std::min(win.master.size(), first + ResidentRangeInstances);
                         for (std::size_t index = first; index < last; ++index) {
-                            if (resident.firstDraw[index] != ~0u && resident.gpuValues[index] == 0u) {
+                            if (win.resident.firstDraw[index] != ~0u && win.resident.gpuValues[index] == 0u) {
                                 entry.cpuValued.push_back(static_cast<std::uint32_t>(index));
                             }
                         }
                     }
                     for (const std::uint32_t index : entry.cpuValued) {
-                        if (!candidate(index)) continue;
-                        instanceDynamics(index, values);
+                        if (!ResidentCandidate(win, index)) continue;
+                        ResidentInstanceDynamics(win, index, values);
                     }
                     // (FOREVERVIEWER_RESIDENT_DYNAMICS_CHECK: every GPU-posed
                     // candidate's blocks were written.)
@@ -1700,43 +1728,43 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                     if (!checkBlocks) continue;
                     const auto &recording = entry.window->Recording(0u);
                     const std::size_t first = range * ResidentRangeInstances;
-                    const std::size_t last = std::min(master.size(), first + ResidentRangeInstances);
+                    const std::size_t last = std::min(win.master.size(), first + ResidentRangeInstances);
                     for (std::size_t index = first; index < last; ++index) {
-                        if (!candidate(index) || resident.gpuValues[index] == 0u) continue;
-                        for (std::uint32_t at = 0u; at < resident.drawCount[index]; ++at) {
-                            const auto &recorded = recording.draws[resident.firstDraw[index] + at];
+                        if (!ResidentCandidate(win, index) || win.resident.gpuValues[index] == 0u) continue;
+                        for (std::uint32_t at = 0u; at < win.resident.drawCount[index]; ++at) {
+                            const auto &recorded = recording.draws[win.resident.firstDraw[index] + at];
                             if (entry.spanFrame.size() == recording.spans.size() &&
-                                entry.spanFrame[recording.runs[recorded.run].span] == frameNumber) continue;
+                                entry.spanFrame[recording.runs[recorded.run].span] == win.frameNumber) continue;
                             std::fprintf(stderr, "resident: entry %zu's block not written this frame\n", index);
                             std::abort();
                         }
                     }
                 }
             });
-        } else if (!gpuCommands) {
+        } else if (!win.gpuCommands) {
             // Without the GPU: each instance's values made and its
             // records written in small parallel chunks (each draw has
             // its own record), then its runs' blocks in master order,
             // as instanceDynamics does them (the first instance drawn
             // writes a block; the others must agree).
-            resident.evaluated.resize(master.size());
-            resident.evaluatedOk.assign(master.size(), 0u);
-            context.scheduler.Chunks(master.size(), 32u, [&](std::size_t, std::size_t first, std::size_t last) {
+            win.resident.evaluated.resize(win.master.size());
+            win.resident.evaluatedOk.assign(win.master.size(), 0u);
+            win.context.scheduler.Chunks(win.master.size(), 32u, [&](std::size_t, std::size_t first, std::size_t last) {
                 for (std::size_t index = first; index < last; ++index) {
-                    if (kept[index] != 2u || fromRecording[index / ResidentRangeInstances] == 0u ||
-                        resident.firstDraw[index] == ~0u) continue;
-                    const WorldPacket &packet = (*packets)[sceneOf(index)];
-                    WorldDynamicValues &values = resident.evaluated[index];
-                    if (!EvaluateInstanceDynamics(context, packet, values)) {
-                        resident.evaluatedOk[index] = 2u;
+                    if (win.kept[index] != 2u || win.resident.fromRecording[index / ResidentRangeInstances] == 0u ||
+                        win.resident.firstDraw[index] == ~0u) continue;
+                    const WorldPacket &packet = (*win.packets)[ResidentPacketScene(win, index)];
+                    WorldDynamicValues &values = win.resident.evaluated[index];
+                    if (!EvaluateInstanceDynamics(win.context, packet, values)) {
+                        win.resident.evaluatedOk[index] = 2u;
                         continue;
                     }
-                    resident.evaluatedOk[index] = 1u;
-                    vk::ResidentWindow &window = *resident.ranges[index / ResidentRangeInstances].window;
+                    win.resident.evaluatedOk[index] = 1u;
+                    vk::ResidentWindow &window = *win.resident.ranges[index / ResidentRangeInstances].window;
                     const std::uint32_t slot = window.Slot();
                     std::byte *const data = window.Data(slot);
                     const auto &recording = window.Recording(slot);
-                    std::uint32_t draw = resident.firstDraw[index];
+                    std::uint32_t draw = win.resident.firstDraw[index];
                     for (const auto &captureDraw : packet.draws) {
                         if (captureDraw.end) continue;
                         const auto &recorded = recording.draws[draw++];
@@ -1748,105 +1776,92 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                     }
                 }
             });
-            for (std::size_t index = 0u; index < master.size(); ++index) {
-                if (resident.evaluatedOk[index] == 0u) continue;
-                if (resident.evaluatedOk[index] == 2u) {
-                    markUnfit(index);
+            for (std::size_t index = 0u; index < win.master.size(); ++index) {
+                if (win.resident.evaluatedOk[index] == 0u) continue;
+                if (win.resident.evaluatedOk[index] == 2u) {
+                    MarkResidentUnfit(win, index);
                     continue;
                 }
-                const WorldPacket &packet = (*packets)[sceneOf(index)];
-                vk::ResidentWindow &window = *resident.ranges[index / ResidentRangeInstances].window;
+                const WorldPacket &packet = (*win.packets)[ResidentPacketScene(win, index)];
+                vk::ResidentWindow &window = *win.resident.ranges[index / ResidentRangeInstances].window;
                 const std::uint32_t slot = window.Slot();
                 const auto &recording = window.Recording(slot);
-                auto &entry = resident.ranges[index / ResidentRangeInstances];
-                std::uint32_t draw = resident.firstDraw[index];
+                auto &entry = win.resident.ranges[index / ResidentRangeInstances];
+                std::uint32_t draw = win.resident.firstDraw[index];
                 for (const auto &captureDraw : packet.draws) {
                     if (captureDraw.end) continue;
                     const auto &run = recording.runs[recording.draws[draw++].run];
                     ResidentSpanValues spanValues;
-                    spanValuesOf(resident.evaluated[index], spanValues);
+                    ResidentSpanValuesOf(win.resident.evaluated[index], spanValues);
                     if (entry.spanFrame.size() != recording.spans.size()) {
                         entry.spanFrame.assign(recording.spans.size(), ~std::uint64_t(0));
                         entry.spanValues.resize(recording.spans.size());
                     }
-                    if (entry.spanFrame[run.span] == frameNumber) {
+                    if (entry.spanFrame[run.span] == win.frameNumber) {
                         if (std::memcmp(&entry.spanValues[run.span], &spanValues, sizeof spanValues) != 0) {
                             entry.spanMismatch = true;
                         }
                         continue;
                     }
-                    entry.spanFrame[run.span] = frameNumber;
+                    entry.spanFrame[run.span] = win.frameNumber;
                     entry.spanValues[run.span] = spanValues;
-                    writeSpanValues(window, slot, recording.spans[run.span], spanValues);
+                    WriteResidentSpanValues(window, slot, recording.spans[run.span], spanValues);
                 }
             }
         }
-        for (auto &entry : resident.ranges) {
+        for (auto &entry : win.resident.ranges) {
             // Recorded again (its runs break where the values differ now).
             if (!entry.spanMismatch) continue;
             entry.spanMismatch = false;
             if (entry.window) entry.window->Clear();
-            unfit.store(true, std::memory_order_relaxed);
+            win.unfit.store(true, std::memory_order_relaxed);
         }
-        if (unfit.load()) resident.allCaptured = false;
-        if (!unfit.load() && rangesDrawn == ranges) break;
+        if (win.unfit.load()) win.resident.allCaptured = false;
+        if (!win.unfit.load() && win.rangesDrawn == win.ranges) break;
         if (pass + 1 == ResidentPasses) {
             // (Not met: the window draws its instances' packets.)
             std::fprintf(stderr, "resident: frame %llu: %zu of %zu ranges not drawn from their recordings\n",
-                         static_cast<unsigned long long>(frameNumber), ranges - rangesDrawn, ranges);
+                         static_cast<unsigned long long>(win.frameNumber), win.ranges - win.rangesDrawn, win.ranges);
             if (residentStrict) std::abort();
             break;
         }
     }
-    if (rangesDrawn != ranges && order != nullptr) {
-        NoteResidentFailure("ranges not drawn from their recordings");
-        restartMain();
-        main.RecordInto(nullptr);
-        drawInOrder();
-        return;
-    }
-    if (rangesDrawn != ranges) {
-        NoteResidentFailure("ranges not drawn from their recordings");
-        restartMain();
-        drawFrameLists_.visibleInstances.clear();
-        for (std::size_t index = 0u; index < master.size(); ++index) {
-            if (exactKept(index) != 0u) drawFrameLists_.visibleInstances.push_back(master[index]);
-        }
-        main.RecordInto(nullptr);
-        DrawInstances(context, drawFrameLists_.visibleInstances);
-        return;
-    }
-    if (verifyNow && unfit.load() == false && rangesDrawn == ranges) {
-        auto &verify = resident.verify;
-        verify.frame = frameNumber;
-        verify.slot = static_cast<std::uint32_t>(frameNumber % vk::FramesInFlight);
-        verify.tested.assign(master.size(), 0u);
-        verify.exact.assign(master.size(), 0u);
+}
+
+// A verification of the window this frame: the CPU's tests and draw
+// records, compared with the GPU's when they are read back.
+void Renderer::VerifyResidentWindow(ResidentWindowRun &win) {
+    if (win.verifyNow && win.unfit.load() == false && win.rangesDrawn == win.ranges) {
+        auto &verify = win.resident.verify;
+        verify.frame = win.frameNumber;
+        verify.slot = static_cast<std::uint32_t>(win.frameNumber % vk::FramesInFlight);
+        verify.tested.assign(win.master.size(), 0u);
+        verify.exact.assign(win.master.size(), 0u);
         verify.records.clear();
         verify.expected.clear();
-        context.scheduler.Chunks(master.size(), VisibleChunk, [&](std::size_t, std::size_t first, std::size_t last) {
+        win.context.scheduler.Chunks(win.master.size(), VisibleChunk, [&](std::size_t, std::size_t first, std::size_t last) {
             for (std::size_t index = first; index < last; ++index) {
                 // (Every recorded instance: the GPU tests those of runs
                 // not drawing too.)
-                if (fromRecording[index / ResidentRangeInstances] == 0u || resident.firstDraw[index] == ~0u) continue;
-                const auto &instance = *master[index];
-                verify.tested[index] = visibleButBox(instance) && context.visibility.DrawEligible(instance) ? 1u : 0u;
-                verify.exact[index] = exactKept(index) == 2u ? 1u : 0u;
+                if (win.resident.fromRecording[index / ResidentRangeInstances] == 0u || win.resident.firstDraw[index] == ~0u) continue;
+                const auto &instance = *win.master[index];
+                verify.tested[index] = win.visibleButBox(instance) && win.context.visibility.DrawEligible(instance) ? 1u : 0u;
+                verify.exact[index] = ResidentExactKept(win, index) == 2u ? 1u : 0u;
             }
         });
         WorldDynamicValues values;
-        for (std::size_t index = 0u; index < master.size(); ++index) {
-            if (fromRecording[index / ResidentRangeInstances] == 0u || resident.firstDraw[index] == ~0u ||
-                !candidate(index) || resident.gpuValues[index] == 0u) {
+        for (std::size_t index = 0u; index < win.master.size(); ++index) {
+            if (win.resident.fromRecording[index / ResidentRangeInstances] == 0u || win.resident.firstDraw[index] == ~0u ||
+                !ResidentCandidate(win, index) || win.resident.gpuValues[index] == 0u) {
                 continue;
             }
-            const WorldPacket &packet = (*packets)[sceneOf(index)];
-            if (!EvaluateInstanceDynamics(context, packet, values)) continue;
-            auto &entry = resident.ranges[index / ResidentRangeInstances];
+            const WorldPacket &packet = (*win.packets)[ResidentPacketScene(win, index)];
+            if (!EvaluateInstanceDynamics(win.context, packet, values)) continue;
+            auto &entry = win.resident.ranges[index / ResidentRangeInstances];
             vk::ResidentWindow &window = *entry.window;
             const std::uint32_t slot = window.Slot();
             const auto &recording = window.Recording(slot);
-            std::uint32_t draw = resident.firstDraw[index];
+            std::uint32_t draw = win.resident.firstDraw[index];
             for (const auto &captureDraw : packet.draws) {
                 if (captureDraw.end) continue;
                 const auto &recorded = recording.draws[draw++];
@@ -1868,130 +1883,119 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
             }
         }
     }
-    const auto dt4 = std::chrono::steady_clock::now();
+}
+
+// The recorded ranges' commands and constants for this frame, and the
+// values the windows refresh their blocks by.
+void Renderer::PrepareResidentRangeCommands(ResidentWindowRun &win) {
+    win.dt4 = std::chrono::steady_clock::now();
     // The recorded ranges' commands and constants for this frame, each
     // range on its own (in slices); which of their boundaries draw, and
     // after which recorded instance.
-    using Instance = sandbox::PhysicsSandboxRenderInstance;
-    const Instance *const fromBefore = reinterpret_cast<const Instance *>(&resident);  // "the range before's"
-    context.scheduler.Chunks(ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
+    win.fromBefore = reinterpret_cast<const Instance *>(&win.resident);  // "the range before's"
+    win.context.scheduler.Chunks(win.ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
         for (std::size_t range = firstRange; range < lastRange; ++range) {
-            if (fromRecording[range] == 0u) continue;
-            auto &entry = resident.ranges[range];
+            if (win.resident.fromRecording[range] == 0u) continue;
+            auto &entry = win.resident.ranges[range];
             vk::ResidentWindow &window = *entry.window;
             const std::size_t first = range * ResidentRangeInstances;
-            const std::size_t last = std::min(master.size(), first + ResidentRangeInstances);
+            const std::size_t last = std::min(win.master.size(), first + ResidentRangeInstances);
             window.BeginFrame();
             entry.boundaryDrawn.assign(entry.boundaries.size(), 0u);
             entry.boundaryAfter.assign(entry.boundaries.size(), nullptr);
-            const Instance *lastRecorded = fromBefore;
-            if (gpuCommands) {
+            const Instance *lastRecorded = win.fromBefore;
+            if (win.gpuCommands) {
                 // The GPU draws the recorded instances. The frame thread
                 // draws the boundaries it finds kept, after the last
                 // recorded instance kept before them (found backwards).
                 const auto drawnBefore = [&](std::size_t end) -> const Instance * {
                     for (std::size_t index = end; index-- > first;) {
-                        if (exactKept(index) != 2u) continue;
-                        if (resident.boundaryOf[index] != ~0u) return nullptr;
-                        if (resident.firstDraw[index] != ~0u) return master[index];
+                        if (ResidentExactKept(win, index) != 2u) continue;
+                        if (win.resident.boundaryOf[index] != ~0u) return nullptr;
+                        if (win.resident.firstDraw[index] != ~0u) return win.master[index];
                     }
-                    return fromBefore;
+                    return win.fromBefore;
                 };
                 for (std::size_t at = 0u; at < entry.boundaryMaster.size(); ++at) {
                     const std::size_t index = entry.boundaryMaster[at];
-                    if (exactKept(index) != 2u) continue;
+                    if (ResidentExactKept(win, index) != 2u) continue;
                     entry.boundaryDrawn[at] = 1u;
                     entry.boundaryAfter[at] = drawnBefore(index);
                 }
                 // (The ranges' last drawn instances: found when needed,
                 // see lastBefore.)
-                entry.lastRecorded = fromBefore;
+                entry.lastRecorded = win.fromBefore;
                 window.SetMayDraw(entry.mayDraw);
                 continue;
             }
             for (std::size_t index = first; index < last; ++index) {
-                if (kept[index] != 2u) continue;
-                if (resident.boundaryOf[index] != ~0u) {
+                if (win.kept[index] != 2u) continue;
+                if (win.resident.boundaryOf[index] != ~0u) {
                     // Drawn after the recorded instance before it (null:
                     // after one drawn by the frame thread).
-                    entry.boundaryDrawn[resident.boundaryOf[index]] = 1u;
-                    entry.boundaryAfter[resident.boundaryOf[index]] = lastRecorded;
+                    entry.boundaryDrawn[win.resident.boundaryOf[index]] = 1u;
+                    entry.boundaryAfter[win.resident.boundaryOf[index]] = lastRecorded;
                     lastRecorded = nullptr;
                     continue;
                 }
-                const std::uint32_t firstDraw = resident.firstDraw[index];
+                const std::uint32_t firstDraw = win.resident.firstDraw[index];
                 if (firstDraw == ~0u) continue;
-                for (std::uint32_t draw = 0u; draw < resident.drawCount[index]; ++draw) window.Add(firstDraw + draw);
-                lastRecorded = master[index];
+                for (std::uint32_t draw = 0u; draw < win.resident.drawCount[index]; ++draw) window.Add(firstDraw + draw);
+                lastRecorded = win.master[index];
             }
             entry.lastRecorded = lastRecorded;
         }
     });
     // The window's draw-state work: from here on (the start state).
-    vk::Pass &pass = beginWork();
+    BeginResidentWork(win);
     // The start values of this frame (and of the frames before) the
     // windows refresh their blocks by.
     {
-        std::vector<const vk::Program *> &programs = resident.startPrograms;
+        std::vector<const vk::Program *> &programs = win.resident.startPrograms;
         programs.clear();
-        for (std::size_t range = 0u; range < ranges; ++range) {
-            if (fromRecording[range] == 0u) continue;
-            for (const vk::Program *program : resident.ranges[range].window->Programs()) {
+        for (std::size_t range = 0u; range < win.ranges; ++range) {
+            if (win.resident.fromRecording[range] == 0u) continue;
+            for (const vk::Program *program : win.resident.ranges[range].window->Programs()) {
                 if (std::find(programs.begin(), programs.end(), program) == programs.end()) programs.push_back(program);
             }
         }
-        resident.startValues.Update(*resident.start, gpu_->Vulkan().Current()->Number(), programs);
+        win.resident.startValues.Update(*win.resident.start, gpu_->Vulkan().Current()->Number(), programs);
     }
-    context.scheduler.Chunks(ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
+    win.context.scheduler.Chunks(win.ranges, 1u, [&](std::size_t, std::size_t firstRange, std::size_t lastRange) {
         for (std::size_t range = firstRange; range < lastRange; ++range) {
-            if (fromRecording[range] == 0u) continue;
-            vk::ResidentWindow &window = *resident.ranges[range].window;
-            window.RefreshConstants(*resident.start, resident.startValues, gpuCommands);
-            window.EndFrame(gpu_->Vulkan().Current()->Number(), residentCounted, gpuCommands);
+            if (win.resident.fromRecording[range] == 0u) continue;
+            vk::ResidentWindow &window = *win.resident.ranges[range].window;
+            window.RefreshConstants(*win.resident.start, win.resident.startValues, win.gpuCommands);
+            window.EndFrame(gpu_->Vulkan().Current()->Number(), win.residentCounted, win.gpuCommands);
         }
     });
-    const auto dt5 = std::chrono::steady_clock::now();
+}
+
+// The recorded parts in groups (bundles), each drawn by its bundle's
+// command buffer, with the instances between them drawn by their code.
+void Renderer::DrawResidentBundles(ResidentWindowRun &win) {
+    vk::Pass &pass = *win.windowPass;
+    win.dt5 = std::chrono::steady_clock::now();
     // The instances between recorded parts drawn by their code.
-    long boundariesDrawn = 0;
-    std::chrono::steady_clock::duration boundaryTime{};
-    // With GPU-written commands: the instance whose state is left before
-    // range `end` (the last recorded one drawn before it; null when the
-    // frame thread drew after it, or none drew), found backwards (an
-    // instance's exact visibility is known once tested).
-    const auto lastBefore = [&](std::size_t end) -> const Instance * {
-        for (std::size_t range = end; range-- > 0u;) {
-            const std::size_t first = range * ResidentRangeInstances;
-            const std::size_t last = std::min(master.size(), first + ResidentRangeInstances);
-            if (fromRecording[range] == 0u) continue;
-            for (std::size_t index = last; index-- > first;) {
-                if (exactKept(index) != 2u) continue;
-                if (resident.boundaryOf[index] != ~0u) return nullptr;
-                if (resident.firstDraw[index] != ~0u) return master[index];
-            }
-        }
-        return nullptr;
-    };
     // In order: the ranges from their recordings, the instances between
     // their parts by the frame thread.
-    const Instance *lastRecorded = nullptr;
     // The recorded parts in groups (bundles), each drawn by its bundle's
     // command buffer (recorded once, executed every frame); a group ends
     // where the frame thread may draw an instance, and after a few
     // ranges.
-    std::vector<VkCommandBuffer> &bundleCommands = resident.bundleCommands;
-    bundleCommands.clear();
+    win.resident.bundleCommands.clear();
     {
         const std::uint64_t frameNumber = gpu_->Vulkan().Current()->Number();
         const auto slot = static_cast<std::uint32_t>(frameNumber % vk::FramesInFlight);
-        std::vector<std::vector<vk::ResidentBundle::Item>> &groups = resident.groups;
+        std::vector<std::vector<vk::ResidentBundle::Item>> &groups = win.resident.groups;
         std::size_t groupCount = 0u, groupRanges = 0u;
         bool open = false;
-        for (std::size_t range = 0u; range < ranges; ++range) {
-            if (fromRecording[range] == 0u) {
+        for (std::size_t range = 0u; range < win.ranges; ++range) {
+            if (win.resident.fromRecording[range] == 0u) {
                 open = false;
                 continue;
             }
-            auto &entry = resident.ranges[range];
+            auto &entry = win.resident.ranges[range];
             const vk::ResidentWindow &window = *entry.window;
             entry.partGroup.assign(window.Parts(), ~0u);
             for (std::uint32_t part = 0u; part < window.Parts(); ++part) {
@@ -2007,12 +2011,12 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
             }
             if (open && ++groupRanges >= ResidentBundleRanges) open = false;
         }
-        resident.bundles.resize(groupCount);
+        win.resident.bundles.resize(groupCount);
         for (std::size_t group = 0u; group < groupCount; ++group) {
-            if (!resident.bundles[group]) resident.bundles[group] = std::make_unique<vk::ResidentBundle>(*gpu_);
-            if (resident.bundles[group]->Items() != groups[group]) resident.bundles[group]->SetItems(groups[group]);
+            if (!win.resident.bundles[group]) win.resident.bundles[group] = std::make_unique<vk::ResidentBundle>(*gpu_);
+            if (win.resident.bundles[group]->Items() != groups[group]) win.resident.bundles[group]->SetItems(groups[group]);
         }
-        bundleCommands.assign(groupCount, VK_NULL_HANDLE);
+        win.resident.bundleCommands.assign(groupCount, VK_NULL_HANDLE);
         // With GPU commands, the bundles may hold only the runs that
         // may draw (the CPU's run test, mayDraw), kept a while after (see
         // ResidentBundle::Commands): the GPU leaves the others' draws
@@ -2027,22 +2031,22 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
         }();
         const bool everyRun = everyRunSet >= 0 ? everyRunSet == 1
                 : !gpu_->GetDevice().Capabilities().costlyEmptyIndirectDraws;
-        context.scheduler.Chunks(groupCount, 1u, [&](std::size_t, std::size_t first, std::size_t last) {
+        win.context.scheduler.Chunks(groupCount, 1u, [&](std::size_t, std::size_t first, std::size_t last) {
             for (std::size_t group = first; group < last; ++group) {
-                bundleCommands[group] = resident.bundles[group]->Commands(frameNumber, slot, ResidentStaleFrames,
-                                                                           pass, residentCounted,
-                                                                           gpuCommands && everyRun);
+                win.resident.bundleCommands[group] = win.resident.bundles[group]->Commands(frameNumber, slot, ResidentStaleFrames,
+                                                                           pass, win.residentCounted,
+                                                                           win.gpuCommands && everyRun);
             }
         });
-        for (auto &bundle : resident.bundles) bundle->Retire();
-        if (gpuCommands) {
+        for (auto &bundle : win.resident.bundles) bundle->Retire();
+        if (win.gpuCommands) {
             // The runs whose commands the GPU writes: those in a bundle's
             // set; the others only count what they would draw.
-            if (!resident.boxes) makeBoxes();
-            std::vector<vk::ResidentCommands::Run> &runs = resident.gpuRuns;
+            if (!win.resident.boxes) MakeResidentBoxes(win);
+            std::vector<vk::ResidentCommands::Run> &runs = win.resident.gpuRuns;
             runs.clear();
             // The programs' record offsets of the values the GPU writes.
-            std::vector<const vk::Program *> &tablePrograms = resident.tablePrograms;
+            std::vector<const vk::Program *> &tablePrograms = win.resident.tablePrograms;
             tablePrograms.clear();
             std::vector<std::uint32_t> programWords;
             const auto programTable = [&](const vk::Program *program) {
@@ -2080,8 +2084,8 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 // others).
                 {
                     std::uint32_t *at = programWords.data() + programWords.size() - vk::ResidentCommands::ProgramTableWords;
-                    const std::vector<std::byte> &now = resident.start->ValuesOf(*program);
-                    std::vector<std::uint32_t> &list = resident.refreshWords[program];
+                    const std::vector<std::byte> &now = win.resident.start->ValuesOf(*program);
+                    std::vector<std::uint32_t> &list = win.resident.refreshWords[program];
                     if (list.empty()) {
                         for (std::uint32_t word = 0u; word < now.size() / 4u; ++word) {
                             if (!vk::ResidentStartValues::Skipped(program, word)) list.push_back(word);
@@ -2092,8 +2096,8 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                     if (!now.empty()) std::memcpy(values.data, now.data(), now.size());
                     const vk::RingSpan listSpan = frame.Data().Allocate(std::max<std::size_t>(list.size(), 1u) * 4u, 16u);
                     if (!list.empty()) std::memcpy(listSpan.data, list.data(), list.size() * 4u);
-                    const VkDeviceAddress valuesAddress = commands->Address(values.buffer, values.offset);
-                    const VkDeviceAddress listAddress = commands->Address(listSpan.buffer, listSpan.offset);
+                    const VkDeviceAddress valuesAddress = win.commands->Address(values.buffer, values.offset);
+                    const VkDeviceAddress listAddress = win.commands->Address(listSpan.buffer, listSpan.offset);
                     at[24] = static_cast<std::uint32_t>(valuesAddress);
                     at[25] = static_cast<std::uint32_t>(valuesAddress >> 32u);
                     at[26] = static_cast<std::uint32_t>(listAddress);
@@ -2102,15 +2106,15 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 }
                 return static_cast<std::uint32_t>(tablePrograms.size() - 1u);
             };
-            for (std::size_t range = 0u; range < ranges; ++range) {
-                if (fromRecording[range] == 0u) continue;
-                auto &entry = resident.ranges[range];
+            for (std::size_t range = 0u; range < win.ranges; ++range) {
+                if (win.resident.fromRecording[range] == 0u) continue;
+                auto &entry = win.resident.ranges[range];
                 const vk::ResidentWindow &window = *entry.window;
                 const auto &recording = window.Recording(slot);
-                const VkDeviceAddress arena = commands->Address(window.Buffer(slot), 0u);
+                const VkDeviceAddress arena = win.commands->Address(window.Buffer(slot), 0u);
                 for (std::uint32_t part = 0u; part < window.Parts(); ++part) {
                     const std::vector<std::uint8_t> *included =
-                            resident.bundles[entry.partGroup[part]]->Included(&window, part);
+                            win.resident.bundles[entry.partGroup[part]]->Included(&window, part);
                     const std::uint32_t firstRun = window.PartRuns(part);
                     for (std::uint32_t run = firstRun; run < window.PartRuns(part + 1u); ++run) {
                         vk::ResidentCommands::Run out;
@@ -2126,21 +2130,21 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                         out.recordWords = recording.runs[run].recordBytes / 4u;
                         const std::uint32_t spanIndex = recording.runs[run].span;
                         out.programTable = programTable(recording.spans[spanIndex].program);
-                        if (residentCounted) out.count = arena + window.CountOffset(slot, run);
+                        if (win.residentCounted) out.count = arena + window.CountOffset(slot, run);
                         // Its block: the window's start values, and its key's.
                         out.block = arena + recording.spans[spanIndex].offset;
                         out.blockBytes = recording.spans[spanIndex].bytes;
                         out.blockWritten = entry.writtenTable + 4u * entry.spanWritten[spanIndex];
                         const std::uint32_t key = spanIndex < entry.spanKey.size() ? entry.spanKey[spanIndex] : ~0u;
-                        if (key != ~0u && resident.spanKeyInstance[key] != ~0u) out.blockKey = key;
+                        if (key != ~0u && win.resident.spanKeyInstance[key] != ~0u) out.blockKey = key;
                         runs.push_back(out);
                     }
                 }
             }
             std::array<std::array<float, 4>, 6> gpuPlanes{};
-            if (planes != nullptr) {
+            if (win.planes != nullptr) {
                 for (std::size_t plane = 0u; plane < 6u; ++plane) {
-                    for (unsigned axis = 0u; axis < 4u; ++axis) gpuPlanes[plane][axis] = (*planes)[plane][axis];
+                    for (unsigned axis = 0u; axis < 4u; ++axis) gpuPlanes[plane][axis] = (*win.planes)[plane][axis];
                 }
             }
             VkDeviceAddress programTables = 0u;
@@ -2148,40 +2152,40 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 const vk::RingSpan tables = gpu_->Vulkan().Current()->Data().Allocate(
                         std::max<std::size_t>(programWords.size(), 1u) * 4u, 16u);
                 std::memcpy(tables.data, programWords.data(), programWords.size() * 4u);
-                programTables = commands->Address(tables.buffer, tables.offset);
+                programTables = win.commands->Address(tables.buffer, tables.offset);
             }
             // The GPU's tests: this frame's mip levels, plane visibility,
             // branch rejections and the CPU's bits.
             VkDeviceAddress tests = 0u;
-            if (gpuTests) {
+            if (win.gpuTests) {
                 vk::Frame &frame = *gpu_->Vulkan().Current();
                 const auto upload = [&](const void *bytes, std::size_t size) {
                     const vk::RingSpan span = frame.Data().Allocate(std::max<std::size_t>(size, 4u), 16u);
                     if (size != 0u) std::memcpy(span.data, bytes, size);
-                    return commands->Address(span.buffer, span.offset);
+                    return win.commands->Address(span.buffer, span.offset);
                 };
                 const std::size_t sceneCount = scene_->instances.size();
-                const bool planesKnown = planeVisibility != nullptr && planeVisibility->size() == sceneCount;
-                const bool branchesKnown = branchRejected != nullptr && branchRejected->size() == sceneCount;
-                const bool gpuItems = branchRejected == nullptr;
+                const bool planesKnown = win.planeVisibility != nullptr && win.planeVisibility->size() == sceneCount;
+                const bool branchesKnown = win.branchRejected != nullptr && win.branchRejected->size() == sceneCount;
+                const bool gpuItems = win.branchRejected == nullptr;
                 const std::vector<std::uint8_t> none(branchesKnown || gpuItems ? 0u : sceneCount, 0u);
                 // (The levels the window's instances draw at, as hotMipsActive picks them.)
-                const bool mainLevels = context.pass.useMainMipLevels && !RecordingOffScene();
-                const auto &windowLevels = mainLevels ? context.mips.main
-                        : context.mips.waterCapture && !RecordingOffScene() ? *context.mips.waterCapture : context.mips.active;
+                const bool mainLevels = win.context.pass.useMainMipLevels && !RecordingOffScene();
+                const auto &windowLevels = mainLevels ? win.context.mips.main
+                        : win.context.mips.waterCapture && !RecordingOffScene() ? *win.context.mips.waterCapture : win.context.mips.active;
                 const VkDeviceAddress levels = upload(windowLevels.data(), windowLevels.size() * 4u);
-                const VkDeviceAddress planeBytes = upload(planesKnown ? planeVisibility->data() : nullptr,
+                const VkDeviceAddress planeBytes = upload(planesKnown ? win.planeVisibility->data() : nullptr,
                                                           planesKnown ? sceneCount : 0u);
-                const VkDeviceAddress branchBytes = upload(branchesKnown ? branchRejected->data() : none.data(),
+                const VkDeviceAddress branchBytes = upload(branchesKnown ? win.branchRejected->data() : none.data(),
                                                            gpuItems ? 0u : sceneCount);
-                const VkDeviceAddress cpuBits = upload(resident.bits.data(), resident.bits.size() * 4u);
+                const VkDeviceAddress cpuBits = upload(win.resident.bits.data(), win.resident.bits.size() * 4u);
                 std::uint32_t header[48] = {};
                 const auto put = [&](std::size_t at, VkDeviceAddress address) {
                     header[at] = static_cast<std::uint32_t>(address);
                     header[at + 1u] = static_cast<std::uint32_t>(address >> 32u);
                 };
-                put(0u, resident.testEntries);
-                put(2u, resident.testMips);
+                put(0u, win.resident.testEntries);
+                put(2u, win.resident.testMips);
                 put(4u, levels);
                 put(6u, planeBytes);
                 put(8u, branchBytes);
@@ -2191,53 +2195,53 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 if (gpuItems) {
                     // The items' results (written by the GPU before the
                     // commands): 1 rejected.
-                    const vk::RingSpan results = frame.Data().Allocate(4u * std::max<std::uint32_t>(resident.items, 1u), 16u);
+                    const vk::RingSpan results = frame.Data().Allocate(4u * std::max<std::uint32_t>(win.resident.items, 1u), 16u);
                     header[14] = 1u;
-                    header[16] = resident.items;
-                    put(18u, resident.testItems);
-                    put(20u, resident.testItemPoses);
-                    put(22u, commands->Address(results.buffer, results.offset));
-                    std::memcpy(header + 24, context.camera.frustum.data(), 24u);
-                    put(30u, resident.testParents);
+                    header[16] = win.resident.items;
+                    put(18u, win.resident.testItems);
+                    put(20u, win.resident.testItemPoses);
+                    put(22u, win.commands->Address(results.buffer, results.offset));
+                    std::memcpy(header + 24, win.context.camera.frustum.data(), 24u);
+                    put(30u, win.resident.testParents);
                 }
                 // The fences' tables, their classes' maximum depths this
                 // frame, the camera.
-                std::vector<float> &depths = resident.fenceDepths;
-                depths.assign(std::max<std::size_t>(resident.fenceFar.size(), 1u), 0.0f);
-                for (std::size_t kind = 0u; kind < resident.fenceFar.size(); ++kind) {
-                    depths[kind] = NativeVDepMipMaximum(resident.fenceFar[kind], context.mips.projectionFactor);
+                std::vector<float> &depths = win.resident.fenceDepths;
+                depths.assign(std::max<std::size_t>(win.resident.fenceFar.size(), 1u), 0.0f);
+                for (std::size_t kind = 0u; kind < win.resident.fenceFar.size(); ++kind) {
+                    depths[kind] = NativeVDepMipMaximum(win.resident.fenceFar[kind], win.context.mips.projectionFactor);
                 }
-                put(32u, resident.testFences);
-                put(34u, resident.testFenceClasses);
+                put(32u, win.resident.testFences);
+                put(34u, win.resident.testFenceClasses);
                 put(36u, upload(depths.data(), depths.size() * 4u));
-                std::memcpy(header + 38, glm::value_ptr(context.camera.position), 12u);
+                std::memcpy(header + 38, glm::value_ptr(win.context.camera.position), 12u);
                 tests = upload(header, sizeof header);
             }
             // What the CPU wrote into the device arenas this frame, sent
             // before the commands.
-            if (deviceArenas) {
-                for (std::size_t range = 0u; range < ranges; ++range) {
-                    const auto &window = resident.ranges[range].window;
+            if (win.deviceArenas) {
+                for (std::size_t range = 0u; range < win.ranges; ++range) {
+                    const auto &window = win.resident.ranges[range].window;
                     if (!window) continue;
                     for (std::uint32_t slot = 0u; slot < vk::FramesInFlight; ++slot) {
-                        if (vk::Arena *arena = window->SlotArena(slot)) commands->Upload(*arena);
+                        if (vk::Arena *arena = window->SlotArena(slot)) win.commands->Upload(*arena);
                     }
                 }
-                if (resident.boxes) commands->Upload(*resident.boxes);
-                if (resident.tests) commands->Upload(*resident.tests);
+                if (win.resident.boxes) win.commands->Upload(*win.resident.boxes);
+                if (win.resident.tests) win.commands->Upload(*win.resident.tests);
             }
             // The blocks' values by key (ResidentCommands' WriteBlock).
             VkDeviceAddress blockValues = 0u;
             {
                 constexpr std::size_t KeyWords = 72u;
-                const std::size_t keys = resident.spanKeyValues.size();
+                const std::size_t keys = win.resident.spanKeyValues.size();
                 const vk::RingSpan span =
                         gpu_->Vulkan().Current()->Data().Allocate(std::max<std::size_t>(keys, 1u) * KeyWords * 4u, 16u);
                 auto *words = reinterpret_cast<std::uint32_t *>(span.data);
                 std::memset(words, 0, std::max<std::size_t>(keys, 1u) * KeyWords * 4u);
                 for (std::size_t key = 0u; key < keys; ++key) {
-                    if (resident.spanKeyValid[key] == 0u) continue;
-                    const ResidentSpanValues &values = resident.spanKeyValues[key];
+                    if (win.resident.spanKeyValid[key] == 0u) continue;
+                    const ResidentSpanValues &values = win.resident.spanKeyValues[key];
                     std::uint32_t *out = words + key * KeyWords;
                     out[0] = values.set;
                     std::memcpy(out + 4, values.cameraPosition.data(), 12u);
@@ -2247,15 +2251,15 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                     std::memcpy(out + 48, values.tunnelEye.data(), 12u);
                     std::memcpy(out + 52, values.vdepViewProjection.data(), 64u);
                 }
-                blockValues = commands->Address(span.buffer, span.offset);
+                blockValues = win.commands->Address(span.buffer, span.offset);
             }
-            commands->Write(runs, commands->Address(resident.boxes->Handle(), 0u), resident.bits, gpuPlanes,
-                            planes != nullptr ? ResidentBoxMargin : 1.0e30f, frameValues, programTables, blockValues,
+            win.commands->Write(runs, win.commands->Address(win.resident.boxes->Handle(), 0u), win.resident.bits, gpuPlanes,
+                            win.planes != nullptr ? ResidentBoxMargin : 1.0e30f, win.frameValues, programTables, blockValues,
                             tests,
-                            resident.verify.frame == frameNumber ? master.size() : 0u,
-                            gpuTests && branchRejected == nullptr ? resident.items : 0u);
+                            win.resident.verify.frame == frameNumber ? win.master.size() : 0u,
+                            win.gpuTests && win.branchRejected == nullptr ? win.resident.items : 0u);
 
-            const std::uint32_t missing = commands->Missing();
+            const std::uint32_t missing = win.commands->Missing();
             if (missing != 0u && missing != ~0u) {
                 std::fprintf(stderr, "resident: %u visible draws outside the recorded set\n", missing);
                 if (residentStrict) std::abort();
@@ -2263,151 +2267,145 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
             }
         }
     }
+}
+
+// The window's ranges drawn in order (by instance where `order` is set),
+// with the boundaries the frame thread draws between them; the state the
+// window's last draw left made the main state's.
+void Renderer::DrawResidentRanges(ResidentWindowRun &win) {
+    vk::Pass &pass = *win.windowPass;
     // In `order`: each instance's runs alone, into segments of the pass;
     // boundaries by the frame thread between them, after the values the
     // instance drawn before them left.
-    const bool ordered = order != nullptr;
+    const bool ordered = win.order != nullptr;
     // (Without boundaries: in slices, each a segment, on the workers.)
     bool orderedBoundaries = false;
-    std::vector<std::uint32_t> &orderedDrawn = resident.orderedDrawn;
-    orderedDrawn.clear();
+    win.resident.orderedDrawn.clear();
     if (ordered) {
-        for (const std::uint32_t at : *order) {
-            if (exactKept(at) != 2u) continue;
-            if (resident.boundaryOf[at] != ~0u) orderedBoundaries = true;
-            else if (resident.firstDraw[at] != ~0u) orderedDrawn.push_back(at);
+        for (const std::uint32_t at : *win.order) {
+            if (ResidentExactKept(win, at) != 2u) continue;
+            if (win.resident.boundaryOf[at] != ~0u) orderedBoundaries = true;
+            else if (win.resident.firstDraw[at] != ~0u) win.resident.orderedDrawn.push_back(at);
         }
     }
-    const auto drawOrdered = [&](vk::Recorder &segment, std::uint32_t index) {
-        const vk::ResidentWindow &window = *resident.ranges[index / ResidentRangeInstances].window;
-        const std::uint32_t slot = window.Slot();
-        const auto &recording = window.Recording(slot);
-        const std::uint32_t firstDraw = resident.firstDraw[index];
-        std::uint32_t lastRun = ~0u;
-        for (std::uint32_t at = 0u; at < resident.drawCount[index]; ++at) {
-            const std::uint32_t run = recording.draws[firstDraw + at].run;
-            if (run != lastRun) window.DrawRun(segment, slot, run, residentCounted);
-            lastRun = run;
-        }
-    };
     constexpr std::size_t OrderedSlice = 96u;
     if (ordered && !orderedBoundaries) {
-        main.RecordInto(nullptr);
-        const std::size_t slices = (orderedDrawn.size() + OrderedSlice - 1u) / OrderedSlice;
+        win.main.RecordInto(nullptr);
+        const std::size_t slices = (win.resident.orderedDrawn.size() + OrderedSlice - 1u) / OrderedSlice;
         const std::vector<vk::Recorder *> segments = pass.Segments(static_cast<std::uint32_t>(slices));
-        context.scheduler.Chunks(orderedDrawn.size(), OrderedSlice, [&](std::size_t slice, std::size_t first, std::size_t last) {
-            for (std::size_t at = first; at < last; ++at) drawOrdered(*segments[slice], orderedDrawn[at]);
+        win.context.scheduler.Chunks(win.resident.orderedDrawn.size(), OrderedSlice, [&](std::size_t slice, std::size_t first, std::size_t last) {
+            for (std::size_t at = first; at < last; ++at) DrawResidentOrdered(win, *segments[slice], win.resident.orderedDrawn[at]);
             segments[slice]->Finish();
         });
-        lastRecorded = orderedDrawn.empty() ? nullptr : master[orderedDrawn.back()];
+        win.lastRecorded = win.resident.orderedDrawn.empty() ? nullptr : win.master[win.resident.orderedDrawn.back()];
     } else if (ordered) {
         vk::Recorder *segment = nullptr;
         const Instance *previous = nullptr;
         bool lastByCode = false;
-        for (const std::uint32_t at : *order) {
-            if (exactKept(at) != 2u) continue;
-            if (resident.boundaryOf[at] != ~0u) {
+        for (const std::uint32_t at : *win.order) {
+            if (ResidentExactKept(win, at) != 2u) continue;
+            if (win.resident.boundaryOf[at] != ~0u) {
                 if (segment != nullptr) {
                     segment->Finish();
                     segment = nullptr;
                 }
                 // Its code sees the values the instance drawn before it
                 // left, as when drawn in order by one state.
-                restartMain();
+                RestartResidentMain(win);
                 if (previous != nullptr) {
-                    const WorldPacket &packet = (*packets)[static_cast<std::size_t>(previous - scene_->instances.data())];
+                    const WorldPacket &packet = (*win.packets)[static_cast<std::size_t>(previous - scene_->instances.data())];
                     WorldDynamicValues values;
-                    if (EvaluateInstanceDynamics(context, packet, values)) {
+                    if (EvaluateInstanceDynamics(win.context, packet, values)) {
                         for (const auto &captureDraw : packet.draws) {
                             if (captureDraw.end) {
-                                main.ReplayEnd(captureDraw);
+                                win.main.ReplayEnd(captureDraw);
                                 continue;
                             }
-                            main.ReplayWithoutDraw(captureDraw,
+                            win.main.ReplayWithoutDraw(captureDraw,
                                                    [&](vk::DrawState &into) { ApplyInstanceDynamics(into, values); });
                         }
                     }
                 }
-                mainMoved = true;
-                main.RecordInto(nullptr);
-                BindStreams(main, true);
-                main.Batch(InstanceRecording::WorldBatching());
-                DrawInstance(*master[at], main, context);
-                main.Batch(false);
-                BindStreams(main, false);
-                main.RecordInto(nullptr);
+                win.mainMoved = true;
+                win.main.RecordInto(nullptr);
+                BindStreams(win.main, true);
+                win.main.Batch(InstanceRecording::WorldBatching());
+                DrawInstance(*win.master[at], win.main, win.context);
+                win.main.Batch(false);
+                BindStreams(win.main, false);
+                win.main.RecordInto(nullptr);
                 previous = nullptr;
                 lastByCode = true;
                 continue;
             }
-            if (resident.firstDraw[at] == ~0u) continue;
+            if (win.resident.firstDraw[at] == ~0u) continue;
             if (segment == nullptr) {
-                main.RecordInto(nullptr);
+                win.main.RecordInto(nullptr);
                 segment = &pass.Segment();
             }
-            drawOrdered(*segment, at);
-            previous = master[at];
+            DrawResidentOrdered(win, *segment, at);
+            previous = win.master[at];
             lastByCode = false;
         }
         if (segment != nullptr) segment->Finish();
-        lastRecorded = lastByCode ? nullptr : previous;
+        win.lastRecorded = lastByCode ? nullptr : previous;
     }
-    for (std::size_t range = 0u; range < ranges && !ordered; ++range) {
-        if (fromRecording[range] == 0u) continue;
-        auto &entry = resident.ranges[range];
+    for (std::size_t range = 0u; range < win.ranges && !ordered; ++range) {
+        if (win.resident.fromRecording[range] == 0u) continue;
+        auto &entry = win.resident.ranges[range];
         vk::ResidentWindow &window = *entry.window;
         for (std::uint32_t part = 0u; part < window.Parts(); ++part) {
             const std::uint32_t group = entry.partGroup[part];
-            if (resident.groups[group].front().window == &window && resident.groups[group].front().part == part) {
-                main.RecordInto(nullptr);
-                pass.Execute(bundleCommands[group]);
+            if (win.resident.groups[group].front().window == &window && win.resident.groups[group].front().part == part) {
+                win.main.RecordInto(nullptr);
+                pass.Execute(win.resident.bundleCommands[group]);
             }
             if (part < entry.boundaries.size() && entry.boundaryDrawn[part] != 0u) {
                 const auto boundaryStart = std::chrono::steady_clock::now();
-                ++boundariesDrawn;
+                ++win.boundariesDrawn;
                 // Its code sees the values the instance drawn before it
                 // left, as when drawn in order by one state.
-                const Instance *before = entry.boundaryAfter[part] != fromBefore ? entry.boundaryAfter[part]
-                        : gpuCommands ? lastBefore(range) : lastRecorded;
+                const Instance *before = entry.boundaryAfter[part] != win.fromBefore ? entry.boundaryAfter[part]
+                        : win.gpuCommands ? ResidentLastBefore(win, range) : win.lastRecorded;
                 if (before != nullptr) {
-                    restartMain();
-                    const WorldPacket &packet = (*packets)[static_cast<std::size_t>(before - scene_->instances.data())];
+                    RestartResidentMain(win);
+                    const WorldPacket &packet = (*win.packets)[static_cast<std::size_t>(before - scene_->instances.data())];
                     WorldDynamicValues values;
-                    if (EvaluateInstanceDynamics(context, packet, values)) {
+                    if (EvaluateInstanceDynamics(win.context, packet, values)) {
                         for (const auto &captureDraw : packet.draws) {
                             if (captureDraw.end) {
-                                main.ReplayEnd(captureDraw);
+                                win.main.ReplayEnd(captureDraw);
                                 continue;
                             }
-                            main.ReplayWithoutDraw(captureDraw,
+                            win.main.ReplayWithoutDraw(captureDraw,
                                                    [&](vk::DrawState &into) { ApplyInstanceDynamics(into, values); });
                         }
                     }
                 }
-                mainMoved = true;
-                main.RecordInto(nullptr);
-                BindStreams(main, true);
-                main.Batch(InstanceRecording::WorldBatching());
-                DrawInstance(scene_->instances[entry.boundaries[part]], main, context);
-                main.Batch(false);
-                BindStreams(main, false);
-                boundaryTime += std::chrono::steady_clock::now() - boundaryStart;
+                win.mainMoved = true;
+                win.main.RecordInto(nullptr);
+                BindStreams(win.main, true);
+                win.main.Batch(InstanceRecording::WorldBatching());
+                DrawInstance(scene_->instances[entry.boundaries[part]], win.main, win.context);
+                win.main.Batch(false);
+                BindStreams(win.main, false);
+                win.boundaryTime += std::chrono::steady_clock::now() - boundaryStart;
             }
         }
-        if (entry.lastRecorded != fromBefore) lastRecorded = entry.lastRecorded;
-        main.RecordInto(nullptr);
+        if (entry.lastRecorded != win.fromBefore) win.lastRecorded = entry.lastRecorded;
+        win.main.RecordInto(nullptr);
     }
-    const auto dt6 = std::chrono::steady_clock::now();
-    if (gpuCommands && !ordered) lastRecorded = lastBefore(ranges);
+    win.dt6 = std::chrono::steady_clock::now();
+    if (win.gpuCommands && !ordered) win.lastRecorded = ResidentLastBefore(win, win.ranges);
     // Later draws see the state the window's last draw left, as drawing
     // its instances in order by one state leaves it.
-    if (lastRecorded != nullptr) {
-        restartMain();
-        const WorldPacket &packet = (*packets)[static_cast<std::size_t>(lastRecorded - scene_->instances.data())];
+    if (win.lastRecorded != nullptr) {
+        RestartResidentMain(win);
+        const WorldPacket &packet = (*win.packets)[static_cast<std::size_t>(win.lastRecorded - scene_->instances.data())];
         WorldDynamicValues values;
-        if (EvaluateInstanceDynamics(context, packet, values)) {
+        if (EvaluateInstanceDynamics(win.context, packet, values)) {
             vk::DrawState &after = gpu_->Snapshot();
-            after.CopyStateFrom(main);
+            after.CopyStateFrom(win.main);
             BindStreams(after, true);
             for (const auto &captureDraw : packet.draws) {
                 if (captureDraw.end) {
@@ -2417,63 +2415,113 @@ void Renderer::DrawResidentWindow(ResidentWindowFrame &frame, ResidentMain &resi
                 after.ReplayWithoutDraw(captureDraw, [&](vk::DrawState &into) { ApplyInstanceDynamics(into, values); });
             }
             BindStreams(after, false);
-            main.AdoptStateFrom(after);
+            win.main.AdoptStateFrom(after);
         }
     }
-    if (context.profile != nullptr) {
-        context.profile->Count("resident ranges", static_cast<long>(rangesDrawn));
-        context.profile->Count("ranges recorded", static_cast<long>(recordedNow));
+}
+
+// The window's counts and step times in the frame's profile.
+void Renderer::ProfileResidentWindow(ResidentWindowRun &win) {
+    if (win.context.profile != nullptr) {
+        win.context.profile->Count("resident ranges", static_cast<long>(win.rangesDrawn));
+        win.context.profile->Count("ranges recorded", static_cast<long>(win.recordedNow));
         // The recordings' runs and commands, and those drawing.
         std::array<std::uint64_t, 4> fs{};
-        for (std::size_t range = 0u; range < ranges; ++range) {
-            if (fromRecording[range] == 0u) continue;
-            const auto one = resident.ranges[range].window->FrameStats();
+        for (std::size_t range = 0u; range < win.ranges; ++range) {
+            if (win.resident.fromRecording[range] == 0u) continue;
+            const auto one = win.resident.ranges[range].window->FrameStats();
             for (std::size_t item = 0u; item < fs.size(); ++item) fs[item] += one[item];
         }
-        context.profile->Count("runs drawing", static_cast<long>(fs[0]));
-        context.profile->Count("runs", static_cast<long>(fs[1]));
-        context.profile->Count("commands drawing", static_cast<long>(fs[2]));
-        context.profile->Count("commands", static_cast<long>(fs[3]));
+        win.context.profile->Count("runs drawing", static_cast<long>(fs[0]));
+        win.context.profile->Count("runs", static_cast<long>(fs[1]));
+        win.context.profile->Count("commands drawing", static_cast<long>(fs[2]));
+        win.context.profile->Count("commands", static_cast<long>(fs[3]));
         long bundleRuns = 0, bundleRecordings = 0;
-        for (const auto &bundle : resident.bundles) {
+        for (const auto &bundle : win.resident.bundles) {
             bundleRuns += static_cast<long>(bundle->Runs());
             bundleRecordings += static_cast<long>(bundle->Recordings());
         }
-        context.profile->Count("bundles", static_cast<long>(resident.bundles.size()));
-        context.profile->Count("bundle runs", bundleRuns);
+        win.context.profile->Count("bundles", static_cast<long>(win.resident.bundles.size()));
+        win.context.profile->Count("bundle runs", bundleRuns);
         // (Since the bundles were made: the mean over a report rises
         // by the report's re-records.)
-        context.profile->Count("bundle recordings so far", bundleRecordings);
-        context.profile->Count("gpu commands", gpuCommands ? 1 : 0);
+        win.context.profile->Count("bundle recordings so far", bundleRecordings);
+        win.context.profile->Count("gpu commands", win.gpuCommands ? 1 : 0);
         // Where the window's frame-thread time goes.
         const auto us = [](auto a, auto c) { return static_cast<long>(std::chrono::duration_cast<std::chrono::microseconds>(c - a).count()); };
         const auto dt7 = std::chrono::steady_clock::now();
-        context.profile->Count("us kept", us(dt0, dt1));
-        context.profile->Count("us setup", us(dt1, dt2));
-        context.profile->Count("us candidates", us(dt2, dt3));
-        context.profile->Count("us dynamics", us(dt3, dt4));
-        context.profile->Count("us ranges", us(dt4, dt5));
-        context.profile->Count("us draw", us(dt5, dt6));
-        context.profile->Count("by code", boundariesDrawn);
-        context.profile->Count("us by code", static_cast<long>(std::chrono::duration_cast<std::chrono::microseconds>(boundaryTime).count()));
-        context.profile->Count("us after", us(dt6, dt7));
-        context.profile->Count("gpu runs", gpuCommands ? static_cast<long>(resident.gpuRuns.size()) : 0);
-        context.profile->Count("gpu items", gpuCommands ? static_cast<long>(resident.items) : 0);
-        context.profile->Count("cpu tested", static_cast<long>(resident.cpuTested.size()));
-        context.profile->Count("fences", static_cast<long>(resident.fences));
+        win.context.profile->Count("us kept", us(win.dt0, win.dt1));
+        win.context.profile->Count("us setup", us(win.dt1, win.dt2));
+        win.context.profile->Count("us candidates", us(win.dt2, win.dt3));
+        win.context.profile->Count("us dynamics", us(win.dt3, win.dt4));
+        win.context.profile->Count("us ranges", us(win.dt4, win.dt5));
+        win.context.profile->Count("us draw", us(win.dt5, win.dt6));
+        win.context.profile->Count("by code", win.boundariesDrawn);
+        win.context.profile->Count("us by code", static_cast<long>(std::chrono::duration_cast<std::chrono::microseconds>(win.boundaryTime).count()));
+        win.context.profile->Count("us after", us(win.dt6, dt7));
+        win.context.profile->Count("gpu runs", win.gpuCommands ? static_cast<long>(win.resident.gpuRuns.size()) : 0);
+        win.context.profile->Count("gpu items", win.gpuCommands ? static_cast<long>(win.resident.items) : 0);
+        win.context.profile->Count("cpu tested", static_cast<long>(win.resident.cpuTested.size()));
+        win.context.profile->Count("fences", static_cast<long>(win.resident.fences));
 
-        if (gpuCommands) {
+        if (win.gpuCommands) {
             // (The instances the CPU poses that may draw.)
             long cpuValues = 0;
-            for (std::size_t range = 0u; range < ranges; ++range) {
-                if (fromRecording[range] == 0u) continue;
-                for (const std::uint32_t index : resident.ranges[range].cpuValued) cpuValues += candidate(index);
+            for (std::size_t range = 0u; range < win.ranges; ++range) {
+                if (win.resident.fromRecording[range] == 0u) continue;
+                for (const std::uint32_t index : win.resident.ranges[range].cpuValued) cpuValues += ResidentCandidate(win, index);
             }
-            context.profile->Count("cpu values", cpuValues);
+            win.context.profile->Count("cpu values", cpuValues);
         }
-        context.profile->Count("bundle runs", bundleRuns);
-        context.profile->Count("bundle recordings", bundleRecordings);
+        win.context.profile->Count("bundle runs", bundleRuns);
+        win.context.profile->Count("bundle recordings", bundleRecordings);
     }
+}
+
+// A resident window: its instances drawn from the recordings of its ranges
+// (recorded again where they no longer cover what draws), the instances
+// between their parts by the frame thread; without packets or recordings,
+// every visible instance by its code.
+void Renderer::DrawResidentWindow(ResidentWindowRun &win) {
+    StartResidentWindow(win);
+    if (win.order != nullptr && (win.packets == nullptr || !resident_.choice.on || win.commands == nullptr)) {
+        DrawResidentInOrder(win);
+        return;
+    }
+    if (win.packets == nullptr || !resident_.choice.on) {
+        lists_.drawFrameLists.visibleInstances.clear();
+        for (std::size_t index = 0u; index < win.master.size(); ++index) {
+            if (ResidentExactKept(win, index) != 0u) lists_.drawFrameLists.visibleInstances.push_back(win.master[index]);
+        }
+        DrawInstances(win.context, lists_.drawFrameLists.visibleInstances);
+        return;
+    }
+    ResetResidentRecordings(win);
+    CheckResidentVerification(win);
+    RecordResidentRanges(win);
+    if (win.rangesDrawn != win.ranges && win.order != nullptr) {
+        NoteResidentFailure("ranges not drawn from their recordings");
+        RestartResidentMain(win);
+        win.main.RecordInto(nullptr);
+        DrawResidentInOrder(win);
+        return;
+    }
+    if (win.rangesDrawn != win.ranges) {
+        NoteResidentFailure("ranges not drawn from their recordings");
+        RestartResidentMain(win);
+        lists_.drawFrameLists.visibleInstances.clear();
+        for (std::size_t index = 0u; index < win.master.size(); ++index) {
+            if (ResidentExactKept(win, index) != 0u) lists_.drawFrameLists.visibleInstances.push_back(win.master[index]);
+        }
+        win.main.RecordInto(nullptr);
+        DrawInstances(win.context, lists_.drawFrameLists.visibleInstances);
+        return;
+    }
+    VerifyResidentWindow(win);
+    PrepareResidentRangeCommands(win);
+    DrawResidentBundles(win);
+    DrawResidentRanges(win);
+    ProfileResidentWindow(win);
 }
 
 // A window (DrawResidentWindow); its failure (a lost device apart) noted
@@ -2485,26 +2533,34 @@ void Renderer::DrawResidentMain(ResidentWindowFrame &frame, ResidentMain &reside
                                 const std::array<glm::vec4, 6u> *planes, const std::vector<std::uint8_t> *planeVisibility,
                                 const std::vector<std::uint8_t> *branchRejected,
                                 const std::vector<std::uint32_t> *order) {
+    const FrameContext &context = frame.context;
+    const auto &windowProjection = context.pass.water.viewProjection != nullptr ? context.pass.water.capture->nativeProjection
+            : context.pass.vdepCapture ? context.nativeVdepProjection : context.camera.nativeProjection;
+    ResidentWindowRun win{frame, context, resident, main, masterVersion, commands, testsOnGpu, master,
+                          visible, visibleButBox, boxed, fencesCulled, planes, planeVisibility, branchRejected, order,
+                          lists_.drawFrameLists.visibleKept, windowProjection,
+                          context.pass.water.viewProjection != nullptr ? *context.pass.water.view : context.camera.view,
+                          context.pass.water.cameraPosition != nullptr ? *context.pass.water.cameraPosition
+                                                                       : context.camera.position};
     try {
-        DrawResidentWindow(frame, resident, main, masterVersion, commands, testsOnGpu, master, visible,
-                           visibleButBox, boxed, fencesCulled, planes, planeVisibility, branchRejected, order);
+        DrawResidentWindow(win);
     } catch (const vk::DeviceLost &) {
         throw;
     } catch (const std::exception &failure) {
         std::fprintf(stderr, "resident: %s\n", failure.what());
         NoteResidentFailure(failure.what());
         main.RecordInto(nullptr);
-        drawFrameLists_.visibleInstances.clear();
+        lists_.drawFrameLists.visibleInstances.clear();
         if (order != nullptr) {
             for (const std::uint32_t at : *order) {
-                if (visible(*master[at]) && frame.context.visibility.DrawEligible(*master[at])) drawFrameLists_.visibleInstances.push_back(master[at]);
+                if (visible(*master[at]) && frame.context.visibility.DrawEligible(*master[at])) lists_.drawFrameLists.visibleInstances.push_back(master[at]);
             }
         } else {
             for (const auto *instance : master) {
-                if (visible(*instance) && frame.context.visibility.DrawEligible(*instance)) drawFrameLists_.visibleInstances.push_back(instance);
+                if (visible(*instance) && frame.context.visibility.DrawEligible(*instance)) lists_.drawFrameLists.visibleInstances.push_back(instance);
             }
         }
-        DrawInstances(frame.context, drawFrameLists_.visibleInstances);
+        DrawInstances(frame.context, lists_.drawFrameLists.visibleInstances);
     }
 }
 

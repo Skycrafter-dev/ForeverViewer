@@ -34,18 +34,18 @@ bool Renderer::UploadSceneLightMap(SceneUpload &upload) {
     preLightMappings_ = BuildPreLightMappings(*scene_, upload.lightMapAtlasSize);
     const bool standaloneLightMapEnabled =
             upload.systemDisplay.lightMapCompute != 0u || upload.forceStandaloneLightMap;
-    if (lightMapTexture_ == 0u && upload.lightMapAtlasSize != 0u &&
+    if (lightMap_.texture == 0u && upload.lightMapAtlasSize != 0u &&
         standaloneLightMapEnabled && !scene_->preLightCorpuses.empty()) {
         StandaloneLightMapBakeOptions bakeOptions;
         bakeOptions.atlasSize = upload.lightMapAtlasSize;
         bakeOptions.shadowMapSize = upload.lightMapAtlasSize;
         bakeOptions.lightMapCompute = upload.systemDisplay.lightMapCompute;
         bakeOptions.sunDirection = {
-            sunDirection_[0], sunDirection_[1], sunDirection_[2]};
+            mood_.sunDirection[0], mood_.sunDirection[1], mood_.sunDirection[2]};
         bakeOptions.directionalColor = {
-            sunColor_[0], sunColor_[1], sunColor_[2]};
-        bakeOptions.ambientDirectionalAsRedGreen = !moodIsNight_;
-        if (moodIsNight_) {
+            mood_.sunColor[0], mood_.sunColor[1], mood_.sunColor[2]};
+        bakeOptions.ambientDirectionalAsRedGreen = !mood_.isNight;
+        if (mood_.isNight) {
             // ApplyFidParameters(IsNight) selects RGB, replaces the sampled
             // ambient dome with the mood cube base pass, and changes both
             // direct-light sample requests to 25.
@@ -181,8 +181,8 @@ bool Renderer::UploadSceneLightMap(SceneUpload &upload) {
                 return false;
             }
         }
-        bakeOptions.threadCount = lightMapBakeThreadCount_;
-        bakeOptions.shadowExtentScale = lightMapShadowExtentScale_;
+        bakeOptions.threadCount = lightMap_.bakeThreadCount;
+        bakeOptions.shadowExtentScale = lightMap_.shadowExtentScale;
         if (const char *threads = CACHED_GETENV(
                     "FOREVERVIEWER_STANDALONE_LIGHTMAP_THREADS")) {
             char *end = nullptr;
@@ -215,18 +215,18 @@ bool Renderer::UploadSceneLightMap(SceneUpload &upload) {
         const bool packedLightMap = bakeOptions.ambientDirectionalAsRedGreen;
         LightMapBakeRequest bakeRequest;
         bakeRequest.scene = scene_;
-        bakeRequest.cachePath = lightMapCachePath_;
+        bakeRequest.cachePath = lightMap_.cachePath;
         // Timed runs: a light map missing from the cache fails the load.
         bakeRequest.cacheOnly = CACHED_GETENV("FOREVERVIEWER_LIGHTMAP_NO_BAKE") != nullptr;
         if (const char *capture = CACHED_GETENV("FOREVERVIEWER_STANDALONE_LIGHTMAP_CAPTURE")) {
             bakeRequest.capturePath = capture;
         }
-        bakeOptions.gpuChunkMs = lightMapBakeInBackground_ ? 2.0f : 0.0f;
+        bakeOptions.gpuChunkMs = lightMap_.bakeInBackground ? 2.0f : 0.0f;
         bakeRequest.options = std::move(bakeOptions);
         UseRuntimeLightMapBake(gpu_->GetDevice(), &bakeRequest);
         const char *background = CACHED_GETENV("FOREVERVIEWER_LIGHTMAP_BACKGROUND");
         const bool bakeInBackground = background != nullptr
-                ? std::strcmp(background, "0") != 0 : lightMapBakeInBackground_;
+                ? std::strcmp(background, "0") != 0 : lightMap_.bakeInBackground;
         std::string bakeDiagnostic;
         std::vector<std::vector<std::uint8_t>> compressedLightMapLevels;
         if (bakeInBackground) {
@@ -264,25 +264,25 @@ bool Renderer::UploadSceneLightMap(SceneUpload &upload) {
         lightMapDesc.format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
         lightMapDesc.width = lightMapDesc.height = upload.lightMapAtlasSize;
         lightMapDesc.mipLevels = lightMapLevelCount;
-        lightMapTexture_ = gpu_->CreateTexture(lightMapDesc, "light map");
+        lightMap_.texture = gpu_->CreateTexture(lightMapDesc, "light map");
         for (std::size_t level = 0u; level < compressedLightMapLevels.size(); ++level) {
             const auto size = std::max(upload.lightMapAtlasSize >> level, 1u);
             const auto &bytes = compressedLightMapLevels[level];
-            gpu_->Upload(lightMapTexture_, static_cast<std::uint32_t>(level), 0u, 0u, 0u, size, size, bytes.data(),
+            gpu_->Upload(lightMap_.texture, static_cast<std::uint32_t>(level), 0u, 0u, 0u, size, size, bytes.data(),
                          bytes.size());
         }
-        gpu_->Sampling(lightMapTexture_).addressU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        gpu_->Sampling(lightMapTexture_).addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        gpu_->Sampling(lightMapTexture_).minFilter = VK_FILTER_LINEAR; gpu_->Sampling(lightMapTexture_).mipmaps = true; gpu_->Sampling(lightMapTexture_).mipmap = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-        gpu_->Sampling(lightMapTexture_).magFilter = VK_FILTER_LINEAR;
-        gpu_->Tex(lightMapTexture_).baseLevel = static_cast<std::uint32_t>(static_cast<std::int32_t>(std::min(upload.lightMapMipSkip,
+        gpu_->Sampling(lightMap_.texture).addressU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        gpu_->Sampling(lightMap_.texture).addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        gpu_->Sampling(lightMap_.texture).minFilter = VK_FILTER_LINEAR; gpu_->Sampling(lightMap_.texture).mipmaps = true; gpu_->Sampling(lightMap_.texture).mipmap = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        gpu_->Sampling(lightMap_.texture).magFilter = VK_FILTER_LINEAR;
+        gpu_->Tex(lightMap_.texture).baseLevel = static_cast<std::uint32_t>(static_cast<std::int32_t>(std::min(upload.lightMapMipSkip,
                                 lightMapLevelCount - 1u)));
-        gpu_->Tex(lightMapTexture_).maxLevel = lightMapLevelCount - 1u;
-        lightMapTexturePackedAd_ = packedLightMap;
+        gpu_->Tex(lightMap_.texture).maxLevel = lightMapLevelCount - 1u;
+        lightMap_.texturePackedAd = packedLightMap;
         if (RenderDiagnostics::Get().diagnostics) {
             std::fprintf(stderr, "%s encoding=%s DXT1 levels=%zu\n",
                          bakeDiagnostic.c_str(),
-                         lightMapTexturePackedAd_ ? "packed-AD" : "RGB",
+                         lightMap_.texturePackedAd ? "packed-AD" : "RGB",
                          compressedLightMapLevels.size());
         }
     }

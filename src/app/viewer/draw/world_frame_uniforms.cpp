@@ -39,24 +39,24 @@ void Renderer::SetWorldFrameUniforms(vk::DrawState &ds, const forevervalidator::
     ds.CullEnable(true);
     ds.DepthCompare(VK_COMPARE_OP_LESS_OR_EQUAL);
     ds.CullFace(VK_CULL_MODE_BACK_BIT);
-    gpu_->SetTarget(TextureTarget(*gpu_, sceneColorTexture_, sceneDepthTexture_));
+    gpu_->SetTarget(TextureTarget(*gpu_, targets_.sceneColorTexture, targets_.sceneDepthTexture));
     ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(width), static_cast<float>(height));
 
-    if (!hasNativeSkyMaterial_ &&
-        (skyTexture_ != 0u || skyHasColorTexture_)) {
+    if (!mood_.hasNativeSkyMaterial &&
+        (sceneTextures_.skyTexture != 0u || mood_.skyHasColorTexture)) {
         const glm::mat4 inverseViewProjection = glm::inverse(frameCamera.viewProjection);
         ds.DepthTest(false);
         ds.DepthWrite(false);
         ds.BlendEnable(false);
         ds.UseProgram(skyProgram_.program.get());
         ds.Set(skyProgram_.waterEnvironmentSlot, false);
-        ds.SetTexture(skyProgram_.textureSlot, skyTexture_);
-        ds.SetTexture(skyProgram_.colorTextureSlot, skyColorTexture_);
-        ds.Set(skyProgram_.hasColorTextureSlot, skyHasColorTexture_ ? true : false);
-        ds.SetFloats(skyProgram_.cloudsMinFallbackSlot, skyCloudsMin_, 3u, 1);
-        ds.SetFloats(skyProgram_.cloudsMaxFallbackSlot, skyCloudsMax_, 3u, 1);
+        ds.SetTexture(skyProgram_.textureSlot, sceneTextures_.skyTexture);
+        ds.SetTexture(skyProgram_.colorTextureSlot, sceneTextures_.skyColorTexture);
+        ds.Set(skyProgram_.hasColorTextureSlot, mood_.skyHasColorTexture ? true : false);
+        ds.SetFloats(skyProgram_.cloudsMinFallbackSlot, mood_.skyCloudsMin, 3u, 1);
+        ds.SetFloats(skyProgram_.cloudsMaxFallbackSlot, mood_.skyCloudsMax, 3u, 1);
         ds.SetMatrix4(skyProgram_.inverseViewProjectionSlot, glm::value_ptr(inverseViewProjection), 1, false);
-        ds.Vertices() = skyVertexInput_;
+        ds.Vertices() = geometry_.skyVertexInput;
         ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
         ds.Draw(3u);
         ds.DepthWrite(true);
@@ -76,16 +76,16 @@ void Renderer::SetWorldFrameUniforms(vk::DrawState &ds, const forevervalidator::
     ds.Set(worldProgram_.waterTimeSlot, NativeGpuTimeSeconds(frameTimes.presentationAdapterTimeMs));
     ds.Set(worldProgram_.foamTimeSlot, frameTimes.animationClockOverride
             ? static_cast<float>(SceneAnimationElapsedSeconds(
-                      frameTimes.preciseUptimeSeconds, scenePrestartDurationMs_))
+                      frameTimes.preciseUptimeSeconds, clock_.scenePrestartDurationMs))
             : frameTimes.uptimeSeconds);
     // The Alpine and Island light signs' Anim layers (20-second CFuncPlug).
     ds.Set(worldProgram_.alpineSignsPhaseSlot, NativeFunctionShaderUv::TimePhase(shaderFunctionAdapterTimeMs_, 20.0f));
-    ds.SetFloats(worldProgram_.sunDirectionSlot, sunDirection_, 3u, 1);
-    ds.SetFloats(worldProgram_.lightGenScaleTransSlot, lightGenScaleTrans_, 4u, 1);
+    ds.SetFloats(worldProgram_.sunDirectionSlot, mood_.sunDirection, 3u, 1);
+    ds.SetFloats(worldProgram_.lightGenScaleTransSlot, mood_.lightGenScaleTrans, 4u, 1);
     ds.Set(worldProgram_.packedPreLightSlot, false);
-    ds.SetFloats(worldProgram_.sunColorSlot, sunColor_, 3u, 1);
-    ds.SetFloats(worldProgram_.doubleSidedLightColorSlot, doubleSidedLightColor_, 3u, 1);
-    ds.SetFloats(worldProgram_.ambientColorSlot, ambientColor_, 3u, 1);
+    ds.SetFloats(worldProgram_.sunColorSlot, mood_.sunColor, 3u, 1);
+    ds.SetFloats(worldProgram_.doubleSidedLightColorSlot, mood_.doubleSidedLightColor, 3u, 1);
+    ds.SetFloats(worldProgram_.ambientColorSlot, mood_.ambientColor, 3u, 1);
     const auto vertexPrelightScaleTrans = NativeVertexPrelightScaleTrans(
             scene_->collectionPrelightRange);
     ds.SetFloats(worldProgram_.vertexPrelightScaleTransSlot, vertexPrelightScaleTrans.data(), 2u, 1);
@@ -129,8 +129,8 @@ void Renderer::SetWorldFrameUniforms(vk::DrawState &ds, const forevervalidator::
     // second, green from the start on.
     ds.Set(worldProgram_.trafficLightPhaseSlot, state.racePresentationTimeMs < -1000 ? 0.0f
             : state.racePresentationTimeMs < 0 ? 1.0f / 3.0f : 2.0f / 3.0f);
-    ds.Set(worldProgram_.vehicleRgbLightFromMapSlot, vehicleRgbLightFromMap_ ? true : false);
-    ds.SetFloats(worldProgram_.vehicleLightFromMapAdMappingSlot, vehicleLightFromMapAdMapping_, 4u, 1);
+    ds.Set(worldProgram_.vehicleRgbLightFromMapSlot, mood_.vehicleRgbLightFromMap ? true : false);
+    ds.SetFloats(worldProgram_.vehicleLightFromMapAdMappingSlot, mood_.vehicleLightFromMapAdMapping, 4u, 1);
     ds.SetFloats(worldProgram_.vehicleHemiPositionSlot, glm::value_ptr(vehicleFrame.hemiPosition), 3u, 1);
     ds.SetMatrix4(worldProgram_.vehicleWorldToLocalSlot, glm::value_ptr(vehicleFrame.worldToLocal), 1, false);
     ds.SetFloats(worldProgram_.lightFromMapCenterHalfSlot, glm::value_ptr(lightFromMapCamera.centerHalf), 4u, 1);
@@ -201,13 +201,13 @@ SceneFrameValues Renderer::SetSceneFrameUniforms(vk::DrawState &ds, const FrameC
     }
     static_assert(ShadowCascadeCount == WorldTextureUnits::ShadowCount);
     for (std::size_t cascade = 0u; cascade < ShadowCascadeCount; ++cascade) {
-        ds.SetTexture(worldProgram_.shadowTexturesSlot, shadowDepthTextures_[cascade], static_cast<std::uint32_t>(cascade));
+        ds.SetTexture(worldProgram_.shadowTexturesSlot, shadow_.depthTextures[cascade], static_cast<std::uint32_t>(cascade));
     }
-    ds.SetTexture(worldProgram_.backgroundDepthTextureSlot, backgroundDepthTexture_);
-    deferredMaskReady_ = false;
+    ds.SetTexture(worldProgram_.backgroundDepthTextureSlot, targets_.backgroundDepthTexture);
+    deferred_.maskReady = false;
     ds.SetTexture(worldProgram_.deferredMaskSlot, WaterReflectionStandIn(0xffffffffu));
-    ds.SetFloats(worldProgram_.ambientOccMidGraySlot, moodAmbientSettings_.parameters.midGray.data(), 3u, 1);
-    ds.SetTexture(worldProgram_.headlightTextureSlot, headlightTexture_ != 0u ? headlightTexture_ : WaterReflectionStandIn(0xff000000u));
+    ds.SetFloats(worldProgram_.ambientOccMidGraySlot, mood_.ambientSettings.parameters.midGray.data(), 3u, 1);
+    ds.SetTexture(worldProgram_.headlightTextureSlot, sceneTextures_.headlightTexture != 0u ? sceneTextures_.headlightTexture : WaterReflectionStandIn(0xff000000u));
     ds.Set(worldProgram_.headlightPassSlot, false);
     ds.Set(worldProgram_.backgroundDepthReadySlot, false);
     return values;

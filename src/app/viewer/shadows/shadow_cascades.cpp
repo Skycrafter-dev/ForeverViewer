@@ -31,7 +31,7 @@ ShadowCascades Renderer::PlanShadowCascades(const FrameCamera &camera, const Ins
         casterBox = NativeShadowCasterCache::WorldGroup(
                 worldShadowCasterCache_, scene_->worldShadowCorpuses);
         std::array<bool, 2> addedVehicle{};
-        for (const std::uint32_t vehicleInstance : vehicleInstances_) {
+        for (const std::uint32_t vehicleInstance : lists_.vehicleInstances) {
             const auto &instance = scene_->instances[vehicleInstance];
             const auto index = instance.dynamicVehicleIndex;
             if (!instance.dynamicVehicle || !instance.hasVehicleShadowBounds ||
@@ -137,7 +137,7 @@ ShadowCascades Renderer::PlanShadowCascades(const FrameCamera &camera, const Ins
             {{casterWorldMaximum.x, casterWorldMaximum.y, casterWorldMaximum.z}});
     }
     const auto baseShadowView = NativeShadowFrame::BaseView(
-            {{sunDirection_[0], sunDirection_[1], sunDirection_[2]}},
+            {{mood_.sunDirection[0], mood_.sunDirection[1], mood_.sunDirection[2]}},
             {{casterBox[0], casterBox[1], casterBox[2]}});
     const auto pssmShadowView = NativeShadowFrame::CascadeView(baseShadowView,
             {{shadowCameraWorld[0], shadowCameraWorld[3], shadowCameraWorld[6]}},
@@ -145,7 +145,7 @@ ShadowCascades Renderer::PlanShadowCascades(const FrameCamera &camera, const Ins
     for (std::size_t cascade = 0u; cascade < ShadowCascadeCount; ++cascade) {
         lightViewProjections[cascade] = glm::mat4(1.0f);
         shadowTextureProjections[cascade] = glm::mat4(1.0f);
-        if (!worldShadowMapsEnabled_ || !directionalLightCastsShadows_ || lowSunWithoutWorldShadows_ ||
+        if (!options_.worldShadowMapsEnabled || !mood_.directionalLightCastsShadows || lowSunWithoutWorldShadows_ ||
             (scene_->hasNativeShadowCasterInputs && !hasCasterBounds)) continue;
         float volumeNear = shadowSplits.values[0].farDistance *
                 (1.0f - shadowSettings.overlap);

@@ -79,29 +79,194 @@ using namespace lightmap_bake;
 
 
 
-bool BakeStandaloneLightMap(
-        const sandbox::PhysicsSandboxRenderScene &scene,
-        const StandaloneLightMapBakeOptions &options,
-        StandaloneLightMapBakeResult *result,
-        std::string *diagnostic) {
-    const auto bakeStart = std::chrono::steady_clock::now();
-    const bool profileStages = std::getenv("FV_LOAD_PROFILE") != nullptr;
-    auto stageClock = bakeStart;
-    const auto stage = [&](const char *name) {
+namespace {
+
+// A receiver an RGB map's texel also covers (its overlap list).
+struct OverlappingRgbReceiver {
+    TexelRecord record;
+    std::uint32_t next = InvalidIndex;
+};
+
+// A caster instance's native shadow group (center and ordinals).
+struct NativeShadowGroupMetadata {
+    Vec3 center{};
+    std::uint32_t groupOrdinal = InvalidIndex;
+    std::uint32_t memberOrdinal = 0u;
+    bool assigned = false;
+};
+
+// A local light of an RGB bake: its source, shadow samples and projections.
+struct LocalLight {
+    const sandbox::PhysicsSandboxRenderLight *source = nullptr;
+    std::vector<Vec3> samplePositions;
+    std::vector<NativeSpotShadowProjection> spotShadowProjections;
+    std::vector<std::vector<std::uint32_t>> spotShadowMipLevels;
+    std::unordered_map<std::uint32_t, std::uint32_t>
+            spotReceiverFirstSample;
+};
+
+// A cell of the local lights' grid (LocalLightCellSize units).
+struct LocalLightCell {
+    int x = 0;
+    int y = 0;
+    int z = 0;
+
+    bool operator==(const LocalLightCell &other) const {
+        return x == other.x && y == other.y && z == other.z;
+    }
+};
+
+struct LocalLightCellHash {
+    std::size_t operator()(const LocalLightCell &cell) const {
+        std::size_t value = std::hash<int>{}(cell.x);
+        value ^= std::hash<int>{}(cell.y) + 0x9e3779b9u +
+                (value << 6u) + (value >> 2u);
+        value ^= std::hash<int>{}(cell.z) + 0x9e3779b9u +
+                (value << 6u) + (value >> 2u);
+        return value;
+    }
+};
+
+// The local lights' grid cell size.
+constexpr float LocalLightCellSize = 32.0f;
+
+// A VPacker cell's corpus as the bake collects it.
+struct VpackerCorpusState {
+    std::uint64_t identity = 0u;
+    std::uint8_t physicsFlagsLow = 0u;
+    bool hasObject = false;
+    bool hasRootObject = false;
+    bool hasOrdinaryCellObject = false;
+};
+
+// One bake (BakeStandaloneLightMap): its request and what its stages share.
+struct BakeRun {
+    BakeRun(const sandbox::PhysicsSandboxRenderScene &scene, const StandaloneLightMapBakeOptions &options,
+            StandaloneLightMapBakeResult *result, std::string *diagnostic)
+        : scene(scene), options(options), result(result), diagnostic(diagnostic) {}
+
+    const sandbox::PhysicsSandboxRenderScene &scene;
+    const StandaloneLightMapBakeOptions &options;
+    StandaloneLightMapBakeResult *result;
+    std::string *diagnostic;
+
+    // With FV_LOAD_PROFILE: each stage's time since the one before.
+    void Stage(const char *name) {
         if (!profileStages) return;
         const auto now = std::chrono::steady_clock::now();
         std::fprintf(stderr, "bake-stage %s %.3fs\n", name, std::chrono::duration<double>(now - stageClock).count());
         stageClock = now;
-    };
-    if (result == nullptr || options.atlasSize == 0u ||
-        options.shadowMapSize < 4u || options.shadowMapSize > 8192u ||
-        options.shadowMapSize % PreparedOrthographicProjection::TileSize != 0u ||
-        StandaloneLightMapAmbientSampleCount(options.lightMapCompute) == 0u) {
-        SetDiagnostic(diagnostic, "standalone light-map request is invalid");
+    }
+    // A cancelled bake (options.cancel) stops its workers between chunks.
+    bool Cancelled() const { return options.cancel != nullptr && options.cancel->load(std::memory_order_relaxed); }
+
+    const std::chrono::steady_clock::time_point bakeStart = std::chrono::steady_clock::now();
+    const bool profileStages = std::getenv("FV_LOAD_PROFILE") != nullptr;
+    std::chrono::steady_clock::time_point stageClock = bakeStart;
+
+    // Scene textures decoded on the CPU for alpha-tested casters (their
+    // triangles point into it until the bake ends).
+    std::unordered_map<std::uint32_t, sandbox::PhysicsSandboxRenderTexture> decodedTextures;
+    // What the stages hand on (in the order the bake makes them).
+    StandaloneLightMapBakeResult output{};
+    std::size_t texelCount = 0;
+    std::vector<TexelRecord> records{};
+    std::vector<OverlappingRgbReceiver> overlappingRgbReceivers{};
+    std::vector<std::uint32_t> overlappingRgbReceiverHeads{};
+    std::chrono::steady_clock::time_point rasterStart{};
+    std::vector<TraceTriangle> traceTriangles{};
+    std::vector<std::vector<std::uint32_t>> sourceTriangleIds{};
+    Aabb vpackerBounds{};
+    Aabb shadowVolumeBounds{};
+    Aabb fallbackShadowVolumeBounds{};
+    NativeAlignedBox nativeShadowVolumeBounds{};
+    std::uint64_t shadowBoundsInstances = 0;
+    std::uint64_t fallbackShadowBoundsInstances = 0;
+    std::uint64_t vpackerOrdinaryObjectCount = 0;
+    std::uint64_t vpackerMipRecordCount = 0;
+    std::uint64_t vpackerFilteredOrdinaryObjectCount = 0;
+    std::uint64_t vpackerFilteredMipRecordCount = 0;
+    std::unordered_set<std::uint32_t> vpackerFilteredMipSelectors{};
+    std::map<std::uint32_t, std::array<std::uint64_t, 2U>> vpackerVisibleIds{};
+    NativeVpackerCullScene nativeVpackerCullScene{};
+    std::vector<unsigned int> nativeVpackerCellLevels{};
+    bool directionalUsesVpacker = false;
+    bool ambientUsesVpacker = false;
+    bool ambientIncludesRootVpackerCell = false;
+    bool diagnosticStaticGridAllRegistered = false;
+    bool diagnosticStaticGridPackingOnly = false;
+    bool diagnosticStaticGridAllStaticVision = false;
+    bool diagnosticAllGeometry = false;
+    std::vector<NativeShadowGroupMetadata> nativeShadowGroups{};
+    std::unordered_set<std::uint32_t> nativePackedVpackerInstances{};
+    std::uint64_t occluderStaticRejected = 0;
+    std::uint64_t occluderMaterialRejected = 0;
+    std::uint64_t vpackerRuntimeLodBypasses = 0;
+    std::uint64_t diagnosticStaticGridBypasses = 0;
+    Aabb casterBounds{};
+    NativeAlignedBox nativeCasterBounds{};
+    bool meshCasters = false;
+    std::uint64_t receiverTriangles = 0;
+    std::uint64_t receiverStaticRejected = 0;
+    std::uint64_t receiverInvalidRejected = 0;
+    std::uint64_t receiverUnmappedRejected = 0;
+    std::uint64_t receiverNoPreLightRejected = 0;
+    std::uint64_t receiverUvRejected = 0;
+    std::uint64_t receiverInstances = 0;
+    std::unordered_set<std::uint32_t> nativeReceiverInstances{};
+    Vec3 receiverBasisLengthMin{};
+    Vec3 receiverBasisLengthMax{};
+    std::chrono::steady_clock::time_point receiverRasterStart{};
+    float atlas = 0;
+    std::optional<std::size_t> traceOnlyInstance{};
+    std::optional<std::array<std::uint32_t, 2U>> traceAtlasTexel{};
+    bool gpuReceivers = false;
+    std::chrono::steady_clock::time_point receiverRasterEnd{};
+    std::vector<std::uint32_t> covered{};
+    Vec3 sunDirection{};
+    std::vector<Vec3> ambientSamples{};
+    std::uint32_t ambientCount = 0;
+    std::vector<Vec3> directionalSamples{};
+    std::vector<NativeShadowProjection> ambientShadowProjections{};
+    std::vector<std::vector<std::uint32_t>> ambientShadowMipLevels{};
+    std::vector<NativeShadowProjection> directionalShadowProjections{};
+    std::vector<std::vector<std::uint32_t>> directionalShadowMipLevels{};
+    bool directionalTraceOnly = false;
+    bool traceOnCpu = false;
+    TriangleBvh bvh{};
+    bool diagnosticExcludeReceiverInstance = false;
+    TriangleBvh ambientBvh{};
+    std::optional<TriangleBvh> distinctDirectionalBvh{};
+    const TriangleBvh *directionalBvh = nullptr;
+    std::vector<LocalLight> localLights{};
+    std::vector<std::uint32_t> globalLocalLights{};
+    std::unordered_map<LocalLightCell, std::vector<std::uint32_t>, LocalLightCellHash> localLightCells{};
+    std::optional<TriangleBvh> localShadowBvh{};
+    std::optional<std::uint32_t> diagnosticLocalLightIndex{};
+    char * onlyLocalSource = nullptr;
+    bool ignoreLocalReceiverInstance = false;
+    std::chrono::steady_clock::time_point traceStart{};
+    char * accumulationCapture = nullptr;
+    std::vector<std::uint16_t> ambientAccumulationCapture{};
+    std::vector<std::uint16_t> directionalAccumulationCapture{};
+    std::atomic<std::uint64_t> tracedRays{0u};
+    std::atomic<std::uint64_t> blockedRays{0u};
+};
+
+}  // namespace
+
+// The request checked, the trace settings read, the instances' atlas
+// mappings and the texel records made.
+static bool StartBake(BakeRun &bake) {
+    if (bake.result == nullptr || bake.options.atlasSize == 0u ||
+        bake.options.shadowMapSize < 4u || bake.options.shadowMapSize > 8192u ||
+        bake.options.shadowMapSize % PreparedOrthographicProjection::TileSize != 0u ||
+        StandaloneLightMapAmbientSampleCount(bake.options.lightMapCompute) == 0u) {
+        SetDiagnostic(bake.diagnostic, "standalone light-map request is invalid");
         return false;
     }
-    if (options.atlasSize > 8192u) {
-        SetDiagnostic(diagnostic, "standalone light-map atlas exceeds 8192");
+    if (bake.options.atlasSize > 8192u) {
+        SetDiagnostic(bake.diagnostic, "standalone light-map atlas exceeds 8192");
         return false;
     }
 
@@ -110,11 +275,11 @@ bool BakeStandaloneLightMap(
         char *end = nullptr;
         const unsigned long parsed = std::strtoul(traceCaster, &end, 10);
         if (end != traceCaster && *end == '\0' &&
-            parsed < scene.instances.size()) {
+            parsed < bake.scene.instances.size()) {
             const std::size_t instanceIndex = static_cast<std::size_t>(parsed);
-            const auto &instance = scene.instances[instanceIndex];
-            if (instance.materialIndex < scene.materials.size()) {
-                const auto &material = scene.materials[instance.materialIndex];
+            const auto &instance = bake.scene.instances[instanceIndex];
+            if (instance.materialIndex < bake.scene.materials.size()) {
+                const auto &material = bake.scene.materials[instance.materialIndex];
                 std::fprintf(
                         stderr,
                         "standalone lightmap caster instance=%zu "
@@ -145,11 +310,11 @@ bool BakeStandaloneLightMap(
                         instance.vpackerTreeBoundsMax.x,
                         instance.vpackerTreeBoundsMax.y,
                         instance.vpackerTreeBoundsMax.z,
-                        scene.vpackerBoundsMin.x, scene.vpackerBoundsMin.y,
-                        scene.vpackerBoundsMin.z, scene.vpackerBoundsMax.x,
-                        scene.vpackerBoundsMax.y, scene.vpackerBoundsMax.z,
-                        scene.vpackerLevelX, scene.vpackerLevelY,
-                        scene.vpackerLevelZ,
+                        bake.scene.vpackerBoundsMin.x, bake.scene.vpackerBoundsMin.y,
+                        bake.scene.vpackerBoundsMin.z, bake.scene.vpackerBoundsMax.x,
+                        bake.scene.vpackerBoundsMax.y, bake.scene.vpackerBoundsMax.z,
+                        bake.scene.vpackerLevelX, bake.scene.vpackerLevelY,
+                        bake.scene.vpackerLevelZ,
                         instance.provenance.blockName.c_str(),
                         instance.provenance.sceneObjectId.c_str(),
                         material.sourcePath.c_str());
@@ -172,12 +337,12 @@ bool BakeStandaloneLightMap(
                             bitmap.archivedFlags50);
                 }
                 for (std::size_t otherIndex = 0;
-                     otherIndex < scene.instances.size(); ++otherIndex) {
-                    const auto &other = scene.instances[otherIndex];
+                     otherIndex < bake.scene.instances.size(); ++otherIndex) {
+                    const auto &other = bake.scene.instances[otherIndex];
                     if (other.corpusIdentity != instance.corpusIdentity) {
                         continue;
                     }
-                    const auto &otherMesh = scene.meshes[other.meshIndex];
+                    const auto &otherMesh = bake.scene.meshes[other.meshIndex];
                     std::fprintf(
                             stderr,
                             "standalone lightmap caster corpusObject "
@@ -197,8 +362,8 @@ bool BakeStandaloneLightMap(
                             other.mipBindings.size(), other.meshIndex,
                             otherMesh.vertices.size(),
                             otherMesh.indices.size() / 3u,
-                            other.materialIndex < scene.materials.size()
-                                    ? scene.materials[other.materialIndex]
+                            other.materialIndex < bake.scene.materials.size()
+                                    ? bake.scene.materials[other.materialIndex]
                                               .sourcePath.c_str()
                                     : "<none>",
                             other.vpackerTreeBoundsMin.x,
@@ -268,11 +433,11 @@ bool BakeStandaloneLightMap(
                                 {{1u, 0u, 2u}}, {{1u, 2u, 0u}},
                                 {{2u, 0u, 1u}}, {{2u, 1u, 0u}}}};
                 for (std::size_t candidateIndex = 0u;
-                     candidateIndex < scene.instances.size();
+                     candidateIndex < bake.scene.instances.size();
                      ++candidateIndex) {
-                    const auto &candidate = scene.instances[candidateIndex];
-                    if (candidate.meshIndex >= scene.meshes.size()) continue;
-                    const auto &mesh = scene.meshes[candidate.meshIndex];
+                    const auto &candidate = bake.scene.instances[candidateIndex];
+                    if (candidate.meshIndex >= bake.scene.meshes.size()) continue;
+                    const auto &mesh = bake.scene.meshes[candidate.meshIndex];
                     for (std::size_t triangle = 0u;
                          triangle + 2u < mesh.indices.size(); triangle += 3u) {
                         std::array<Vec3, 3u> world{};
@@ -303,8 +468,8 @@ bool BakeStandaloneLightMap(
                         }
                         if (best > 1.0e-6f) continue;
                         const auto &candidateMaterial =
-                                candidate.materialIndex < scene.materials.size()
-                                ? scene.materials[candidate.materialIndex]
+                                candidate.materialIndex < bake.scene.materials.size()
+                                ? bake.scene.materials[candidate.materialIndex]
                                 : sandbox::PhysicsSandboxRenderMaterial{};
                         std::fprintf(
                                 stderr,
@@ -325,11 +490,11 @@ bool BakeStandaloneLightMap(
                     }
                 }
                 for (const auto &binding : instance.mipBindings) {
-                    if (binding.selectorIndex >= scene.mipSelectors.size()) {
+                    if (binding.selectorIndex >= bake.scene.mipSelectors.size()) {
                         continue;
                     }
                     const auto &selector =
-                            scene.mipSelectors[binding.selectorIndex];
+                            bake.scene.mipSelectors[binding.selectorIndex];
                     std::fprintf(
                             stderr,
                             "standalone lightmap caster mip selector=%u "
@@ -379,89 +544,84 @@ bool BakeStandaloneLightMap(
                              "invalidMaterial=%u\n",
                              instanceIndex, instance.materialIndex);
             }
-            SetDiagnostic(diagnostic,
+            SetDiagnostic(bake.diagnostic,
                           "standalone light-map caster instance traced");
             return false;
         }
     }
 
-    // A cancelled bake (options.cancel) stops its workers between chunks.
-    const auto bakeCancelled = [&options]() {
-        return options.cancel != nullptr && options.cancel->load(std::memory_order_relaxed);
-    };
-    StandaloneLightMapBakeResult output;
-    output.instanceMappings = BuildPreLightMappings(scene, options.atlasSize);
-    if (output.instanceMappings.size() != scene.instances.size()) {
-        SetDiagnostic(diagnostic, "standalone light-map packed footprint exceeds native allocation grid");
+    
+    bake.output.instanceMappings = BuildPreLightMappings(bake.scene, bake.options.atlasSize);
+    if (bake.output.instanceMappings.size() != bake.scene.instances.size()) {
+        SetDiagnostic(bake.diagnostic, "standalone light-map packed footprint exceeds native allocation grid");
         return false;
     }
-    const std::size_t texelCount =
-            static_cast<std::size_t>(options.atlasSize) * options.atlasSize;
+    bake.texelCount = static_cast<std::size_t>(bake.options.atlasSize) * bake.options.atlasSize;
     // Per-texel CPU receiver records (CPU raster only; a GPU raster keeps
     // its receivers on the device).
-    std::vector<TexelRecord> records;
-    struct OverlappingRgbReceiver {
-        TexelRecord record;
-        std::uint32_t next = InvalidIndex;
-    };
-    std::vector<OverlappingRgbReceiver> overlappingRgbReceivers;
-    std::vector<std::uint32_t> overlappingRgbReceiverHeads;
-    if (!options.ambientDirectionalAsRedGreen) {
-        overlappingRgbReceiverHeads.assign(texelCount, InvalidIndex);
+    
+    
+    
+    if (!bake.options.ambientDirectionalAsRedGreen) {
+        bake.overlappingRgbReceiverHeads.assign(bake.texelCount, InvalidIndex);
     }
+    return true;
+}
 
-    stage("start");
-    const auto rasterStart = std::chrono::steady_clock::now();
-    std::vector<TraceTriangle> traceTriangles;
-    std::vector<std::vector<std::uint32_t>> sourceTriangleIds(
-            scene.instances.size());
-    Aabb vpackerBounds;
-    Aabb shadowVolumeBounds;
-    Aabb fallbackShadowVolumeBounds;
-    NativeAlignedBox nativeShadowVolumeBounds;
-    std::uint64_t shadowBoundsInstances = 0u;
-    std::uint64_t fallbackShadowBoundsInstances = 0u;
-    std::uint64_t vpackerOrdinaryObjectCount = 0u;
-    std::uint64_t vpackerMipRecordCount = 0u;
-    std::uint64_t vpackerFilteredOrdinaryObjectCount = 0u;
-    std::uint64_t vpackerFilteredMipRecordCount = 0u;
-    std::unordered_set<std::uint32_t> vpackerFilteredMipSelectors;
-    std::map<std::uint32_t, std::array<std::uint64_t, 2u>> vpackerVisibleIds;
-    const NativeVpackerCullScene nativeVpackerCullScene =
-            BuildNativeVpackerCullScene(scene);
-    stage("vpacker-cull-scene");
-    for (const auto &object : scene.vpackerObjects) {
-        ++vpackerVisibleIds[object.shaderVisibleId][object.mipRecord ? 1u : 0u];
-        vpackerBounds.Include(ToVec3(object.boundsMin));
-        vpackerBounds.Include(ToVec3(object.boundsMax));
+// The VPacker scene as the game culls it: its objects' and instances'
+// boxes and visible ids.
+static void CullVpackerScene(BakeRun &bake) {
+    bake.Stage("start");
+    bake.rasterStart = std::chrono::steady_clock::now();
+    
+    bake.sourceTriangleIds = std::vector<std::vector<std::uint32_t>>(
+            bake.scene.instances.size());
+    
+    
+    
+    
+    bake.shadowBoundsInstances = 0u;
+    bake.fallbackShadowBoundsInstances = 0u;
+    bake.vpackerOrdinaryObjectCount = 0u;
+    bake.vpackerMipRecordCount = 0u;
+    bake.vpackerFilteredOrdinaryObjectCount = 0u;
+    bake.vpackerFilteredMipRecordCount = 0u;
+    
+    
+    bake.nativeVpackerCullScene = BuildNativeVpackerCullScene(bake.scene);
+    bake.Stage("vpacker-cull-scene");
+    for (const auto &object : bake.scene.vpackerObjects) {
+        ++bake.vpackerVisibleIds[object.shaderVisibleId][object.mipRecord ? 1u : 0u];
+        bake.vpackerBounds.Include(ToVec3(object.boundsMin));
+        bake.vpackerBounds.Include(ToVec3(object.boundsMax));
         if (object.mipRecord) {
-            ++vpackerMipRecordCount;
+            ++bake.vpackerMipRecordCount;
         } else {
-            ++vpackerOrdinaryObjectCount;
+            ++bake.vpackerOrdinaryObjectCount;
         }
         if ((object.shaderVisibleId & 0x1318u) == 0x1000u) {
             if (object.mipRecord) {
-                ++vpackerFilteredMipRecordCount;
+                ++bake.vpackerFilteredMipRecordCount;
                 if (object.mipSelectorIndex != UINT32_MAX) {
-                    vpackerFilteredMipSelectors.insert(
+                    bake.vpackerFilteredMipSelectors.insert(
                             object.mipSelectorIndex);
                 }
             } else {
-                ++vpackerFilteredOrdinaryObjectCount;
+                ++bake.vpackerFilteredOrdinaryObjectCount;
             }
         }
     }
 
-    for (const auto &instance : scene.instances) {
+    for (const auto &instance : bake.scene.instances) {
         if (!StaticWorldInstance(instance) ||
-            instance.meshIndex >= scene.meshes.size() ||
-            instance.materialIndex >= scene.materials.size() ||
+            instance.meshIndex >= bake.scene.meshes.size() ||
+            instance.materialIndex >= bake.scene.materials.size() ||
             (!instance.hasVpackerTreeBounds &&
              !NativeVpackerTreeMaterial(
-                     scene.materials[instance.materialIndex]))) {
+                     bake.scene.materials[instance.materialIndex]))) {
             continue;
         }
-        if (scene.vpackerObjects.empty() && instance.hasVpackerTreeBounds) {
+        if (bake.scene.vpackerObjects.empty() && instance.hasVpackerTreeBounds) {
             // CHmsPackLightMap::RenderLighting calls AllTreesHq with its
             // (0x1318, 0x1000) visible filter. CullOrAllTreeHqCell applies
             // that filter to the effective shader on every VPacker object.
@@ -470,11 +630,11 @@ bool BakeStandaloneLightMap(
             // the resulting SHmsVPackerObject world box explicitly; use that
             // box rather than the visual mesh AABB used by the old
             // approximation.
-            vpackerBounds.Include(Vec3{
+            bake.vpackerBounds.Include(Vec3{
                     instance.vpackerTreeBoundsMin.x,
                     instance.vpackerTreeBoundsMin.y,
                     instance.vpackerTreeBoundsMin.z});
-            vpackerBounds.Include(Vec3{
+            bake.vpackerBounds.Include(Vec3{
                     instance.vpackerTreeBoundsMax.x,
                     instance.vpackerTreeBoundsMax.y,
                     instance.vpackerTreeBoundsMax.z});
@@ -482,42 +642,46 @@ bool BakeStandaloneLightMap(
         // Hand-authored unit scenes predate the preserved VPacker boxes. Keep
         // an equivalent mesh-bound fallback only when the whole scene lacks
         // native VPacker bounds; real replay scenes take the path above.
-        const auto &mesh = scene.meshes[instance.meshIndex];
+        const auto &mesh = bake.scene.meshes[instance.meshIndex];
         for (unsigned corner = 0u; corner < 8u; ++corner) {
             const Vec3 local{
                     (corner & 1u) != 0u ? mesh.boundsMax.x : mesh.boundsMin.x,
                     (corner & 2u) != 0u ? mesh.boundsMax.y : mesh.boundsMin.y,
                     (corner & 4u) != 0u ? mesh.boundsMax.z : mesh.boundsMin.z};
-            fallbackShadowVolumeBounds.Include(
+            bake.fallbackShadowVolumeBounds.Include(
                     TransformPoint(instance.worldTransform, local));
         }
-        ++fallbackShadowBoundsInstances;
+        ++bake.fallbackShadowBoundsInstances;
     }
     // Synthetic/legacy scenes without preserved VPacker boxes participate in
     // the first ordinary cell. Native placement below also identifies objects
     // stored in the loose octree's root-cell fallback.
-    std::vector<unsigned> nativeVpackerCellLevels(scene.instances.size(), 2u);
-    if (scene.hasVpackerBounds) {
-        vpackerBounds.minimum = {
-                scene.vpackerBoundsMin.x, scene.vpackerBoundsMin.y,
-                scene.vpackerBoundsMin.z};
-        vpackerBounds.maximum = {
-                scene.vpackerBoundsMax.x, scene.vpackerBoundsMax.y,
-                scene.vpackerBoundsMax.z};
+    bake.nativeVpackerCellLevels = std::vector<unsigned>(bake.scene.instances.size(), 2u);
+    if (bake.scene.hasVpackerBounds) {
+        bake.vpackerBounds.minimum = {
+                bake.scene.vpackerBoundsMin.x, bake.scene.vpackerBoundsMin.y,
+                bake.scene.vpackerBoundsMin.z};
+        bake.vpackerBounds.maximum = {
+                bake.scene.vpackerBoundsMax.x, bake.scene.vpackerBoundsMax.y,
+                bake.scene.vpackerBoundsMax.z};
     }
-    stage("shadow-volume");
+}
+
+// The shadow volume: the box of the instances that cast into the light map.
+static bool BoundShadowVolume(BakeRun &bake) {
+    bake.Stage("shadow-volume");
     const Vec3 vpackerHalfExtent =
-            (vpackerBounds.maximum - vpackerBounds.minimum) * 0.5f;
-    const unsigned levelX = scene.hasVpackerBounds
-            ? scene.vpackerLevelX : 2u;
-    const unsigned levelY = scene.hasVpackerBounds
-            ? scene.vpackerLevelY : 2u;
-    const unsigned levelZ = scene.hasVpackerBounds
-            ? scene.vpackerLevelZ : 2u;
+            (bake.vpackerBounds.maximum - bake.vpackerBounds.minimum) * 0.5f;
+    const unsigned levelX = bake.scene.hasVpackerBounds
+            ? bake.scene.vpackerLevelX : 2u;
+    const unsigned levelY = bake.scene.hasVpackerBounds
+            ? bake.scene.vpackerLevelY : 2u;
+    const unsigned levelZ = bake.scene.hasVpackerBounds
+            ? bake.scene.vpackerLevelZ : 2u;
     const unsigned levelCount = std::max({levelX, levelY, levelZ}) + 1u;
     for (std::size_t instanceIndex = 0u;
-         instanceIndex < scene.instances.size(); ++instanceIndex) {
-        const auto &instance = scene.instances[instanceIndex];
+         instanceIndex < bake.scene.instances.size(); ++instanceIndex) {
+        const auto &instance = bake.scene.instances[instanceIndex];
         if (!instance.hasVpackerTreeBounds) continue;
         const Vec3 objectHalfExtent{
                 (instance.vpackerTreeBoundsMax.x -
@@ -556,61 +720,61 @@ bool BakeStandaloneLightMap(
                         static_cast<float>(count) * (center - minimum) /
                                 (2.0f * halfExtent) - 0.5f));
             };
-            const int x = cellIndex(objectCenter.x, vpackerBounds.minimum.x,
+            const int x = cellIndex(objectCenter.x, bake.vpackerBounds.minimum.x,
                                     vpackerHalfExtent.x, countX);
-            const int y = cellIndex(objectCenter.y, vpackerBounds.minimum.y,
+            const int y = cellIndex(objectCenter.y, bake.vpackerBounds.minimum.y,
                                     vpackerHalfExtent.y, countY);
-            const int z = cellIndex(objectCenter.z, vpackerBounds.minimum.z,
+            const int z = cellIndex(objectCenter.z, bake.vpackerBounds.minimum.z,
                                     vpackerHalfExtent.z, countZ);
             outside = x < 0 || y < 0 || z < 0 ||
                     x >= static_cast<int>(countX) ||
                     y >= static_cast<int>(countY) ||
                     z >= static_cast<int>(countZ);
         }
-        nativeVpackerCellLevels[instanceIndex] =
+        bake.nativeVpackerCellLevels[instanceIndex] =
                 outside ? 1u : levelIndex + 2u;
     }
 
     // AllTreesHq walks every allocated VPacker cell, including the root-cell
     // fallback at octree+96. MIP members are located with their aggregate
     // packing box, but contribute their own object box.
-    if (!scene.vpackerObjects.empty()) {
-        nativeShadowVolumeBounds = NativeAllTreesHqShadowBounds(
-                nativeVpackerCullScene, &shadowBoundsInstances);
-        shadowVolumeBounds = nativeShadowVolumeBounds.ToAabb();
+    if (!bake.scene.vpackerObjects.empty()) {
+        bake.nativeShadowVolumeBounds = NativeAllTreesHqShadowBounds(
+                bake.nativeVpackerCullScene, &bake.shadowBoundsInstances);
+        bake.shadowVolumeBounds = bake.nativeShadowVolumeBounds.ToAabb();
     } else {
         for (std::size_t instanceIndex = 0u;
-             instanceIndex < scene.instances.size(); ++instanceIndex) {
-            const auto &instance = scene.instances[instanceIndex];
+             instanceIndex < bake.scene.instances.size(); ++instanceIndex) {
+            const auto &instance = bake.scene.instances[instanceIndex];
             if (!instance.hasVpackerTreeBounds ||
                 (instance.vpackerShaderVisibleId & 0x1318u) != 0x1000u) {
                 continue;
             }
             const Vec3 minimum = ToVec3(instance.vpackerTreeBoundsMin);
             const Vec3 maximum = ToVec3(instance.vpackerTreeBoundsMax);
-            shadowVolumeBounds.Include(minimum);
-            shadowVolumeBounds.Include(maximum);
-            nativeShadowVolumeBounds.Include(
+            bake.shadowVolumeBounds.Include(minimum);
+            bake.shadowVolumeBounds.Include(maximum);
+            bake.nativeShadowVolumeBounds.Include(
                     NativeAlignedBox::FromMinMax(minimum, maximum));
-            ++shadowBoundsInstances;
-            ++vpackerFilteredOrdinaryObjectCount;
+            ++bake.shadowBoundsInstances;
+            ++bake.vpackerFilteredOrdinaryObjectCount;
         }
     }
-    if (!shadowVolumeBounds.IsValid()) {
-        if (fallbackShadowBoundsInstances == 0u) {
-            SetDiagnostic(diagnostic,
+    if (!bake.shadowVolumeBounds.IsValid()) {
+        if (bake.fallbackShadowBoundsInstances == 0u) {
+            SetDiagnostic(bake.diagnostic,
                           "standalone light-map has no native HQ shadow bounds");
             return false;
         }
-        shadowVolumeBounds = fallbackShadowVolumeBounds;
-        nativeShadowVolumeBounds =
-                NativeAlignedBox::FromAabb(fallbackShadowVolumeBounds);
-        if (!vpackerBounds.IsValid()) vpackerBounds = fallbackShadowVolumeBounds;
-        shadowBoundsInstances = fallbackShadowBoundsInstances;
+        bake.shadowVolumeBounds = bake.fallbackShadowVolumeBounds;
+        bake.nativeShadowVolumeBounds =
+                NativeAlignedBox::FromAabb(bake.fallbackShadowVolumeBounds);
+        if (!bake.vpackerBounds.IsValid()) bake.vpackerBounds = bake.fallbackShadowVolumeBounds;
+        bake.shadowBoundsInstances = bake.fallbackShadowBoundsInstances;
     }
     if (std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_VPACKER_IDS") != nullptr) {
         std::vector<std::pair<std::uint32_t, std::array<std::uint64_t, 2u>>> ids(
-                vpackerVisibleIds.begin(), vpackerVisibleIds.end());
+                bake.vpackerVisibleIds.begin(), bake.vpackerVisibleIds.end());
         std::sort(ids.begin(), ids.end(), [](const auto &a, const auto &b) {
             return a.second[0] + a.second[1] > b.second[0] + b.second[1];
         });
@@ -630,11 +794,11 @@ bool BakeStandaloneLightMap(
         std::fprintf(stderr,
                      "standalone lightmap vpacker filtered bounds="
                      "%g,%g,%g:%g,%g,%g ordinary=%llu mip=%llu\n",
-                     shadowVolumeBounds.minimum.x, shadowVolumeBounds.minimum.y,
-                     shadowVolumeBounds.minimum.z, shadowVolumeBounds.maximum.x,
-                     shadowVolumeBounds.maximum.y, shadowVolumeBounds.maximum.z,
-                     static_cast<unsigned long long>(vpackerFilteredOrdinaryObjectCount),
-                     static_cast<unsigned long long>(vpackerFilteredMipRecordCount));
+                     bake.shadowVolumeBounds.minimum.x, bake.shadowVolumeBounds.minimum.y,
+                     bake.shadowVolumeBounds.minimum.z, bake.shadowVolumeBounds.maximum.x,
+                     bake.shadowVolumeBounds.maximum.y, bake.shadowVolumeBounds.maximum.z,
+                     static_cast<unsigned long long>(bake.vpackerFilteredOrdinaryObjectCount),
+                     static_cast<unsigned long long>(bake.vpackerFilteredMipRecordCount));
     }
     if (std::getenv("FOREVERVIEWER_DIAGNOSTICS") != nullptr) {
         Aabb reconstructedAllTreesHqBounds;
@@ -642,8 +806,8 @@ bool BakeStandaloneLightMap(
         std::uint64_t reconstructedAllTreesHqRootRejected = 0u;
         std::uint64_t reconstructedAllTreesHqFilterRejected = 0u;
         for (std::size_t instanceIndex = 0u;
-             instanceIndex < scene.instances.size(); ++instanceIndex) {
-            const auto &instance = scene.instances[instanceIndex];
+             instanceIndex < bake.scene.instances.size(); ++instanceIndex) {
+            const auto &instance = bake.scene.instances[instanceIndex];
             if (!instance.vpackerRegisteredObject ||
                 !instance.hasVpackerTreeBounds) {
                 continue;
@@ -679,22 +843,20 @@ bool BakeStandaloneLightMap(
                 reconstructedAllTreesHqBounds.maximum.y,
                 reconstructedAllTreesHqBounds.maximum.z);
     }
-    struct VpackerCorpusState {
-        std::uint64_t identity = 0u;
-        std::uint8_t physicsFlagsLow = 0u;
-        bool hasObject = false;
-        bool hasRootObject = false;
-        bool hasOrdinaryCellObject = false;
-    };
-    stage("vpacker-cells");
+    return true;
+}
+
+// The VPacker cells' corpuses and their casters' native shadow groups.
+static void CollectVpackerCells(BakeRun &bake) {
+    bake.Stage("vpacker-cells");
     std::vector<VpackerCorpusState> vpackerCorpuses;
     std::unordered_map<std::uint64_t, std::size_t> vpackerCorpusIndices;
     std::size_t vpackerRegisteredInstanceCount = 0u;
     std::size_t vpackerHqRecordCount = 0u;
     std::unordered_set<std::uint32_t> vpackerMipRecords;
     for (std::size_t instanceIndex = 0u;
-         instanceIndex < scene.instances.size(); ++instanceIndex) {
-        const auto &instance = scene.instances[instanceIndex];
+         instanceIndex < bake.scene.instances.size(); ++instanceIndex) {
+        const auto &instance = bake.scene.instances[instanceIndex];
         if (std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_VPACKER_STATE") !=
                     nullptr &&
             instance.provenance.blockName == "StadiumGrassClip") {
@@ -738,7 +900,7 @@ bool BakeStandaloneLightMap(
                          instanceIndex,
                          static_cast<unsigned long long>(
                                  instance.corpusIdentity),
-                         nativeVpackerCellLevels[instanceIndex],
+                         bake.nativeVpackerCellLevels[instanceIndex],
                          static_cast<unsigned>(
                                  instance.shadowTexCastedCount),
                          static_cast<unsigned>(instance.purpose),
@@ -758,7 +920,7 @@ bool BakeStandaloneLightMap(
         }
         auto &corpus = vpackerCorpuses[found->second];
         corpus.hasObject = true;
-        if (nativeVpackerCellLevels[instanceIndex] == 1u) {
+        if (bake.nativeVpackerCellLevels[instanceIndex] == 1u) {
             corpus.hasRootObject = true;
         } else {
             corpus.hasOrdinaryCellObject = true;
@@ -790,19 +952,19 @@ bool BakeStandaloneLightMap(
                     ambientVpackerState, corpus.physicsFlagsLow != 0u);
         }
     }
-    const bool directionalUsesVpacker = directionalVpackerState == 1;
-    const bool ambientUsesVpacker = ambientVpackerState == 1;
+    bake.directionalUsesVpacker = directionalVpackerState == 1;
+    bake.ambientUsesVpacker = ambientVpackerState == 1;
     if (std::getenv("FOREVERVIEWER_DIAGNOSTICS") != nullptr) {
         std::fprintf(stderr, "standalone lightmap grid bounds=%g,%g,%g:%g,%g,%g levels=%u,%u,%u\n",
-                     scene.vpackerBoundsMin.x, scene.vpackerBoundsMin.y, scene.vpackerBoundsMin.z,
-                     scene.vpackerBoundsMax.x, scene.vpackerBoundsMax.y, scene.vpackerBoundsMax.z,
-                     scene.vpackerLevelX, scene.vpackerLevelY, scene.vpackerLevelZ);
+                     bake.scene.vpackerBoundsMin.x, bake.scene.vpackerBoundsMin.y, bake.scene.vpackerBoundsMin.z,
+                     bake.scene.vpackerBoundsMax.x, bake.scene.vpackerBoundsMax.y, bake.scene.vpackerBoundsMax.z,
+                     bake.scene.vpackerLevelX, bake.scene.vpackerLevelY, bake.scene.vpackerLevelZ);
     }
     // Shadow_RenderCaster forwards shadow flag 0x400 only for the ambient
     // dome. RenderStaticTrees stores that bit in the CullObjects options,
     // where it suppresses the loose octree's root-cell fallback. Directional
     // shadows pass zero and therefore keep the root cell.
-    const bool ambientIncludesRootVpackerCell = !ambientUsesVpacker;
+    bake.ambientIncludesRootVpackerCell = !bake.ambientUsesVpacker;
     if (std::getenv("FOREVERVIEWER_DIAGNOSTICS") != nullptr) {
         std::fprintf(stderr,
                      "standalone lightmap vpacker corpuses=%zu "
@@ -815,32 +977,22 @@ bool BakeStandaloneLightMap(
                      vpackerRegisteredInstanceCount,
                      vpackerHqRecordCount,
                      static_cast<unsigned long long>(
-                             vpackerOrdinaryObjectCount),
-                     static_cast<unsigned long long>(vpackerMipRecordCount),
+                             bake.vpackerOrdinaryObjectCount),
+                     static_cast<unsigned long long>(bake.vpackerMipRecordCount),
                      static_cast<unsigned long long>(
-                             vpackerFilteredOrdinaryObjectCount +
-                             vpackerFilteredMipRecordCount),
+                             bake.vpackerFilteredOrdinaryObjectCount +
+                             bake.vpackerFilteredMipRecordCount),
                      static_cast<unsigned long long>(
-                             vpackerFilteredOrdinaryObjectCount),
+                             bake.vpackerFilteredOrdinaryObjectCount),
                      static_cast<unsigned long long>(
-                             vpackerFilteredMipRecordCount));
+                             bake.vpackerFilteredMipRecordCount));
     }
-    const bool diagnosticStaticGridAllRegistered =
-            std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_STATICGRID_ALL_REGISTERED") != nullptr;
-    const bool diagnosticStaticGridPackingOnly =
-            std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_STATICGRID_PACKING_ONLY") != nullptr;
-    const bool diagnosticStaticGridAllStaticVision =
-            std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_STATICGRID_ALL_STATICVISION") != nullptr;
-    const bool diagnosticAllGeometry =
-            std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_ALL_GEOMETRY") != nullptr;
-    struct NativeShadowGroupMetadata {
-        Vec3 center{};
-        std::uint32_t groupOrdinal = InvalidIndex;
-        std::uint32_t memberOrdinal = 0u;
-        bool assigned = false;
-    };
-    std::vector<NativeShadowGroupMetadata> nativeShadowGroups(
-            scene.instances.size());
+    bake.diagnosticStaticGridAllRegistered = std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_STATICGRID_ALL_REGISTERED") != nullptr;
+    bake.diagnosticStaticGridPackingOnly = std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_STATICGRID_PACKING_ONLY") != nullptr;
+    bake.diagnosticStaticGridAllStaticVision = std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_STATICGRID_ALL_STATICVISION") != nullptr;
+    bake.diagnosticAllGeometry = std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_ALL_GEOMETRY") != nullptr;
+    bake.nativeShadowGroups = std::vector<NativeShadowGroupMetadata>(
+            bake.scene.instances.size());
     std::uint32_t nativeShadowGroupOrdinal = 0u;
     const auto assignShadowGroups =
             [&](const std::vector<NativeVpackerCullObject> &objects,
@@ -851,19 +1003,19 @@ bool BakeStandaloneLightMap(
                          ++member) {
                         const std::uint32_t instanceIndex =
                                 object.sourceInstanceIndices[member];
-                        if (instanceIndex >= nativeShadowGroups.size() ||
+                        if (instanceIndex >= bake.nativeShadowGroups.size() ||
                             (!overwrite &&
-                             nativeShadowGroups[instanceIndex].assigned)) {
+                             bake.nativeShadowGroups[instanceIndex].assigned)) {
                             continue;
                         }
-                        nativeShadowGroups[instanceIndex] = {
+                        bake.nativeShadowGroups[instanceIndex] = {
                                 object.center, nativeShadowGroupOrdinal,
                                 static_cast<std::uint32_t>(member), true};
                     }
                     ++nativeShadowGroupOrdinal;
                 }
             };
-    for (const auto &cell : nativeVpackerCullScene.cells) {
+    for (const auto &cell : bake.nativeVpackerCullScene.cells) {
         // Packed and ordinary AddTree objects are the actual delayed draws.
         // A quality-0 MIP record may reference the same source instance, so
         // use it only when no primary VPacker object supplied draw metadata.
@@ -872,10 +1024,10 @@ bool BakeStandaloneLightMap(
         assignShadowGroups(cell.mipTrees, false);
     }
     for (std::size_t instanceIndex = 0u;
-         instanceIndex < scene.instances.size(); ++instanceIndex) {
-        auto &metadata = nativeShadowGroups[instanceIndex];
+         instanceIndex < bake.scene.instances.size(); ++instanceIndex) {
+        auto &metadata = bake.nativeShadowGroups[instanceIndex];
         if (metadata.assigned) continue;
-        const auto &instance = scene.instances[instanceIndex];
+        const auto &instance = bake.scene.instances[instanceIndex];
         if (instance.hasVpackerTreeBounds) {
             metadata.center =
                     (ToVec3(instance.vpackerTreeBoundsMin) +
@@ -885,43 +1037,45 @@ bool BakeStandaloneLightMap(
         metadata.groupOrdinal = nativeShadowGroupOrdinal++;
         metadata.assigned = true;
     }
-    std::unordered_set<std::uint32_t> nativePackedVpackerInstances;
-    for (const auto &cell : nativeVpackerCullScene.cells) {
+    
+    for (const auto &cell : bake.nativeVpackerCullScene.cells) {
         for (const auto &object : cell.packed) {
-            nativePackedVpackerInstances.insert(
+            bake.nativePackedVpackerInstances.insert(
                     object.sourceInstanceIndices.begin(),
                     object.sourceInstanceIndices.end());
         }
     }
-    std::uint64_t occluderStaticRejected = 0u;
-    std::uint64_t occluderMaterialRejected = 0u;
-    std::uint64_t vpackerRuntimeLodBypasses = 0u;
-    std::uint64_t diagnosticStaticGridBypasses = 0u;
-    Aabb casterBounds;
-    NativeAlignedBox nativeCasterBounds;
+    bake.occluderStaticRejected = 0u;
+    bake.occluderMaterialRejected = 0u;
+    bake.vpackerRuntimeLodBypasses = 0u;
+    bake.diagnosticStaticGridBypasses = 0u;
+}
+
+// The caster triangles (or, for casters the GPU builds, one proxy per
+// instance), built on the workers.
+static bool BuildCasters(BakeRun &bake) {
     // A GPU bake that builds caster triangles itself gets one TraceTriangle
     // per caster instance (the instance's first valid triangle, carrying the
     // instance's bounds and triangle count).
-    stage("caster-prepare");
-    const bool meshCasters = options.passes != nullptr && options.passes->BuildsCasterTriangles();
+    bake.Stage("caster-prepare");
+    bake.meshCasters = bake.options.passes != nullptr && bake.options.passes->BuildsCasterTriangles();
     // Each texture's alpha scan once (many instances share a material).
-    std::vector<std::int8_t> nonOpaqueAlpha(scene.textures.size(), -1);
+    std::vector<std::int8_t> nonOpaqueAlpha(bake.scene.textures.size(), -1);
     const auto textureHasNonOpaqueAlpha = [&](std::size_t textureIndex) {
         if (nonOpaqueAlpha[textureIndex] < 0) {
-            nonOpaqueAlpha[textureIndex] = TextureHasNonOpaqueAlpha(scene.textures[textureIndex]) ? 1 : 0;
+            nonOpaqueAlpha[textureIndex] = TextureHasNonOpaqueAlpha(bake.scene.textures[textureIndex]) ? 1 : 0;
         }
         return nonOpaqueAlpha[textureIndex] != 0;
     };
     std::uint64_t meshCasterTriangles = 0u;
     // Scene textures kept encoded, decoded on the CPU when this reference
     // bake reads their texels (alpha-tested casters).
-    std::unordered_map<std::uint32_t, sandbox::PhysicsSandboxRenderTexture> decodedTextures;
     const auto decodedTexture = [&](std::uint32_t index) -> const sandbox::PhysicsSandboxRenderTexture & {
-        const sandbox::PhysicsSandboxRenderTexture &texture = scene.textures[index];
+        const sandbox::PhysicsSandboxRenderTexture &texture = bake.scene.textures[index];
         if (texture.encoded == nullptr) return texture;
-        const auto found = decodedTextures.find(index);
-        if (found != decodedTextures.end()) return found->second;
-        sandbox::PhysicsSandboxRenderTexture &decoded = decodedTextures[index];
+        const auto found = bake.decodedTextures.find(index);
+        if (found != bake.decodedTextures.end()) return found->second;
+        sandbox::PhysicsSandboxRenderTexture &decoded = bake.decodedTextures[index];
         decoded = texture;
         DecodeSceneTextureTexels(&decoded);
         return decoded;
@@ -939,8 +1093,8 @@ bool BakeStandaloneLightMap(
     };
     std::vector<CasterJob> casterJobs;
     for (std::size_t instanceIndex = 0u;
-         instanceIndex < scene.instances.size(); ++instanceIndex) {
-        const auto &instance = scene.instances[instanceIndex];
+         instanceIndex < bake.scene.instances.size(); ++instanceIndex) {
+        const auto &instance = bake.scene.instances[instanceIndex];
         // AllTreesHq emits the ordinary object registered by AddTree
         // independently of the quality-0 STreeMipLocated record. The
         // ordinary object may deliberately be the final/low-detail branch of
@@ -959,9 +1113,9 @@ bool BakeStandaloneLightMap(
         const bool vpackerMipInstance = std::any_of(
                 instance.mipBindings.begin(), instance.mipBindings.end(),
                 [&](const auto &binding) {
-                    return vpackerFilteredMipSelectors.find(
+                    return bake.vpackerFilteredMipSelectors.find(
                                    binding.selectorIndex) !=
-                            vpackerFilteredMipSelectors.end();
+                            bake.vpackerFilteredMipSelectors.end();
                 });
         const bool packingOnlyPurpose =
                 instance.purpose == sandbox::PhysicsSandboxScenePurpose::Helper ||
@@ -970,17 +1124,17 @@ bool BakeStandaloneLightMap(
                 instance.purpose == sandbox::PhysicsSandboxScenePurpose::
                         DedicatedInitialCollision;
         const bool diagnosticStaticGridSource =
-                (diagnosticStaticGridAllRegistered &&
+                (bake.diagnosticStaticGridAllRegistered &&
                  anyRegisteredVpackerRecord) ||
-                (diagnosticStaticGridPackingOnly && packingOnlyPurpose &&
+                (bake.diagnosticStaticGridPackingOnly && packingOnlyPurpose &&
                  instance.staticVisionCorpus) ||
-                (diagnosticStaticGridAllStaticVision &&
+                (bake.diagnosticStaticGridAllStaticVision &&
                  instance.staticVisionCorpus);
         const bool runtimeShadowInstance = ShadowWorldInstance(instance);
         const bool packedVpackerMember =
-                nativePackedVpackerInstances.find(
+                bake.nativePackedVpackerInstances.find(
                         static_cast<std::uint32_t>(instanceIndex)) !=
-                nativePackedVpackerInstances.end();
+                bake.nativePackedVpackerInstances.end();
         // A source tree's caster flag survives ordinary VPacker storage, but
         // AddNewPacked emits merged geometry under a fresh TreePacked node.
         // That generated tree has the default caster flag even when one of
@@ -988,51 +1142,51 @@ bool BakeStandaloneLightMap(
         // exception; an ordinary non-caster remains absent from the forced
         // shadow pass.
         if (!instance.castsShadows && !packedVpackerMember &&
-            !diagnosticAllGeometry) {
-            ++occluderStaticRejected;
+            !bake.diagnosticAllGeometry) {
+            ++bake.occluderStaticRejected;
             continue;
         }
         if (!runtimeShadowInstance && !ordinaryVpackerRecord &&
             !vpackerMipInstance &&
-            !diagnosticStaticGridSource && !diagnosticAllGeometry) {
-            ++occluderStaticRejected;
+            !diagnosticStaticGridSource && !bake.diagnosticAllGeometry) {
+            ++bake.occluderStaticRejected;
             continue;
         }
         if (!runtimeShadowInstance && ordinaryVpackerRecord) {
-            ++vpackerRuntimeLodBypasses;
+            ++bake.vpackerRuntimeLodBypasses;
         }
         if (!runtimeShadowInstance && diagnosticStaticGridSource) {
-            ++diagnosticStaticGridBypasses;
+            ++bake.diagnosticStaticGridBypasses;
         }
-        if (!instance.staticVisionCorpus && !diagnosticAllGeometry) {
-            ++occluderStaticRejected;
+        if (!instance.staticVisionCorpus && !bake.diagnosticAllGeometry) {
+            ++bake.occluderStaticRejected;
             continue;
         }
-        if (instance.meshIndex >= scene.meshes.size() ||
-            instance.materialIndex >= scene.materials.size() ||
-            (!diagnosticAllGeometry &&
-             !ShadowCasterMaterial(scene.materials[instance.materialIndex]))) {
-            ++occluderMaterialRejected;
+        if (instance.meshIndex >= bake.scene.meshes.size() ||
+            instance.materialIndex >= bake.scene.materials.size() ||
+            (!bake.diagnosticAllGeometry &&
+             !ShadowCasterMaterial(bake.scene.materials[instance.materialIndex]))) {
+            ++bake.occluderMaterialRejected;
             continue;
         }
-        const auto &mesh = scene.meshes[instance.meshIndex];
-        const auto &material = scene.materials[instance.materialIndex];
+        const auto &mesh = bake.scene.meshes[instance.meshIndex];
+        const auto &material = bake.scene.materials[instance.materialIndex];
         // Ordinary VPacker objects are tested directly even when they were
         // produced by the low-detail branch of CPlugTreeVisualMip::AddTree.
         // A matching STreeMipLocated record is an additional quality-0 tree,
         // not a replacement for that ordinary object.
         bool instanceVpackerCaster = ordinaryVpackerRecord ||
                 vpackerMipInstance ||
-                diagnosticStaticGridSource || diagnosticAllGeometry;
+                diagnosticStaticGridSource || bake.diagnosticAllGeometry;
         for (const auto &binding : instance.mipBindings) {
             if (binding.level == 0u &&
-                vpackerFilteredMipSelectors.find(binding.selectorIndex) !=
-                        vpackerFilteredMipSelectors.end()) {
+                bake.vpackerFilteredMipSelectors.find(binding.selectorIndex) !=
+                        bake.vpackerFilteredMipSelectors.end()) {
                 instanceVpackerCaster = true;
                 break;
             }
         }
-        const bool doubleSided = diagnosticAllGeometry ||
+        const bool doubleSided = bake.diagnosticAllGeometry ||
                 (material.shaderRequirementFlags & 0x400u) != 0u ||
                 std::getenv(
                         "FOREVERVIEWER_LIGHTMAP_TRACE_ALL_DOUBLE_SIDED") !=
@@ -1042,12 +1196,12 @@ bool BakeStandaloneLightMap(
         // clear. With both bits set it selects that wrapper only when
         // GetTextureApplyOutputAlpha finds an ordinary UV0 alpha bitmap.
         // The generated pixel shader emits clip(MapAlpha01.a - 0.2).
-        const bool alpha01Requirement = !diagnosticAllGeometry &&
+        const bool alpha01Requirement = !bake.diagnosticAllGeometry &&
                 (material.shaderRequirementFlags & 0x80u) != 0u;
         const auto *outputAlphaBitmap = ShadowAlphaBitmap(material);
         const bool hasOutputAlphaTexture = outputAlphaBitmap != nullptr &&
                 outputAlphaBitmap->textureIndex &&
-                *outputAlphaBitmap->textureIndex < scene.textures.size();
+                *outputAlphaBitmap->textureIndex < bake.scene.textures.size();
         const bool outputAlphaEligible = outputAlphaBitmap != nullptr &&
                 ShadowAlphaTexCoordIndex(*outputAlphaBitmap) == 0u &&
                 (outputAlphaBitmap->archivedFlags50 & 4u) == 0u &&
@@ -1070,13 +1224,13 @@ bool BakeStandaloneLightMap(
             // Alpha01 sampler-tweaked shadow shader when the output-alpha
             // bitmap address uses any nonzero/generated texcoord slot. It
             // returns false and the visual is omitted from Shadow_RenderCaster.
-            ++occluderMaterialRejected;
+            ++bake.occluderMaterialRejected;
             continue;
         }
         const sandbox::PhysicsSandboxRenderTexture *alphaTexture = nullptr;
         std::uint32_t alphaUvIndex = 0u;
         if (alphaBitmap != nullptr && alphaBitmap->textureIndex &&
-            *alphaBitmap->textureIndex < scene.textures.size()) {
+            *alphaBitmap->textureIndex < bake.scene.textures.size()) {
             const auto &candidate = decodedTexture(*alphaBitmap->textureIndex);
             if (candidate.width != 0u && candidate.height != 0u &&
                 candidate.rgbaPixels.size() ==
@@ -1087,7 +1241,7 @@ bool BakeStandaloneLightMap(
             }
         }
         const std::size_t triangleCount = mesh.indices.size() / 3u;
-        sourceTriangleIds[instanceIndex].assign(triangleCount, InvalidIndex);
+        bake.sourceTriangleIds[instanceIndex].assign(triangleCount, InvalidIndex);
         // The triangles are built on the workers after this loop, merged in
         // instance order.
         casterJobs.push_back({instanceIndex, &mesh, &material, alphaBitmap, alphaTexture, alphaUvIndex,
@@ -1105,7 +1259,7 @@ bool BakeStandaloneLightMap(
     std::vector<CasterOutput> casterOutputs(casterJobs.size());
     const auto buildCasters = [&](const CasterJob &job, CasterOutput &out) {
         const std::size_t instanceIndex = job.instanceIndex;
-        const auto &instance = scene.instances[instanceIndex];
+        const auto &instance = bake.scene.instances[instanceIndex];
         const auto &mesh = *job.mesh;
         const auto &material = *job.material;
         const auto *const alphaBitmap = job.alphaBitmap;
@@ -1127,7 +1281,7 @@ bool BakeStandaloneLightMap(
                 ic >= mesh.vertices.size()) {
                 continue;
             }
-            if (meshCasters && instanceProxy) {
+            if (bake.meshCasters && instanceProxy) {
                 // After the instance's first triangle only its bounds and
                 // count matter (same arithmetic as the full TraceTriangle).
                 const Vec3 localA = ToVec3(mesh.vertices[ia].position);
@@ -1195,11 +1349,11 @@ bool BakeStandaloneLightMap(
             traced.instanceIndex = static_cast<std::uint32_t>(instanceIndex);
             traced.sourceTriangleIndex = static_cast<std::uint32_t>(triangle);
             traced.nativeShadowGroupCenter =
-                    nativeShadowGroups[instanceIndex].center;
+                    bake.nativeShadowGroups[instanceIndex].center;
             traced.nativeShadowGroupOrdinal =
-                    nativeShadowGroups[instanceIndex].groupOrdinal;
+                    bake.nativeShadowGroups[instanceIndex].groupOrdinal;
             traced.nativeShadowMemberOrdinal =
-                    nativeShadowGroups[instanceIndex].memberOrdinal;
+                    bake.nativeShadowGroups[instanceIndex].memberOrdinal;
             traced.nativeShadowAlphaSortKey =
                     (material.shaderRequirementFlags & 0x80u) != 0u;
             // Directional Shadow_RenderCaster delays flagged casters by two
@@ -1222,10 +1376,10 @@ bool BakeStandaloneLightMap(
             }
             traced.doubleSided = doubleSided;
             traced.rootVpackerCell =
-                    nativeVpackerCellLevels[instanceIndex] == 1u;
+                    bake.nativeVpackerCellLevels[instanceIndex] == 1u;
             traced.vpackerCaster = instanceVpackerCaster;
             traced.staticVisionCaster =
-                    diagnosticAllGeometry ||
+                    bake.diagnosticAllGeometry ||
                     (runtimeShadowInstance && instance.staticVisionCorpus);
             traced.alphaTexture = alphaTexture;
             // HLSL clip() discards only negative values, so alpha == 0.2
@@ -1242,7 +1396,7 @@ bool BakeStandaloneLightMap(
                               authoredAlpha.reference * 255.0f));
             traced.alphaUvIndex = alphaUvIndex;
             out.bounds.Include(traced.bounds);
-            if (meshCasters) {
+            if (bake.meshCasters) {
                 // The positions the GPU draws: corner plus edge, in mesh
                 // space for local transforms.
                 const Vec3 drawA = traced.hasNativeLocalTransform ? traced.nativeLocalA : traced.a;
@@ -1268,8 +1422,8 @@ bool BakeStandaloneLightMap(
         if (instanceProxy) out.triangles.push_back(*instanceProxy);
     };
     {
-        std::uint32_t casterThreads = options.threadCount != 0u
-                ? options.threadCount : std::max(1u, std::thread::hardware_concurrency());
+        std::uint32_t casterThreads = bake.options.threadCount != 0u
+                ? bake.options.threadCount : std::max(1u, std::thread::hardware_concurrency());
         casterThreads = std::clamp<std::uint32_t>(casterThreads, 1u, 64u);
         std::atomic<std::size_t> nextJob{0u};
         const auto work = [&]() {
@@ -1288,14 +1442,14 @@ bool BakeStandaloneLightMap(
     for (std::size_t index = 0u; index < casterJobs.size(); ++index) {
         CasterOutput &out = casterOutputs[index];
         if (out.triangles.empty()) continue;
-        casterBounds.Include(out.bounds);
-        nativeCasterBounds.Include(out.bounds);
+        bake.casterBounds.Include(out.bounds);
+        bake.nativeCasterBounds.Include(out.bounds);
         meshCasterTriangles += out.meshTriangles;
-        auto &ids = sourceTriangleIds[casterJobs[index].instanceIndex];
+        auto &ids = bake.sourceTriangleIds[casterJobs[index].instanceIndex];
         for (std::size_t local = 0u; local < out.sourceTriangles.size(); ++local) {
-            ids[out.sourceTriangles[local]] = static_cast<std::uint32_t>(traceTriangles.size() + local);
+            ids[out.sourceTriangles[local]] = static_cast<std::uint32_t>(bake.traceTriangles.size() + local);
         }
-        traceTriangles.insert(traceTriangles.end(), std::make_move_iterator(out.triangles.begin()),
+        bake.traceTriangles.insert(bake.traceTriangles.end(), std::make_move_iterator(out.triangles.begin()),
                               std::make_move_iterator(out.triangles.end()));
         out = CasterOutput{};
     }
@@ -1303,7 +1457,7 @@ bool BakeStandaloneLightMap(
         std::size_t rootVpackerTriangles = 0u;
         std::size_t rootVpackerCasterTriangles = 0u;
         std::size_t ordinaryVpackerCasterTriangles = 0u;
-        for (const TraceTriangle &triangle : traceTriangles) {
+        for (const TraceTriangle &triangle : bake.traceTriangles) {
             if (triangle.rootVpackerCell) {
                 ++rootVpackerTriangles;
                 if (triangle.vpackerCaster) ++rootVpackerCasterTriangles;
@@ -1317,34 +1471,34 @@ bool BakeStandaloneLightMap(
                      rootVpackerTriangles, rootVpackerCasterTriangles,
                      ordinaryVpackerCasterTriangles);
     }
-    output.statistics.occluderTriangles = meshCasters ? meshCasterTriangles : traceTriangles.size();
-    if (traceTriangles.empty()) {
-        SetDiagnostic(diagnostic, "standalone light-map has no static occluders");
+    bake.output.statistics.occluderTriangles = bake.meshCasters ? meshCasterTriangles : bake.traceTriangles.size();
+    if (bake.traceTriangles.empty()) {
+        SetDiagnostic(bake.diagnostic, "standalone light-map has no static occluders");
         return false;
     }
 
-    std::uint64_t receiverTriangles = 0u;
-    std::uint64_t receiverStaticRejected = 0u;
-    std::uint64_t receiverInvalidRejected = 0u;
-    std::uint64_t receiverUnmappedRejected = 0u;
-    std::uint64_t receiverNoPreLightRejected = 0u;
-    std::uint64_t receiverUvRejected = 0u;
-    std::uint64_t receiverInstances = 0u;
-    std::unordered_set<std::uint32_t> nativeReceiverInstances;
+    bake.receiverTriangles = 0u;
+    bake.receiverStaticRejected = 0u;
+    bake.receiverInvalidRejected = 0u;
+    bake.receiverUnmappedRejected = 0u;
+    bake.receiverNoPreLightRejected = 0u;
+    bake.receiverUvRejected = 0u;
+    bake.receiverInstances = 0u;
+    
     std::unordered_set<std::uint32_t> nativeReceiverMipSelectors;
-    for (const auto &object : scene.vpackerObjects) {
+    for (const auto &object : bake.scene.vpackerObjects) {
         if (object.mipRecord &&
             object.mipSelectorIndex != InvalidIndex) {
             nativeReceiverMipSelectors.insert(object.mipSelectorIndex);
         }
         if (object.contributesToShadowBounds &&
-            object.sourceInstanceIndex < scene.instances.size()) {
-            nativeReceiverInstances.insert(object.sourceInstanceIndex);
+            object.sourceInstanceIndex < bake.scene.instances.size()) {
+            bake.nativeReceiverInstances.insert(object.sourceInstanceIndex);
         }
     }
     for (std::uint32_t instanceIndex = 0u;
-         instanceIndex < scene.instances.size(); ++instanceIndex) {
-        const auto &instance = scene.instances[instanceIndex];
+         instanceIndex < bake.scene.instances.size(); ++instanceIndex) {
+        const auto &instance = bake.scene.instances[instanceIndex];
         if (std::any_of(
                     instance.mipBindings.begin(), instance.mipBindings.end(),
                     [&](const auto &binding) {
@@ -1353,34 +1507,40 @@ bool BakeStandaloneLightMap(
                                         binding.selectorIndex) !=
                                         nativeReceiverMipSelectors.end();
                     })) {
-            nativeReceiverInstances.insert(instanceIndex);
+            bake.nativeReceiverInstances.insert(instanceIndex);
         }
     }
-    Vec3 receiverBasisLengthMin{
+    bake.receiverBasisLengthMin = Vec3{
             std::numeric_limits<float>::max(),
             std::numeric_limits<float>::max(),
             std::numeric_limits<float>::max()};
-    Vec3 receiverBasisLengthMax{0.0f, 0.0f, 0.0f};
+    bake.receiverBasisLengthMax = Vec3{0.0f, 0.0f, 0.0f};
+    return true;
+}
+
+// The receivers rasterized into the atlas (on the CPU, or on the GPU
+// with the CPU checking it) and the texels they cover.
+static bool RasterReceivers(BakeRun &bake) {
     // ComputeVisualUvToRaster uses CorpusToLightGenP for ordinary trees, but
     // uses the identity atlas transform for synthetic TreePacked objects.
     // Their vertex stream has already been rewritten into atlas coordinates,
     // so preserve that separate native vertex-shader stage only for members
     // that VPacker actually merged. A lone packable object remains ordinary.
-    stage("casters");
-    const auto receiverRasterStart = std::chrono::steady_clock::now();
+    bake.Stage("casters");
+    bake.receiverRasterStart = std::chrono::steady_clock::now();
     const auto packedPreLightInstances =
-            NativeVpackerPackedInstances(nativeVpackerCullScene);
-    const float atlas = static_cast<float>(options.atlasSize);
-    std::optional<std::size_t> traceOnlyInstance;
-    std::optional<std::array<std::uint32_t, 2u>> traceAtlasTexel;
+            NativeVpackerPackedInstances(bake.nativeVpackerCullScene);
+    bake.atlas = static_cast<float>(bake.options.atlasSize);
+    
+    
     if (std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_ONLY") != nullptr) {
         if (const char *traceInstance =
                     std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_INSTANCE")) {
             char *end = nullptr;
             const unsigned long parsed = std::strtoul(traceInstance, &end, 10);
             if (end != traceInstance && *end == '\0' &&
-                parsed < scene.instances.size()) {
-                traceOnlyInstance = static_cast<std::size_t>(parsed);
+                parsed < bake.scene.instances.size()) {
+                bake.traceOnlyInstance = static_cast<std::size_t>(parsed);
             }
         }
         const char *traceAtlasX =
@@ -1396,8 +1556,8 @@ bool BakeStandaloneLightMap(
                     std::strtoul(traceAtlasY, &endY, 10);
             if (endX != traceAtlasX && *endX == '\0' &&
                 endY != traceAtlasY && *endY == '\0' &&
-                parsedX < options.atlasSize && parsedY < options.atlasSize) {
-                traceAtlasTexel = std::array<std::uint32_t, 2u>{
+                parsedX < bake.options.atlasSize && parsedY < bake.options.atlasSize) {
+                bake.traceAtlasTexel = std::array<std::uint32_t, 2u>{
                         static_cast<std::uint32_t>(parsedX),
                         static_cast<std::uint32_t>(parsedY)};
             }
@@ -1422,16 +1582,16 @@ bool BakeStandaloneLightMap(
         std::uint32_t ordinal = 0u;
         TexelRecord record;
     };
-    std::vector<std::uint32_t> triangleOrdinals(scene.instances.size(), 0u);
+    std::vector<std::uint32_t> triangleOrdinals(bake.scene.instances.size(), 0u);
     {
         std::uint64_t ordinal = 0u;
-        for (std::size_t instanceIndex = 0u; instanceIndex < scene.instances.size(); ++instanceIndex) {
+        for (std::size_t instanceIndex = 0u; instanceIndex < bake.scene.instances.size(); ++instanceIndex) {
             triangleOrdinals[instanceIndex] = static_cast<std::uint32_t>(ordinal);
-            const auto meshIndex = scene.instances[instanceIndex].meshIndex;
-            if (meshIndex < scene.meshes.size()) ordinal += scene.meshes[meshIndex].indices.size() / 3u;
+            const auto meshIndex = bake.scene.instances[instanceIndex].meshIndex;
+            if (meshIndex < bake.scene.meshes.size()) ordinal += bake.scene.meshes[meshIndex].indices.size() / 3u;
         }
         if (ordinal >= InvalidIndex) {
-            SetDiagnostic(diagnostic, "standalone light-map has too many receiver triangles");
+            SetDiagnostic(bake.diagnostic, "standalone light-map has too many receiver triangles");
             return false;
         }
     }
@@ -1439,32 +1599,32 @@ bool BakeStandaloneLightMap(
     const auto rasterInstance = [&](std::size_t instanceIndex, RasterPhase phase,
                                     RasterCounters &counters,
                                     std::vector<OverlapFragment> &overlaps) {
-        if (traceOnlyInstance && instanceIndex != *traceOnlyInstance) return;
-        const auto &instance = scene.instances[instanceIndex];
+        if (bake.traceOnlyInstance && instanceIndex != *bake.traceOnlyInstance) return;
+        const auto &instance = bake.scene.instances[instanceIndex];
         if (!StaticWorldInstance(instance)) {
             ++counters.staticRejected;
             return;
         }
-        if (!nativeReceiverInstances.empty() &&
-            nativeReceiverInstances.find(
+        if (!bake.nativeReceiverInstances.empty() &&
+            bake.nativeReceiverInstances.find(
                     static_cast<std::uint32_t>(instanceIndex)) ==
-            nativeReceiverInstances.end()) {
+            bake.nativeReceiverInstances.end()) {
             ++counters.staticRejected;
             return;
         }
-        if (instance.meshIndex >= scene.meshes.size() ||
-            instance.materialIndex >= scene.materials.size()) {
+        if (instance.meshIndex >= bake.scene.meshes.size() ||
+            instance.materialIndex >= bake.scene.materials.size()) {
             ++counters.invalidRejected;
             return;
         }
         const std::array<float, 4u> mapping =
-                output.instanceMappings[instanceIndex];
+                bake.output.instanceMappings[instanceIndex];
         if (mapping[0] == 0.0f || mapping[1] == 0.0f) {
             ++counters.unmappedRejected;
             return;
         }
         const auto uvIndex = PreLightUvIndex(
-                scene.materials[instance.materialIndex]);
+                bake.scene.materials[instance.materialIndex]);
         if (!uvIndex) {
             ++counters.noPreLightRejected;
             return;
@@ -1492,10 +1652,10 @@ bool BakeStandaloneLightMap(
         ++counters.instances;
         if (phase == RasterPhase::Select) {
             // The GPU rasterizes this instance's triangles.
-            counters.triangles += scene.meshes[instance.meshIndex].indices.size() / 3u;
+            counters.triangles += bake.scene.meshes[instance.meshIndex].indices.size() / 3u;
             return;
         }
-        const auto &mesh = scene.meshes[instance.meshIndex];
+        const auto &mesh = bake.scene.meshes[instance.meshIndex];
         const std::size_t triangleCount = mesh.indices.size() / 3u;
         // CheckGeometryCompresion chooses DEC3N when the device supports it.
         // The classic static keeper sets this declaration bit; separate
@@ -1525,7 +1685,7 @@ bool BakeStandaloneLightMap(
                 const auto &source = mesh.vertices[indices[vertex]];
                 const Vec2 sourceUv = VertexUv(source, *uvIndex);
                 uv[vertex] = NativeLightMapRasterPosition(
-                        sourceUv, mapping, atlas, preconvertPacked);
+                        sourceUv, mapping, bake.atlas, preconvertPacked);
                 position[vertex] = NativeRasterShaderTransform(
                         instance.worldTransform, ToVec3(source.position), true);
                 normal[vertex] = NativeRasterShaderTransform(
@@ -1564,7 +1724,7 @@ bool BakeStandaloneLightMap(
                         }
                         const auto &source = mesh.vertices[nextIndex];
                         pairUv[vertex + 3u] = NativeLightMapRasterPosition(
-                                VertexUv(source, *uvIndex), mapping, atlas,
+                                VertexUv(source, *uvIndex), mapping, bake.atlas,
                                 preconvertPacked);
                         pairPosition[vertex + 3u] =
                                 NativeRasterShaderTransform(
@@ -1597,22 +1757,22 @@ bool BakeStandaloneLightMap(
             const int minimumX = std::max(0, static_cast<int>(std::floor(
                     std::min({uv[0].x, uv[1].x, uv[2].x}) - 0.5f)));
             const int maximumX = std::min(
-                    static_cast<int>(options.atlasSize) - 1,
+                    static_cast<int>(bake.options.atlasSize) - 1,
                     static_cast<int>(std::ceil(
                             std::max({uv[0].x, uv[1].x, uv[2].x}) - 0.5f)));
             const int minimumY = std::max(0, static_cast<int>(std::floor(
                     std::min({uv[0].y, uv[1].y, uv[2].y}) - 0.5f)));
             const int maximumY = std::min(
-                    static_cast<int>(options.atlasSize) - 1,
+                    static_cast<int>(bake.options.atlasSize) - 1,
                     static_cast<int>(std::ceil(
                             std::max({uv[0].y, uv[1].y, uv[2].y}) - 0.5f)));
             if (minimumX > maximumX || minimumY > maximumY) continue;
-            if (traceAtlasTexel && std::getenv(
+            if (bake.traceAtlasTexel && std::getenv(
                         "FOREVERVIEWER_LIGHTMAP_TRACE_RECEIVER_VERTICES") != nullptr &&
-                (*traceAtlasTexel)[0] >= static_cast<std::uint32_t>(minimumX) &&
-                (*traceAtlasTexel)[0] <= static_cast<std::uint32_t>(maximumX) &&
-                (*traceAtlasTexel)[1] >= static_cast<std::uint32_t>(minimumY) &&
-                (*traceAtlasTexel)[1] <= static_cast<std::uint32_t>(maximumY)) {
+                (*bake.traceAtlasTexel)[0] >= static_cast<std::uint32_t>(minimumX) &&
+                (*bake.traceAtlasTexel)[0] <= static_cast<std::uint32_t>(maximumX) &&
+                (*bake.traceAtlasTexel)[1] >= static_cast<std::uint32_t>(minimumY) &&
+                (*bake.traceAtlasTexel)[1] <= static_cast<std::uint32_t>(maximumY)) {
                 std::fprintf(stderr, "standalone receiver vertices instance=%zu triangle=%zu packed=%u compression=%u mapping=%a,%a,%a,%a\n",
                              instanceIndex, triangle, preconvertPacked, normalCompression,
                              mapping[0], mapping[1], mapping[2], mapping[3]);
@@ -1628,17 +1788,17 @@ bool BakeStandaloneLightMap(
             int rasterMaximumX = maximumX;
             int rasterMinimumY = minimumY;
             int rasterMaximumY = maximumY;
-            if (traceOnlyInstance &&
+            if (bake.traceOnlyInstance &&
                 std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_INSTANCE_BAKE") ==
                         nullptr) {
                 const int targetX = std::clamp(
                         static_cast<int>(std::floor(
-                                (mapping[2] + 0.5f * mapping[0]) * atlas)),
-                        0, static_cast<int>(options.atlasSize) - 1);
+                                (mapping[2] + 0.5f * mapping[0]) * bake.atlas)),
+                        0, static_cast<int>(bake.options.atlasSize) - 1);
                 const int targetY = std::clamp(
                         static_cast<int>(std::floor(
-                                (mapping[3] + 0.5f * mapping[1]) * atlas)),
-                        0, static_cast<int>(options.atlasSize) - 1);
+                                (mapping[3] + 0.5f * mapping[1]) * bake.atlas)),
+                        0, static_cast<int>(bake.options.atlasSize) - 1);
                 if (targetX < minimumX || targetX > maximumX ||
                     targetY < minimumY || targetY > maximumY) {
                     continue;
@@ -1648,8 +1808,8 @@ bool BakeStandaloneLightMap(
             }
             ++counters.triangles;
             std::uint32_t sourceTriangle = InvalidIndex;
-            if (triangle < sourceTriangleIds[instanceIndex].size()) {
-                sourceTriangle = sourceTriangleIds[instanceIndex][triangle];
+            if (triangle < bake.sourceTriangleIds[instanceIndex].size()) {
+                sourceTriangle = bake.sourceTriangleIds[instanceIndex][triangle];
             }
             const Vec3 faceNormal = Normalize(Cross(
                     position[1] - position[0], position[2] - position[0]));
@@ -1700,7 +1860,7 @@ bool BakeStandaloneLightMap(
                             static_cast<std::uint32_t>(triangle) + 1u;
                     if (phase == RasterPhase::Winners) {
                         auto &winner = rasterWinners[
-                                static_cast<std::size_t>(y) * options.atlasSize +
+                                static_cast<std::size_t>(y) * bake.options.atlasSize +
                                 static_cast<std::size_t>(x)];
                         std::uint32_t current =
                                 winner.load(std::memory_order_relaxed);
@@ -1720,7 +1880,7 @@ bool BakeStandaloneLightMap(
                                      denominator;
                     const float w2 = 1.0f - w0 - w1;
                     const std::size_t texelIndex =
-                            static_cast<std::size_t>(y) * options.atlasSize +
+                            static_cast<std::size_t>(y) * bake.options.atlasSize +
                             static_cast<std::size_t>(x);
                     TexelRecord nextRecord;
                     if (hasNativePositionPlanes) {
@@ -1767,23 +1927,23 @@ bool BakeStandaloneLightMap(
                     if (phase == RasterPhase::Records) {
                         if (rasterWinners[texelIndex].load(
                                     std::memory_order_relaxed) == ordinal) {
-                            records[texelIndex] = nextRecord;
-                        } else if (!overlappingRgbReceiverHeads.empty()) {
+                            bake.records[texelIndex] = nextRecord;
+                        } else if (!bake.overlappingRgbReceiverHeads.empty()) {
                             overlaps.push_back(
                                     {static_cast<std::uint32_t>(texelIndex),
                                      ordinal, nextRecord});
                         }
                         continue;
                     }
-                    TexelRecord &record = records[texelIndex];
-                    if (!overlappingRgbReceiverHeads.empty() &&
+                    TexelRecord &record = bake.records[texelIndex];
+                    if (!bake.overlappingRgbReceiverHeads.empty() &&
                         record.chart != InvalidIndex) {
                         const auto overlapIndex = static_cast<std::uint32_t>(
-                                overlappingRgbReceivers.size());
-                        overlappingRgbReceivers.push_back(
+                                bake.overlappingRgbReceivers.size());
+                        bake.overlappingRgbReceivers.push_back(
                                 {record,
-                                 overlappingRgbReceiverHeads[texelIndex]});
-                        overlappingRgbReceiverHeads[texelIndex] = overlapIndex;
+                                 bake.overlappingRgbReceiverHeads[texelIndex]});
+                        bake.overlappingRgbReceiverHeads[texelIndex] = overlapIndex;
                     }
                     record = nextRecord;
                 }
@@ -1791,26 +1951,26 @@ bool BakeStandaloneLightMap(
         }
     };
     RasterCounters rasterCounters;
-    const bool serialRaster = traceOnlyInstance.has_value() || traceAtlasTexel.has_value() ||
+    const bool serialRaster = bake.traceOnlyInstance.has_value() || bake.traceAtlasTexel.has_value() ||
             std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_NATIVE_FIRST_DRAW") != nullptr;
     // A GPU bake rasterizes receivers on the GPU; the CPU only selects
     // instances (RGB maps read the receivers back for their local lights).
-    const bool gpuReceivers = options.passes != nullptr && options.passes->RastersReceivers() &&
+    bake.gpuReceivers = bake.options.passes != nullptr && bake.options.passes->RastersReceivers() &&
             !serialRaster && !LightMapTraceRequested() &&
             std::getenv("FOREVERVIEWER_LIGHTMAP_GPU_CPU_RECEIVERS") == nullptr;
-    const bool receiverCheck = gpuReceivers && std::getenv("FOREVERVIEWER_LIGHTMAP_RECEIVER_CHECK") != nullptr;
-    if (!gpuReceivers || receiverCheck) records.resize(texelCount);
+    const bool receiverCheck = bake.gpuReceivers && std::getenv("FOREVERVIEWER_LIGHTMAP_RECEIVER_CHECK") != nullptr;
+    if (!bake.gpuReceivers || receiverCheck) bake.records.resize(bake.texelCount);
     std::vector<std::uint8_t> gpuCoverage;
-    if (gpuReceivers) {
+    if (bake.gpuReceivers) {
         std::vector<OverlapFragment> unused;
         std::vector<LightMapBakePasses::ReceiverInstance> receiverInstanceList;
         std::map<std::pair<const void *, std::uint32_t>, std::vector<std::array<float, 3u>>> rasterNormals;
-        for (std::size_t instanceIndex = 0u; instanceIndex < scene.instances.size(); ++instanceIndex) {
+        for (std::size_t instanceIndex = 0u; instanceIndex < bake.scene.instances.size(); ++instanceIndex) {
             const auto before = rasterCounters.instances;
             rasterInstance(instanceIndex, RasterPhase::Select, rasterCounters, unused);
             if (rasterCounters.instances == before) continue;
-            const auto &instance = scene.instances[instanceIndex];
-            const auto &mesh = scene.meshes[instance.meshIndex];
+            const auto &instance = bake.scene.instances[instanceIndex];
+            const auto &mesh = bake.scene.meshes[instance.meshIndex];
             const auto compression = mesh.nativeUnitVectorCompressionEligible ? 2u : 0u;
             auto &normals = rasterNormals[{&mesh, compression}];
             if (normals.size() != mesh.vertices.size()) {
@@ -1827,34 +1987,34 @@ bool BakeStandaloneLightMap(
             receiver.transform = {t.basisX.x, t.basisX.y, t.basisX.z, t.basisY.x, t.basisY.y, t.basisY.z,
                                   t.basisZ.x, t.basisZ.y, t.basisZ.z, t.translation.x, t.translation.y,
                                   t.translation.z};
-            receiver.mapping = output.instanceMappings[instanceIndex];
-            receiver.uvIndex = *PreLightUvIndex(scene.materials[instance.materialIndex]);
+            receiver.mapping = bake.output.instanceMappings[instanceIndex];
+            receiver.uvIndex = *PreLightUvIndex(bake.scene.materials[instance.materialIndex]);
             receiver.ordinalBase = triangleOrdinals[instanceIndex];
             receiver.chart = static_cast<std::uint32_t>(instanceIndex);
             receiver.packed = packedPreLightInstances.find(instanceIndex) != packedPreLightInstances.end();
-            receiver.ambientEligible = NativeRgbAmbientMaterial(scene.materials[instance.materialIndex]);
+            receiver.ambientEligible = NativeRgbAmbientMaterial(bake.scene.materials[instance.materialIndex]);
             receiverInstanceList.push_back(receiver);
         }
-        if (!options.passes->RasterReceivers(receiverInstanceList, !options.ambientDirectionalAsRedGreen,
-                                             &gpuCoverage, diagnostic)) return false;
-        if (!options.ambientDirectionalAsRedGreen && !receiverCheck &&
-            !ReadGpuReceiverRecords(*options.passes, texelCount, &records, &overlappingRgbReceivers,
-                                    &overlappingRgbReceiverHeads, diagnostic)) return false;
+        if (!bake.options.passes->RasterReceivers(receiverInstanceList, !bake.options.ambientDirectionalAsRedGreen,
+                                             &gpuCoverage, bake.diagnostic)) return false;
+        if (!bake.options.ambientDirectionalAsRedGreen && !receiverCheck &&
+            !ReadGpuReceiverRecords(*bake.options.passes, bake.texelCount, &bake.records, &bake.overlappingRgbReceivers,
+                                    &bake.overlappingRgbReceiverHeads, bake.diagnostic)) return false;
     } else if (serialRaster) {
         std::vector<OverlapFragment> unused;
-        for (std::size_t instanceIndex = 0u; instanceIndex < scene.instances.size(); ++instanceIndex) {
+        for (std::size_t instanceIndex = 0u; instanceIndex < bake.scene.instances.size(); ++instanceIndex) {
             rasterInstance(instanceIndex, RasterPhase::Serial, rasterCounters, unused);
         }
     }
     // The CPU raster (both passes on the worker threads); a GPU bake runs it
     // only to check its receivers against it.
     const auto cpuRaster = [&]() {
-        rasterWinners = std::make_unique<std::atomic<std::uint32_t>[]>(texelCount);
-        for (std::size_t texel = 0u; texel < texelCount; ++texel) {
+        rasterWinners = std::make_unique<std::atomic<std::uint32_t>[]>(bake.texelCount);
+        for (std::size_t texel = 0u; texel < bake.texelCount; ++texel) {
             rasterWinners[texel].store(0u, std::memory_order_relaxed);
         }
-        std::uint32_t rasterThreads = options.threadCount != 0u
-                ? options.threadCount : std::max(1u, std::thread::hardware_concurrency());
+        std::uint32_t rasterThreads = bake.options.threadCount != 0u
+                ? bake.options.threadCount : std::max(1u, std::thread::hardware_concurrency());
         rasterThreads = std::clamp(rasterThreads, 1u, 64u);
         ParallelExecutor rasterExecutor(rasterThreads);
         std::mutex rasterMutex;
@@ -1865,7 +2025,7 @@ bool BakeStandaloneLightMap(
                 RasterCounters counters;
                 std::vector<OverlapFragment> overlaps;
                 for (std::size_t instanceIndex = nextInstance.fetch_add(1u);
-                     instanceIndex < scene.instances.size();
+                     instanceIndex < bake.scene.instances.size();
                      instanceIndex = nextInstance.fetch_add(1u)) {
                     rasterInstance(instanceIndex, phase, counters, overlaps);
                 }
@@ -1892,38 +2052,38 @@ bool BakeStandaloneLightMap(
                                                        : left.ordinal < right.ordinal;
                   });
         for (const OverlapFragment &fragment : overlapFragments) {
-            const auto overlapIndex = static_cast<std::uint32_t>(overlappingRgbReceivers.size());
-            overlappingRgbReceivers.push_back(
-                    {fragment.record, overlappingRgbReceiverHeads[fragment.texel]});
-            overlappingRgbReceiverHeads[fragment.texel] = overlapIndex;
+            const auto overlapIndex = static_cast<std::uint32_t>(bake.overlappingRgbReceivers.size());
+            bake.overlappingRgbReceivers.push_back(
+                    {fragment.record, bake.overlappingRgbReceiverHeads[fragment.texel]});
+            bake.overlappingRgbReceiverHeads[fragment.texel] = overlapIndex;
         }
     };
-    if (!gpuReceivers && !serialRaster) cpuRaster();
+    if (!bake.gpuReceivers && !serialRaster) cpuRaster();
     if (receiverCheck) {
         const RasterCounters gpuCounters = rasterCounters;
         rasterCounters = RasterCounters{};
         cpuRaster();
         rasterCounters = gpuCounters;
-        if (!CheckGpuReceivers(*options.passes, records, overlappingRgbReceivers, overlappingRgbReceiverHeads,
-                               options.atlasSize, diagnostic)) return false;
+        if (!CheckGpuReceivers(*bake.options.passes, bake.records, bake.overlappingRgbReceivers, bake.overlappingRgbReceiverHeads,
+                               bake.options.atlasSize, bake.diagnostic)) return false;
     }
-    receiverTriangles = rasterCounters.triangles;
-    receiverStaticRejected = rasterCounters.staticRejected;
-    receiverInvalidRejected = rasterCounters.invalidRejected;
-    receiverUnmappedRejected = rasterCounters.unmappedRejected;
-    receiverNoPreLightRejected = rasterCounters.noPreLightRejected;
-    receiverUvRejected = rasterCounters.uvRejected;
-    receiverInstances = rasterCounters.instances;
-    receiverBasisLengthMin = rasterCounters.basisMin;
-    receiverBasisLengthMax = rasterCounters.basisMax;
-    const auto receiverRasterEnd = std::chrono::steady_clock::now();
-    output.statistics.receiverTriangles = receiverTriangles;
-    output.statistics.rasterSeconds =
+    bake.receiverTriangles = rasterCounters.triangles;
+    bake.receiverStaticRejected = rasterCounters.staticRejected;
+    bake.receiverInvalidRejected = rasterCounters.invalidRejected;
+    bake.receiverUnmappedRejected = rasterCounters.unmappedRejected;
+    bake.receiverNoPreLightRejected = rasterCounters.noPreLightRejected;
+    bake.receiverUvRejected = rasterCounters.uvRejected;
+    bake.receiverInstances = rasterCounters.instances;
+    bake.receiverBasisLengthMin = rasterCounters.basisMin;
+    bake.receiverBasisLengthMax = rasterCounters.basisMax;
+    bake.receiverRasterEnd = std::chrono::steady_clock::now();
+    bake.output.statistics.receiverTriangles = bake.receiverTriangles;
+    bake.output.statistics.rasterSeconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                          rasterStart)
+                                          bake.rasterStart)
                     .count();
-    if (bakeCancelled()) {
-        SetDiagnostic(diagnostic, "cancelled");
+    if (bake.Cancelled()) {
+        SetDiagnostic(bake.diagnostic, "cancelled");
         return false;
     }
     if (std::getenv("FOREVERVIEWER_DIAGNOSTICS") != nullptr) {
@@ -1938,69 +2098,69 @@ bool BakeStandaloneLightMap(
                 "receiverBasisLen=%g,%g,%g:%g,%g,%g "
                 "occluderTriangles=%llu "
                 "occluderRejectStatic=%llu occluderRejectMaterial=%llu\n",
-                scene.instances.size(),
-                static_cast<unsigned long long>(receiverInstances),
-                static_cast<unsigned long long>(receiverStaticRejected),
-                static_cast<unsigned long long>(receiverInvalidRejected),
-                static_cast<unsigned long long>(receiverUnmappedRejected),
-                static_cast<unsigned long long>(receiverNoPreLightRejected),
-                static_cast<unsigned long long>(receiverUvRejected),
-                static_cast<unsigned long long>(shadowBoundsInstances),
-                shadowVolumeBounds.minimum.x, shadowVolumeBounds.minimum.y,
-                shadowVolumeBounds.minimum.z, shadowVolumeBounds.maximum.x,
-                shadowVolumeBounds.maximum.y, shadowVolumeBounds.maximum.z,
-                casterBounds.minimum.x, casterBounds.minimum.y,
-                casterBounds.minimum.z, casterBounds.maximum.x,
-                casterBounds.maximum.y, casterBounds.maximum.z,
-                receiverBasisLengthMin.x, receiverBasisLengthMin.y,
-                receiverBasisLengthMin.z, receiverBasisLengthMax.x,
-                receiverBasisLengthMax.y, receiverBasisLengthMax.z,
+                bake.scene.instances.size(),
+                static_cast<unsigned long long>(bake.receiverInstances),
+                static_cast<unsigned long long>(bake.receiverStaticRejected),
+                static_cast<unsigned long long>(bake.receiverInvalidRejected),
+                static_cast<unsigned long long>(bake.receiverUnmappedRejected),
+                static_cast<unsigned long long>(bake.receiverNoPreLightRejected),
+                static_cast<unsigned long long>(bake.receiverUvRejected),
+                static_cast<unsigned long long>(bake.shadowBoundsInstances),
+                bake.shadowVolumeBounds.minimum.x, bake.shadowVolumeBounds.minimum.y,
+                bake.shadowVolumeBounds.minimum.z, bake.shadowVolumeBounds.maximum.x,
+                bake.shadowVolumeBounds.maximum.y, bake.shadowVolumeBounds.maximum.z,
+                bake.casterBounds.minimum.x, bake.casterBounds.minimum.y,
+                bake.casterBounds.minimum.z, bake.casterBounds.maximum.x,
+                bake.casterBounds.maximum.y, bake.casterBounds.maximum.z,
+                bake.receiverBasisLengthMin.x, bake.receiverBasisLengthMin.y,
+                bake.receiverBasisLengthMin.z, bake.receiverBasisLengthMax.x,
+                bake.receiverBasisLengthMax.y, bake.receiverBasisLengthMax.z,
                 static_cast<unsigned long long>(
-                        output.statistics.occluderTriangles),
-                static_cast<unsigned long long>(occluderStaticRejected),
-                static_cast<unsigned long long>(occluderMaterialRejected));
+                        bake.output.statistics.occluderTriangles),
+                static_cast<unsigned long long>(bake.occluderStaticRejected),
+                static_cast<unsigned long long>(bake.occluderMaterialRejected));
         std::fprintf(
                 stderr,
                 "standalone lightmap ordinary vpacker runtime-lod "
                 "bypasses=%llu "
                 "diagnostic-static-grid-bypasses=%llu\n",
-                static_cast<unsigned long long>(vpackerRuntimeLodBypasses),
-                static_cast<unsigned long long>(diagnosticStaticGridBypasses));
+                static_cast<unsigned long long>(bake.vpackerRuntimeLodBypasses),
+                static_cast<unsigned long long>(bake.diagnosticStaticGridBypasses));
     }
 
-    std::vector<std::uint32_t> covered;
-    covered.reserve(texelCount);
+    
+    bake.covered.reserve(bake.texelCount);
     for (std::uint32_t index = 0u;
-         index < static_cast<std::uint32_t>(texelCount); ++index) {
-        if (gpuReceivers ? gpuCoverage[index] != 0u : records[index].chart != InvalidIndex) {
-            covered.push_back(index);
+         index < static_cast<std::uint32_t>(bake.texelCount); ++index) {
+        if (bake.gpuReceivers ? gpuCoverage[index] != 0u : bake.records[index].chart != InvalidIndex) {
+            bake.covered.push_back(index);
         }
     }
-    output.statistics.coveredTexels = covered.size();
-    if (covered.empty()) {
-        SetDiagnostic(diagnostic, "standalone light-map rasterized no texels");
+    bake.output.statistics.coveredTexels = bake.covered.size();
+    if (bake.covered.empty()) {
+        SetDiagnostic(bake.diagnostic, "standalone light-map rasterized no texels");
         return false;
     }
-    if (traceAtlasTexel.has_value()) {
-        const std::uint32_t x = (*traceAtlasTexel)[0];
-        const std::uint32_t y = (*traceAtlasTexel)[1];
-        const std::uint32_t texelIndex = y * options.atlasSize + x;
-        const TexelRecord &record = records[texelIndex];
+    if (bake.traceAtlasTexel.has_value()) {
+        const std::uint32_t x = (*bake.traceAtlasTexel)[0];
+        const std::uint32_t y = (*bake.traceAtlasTexel)[1];
+        const std::uint32_t texelIndex = y * bake.options.atlasSize + x;
+        const TexelRecord &record = bake.records[texelIndex];
         if (record.chart != InvalidIndex &&
-            record.chart < scene.instances.size()) {
-            traceOnlyInstance = static_cast<std::size_t>(record.chart);
+            record.chart < bake.scene.instances.size()) {
+            bake.traceOnlyInstance = static_cast<std::size_t>(record.chart);
             std::fprintf(stderr,
                          "standalone lightmap atlas trace x=%u y=%u chart=%u "
                          "sourceTriangle=%u\n",
                          x, y, record.chart, record.sourceTriangle);
-            if (!overlappingRgbReceiverHeads.empty()) {
+            if (!bake.overlappingRgbReceiverHeads.empty()) {
                 std::vector<const TexelRecord *> fragments;
                 for (std::uint32_t overlap =
-                             overlappingRgbReceiverHeads[texelIndex];
+                             bake.overlappingRgbReceiverHeads[texelIndex];
                      overlap != InvalidIndex;
-                     overlap = overlappingRgbReceivers[overlap].next) {
+                     overlap = bake.overlappingRgbReceivers[overlap].next) {
                     fragments.push_back(
-                            &overlappingRgbReceivers[overlap].record);
+                            &bake.overlappingRgbReceivers[overlap].record);
                 }
                 std::reverse(fragments.begin(), fragments.end());
                 fragments.push_back(&record);
@@ -2029,29 +2189,29 @@ bool BakeStandaloneLightMap(
         }
     }
 
-    output.rgbaPixels.assign(texelCount * 4u, 0u);
-    output.coverageMask.assign(texelCount, 0u);
-    for (const std::uint32_t index : covered) {
-        output.coverageMask[index] = 255u;
+    bake.output.rgbaPixels.assign(bake.texelCount * 4u, 0u);
+    bake.output.coverageMask.assign(bake.texelCount, 0u);
+    for (const std::uint32_t index : bake.covered) {
+        bake.output.coverageMask[index] = 255u;
     }
-    for (const std::uint32_t index : covered) {
-        output.rgbaPixels[static_cast<std::size_t>(index) * 4u + 3u] = 255u;
+    for (const std::uint32_t index : bake.covered) {
+        bake.output.rgbaPixels[static_cast<std::size_t>(index) * 4u + 3u] = 255u;
     }
 
     if (const char *receiverCapture = std::getenv(
                 "FOREVERVIEWER_LIGHTMAP_TRACE_RECEIVER_CAPTURE")) {
-        std::vector<float> row(options.atlasSize);
+        std::vector<float> row(bake.options.atlasSize);
         for (std::size_t component = 0u; component < 6u; ++component) {
             std::ofstream capture(std::string(receiverCapture) + "." +
                                           std::to_string(component) + ".f32",
                                   std::ios::binary | std::ios::trunc);
-            for (std::size_t y = 0u; y < options.atlasSize; ++y) {
-                for (std::size_t x = 0u; x < options.atlasSize; ++x) {
-                    const std::size_t index = y * options.atlasSize + x;
-                    const auto &record = records[index];
+            for (std::size_t y = 0u; y < bake.options.atlasSize; ++y) {
+                for (std::size_t x = 0u; x < bake.options.atlasSize; ++x) {
+                    const std::size_t index = y * bake.options.atlasSize + x;
+                    const auto &record = bake.records[index];
                     const Vec3 &value = component < 3u
                             ? record.position : record.normal;
-                    row[x] = output.coverageMask[index] == 0u ? 0.0f
+                    row[x] = bake.output.coverageMask[index] == 0u ? 0.0f
                             : component % 3u == 0u ? value.x
                             : component % 3u == 1u ? value.y : value.z;
                 }
@@ -2059,29 +2219,29 @@ bool BakeStandaloneLightMap(
                               static_cast<std::streamsize>(row.size() * sizeof(float)));
             }
             if (!capture) {
-                SetDiagnostic(diagnostic, "standalone receiver capture failed");
+                SetDiagnostic(bake.diagnostic, "standalone receiver capture failed");
                 return false;
             }
         }
         std::ofstream mask(std::string(receiverCapture) + ".mask",
                            std::ios::binary | std::ios::trunc);
-        mask.write(reinterpret_cast<const char *>(output.coverageMask.data()),
-                   static_cast<std::streamsize>(output.coverageMask.size()));
-        SetDiagnostic(diagnostic, mask ? "standalone receivers captured"
+        mask.write(reinterpret_cast<const char *>(bake.output.coverageMask.data()),
+                   static_cast<std::streamsize>(bake.output.coverageMask.size()));
+        SetDiagnostic(bake.diagnostic, mask ? "standalone receivers captured"
                                        : "standalone receiver mask capture failed");
         return false;
     }
 
     if (const char *ambientCapture = std::getenv(
                 "FOREVERVIEWER_LIGHTMAP_TRACE_RGB_AMBIENT_CAPTURE")) {
-        std::vector<std::uint8_t> pixels(texelCount * 4u, 0u);
-        for (const std::uint32_t index : covered) {
-            const auto &record = records[index];
-            if (record.chart >= scene.instances.size()) continue;
-            const auto &instance = scene.instances[record.chart];
-            if (instance.materialIndex >= scene.materials.size() ||
-                !NativeRgbAmbientMaterial(scene.materials[instance.materialIndex])) continue;
-            const auto value = SampleRgbAmbientCube(options.rgbAmbientCubeFaces, record.normal);
+        std::vector<std::uint8_t> pixels(bake.texelCount * 4u, 0u);
+        for (const std::uint32_t index : bake.covered) {
+            const auto &record = bake.records[index];
+            if (record.chart >= bake.scene.instances.size()) continue;
+            const auto &instance = bake.scene.instances[record.chart];
+            if (instance.materialIndex >= bake.scene.materials.size() ||
+                !NativeRgbAmbientMaterial(bake.scene.materials[instance.materialIndex])) continue;
+            const auto value = SampleRgbAmbientCube(bake.options.rgbAmbientCubeFaces, record.normal);
             const std::size_t pixel = static_cast<std::size_t>(index) * 4u;
             pixels[pixel] = ToByte(value.x);
             pixels[pixel + 1u] = ToByte(value.y);
@@ -2091,21 +2251,21 @@ bool BakeStandaloneLightMap(
         std::ofstream capture(ambientCapture, std::ios::binary);
         capture.write(reinterpret_cast<const char *>(pixels.data()),
                       static_cast<std::streamsize>(pixels.size()));
-        SetDiagnostic(diagnostic, capture ? "standalone RGB ambient base captured"
+        SetDiagnostic(bake.diagnostic, capture ? "standalone RGB ambient base captured"
                                           : "standalone RGB ambient capture failed");
         return false;
     }
 
     if (const char *ambientEligibilityCapture = std::getenv(
                 "FOREVERVIEWER_LIGHTMAP_TRACE_AMBIENT_ELIGIBILITY")) {
-        std::vector<std::uint8_t> eligible(texelCount, 0u);
-        for (const std::uint32_t index : covered) {
-            const std::uint32_t instanceIndex = records[index].chart;
-            if (instanceIndex >= scene.instances.size()) continue;
-            const auto &instance = scene.instances[instanceIndex];
-            if (instance.materialIndex < scene.materials.size() &&
+        std::vector<std::uint8_t> eligible(bake.texelCount, 0u);
+        for (const std::uint32_t index : bake.covered) {
+            const std::uint32_t instanceIndex = bake.records[index].chart;
+            if (instanceIndex >= bake.scene.instances.size()) continue;
+            const auto &instance = bake.scene.instances[instanceIndex];
+            if (instance.materialIndex < bake.scene.materials.size() &&
                 NativeRgbAmbientMaterial(
-                        scene.materials[instance.materialIndex])) {
+                        bake.scene.materials[instance.materialIndex])) {
                 eligible[index] = 255u;
             }
         }
@@ -2114,49 +2274,53 @@ bool BakeStandaloneLightMap(
         capture.write(
                 reinterpret_cast<const char *>(eligible.data()),
                 static_cast<std::streamsize>(eligible.size()));
-        SetDiagnostic(diagnostic,
+        SetDiagnostic(bake.diagnostic,
                       "standalone RGB ambient eligibility captured");
         return false;
     }
+    return true;
+}
 
-    Vec3 sunDirection = Normalize({options.sunDirection[0],
-                                   options.sunDirection[1],
-                                   options.sunDirection[2]});
+// The sun direction, the ambient and directional samples and their
+// shadow projections.
+static bool PrepareLightSamples(BakeRun &bake) {
+    bake.sunDirection = Normalize({bake.options.sunDirection[0],
+                                   bake.options.sunDirection[1],
+                                   bake.options.sunDirection[2]});
     if (std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_NEGATE_SUN_X") != nullptr) {
-        sunDirection.x = -sunDirection.x;
+        bake.sunDirection.x = -bake.sunDirection.x;
     }
-    const std::uint32_t requestedAmbientCount = options.ambientSampleCount != 0u
-            ? options.ambientSampleCount
-            : StandaloneLightMapAmbientSampleCount(options.lightMapCompute);
+    const std::uint32_t requestedAmbientCount = bake.options.ambientSampleCount != 0u
+            ? bake.options.ambientSampleCount
+            : StandaloneLightMapAmbientSampleCount(bake.options.lightMapCompute);
     if (requestedAmbientCount == 0u) {
-        SetDiagnostic(diagnostic, "standalone light-map has no ambient samples");
+        SetDiagnostic(bake.diagnostic, "standalone light-map has no ambient samples");
         return false;
     }
-    std::vector<Vec3> ambientSamples;
-    if (!options.ambientSamples.empty()) {
-        ambientSamples.reserve(options.ambientSamples.size());
-        for (const auto &sample : options.ambientSamples) {
+    
+    if (!bake.options.ambientSamples.empty()) {
+        bake.ambientSamples.reserve(bake.options.ambientSamples.size());
+        for (const auto &sample : bake.options.ambientSamples) {
             // ComputeSpherePoints_Amb copies the authored buffer verbatim;
             // ShaderFxSetLightDir uploads that vector without normalizing it.
-            ambientSamples.push_back({sample[0], sample[1], sample[2]});
+            bake.ambientSamples.push_back({sample[0], sample[1], sample[2]});
         }
     } else {
-        ambientSamples = UniformSphereSamples(requestedAmbientCount);
+        bake.ambientSamples = UniformSphereSamples(requestedAmbientCount);
     }
-    const std::uint32_t ambientCount =
-            static_cast<std::uint32_t>(ambientSamples.size());
-    if (ambientCount == 0u) {
-        SetDiagnostic(diagnostic, "standalone light-map resolved no ambient samples");
+    bake.ambientCount = static_cast<std::uint32_t>(bake.ambientSamples.size());
+    if (bake.ambientCount == 0u) {
+        SetDiagnostic(bake.diagnostic, "standalone light-map resolved no ambient samples");
         return false;
     }
     if (const char *rasterCapture = std::getenv(
                 "FOREVERVIEWER_LIGHTMAP_TRACE_RASTER_CAPTURE")) {
-        std::vector<std::uint16_t> firstSample(texelCount, 0u);
-        const Vec3 incoming = ambientSamples.front() * -1.0f;
-        const float scale = 4.0f / static_cast<float>(ambientCount);
-        for (const std::uint32_t index : covered) {
+        std::vector<std::uint16_t> firstSample(bake.texelCount, 0u);
+        const Vec3 incoming = bake.ambientSamples.front() * -1.0f;
+        const float scale = 4.0f / static_cast<float>(bake.ambientCount);
+        for (const std::uint32_t index : bake.covered) {
             const float cosine =
-                    std::max(0.0f, Dot(records[index].normal, incoming));
+                    std::max(0.0f, Dot(bake.records[index].normal, incoming));
             firstSample[index] = static_cast<std::uint16_t>(std::lround(
                     QuantizeAccumulationUnorm16(cosine * scale) * 65535.0f));
         }
@@ -2167,64 +2331,64 @@ bool BakeStandaloneLightMap(
                               firstSample.size() * sizeof(firstSample[0])));
         std::ofstream mask(std::string(rasterCapture) + ".mask",
                            std::ios::binary | std::ios::trunc);
-        mask.write(reinterpret_cast<const char *>(output.coverageMask.data()),
-                   static_cast<std::streamsize>(output.coverageMask.size()));
+        mask.write(reinterpret_cast<const char *>(bake.output.coverageMask.data()),
+                   static_cast<std::streamsize>(bake.output.coverageMask.size()));
         std::fprintf(stderr,
                      "standalone lightmap raster capture sample=%g,%g,%g "
                      "path=%s\n",
-                     ambientSamples.front().x, ambientSamples.front().y,
-                     ambientSamples.front().z, rasterCapture);
-        SetDiagnostic(diagnostic, "standalone light-map raster captured");
+                     bake.ambientSamples.front().x, bake.ambientSamples.front().y,
+                     bake.ambientSamples.front().z, rasterCapture);
+        SetDiagnostic(bake.diagnostic, "standalone light-map raster captured");
         return false;
     }
-    if (options.shadowExtentScale > 1.0f) {
-        nativeShadowVolumeBounds.half =
-                nativeShadowVolumeBounds.half * options.shadowExtentScale;
+    if (bake.options.shadowExtentScale > 1.0f) {
+        bake.nativeShadowVolumeBounds.half =
+                bake.nativeShadowVolumeBounds.half * bake.options.shadowExtentScale;
     }
-    const std::vector<Vec3> directionalSamples = NativeDirectionalConeSamples(
-            sunDirection, options.directionalSampleCount,
-            options.directionalHalfAngleDegrees,
-            options.directionalSphereSamples,
-            options.directionalSphereMaximumCount);
-    std::vector<NativeShadowProjection> ambientShadowProjections;
-    ambientShadowProjections.reserve(ambientSamples.size());
+    bake.directionalSamples = NativeDirectionalConeSamples(
+            bake.sunDirection, bake.options.directionalSampleCount,
+            bake.options.directionalHalfAngleDegrees,
+            bake.options.directionalSphereSamples,
+            bake.options.directionalSphereMaximumCount);
+    
+    bake.ambientShadowProjections.reserve(bake.ambientSamples.size());
     const bool reverseAmbientProjection =
             std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_REVERSE_AMBIENT_DOV") !=
             nullptr;
-    for (const Vec3 &sample : ambientSamples) {
+    for (const Vec3 &sample : bake.ambientSamples) {
         NativeShadowProjection projection = BuildNativeShadowProjection(
-                nativeShadowVolumeBounds,
+                bake.nativeShadowVolumeBounds,
                 reverseAmbientProjection ? sample * -1.0f : sample,
-                &nativeCasterBounds, options.shadowMapSize);
-        ambientShadowProjections.push_back(projection);
+                &bake.nativeCasterBounds, bake.options.shadowMapSize);
+        bake.ambientShadowProjections.push_back(projection);
     }
-    std::vector<std::vector<std::uint32_t>> ambientShadowMipLevels;
-    if (ambientUsesVpacker) {
-        ambientShadowMipLevels.reserve(ambientShadowProjections.size());
+    
+    if (bake.ambientUsesVpacker) {
+        bake.ambientShadowMipLevels.reserve(bake.ambientShadowProjections.size());
         for (std::size_t index = 0u;
-             index < ambientShadowProjections.size(); ++index) {
+             index < bake.ambientShadowProjections.size(); ++index) {
             // AllTreesHq renders the authored quality-0 member of every MIP
             // tree. It does not make the runtime camera-distance selection
             // used by the ordinary world renderer.
-            ambientShadowMipLevels.emplace_back(scene.mipSelectors.size(), 0u);
+            bake.ambientShadowMipLevels.emplace_back(bake.scene.mipSelectors.size(), 0u);
         }
     }
-    std::vector<NativeShadowProjection> directionalShadowProjections;
-    directionalShadowProjections.reserve(directionalSamples.size());
-    for (const Vec3 &direction : directionalSamples) {
+    
+    bake.directionalShadowProjections.reserve(bake.directionalSamples.size());
+    for (const Vec3 &direction : bake.directionalSamples) {
         NativeShadowProjection projection = BuildNativeShadowProjection(
-                nativeShadowVolumeBounds, direction * -1.0f,
-                &nativeCasterBounds, options.shadowMapSize);
-        directionalShadowProjections.push_back(projection);
+                bake.nativeShadowVolumeBounds, direction * -1.0f,
+                &bake.nativeCasterBounds, bake.options.shadowMapSize);
+        bake.directionalShadowProjections.push_back(projection);
     }
-    std::vector<std::vector<std::uint32_t>> directionalShadowMipLevels;
-    if (directionalUsesVpacker) {
-        directionalShadowMipLevels.reserve(
-                directionalShadowProjections.size());
+    
+    if (bake.directionalUsesVpacker) {
+        bake.directionalShadowMipLevels.reserve(
+                bake.directionalShadowProjections.size());
         for (std::size_t index = 0u;
-             index < directionalShadowProjections.size(); ++index) {
-            directionalShadowMipLevels.emplace_back(
-                    scene.mipSelectors.size(), 0u);
+             index < bake.directionalShadowProjections.size(); ++index) {
+            bake.directionalShadowMipLevels.emplace_back(
+                    bake.scene.mipSelectors.size(), 0u);
         }
     }
     if (std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_SHADOW_PROJECTIONS") !=
@@ -2244,45 +2408,44 @@ bool BakeStandaloneLightMap(
                     projection.inverseDepthRange,
                     projection.receiverDepthBias);
         };
-        for (std::size_t index = 0u; index < ambientSamples.size(); ++index) {
-            dumpProjection("ambient", index, ambientSamples[index],
-                           ambientShadowProjections[index]);
+        for (std::size_t index = 0u; index < bake.ambientSamples.size(); ++index) {
+            dumpProjection("ambient", index, bake.ambientSamples[index],
+                           bake.ambientShadowProjections[index]);
         }
-        for (std::size_t index = 0u; index < directionalSamples.size();
+        for (std::size_t index = 0u; index < bake.directionalSamples.size();
              ++index) {
-            dumpProjection("directional", index, directionalSamples[index],
-                           directionalShadowProjections[index]);
+            dumpProjection("directional", index, bake.directionalSamples[index],
+                           bake.directionalShadowProjections[index]);
         }
     }
 
-    const bool directionalTraceOnly =
-            traceOnlyInstance.has_value() &&
+    bake.directionalTraceOnly = bake.traceOnlyInstance.has_value() &&
             std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_DIRECTIONAL_ONLY") !=
                     nullptr &&
             std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_DIRECTION_VARIANTS") ==
                     nullptr;
-    if (directionalTraceOnly) {
-        const std::size_t instanceIndex = *traceOnlyInstance;
-        const auto &mapping = output.instanceMappings[instanceIndex];
-        const std::uint32_t x = traceAtlasTexel.has_value()
-                ? (*traceAtlasTexel)[0]
+    if (bake.directionalTraceOnly) {
+        const std::size_t instanceIndex = *bake.traceOnlyInstance;
+        const auto &mapping = bake.output.instanceMappings[instanceIndex];
+        const std::uint32_t x = bake.traceAtlasTexel.has_value()
+                ? (*bake.traceAtlasTexel)[0]
                 : std::min<std::uint32_t>(
-                          options.atlasSize - 1u,
+                          bake.options.atlasSize - 1u,
                           static_cast<std::uint32_t>(std::floor(
-                                  (mapping[2] + 0.5f * mapping[0]) * atlas)));
-        const std::uint32_t y = traceAtlasTexel.has_value()
-                ? (*traceAtlasTexel)[1]
+                                  (mapping[2] + 0.5f * mapping[0]) * bake.atlas)));
+        const std::uint32_t y = bake.traceAtlasTexel.has_value()
+                ? (*bake.traceAtlasTexel)[1]
                 : std::min<std::uint32_t>(
-                          options.atlasSize - 1u,
+                          bake.options.atlasSize - 1u,
                           static_cast<std::uint32_t>(std::floor(
-                                  (mapping[3] + 0.5f * mapping[1]) * atlas)));
-        const std::uint32_t texelIndex = y * options.atlasSize + x;
-        const TexelRecord &record = records[texelIndex];
+                                  (mapping[3] + 0.5f * mapping[1]) * bake.atlas)));
+        const std::uint32_t texelIndex = y * bake.options.atlasSize + x;
+        const TexelRecord &record = bake.records[texelIndex];
         if (record.chart == instanceIndex &&
-            !directionalShadowProjections.empty()) {
+            !bake.directionalShadowProjections.empty()) {
             Aabb beamBounds;
             float beamPadding = 0.0f;
-            for (const auto &projection : directionalShadowProjections) {
+            for (const auto &projection : bake.directionalShadowProjections) {
                 const Vec3 receiverLight = NativeShadowLightSpace(
                         projection, record.position);
                 beamBounds.Include(
@@ -2299,17 +2462,17 @@ bool BakeStandaloneLightMap(
             beamBounds.minimum = beamBounds.minimum - padding;
             beamBounds.maximum = beamBounds.maximum + padding;
 
-            const std::size_t before = traceTriangles.size();
+            const std::size_t before = bake.traceTriangles.size();
             std::vector<std::uint32_t> remap(
                     before, InvalidIndex);
             std::vector<TraceTriangle> filtered;
             filtered.reserve(std::min<std::size_t>(before, 65536u));
             for (std::size_t oldIndex = 0u; oldIndex < before; ++oldIndex) {
-                const TraceTriangle &triangle = traceTriangles[oldIndex];
+                const TraceTriangle &triangle = bake.traceTriangles[oldIndex];
                 if (!BoundsIntersect(triangle.bounds, beamBounds)) continue;
                 const bool mayCover = std::any_of(
-                        directionalShadowProjections.begin(),
-                        directionalShadowProjections.end(),
+                        bake.directionalShadowProjections.begin(),
+                        bake.directionalShadowProjections.end(),
                         [&](const NativeShadowProjection &projection) {
                             return NativeShadowTriangleMayCoverReceiverSample(
                                     projection, triangle, record.position);
@@ -2318,29 +2481,29 @@ bool BakeStandaloneLightMap(
                 remap[oldIndex] = static_cast<std::uint32_t>(filtered.size());
                 filtered.push_back(triangle);
             }
-            for (TexelRecord &candidate : records) {
+            for (TexelRecord &candidate : bake.records) {
                 if (candidate.sourceTriangle == InvalidIndex) continue;
                 candidate.sourceTriangle =
                         candidate.sourceTriangle < remap.size()
                         ? remap[candidate.sourceTriangle] : InvalidIndex;
             }
-            traceTriangles = std::move(filtered);
+            bake.traceTriangles = std::move(filtered);
             std::fprintf(
                     stderr,
                     "standalone lightmap directional trace caster filter "
                     "before=%zu after=%zu beam=%g,%g,%g:%g,%g,%g\n",
-                    before, traceTriangles.size(),
+                    before, bake.traceTriangles.size(),
                     beamBounds.minimum.x, beamBounds.minimum.y,
                     beamBounds.minimum.z, beamBounds.maximum.x,
                     beamBounds.maximum.y, beamBounds.maximum.z);
             for (std::size_t triangleIndex = 0u;
-                 triangleIndex < traceTriangles.size(); ++triangleIndex) {
-                const TraceTriangle &triangle = traceTriangles[triangleIndex];
+                 triangleIndex < bake.traceTriangles.size(); ++triangleIndex) {
+                const TraceTriangle &triangle = bake.traceTriangles[triangleIndex];
                 const Vec3 b = triangle.a + triangle.edge1;
                 const Vec3 c = triangle.a + triangle.edge2;
-                const auto &caster = scene.instances[triangle.instanceIndex];
-                const auto &material = caster.materialIndex < scene.materials.size()
-                        ? scene.materials[caster.materialIndex]
+                const auto &caster = bake.scene.instances[triangle.instanceIndex];
+                const auto &material = caster.materialIndex < bake.scene.materials.size()
+                        ? bake.scene.materials[caster.materialIndex]
                         : sandbox::PhysicsSandboxRenderMaterial{};
                 std::fprintf(
                         stderr,
@@ -2364,10 +2527,10 @@ bool BakeStandaloneLightMap(
             };
             std::vector<DiagnosticGeometryHit> diagnosticGeometryHits;
             const NativeShadowProjection &diagnosticProjection =
-                    directionalShadowProjections[0];
+                    bake.directionalShadowProjections[0];
             const Vec2 diagnosticShadowPixel = NativeShadowTexturePixel(
                     diagnosticProjection, record.position);
-            const float DiagnosticShadowSize = static_cast<float>(options.shadowMapSize);
+            const float DiagnosticShadowSize = static_cast<float>(bake.options.shadowMapSize);
             const float DiagnosticTextureScale =
                     -(DiagnosticShadowSize - 2.0f) * 0.5f /
                     DiagnosticShadowSize;
@@ -2390,18 +2553,18 @@ bool BakeStandaloneLightMap(
                              diagnosticProjection.halfY) +
                     diagnosticProjection.dov * diagnosticProjection.nearZ;
             for (std::size_t candidateInstanceIndex = 0u;
-                 candidateInstanceIndex < scene.instances.size();
+                 candidateInstanceIndex < bake.scene.instances.size();
                  ++candidateInstanceIndex) {
                 const auto &candidateInstance =
-                        scene.instances[candidateInstanceIndex];
-                if (candidateInstance.meshIndex >= scene.meshes.size() ||
-                    candidateInstance.materialIndex >= scene.materials.size()) {
+                        bake.scene.instances[candidateInstanceIndex];
+                if (candidateInstance.meshIndex >= bake.scene.meshes.size() ||
+                    candidateInstance.materialIndex >= bake.scene.materials.size()) {
                     continue;
                 }
                 const auto &candidateMesh =
-                        scene.meshes[candidateInstance.meshIndex];
+                        bake.scene.meshes[candidateInstance.meshIndex];
                 const auto &candidateMaterial =
-                        scene.materials[candidateInstance.materialIndex];
+                        bake.scene.materials[candidateInstance.materialIndex];
                 if (candidateInstance.provenance.sceneObjectId == "Warp" ||
                         candidateInstance.provenance.blockName ==
                             "StadiumInflatablePillar" ||
@@ -2501,8 +2664,8 @@ bool BakeStandaloneLightMap(
                     }
                     if (!BoundsIntersect(candidate.bounds, beamBounds)) continue;
                     if (!std::any_of(
-                                directionalShadowProjections.begin(),
-                                directionalShadowProjections.end(),
+                                bake.directionalShadowProjections.begin(),
+                                bake.directionalShadowProjections.end(),
                                 [&](const NativeShadowProjection &projection) {
                                     return NativeShadowTriangleMayCoverReceiverSample(
                                             projection, candidate,
@@ -2566,10 +2729,10 @@ bool BakeStandaloneLightMap(
                                 diagnosticGeometryHits.size(), 64u);
                  ++rank) {
                 const DiagnosticGeometryHit &hit = diagnosticGeometryHits[rank];
-                const auto &hitInstance = scene.instances[hit.instanceIndex];
+                const auto &hitInstance = bake.scene.instances[hit.instanceIndex];
                 const auto &hitMaterial =
-                        hitInstance.materialIndex < scene.materials.size()
-                        ? scene.materials[hitInstance.materialIndex]
+                        hitInstance.materialIndex < bake.scene.materials.size()
+                        ? bake.scene.materials[hitInstance.materialIndex]
                         : sandbox::PhysicsSandboxRenderMaterial{};
                 std::fprintf(
                         stderr,
@@ -2601,25 +2764,33 @@ bool BakeStandaloneLightMap(
         }
     }
 
-    const bool traceOnCpu = options.passes == nullptr;
-    TriangleBvh bvh(std::move(traceTriangles), false, traceOnCpu);
-    const bool diagnosticExcludeReceiverInstance =
-            std::getenv(
+    bake.traceOnCpu = bake.options.passes == nullptr;
+    return true;
+}
+
+// The casters' bounding volume hierarchy.
+static void BuildCasterBvh(BakeRun &bake) {
+    bake.bvh = TriangleBvh(std::move(bake.traceTriangles), false, bake.traceOnCpu);
+    bake.diagnosticExcludeReceiverInstance = std::getenv(
                     "FOREVERVIEWER_LIGHTMAP_TRACE_EXCLUDE_RECEIVER_INSTANCE") !=
             nullptr;
+}
 
+// Diagnostics: the texels' visibility compared with an oracle's (stops
+// the bake).
+static bool CompareVisibilityOracle(BakeRun &bake) {
     if (const char *oraclePath = std::getenv(
                 "FOREVERVIEWER_LIGHTMAP_TRACE_DIRECTIONAL_VISIBILITY_ORACLE")) {
         std::ifstream oracle(oraclePath, std::ios::binary);
         std::array<char, 32u> header{};
-        std::vector<std::uint16_t> oraclePixels(texelCount * 2u);
+        std::vector<std::uint16_t> oraclePixels(bake.texelCount * 2u);
         if (!oracle.read(header.data(), header.size()) ||
             !oracle.read(reinterpret_cast<char *>(oraclePixels.data()),
                          static_cast<std::streamsize>(
                                  oraclePixels.size() *
                                  sizeof(oraclePixels[0]))) ||
-            directionalShadowProjections.empty()) {
-            SetDiagnostic(diagnostic,
+            bake.directionalShadowProjections.empty()) {
+            SetDiagnostic(bake.diagnostic,
                           "standalone light-map visibility oracle is invalid");
             return false;
         }
@@ -2651,30 +2822,30 @@ bool BakeStandaloneLightMap(
             const float parsed = std::strtof(center, &end);
             if (end != center && *end == '\0') oracleRasterCenter = parsed;
         }
-        for (const std::uint32_t texelIndex : covered) {
+        for (const std::uint32_t texelIndex : bake.covered) {
             const bool nativeVisible =
                     oraclePixels[static_cast<std::size_t>(texelIndex) * 2u] !=
                     0u;
             std::uint32_t hit = InvalidIndex;
             const bool currentVisible = NativeShadowVisible(
-                    bvh, directionalShadowProjections[0],
-                    records[texelIndex].position, &hit, true,
-                    0, 0, true, directionalUsesVpacker, InvalidIndex,
+                    bake.bvh, bake.directionalShadowProjections[0],
+                    bake.records[texelIndex].position, &hit, true,
+                    0, 0, true, bake.directionalUsesVpacker, InvalidIndex,
                     oracleRasterCenter,
-                    directionalUsesVpacker ? &scene : nullptr,
-                    directionalUsesVpacker
-                            ? &directionalShadowMipLevels[0] : nullptr);
+                    bake.directionalUsesVpacker ? &bake.scene : nullptr,
+                    bake.directionalUsesVpacker
+                            ? &bake.directionalShadowMipLevels[0] : nullptr);
             nativeVisibleCount += nativeVisible ? 1u : 0u;
             currentVisibleCount += currentVisible ? 1u : 0u;
             if (nativeVisible == currentVisible) continue;
             const Vec2 shadowPixel = NativeShadowTexturePixel(
-                    directionalShadowProjections[0],
-                    records[texelIndex].position);
+                    bake.directionalShadowProjections[0],
+                    bake.records[texelIndex].position);
             float hitU = std::numeric_limits<float>::quiet_NaN();
             float hitV = std::numeric_limits<float>::quiet_NaN();
-            if (hit != InvalidIndex && hit < bvh.Triangles().size()) {
-                const float ShadowMapSize = static_cast<float>(options.shadowMapSize);
-                const auto &projection = directionalShadowProjections[0];
+            if (hit != InvalidIndex && hit < bake.bvh.Triangles().size()) {
+                const float ShadowMapSize = static_cast<float>(bake.options.shadowMapSize);
+                const auto &projection = bake.directionalShadowProjections[0];
                 const float textureScale =
                         -(ShadowMapSize - 2.0f) * 0.5f / ShadowMapSize;
                 const float textureTranslate =
@@ -2693,7 +2864,7 @@ bool BakeStandaloneLightMap(
                                 ((sampleV - textureTranslate) / textureScale *
                                  projection.halfY) +
                         projection.dov * projection.nearZ;
-                const TraceTriangle &triangle = bvh.Triangles()[hit];
+                const TraceTriangle &triangle = bake.bvh.Triangles()[hit];
                 const Vec3 p = Cross(projection.dov, triangle.edge2);
                 const float inverse = 1.0f / Dot(triangle.edge1, p);
                 const Vec3 fromA = rayOrigin - triangle.a;
@@ -2702,34 +2873,34 @@ bool BakeStandaloneLightMap(
                            Cross(fromA, triangle.edge1)) * inverse;
             }
             const Vec3 receiverLight = NativeShadowLightSpace(
-                    directionalShadowProjections[0],
-                    records[texelIndex].position);
+                    bake.directionalShadowProjections[0],
+                    bake.records[texelIndex].position);
             const float receiverDepth =
-                    (receiverLight.z - directionalShadowProjections[0].nearZ) *
-                            directionalShadowProjections[0].inverseDepthRange -
-                    directionalShadowProjections[0].receiverDepthBias;
+                    (receiverLight.z - bake.directionalShadowProjections[0].nearZ) *
+                            bake.directionalShadowProjections[0].inverseDepthRange -
+                    bake.directionalShadowProjections[0].receiverDepthBias;
             const float currentShadowDepth = NativeShadowSampleDepth(
-                    bvh, directionalShadowProjections[0],
+                    bake.bvh, bake.directionalShadowProjections[0],
                     static_cast<int>(std::floor(shadowPixel.x)),
                     static_cast<int>(std::floor(shadowPixel.y)), true, true,
-                    directionalUsesVpacker, InvalidIndex, oracleRasterCenter,
-                    directionalUsesVpacker ? &scene : nullptr,
-                    directionalUsesVpacker
-                            ? &directionalShadowMipLevels[0] : nullptr,
+                    bake.directionalUsesVpacker, InvalidIndex, oracleRasterCenter,
+                    bake.directionalUsesVpacker ? &bake.scene : nullptr,
+                    bake.directionalUsesVpacker
+                            ? &bake.directionalShadowMipLevels[0] : nullptr,
                     nullptr);
             mismatches.push_back({
-                    texelIndex, records[texelIndex].chart, hit,
+                    texelIndex, bake.records[texelIndex].chart, hit,
                     static_cast<std::int32_t>(std::floor(shadowPixel.x)),
                     static_cast<std::int32_t>(std::floor(shadowPixel.y)),
-                    hitU, hitV, records[texelIndex].position.x,
-                    records[texelIndex].position.y,
-                    records[texelIndex].position.z, receiverDepth,
+                    hitU, hitV, bake.records[texelIndex].position.x,
+                    bake.records[texelIndex].position.y,
+                    bake.records[texelIndex].position.z, receiverDepth,
                     currentShadowDepth,
                     static_cast<std::uint8_t>(nativeVisible),
                     static_cast<std::uint8_t>(currentVisible), {0u, 0u}});
             if (nativeVisible && hit != InvalidIndex &&
-                hit < bvh.Triangles().size()) {
-                ++falseBlockers[bvh.Triangles()[hit].instanceIndex];
+                hit < bake.bvh.Triangles().size()) {
+                ++falseBlockers[bake.bvh.Triangles()[hit].instanceIndex];
             }
         }
         std::ofstream mismatchOutput(
@@ -2755,9 +2926,9 @@ bool BakeStandaloneLightMap(
                 mismatches.size());
         for (std::size_t rank = 0u;
              rank < std::min<std::size_t>(blockers.size(), 24u); ++rank) {
-            const auto &instance = scene.instances[blockers[rank].first];
-            const auto &material = instance.materialIndex < scene.materials.size()
-                    ? scene.materials[instance.materialIndex]
+            const auto &instance = bake.scene.instances[blockers[rank].first];
+            const auto &material = instance.materialIndex < bake.scene.materials.size()
+                    ? bake.scene.materials[instance.materialIndex]
                     : sandbox::PhysicsSandboxRenderMaterial{};
             std::fprintf(
                     stderr,
@@ -2770,11 +2941,15 @@ bool BakeStandaloneLightMap(
                     instance.provenance.sceneObjectId.c_str(),
                     material.sourcePath.c_str());
         }
-        SetDiagnostic(diagnostic,
+        SetDiagnostic(bake.diagnostic,
                       "standalone light-map visibility oracle compared");
         return false;
     }
+    return true;
+}
 
+// Diagnostics: the shadow maps captured to files.
+static bool CaptureShadowMaps(BakeRun &bake) {
     if (const char *shadowCapture = std::getenv(
                 "FOREVERVIEWER_LIGHTMAP_TRACE_DIRECTIONAL_SHADOW_CAPTURE")) {
         std::size_t sampleIndex = 0u;
@@ -2786,12 +2961,12 @@ bool BakeStandaloneLightMap(
                 sampleIndex = static_cast<std::size_t>(parsed);
             }
         }
-        if (sampleIndex >= directionalShadowProjections.size()) {
-            SetDiagnostic(diagnostic,
+        if (sampleIndex >= bake.directionalShadowProjections.size()) {
+            SetDiagnostic(bake.diagnostic,
                           "standalone light-map shadow capture index is invalid");
             return false;
         }
-        const std::uint32_t ShadowSize = options.shadowMapSize;
+        const std::uint32_t ShadowSize = bake.options.shadowMapSize;
         const bool captureSlopeBias = std::getenv(
                 "FOREVERVIEWER_LIGHTMAP_TRACE_SHADOW_NO_SLOPE") == nullptr;
         std::vector<float> depths(
@@ -2809,13 +2984,13 @@ bool BakeStandaloneLightMap(
                 for (std::uint32_t x = 0u; x < ShadowSize; ++x) {
                     const std::size_t pixel = y * ShadowSize + x;
                     depths[pixel] = NativeShadowSampleDepth(
-                            bvh, directionalShadowProjections[sampleIndex],
+                            bake.bvh, bake.directionalShadowProjections[sampleIndex],
                             static_cast<int>(x), static_cast<int>(y), true,
-                            captureSlopeBias, directionalUsesVpacker,
+                            captureSlopeBias, bake.directionalUsesVpacker,
                             InvalidIndex, 0.5f,
-                            directionalUsesVpacker ? &scene : nullptr,
-                            directionalUsesVpacker
-                                    ? &directionalShadowMipLevels[sampleIndex]
+                            bake.directionalUsesVpacker ? &bake.scene : nullptr,
+                            bake.directionalUsesVpacker
+                                    ? &bake.directionalShadowMipLevels[sampleIndex]
                                     : nullptr,
                             &shadowHits[pixel]);
                 }
@@ -2841,7 +3016,7 @@ bool BakeStandaloneLightMap(
         std::ofstream triangleCapture(
                 std::string(shadowCapture) + ".triangles",
                 std::ios::binary | std::ios::trunc);
-        for (const TraceTriangle &triangle : bvh.Triangles()) {
+        for (const TraceTriangle &triangle : bake.bvh.Triangles()) {
             struct ShadowTriangleCapture {
                 std::uint32_t instanceIndex;
                 std::uint32_t sourceTriangleIndex;
@@ -2857,7 +3032,7 @@ bool BakeStandaloneLightMap(
                      triangle.a.y + triangle.edge2.y,
                      triangle.a.z + triangle.edge2.z},
                     NativeShadowCasterSlopeBias(
-                            directionalShadowProjections[sampleIndex],
+                            bake.directionalShadowProjections[sampleIndex],
                             triangle)};
             triangleCapture.write(
                     reinterpret_cast<const char *>(&captured),
@@ -2867,42 +3042,46 @@ bool BakeStandaloneLightMap(
                      "standalone lightmap directional shadow captured "
                      "sample=%zu path=%s\n",
                      sampleIndex, shadowCapture);
-        SetDiagnostic(diagnostic,
+        SetDiagnostic(bake.diagnostic,
                       "standalone light-map directional shadow captured");
         return false;
     }
+    return true;
+}
 
-    if (traceOnlyInstance.has_value()) {
-            const std::size_t instanceIndex = *traceOnlyInstance;
-            const auto &mapping = output.instanceMappings[instanceIndex];
-            const std::uint32_t x = traceAtlasTexel.has_value()
-                    ? (*traceAtlasTexel)[0]
+// Diagnostics: one instance or atlas texel traced alone (stops the bake).
+static bool TraceOnlyInstance(BakeRun &bake) {
+    if (bake.traceOnlyInstance.has_value()) {
+            const std::size_t instanceIndex = *bake.traceOnlyInstance;
+            const auto &mapping = bake.output.instanceMappings[instanceIndex];
+            const std::uint32_t x = bake.traceAtlasTexel.has_value()
+                    ? (*bake.traceAtlasTexel)[0]
                     : std::min<std::uint32_t>(
-                              options.atlasSize - 1u,
+                              bake.options.atlasSize - 1u,
                               static_cast<std::uint32_t>(std::floor(
-                                      (mapping[2] + 0.5f * mapping[0]) * atlas)));
-            const std::uint32_t y = traceAtlasTexel.has_value()
-                    ? (*traceAtlasTexel)[1]
+                                      (mapping[2] + 0.5f * mapping[0]) * bake.atlas)));
+            const std::uint32_t y = bake.traceAtlasTexel.has_value()
+                    ? (*bake.traceAtlasTexel)[1]
                     : std::min<std::uint32_t>(
-                              options.atlasSize - 1u,
+                              bake.options.atlasSize - 1u,
                               static_cast<std::uint32_t>(std::floor(
-                                      (mapping[3] + 0.5f * mapping[1]) * atlas)));
-            const std::uint32_t texelIndex = y * options.atlasSize + x;
-            const TexelRecord &record = records[texelIndex];
-            const auto &tracedInstance = scene.instances[instanceIndex];
+                                      (mapping[3] + 0.5f * mapping[1]) * bake.atlas)));
+            const std::uint32_t texelIndex = y * bake.options.atlasSize + x;
+            const TexelRecord &record = bake.records[texelIndex];
+            const auto &tracedInstance = bake.scene.instances[instanceIndex];
             const auto &tracedMaterial =
-                    tracedInstance.materialIndex < scene.materials.size()
-                    ? scene.materials[tracedInstance.materialIndex]
+                    tracedInstance.materialIndex < bake.scene.materials.size()
+                    ? bake.scene.materials[tracedInstance.materialIndex]
                     : sandbox::PhysicsSandboxRenderMaterial{};
             if (std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_DIRECTION_VARIANTS") !=
                 nullptr) {
                 const std::array<Vec3, 6u> permutations{
-                    Vec3{sunDirection.x, sunDirection.y, sunDirection.z},
-                    Vec3{sunDirection.x, sunDirection.z, sunDirection.y},
-                    Vec3{sunDirection.y, sunDirection.x, sunDirection.z},
-                    Vec3{sunDirection.y, sunDirection.z, sunDirection.x},
-                    Vec3{sunDirection.z, sunDirection.x, sunDirection.y},
-                    Vec3{sunDirection.z, sunDirection.y, sunDirection.x}};
+                    Vec3{bake.sunDirection.x, bake.sunDirection.y, bake.sunDirection.z},
+                    Vec3{bake.sunDirection.x, bake.sunDirection.z, bake.sunDirection.y},
+                    Vec3{bake.sunDirection.y, bake.sunDirection.x, bake.sunDirection.z},
+                    Vec3{bake.sunDirection.y, bake.sunDirection.z, bake.sunDirection.x},
+                    Vec3{bake.sunDirection.z, bake.sunDirection.x, bake.sunDirection.y},
+                    Vec3{bake.sunDirection.z, bake.sunDirection.y, bake.sunDirection.x}};
                 for (std::size_t permutation = 0u;
                      permutation < permutations.size(); ++permutation) {
                     for (unsigned signs = 0u; signs < 8u; ++signs) {
@@ -2912,29 +3091,29 @@ bool BakeStandaloneLightMap(
                         if ((signs & 4u) != 0u) direction.z *= -1.0f;
                         const auto samples = NativeDirectionalConeSamples(
                                 Normalize(direction),
-                                options.directionalSampleCount,
-                                options.directionalHalfAngleDegrees,
-                                options.directionalSphereSamples,
-                                options.directionalSphereMaximumCount);
+                                bake.options.directionalSampleCount,
+                                bake.options.directionalHalfAngleDegrees,
+                                bake.options.directionalSphereSamples,
+                                bake.options.directionalSphereMaximumCount);
                         unsigned visible = 0u;
                         for (const Vec3 &sample : samples) {
                             const auto projection = BuildNativeShadowProjection(
-                                    nativeShadowVolumeBounds, sample * -1.0f,
-                                    directionalUsesVpacker
-                                            ? nullptr : &nativeCasterBounds);
-                            const auto mipLevels = directionalUsesVpacker
-                                    ? NativeShadowMipLevels(scene, projection)
+                                    bake.nativeShadowVolumeBounds, sample * -1.0f,
+                                    bake.directionalUsesVpacker
+                                            ? nullptr : &bake.nativeCasterBounds);
+                            const auto mipLevels = bake.directionalUsesVpacker
+                                    ? NativeShadowMipLevels(bake.scene, projection)
                                     : std::vector<std::uint32_t>{};
                             if (NativeShadowVisible(
-                                        bvh, projection, record.position,
+                                        bake.bvh, projection, record.position,
                                         nullptr, true,
                                         0, 0, true,
-                                        directionalUsesVpacker,
-                                        diagnosticExcludeReceiverInstance
+                                        bake.directionalUsesVpacker,
+                                        bake.diagnosticExcludeReceiverInstance
                                                 ? record.chart : InvalidIndex,
                                         0.5f,
-                                        directionalUsesVpacker ? &scene : nullptr,
-                                        directionalUsesVpacker
+                                        bake.directionalUsesVpacker ? &bake.scene : nullptr,
+                                        bake.directionalUsesVpacker
                                                 ? &mipLevels : nullptr)) {
                                 ++visible;
                             }
@@ -2950,8 +3129,8 @@ bool BakeStandaloneLightMap(
                 }
             }
             if (record.sourceTriangle != InvalidIndex &&
-                record.sourceTriangle < bvh.Triangles().size()) {
-                const auto &sourceTriangle = bvh.Triangles()[record.sourceTriangle];
+                record.sourceTriangle < bake.bvh.Triangles().size()) {
+                const auto &sourceTriangle = bake.bvh.Triangles()[record.sourceTriangle];
                 const Vec3 sourceB = sourceTriangle.a + sourceTriangle.edge1;
                 const Vec3 sourceC = sourceTriangle.a + sourceTriangle.edge2;
                 std::fprintf(
@@ -2980,10 +3159,10 @@ bool BakeStandaloneLightMap(
                     std::getenv(
                             "FOREVERVIEWER_LIGHTMAP_TRACE_SAMPLE_VISIBILITY") !=
                     nullptr;
-            if (!directionalTraceOnly) {
+            if (!bake.directionalTraceOnly) {
                 for (std::size_t sampleIndex = 0u;
-                     sampleIndex < ambientSamples.size(); ++sampleIndex) {
-                    const Vec3 &sample = ambientSamples[sampleIndex];
+                     sampleIndex < bake.ambientSamples.size(); ++sampleIndex) {
+                    const Vec3 &sample = bake.ambientSamples[sampleIndex];
                     const Vec3 incoming = sample * -1.0f;
                     const float cosine =
                             std::max(0.0f, Dot(record.normal, incoming));
@@ -2992,17 +3171,17 @@ bool BakeStandaloneLightMap(
                     totalWeight += cosine;
                     std::uint32_t hit = InvalidIndex;
                     const bool shadowVisible = NativeShadowVisible(
-                                bvh, ambientShadowProjections[sampleIndex],
+                                bake.bvh, bake.ambientShadowProjections[sampleIndex],
                                 record.position, &hit,
-                                ambientIncludesRootVpackerCell,
+                                bake.ambientIncludesRootVpackerCell,
                                 0, 0, true,
-                                ambientUsesVpacker,
-                                diagnosticExcludeReceiverInstance
+                                bake.ambientUsesVpacker,
+                                bake.diagnosticExcludeReceiverInstance
                                         ? record.chart : InvalidIndex,
                                 0.5f,
-                                ambientUsesVpacker ? &scene : nullptr,
-                                ambientUsesVpacker
-                                        ? &ambientShadowMipLevels[sampleIndex]
+                                bake.ambientUsesVpacker ? &bake.scene : nullptr,
+                                bake.ambientUsesVpacker
+                                        ? &bake.ambientShadowMipLevels[sampleIndex]
                                         : nullptr);
                     if (traceSampleVisibility) {
                         std::fprintf(
@@ -3014,14 +3193,14 @@ bool BakeStandaloneLightMap(
                                 hit);
                     }
                     if (!shadowVisible &&
-                        hit != InvalidIndex && hit < bvh.Triangles().size()) {
+                        hit != InvalidIndex && hit < bake.bvh.Triangles().size()) {
                         blockedWeight += cosine;
                         if (hit == record.sourceTriangle) {
                             selfBlockedWeight += cosine;
                             ++selfBlockedRays;
                         }
                         const std::uint32_t blocker =
-                                bvh.Triangles()[hit].instanceIndex;
+                                bake.bvh.Triangles()[hit].instanceIndex;
                         auto &entry = hits[blocker];
                         ++entry.first;
                         entry.second += cosine;
@@ -3039,23 +3218,23 @@ bool BakeStandaloneLightMap(
                         bool reverseDov;
                     };
                     const std::array<AmbientVariant, 10u> Variants{{
-                            {"current", ambientIncludesRootVpackerCell,
-                             ambientUsesVpacker,
+                            {"current", bake.ambientIncludesRootVpackerCell,
+                             bake.ambientUsesVpacker,
                              true, true, false},
-                            {"include-root", true, ambientUsesVpacker,
+                            {"include-root", true, bake.ambientUsesVpacker,
                              true, true, false},
                             {"static-fallback", false, false,
                              true, true, false},
                             {"all-casters", true, false,
                              true, true, false},
-                            {"no-receiver-bias", ambientIncludesRootVpackerCell,
-                             ambientUsesVpacker, false, true, false},
-                            {"no-slope-bias", ambientIncludesRootVpackerCell,
-                             ambientUsesVpacker, true, false, false},
-                            {"no-biases", ambientIncludesRootVpackerCell,
-                             ambientUsesVpacker, false, false, false},
-                            {"reverse-dov", ambientIncludesRootVpackerCell,
-                             ambientUsesVpacker, true, true, true},
+                            {"no-receiver-bias", bake.ambientIncludesRootVpackerCell,
+                             bake.ambientUsesVpacker, false, true, false},
+                            {"no-slope-bias", bake.ambientIncludesRootVpackerCell,
+                             bake.ambientUsesVpacker, true, false, false},
+                            {"no-biases", bake.ambientIncludesRootVpackerCell,
+                             bake.ambientUsesVpacker, false, false, false},
+                            {"reverse-dov", bake.ambientIncludesRootVpackerCell,
+                             bake.ambientUsesVpacker, true, true, true},
                             {"reverse-all", true, false, true, true, true},
                             {"reverse-all-no-bias", true, false,
                              false, false, true},
@@ -3064,47 +3243,47 @@ bool BakeStandaloneLightMap(
                         float variantBlockedWeight = 0.0f;
                         unsigned variantBlockedRays = 0u;
                         for (std::size_t sampleIndex = 0u;
-                             sampleIndex < ambientSamples.size(); ++sampleIndex) {
+                             sampleIndex < bake.ambientSamples.size(); ++sampleIndex) {
                             const Vec3 incoming =
-                                    ambientSamples[sampleIndex] * -1.0f;
+                                    bake.ambientSamples[sampleIndex] * -1.0f;
                             const float cosine = std::max(
                                     0.0f, Dot(record.normal, incoming));
                             if (cosine <= 0.0f) continue;
                             NativeShadowProjection projection = variant.reverseDov
                                     ? BuildNativeShadowProjection(
-                                              nativeShadowVolumeBounds,
-                                              ambientSamples[sampleIndex] * -1.0f,
+                                              bake.nativeShadowVolumeBounds,
+                                              bake.ambientSamples[sampleIndex] * -1.0f,
                                               variant.vpackerOnly
                                                       ? nullptr
-                                                      : &nativeCasterBounds)
-                                    : ambientShadowProjections[sampleIndex];
+                                                      : &bake.nativeCasterBounds)
+                                    : bake.ambientShadowProjections[sampleIndex];
                             if (!variant.receiverBias) {
                                 projection.receiverDepthBias = 0.0f;
                             }
                             const auto variantMipLevels = variant.vpackerOnly
-                                    ? NativeShadowMipLevels(scene, projection)
+                                    ? NativeShadowMipLevels(bake.scene, projection)
                                     : std::vector<std::uint32_t>{};
                             if (!NativeShadowVisible(
-                                        bvh, projection, record.position,
+                                        bake.bvh, projection, record.position,
                                         nullptr, variant.includeRoot, 0, 0,
                                         variant.slopeBias, variant.vpackerOnly,
-                                        diagnosticExcludeReceiverInstance
+                                        bake.diagnosticExcludeReceiverInstance
                                                 ? record.chart : InvalidIndex,
                                         0.5f,
-                                        variant.vpackerOnly ? &scene : nullptr,
+                                        variant.vpackerOnly ? &bake.scene : nullptr,
                                         variant.vpackerOnly
                                                 ? &variantMipLevels : nullptr)) {
                                 variantBlockedWeight += cosine;
                                 ++variantBlockedRays;
                             }
                         }
-                        const float variantBase = ambientSamples.empty()
+                        const float variantBase = bake.ambientSamples.empty()
                                 ? 0.0f
                                 : (totalWeight - variantBlockedWeight) * 4.0f /
-                                        static_cast<float>(ambientSamples.size());
+                                        static_cast<float>(bake.ambientSamples.size());
                         const float variantOut = std::pow(
                                 std::clamp(variantBase, 0.0f, 1.0f),
-                                options.ambientPower);
+                                bake.options.ambientPower);
                         std::fprintf(
                                 stderr,
                                 "standalone lightmap ambient variant %s "
@@ -3126,38 +3305,38 @@ bool BakeStandaloneLightMap(
                         float scaleBlockedWeight = 0.0f;
                         unsigned scaleBlockedRays = 0u;
                         for (std::size_t sampleIndex = 0u;
-                             sampleIndex < ambientSamples.size(); ++sampleIndex) {
-                            const Vec3 incoming = ambientSamples[sampleIndex] * -1.0f;
+                             sampleIndex < bake.ambientSamples.size(); ++sampleIndex) {
+                            const Vec3 incoming = bake.ambientSamples[sampleIndex] * -1.0f;
                             const float cosine =
                                     std::max(0.0f, Dot(record.normal, incoming));
                             if (cosine <= 0.0f) continue;
                             NativeShadowProjection projection =
-                                    ambientShadowProjections[sampleIndex];
+                                    bake.ambientShadowProjections[sampleIndex];
                             projection.receiverDepthBias *= biasScale;
                             if (!NativeShadowVisible(
-                                        bvh, projection, record.position,
+                                        bake.bvh, projection, record.position,
                                         nullptr,
-                                        ambientIncludesRootVpackerCell,
-                                        0, 0, true, ambientUsesVpacker,
-                                        diagnosticExcludeReceiverInstance
+                                        bake.ambientIncludesRootVpackerCell,
+                                        0, 0, true, bake.ambientUsesVpacker,
+                                        bake.diagnosticExcludeReceiverInstance
                                                 ? record.chart : InvalidIndex,
                                         0.5f,
-                                        ambientUsesVpacker ? &scene : nullptr,
-                                        ambientUsesVpacker
-                                                ? &ambientShadowMipLevels[
+                                        bake.ambientUsesVpacker ? &bake.scene : nullptr,
+                                        bake.ambientUsesVpacker
+                                                ? &bake.ambientShadowMipLevels[
                                                           sampleIndex]
                                                 : nullptr)) {
                                 scaleBlockedWeight += cosine;
                                 ++scaleBlockedRays;
                             }
                         }
-                        const float base = ambientSamples.empty()
+                        const float base = bake.ambientSamples.empty()
                                 ? 0.0f
                                 : (totalWeight - scaleBlockedWeight) * 4.0f /
-                                        static_cast<float>(ambientSamples.size());
+                                        static_cast<float>(bake.ambientSamples.size());
                         const float powered = std::pow(
                                 std::clamp(base, 0.0f, 1.0f),
-                                options.ambientPower);
+                                bake.options.ambientPower);
                         const int byteValue = std::clamp(
                                 static_cast<int>(std::lround(powered * 255.0f)),
                                 0, 255);
@@ -3176,26 +3355,26 @@ bool BakeStandaloneLightMap(
                     // the exact caster/sample pairs rather than tuning a global
                     // multiplier.
                     for (std::size_t sampleIndex = 0u;
-                         sampleIndex < ambientSamples.size(); ++sampleIndex) {
-                        const Vec3 incoming = ambientSamples[sampleIndex] * -1.0f;
+                         sampleIndex < bake.ambientSamples.size(); ++sampleIndex) {
+                        const Vec3 incoming = bake.ambientSamples[sampleIndex] * -1.0f;
                         const float cosine =
                                 std::max(0.0f, Dot(record.normal, incoming));
                         if (cosine <= 0.0f) continue;
                         const auto visibleAtScale = [&](float scale,
                                                         std::uint32_t *hit) {
                             NativeShadowProjection projection =
-                                    ambientShadowProjections[sampleIndex];
+                                    bake.ambientShadowProjections[sampleIndex];
                             projection.receiverDepthBias *= scale;
                             return NativeShadowVisible(
-                                    bvh, projection, record.position, hit,
-                                    ambientIncludesRootVpackerCell, 0, 0, true,
-                                    ambientUsesVpacker,
-                                    diagnosticExcludeReceiverInstance
+                                    bake.bvh, projection, record.position, hit,
+                                    bake.ambientIncludesRootVpackerCell, 0, 0, true,
+                                    bake.ambientUsesVpacker,
+                                    bake.diagnosticExcludeReceiverInstance
                                             ? record.chart : InvalidIndex,
                                     0.5f,
-                                    ambientUsesVpacker ? &scene : nullptr,
-                                    ambientUsesVpacker
-                                            ? &ambientShadowMipLevels[
+                                    bake.ambientUsesVpacker ? &bake.scene : nullptr,
+                                    bake.ambientUsesVpacker
+                                            ? &bake.ambientShadowMipLevels[
                                                       sampleIndex]
                                             : nullptr);
                         };
@@ -3218,8 +3397,8 @@ bool BakeStandaloneLightMap(
                         std::uint32_t hit = InvalidIndex;
                         visibleAtScale(low, &hit);
                         const TraceTriangle *blocker =
-                                hit != InvalidIndex && hit < bvh.Triangles().size()
-                                ? &bvh.Triangles()[hit]
+                                hit != InvalidIndex && hit < bake.bvh.Triangles().size()
+                                ? &bake.bvh.Triangles()[hit]
                                 : nullptr;
                         std::fprintf(
                                 stderr,
@@ -3227,9 +3406,9 @@ bool BakeStandaloneLightMap(
                                 "sample=%zu threshold=%g cosine=%g dir=%g,%g,%g "
                                 "hit=%u instance=%u triangle=%u\n",
                                 sampleIndex, high, cosine,
-                                ambientSamples[sampleIndex].x,
-                                ambientSamples[sampleIndex].y,
-                                ambientSamples[sampleIndex].z,
+                                bake.ambientSamples[sampleIndex].x,
+                                bake.ambientSamples[sampleIndex].y,
+                                bake.ambientSamples[sampleIndex].z,
                                 hit,
                                 blocker != nullptr ? blocker->instanceIndex
                                                    : InvalidIndex,
@@ -3239,7 +3418,7 @@ bool BakeStandaloneLightMap(
                     }
                 }
             }
-            if (!directionalTraceOnly &&
+            if (!bake.directionalTraceOnly &&
                 std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_RASTER_CENTER_SWEEP") !=
                         nullptr) {
                 constexpr std::array<float, 5u> RasterCenters{
@@ -3248,35 +3427,35 @@ bool BakeStandaloneLightMap(
                     float rasterBlockedWeight = 0.0f;
                     unsigned rasterBlockedRays = 0u;
                     for (std::size_t sampleIndex = 0u;
-                         sampleIndex < ambientSamples.size(); ++sampleIndex) {
-                        const Vec3 incoming = ambientSamples[sampleIndex] * -1.0f;
+                         sampleIndex < bake.ambientSamples.size(); ++sampleIndex) {
+                        const Vec3 incoming = bake.ambientSamples[sampleIndex] * -1.0f;
                         const float cosine =
                                 std::max(0.0f, Dot(record.normal, incoming));
                         if (cosine <= 0.0f) continue;
                         if (!NativeShadowVisible(
-                                    bvh, ambientShadowProjections[sampleIndex],
+                                    bake.bvh, bake.ambientShadowProjections[sampleIndex],
                                     record.position, nullptr,
-                                    ambientIncludesRootVpackerCell, 0, 0, true,
-                                    ambientUsesVpacker,
-                                    diagnosticExcludeReceiverInstance
+                                    bake.ambientIncludesRootVpackerCell, 0, 0, true,
+                                    bake.ambientUsesVpacker,
+                                    bake.diagnosticExcludeReceiverInstance
                                             ? record.chart : InvalidIndex,
                                     rasterCenter,
-                                    ambientUsesVpacker ? &scene : nullptr,
-                                    ambientUsesVpacker
-                                            ? &ambientShadowMipLevels[
+                                    bake.ambientUsesVpacker ? &bake.scene : nullptr,
+                                    bake.ambientUsesVpacker
+                                            ? &bake.ambientShadowMipLevels[
                                                       sampleIndex]
                                             : nullptr)) {
                             rasterBlockedWeight += cosine;
                             ++rasterBlockedRays;
                         }
                     }
-                    const float rasterBase = ambientSamples.empty()
+                    const float rasterBase = bake.ambientSamples.empty()
                             ? 0.0f
                             : (totalWeight - rasterBlockedWeight) * 4.0f /
-                                    static_cast<float>(ambientSamples.size());
+                                    static_cast<float>(bake.ambientSamples.size());
                     const float rasterOut = std::pow(
                             std::clamp(rasterBase, 0.0f, 1.0f),
-                            options.ambientPower);
+                            bake.options.ambientPower);
                     std::fprintf(
                             stderr,
                             "standalone lightmap ambient raster-center sweep "
@@ -3316,7 +3495,7 @@ bool BakeStandaloneLightMap(
             std::vector<std::uint64_t> dynamicMipLevelSelections;
             if (diagnosticDynamicStaticGridMips) {
                 std::size_t maximumLevelCount = 0u;
-                for (const auto &selector : scene.mipSelectors) {
+                for (const auto &selector : bake.scene.mipSelectors) {
                     maximumLevelCount = std::max(
                             maximumLevelCount,
                             selector.levelFarDistances.size());
@@ -3324,17 +3503,17 @@ bool BakeStandaloneLightMap(
                 dynamicMipLevelSelections.assign(maximumLevelCount, 0u);
             }
             for (std::size_t sampleIndex = 0u;
-                 sampleIndex < directionalSamples.size(); ++sampleIndex) {
+                 sampleIndex < bake.directionalSamples.size(); ++sampleIndex) {
                 std::vector<std::uint32_t> activeShadowMipLevels;
                 if (diagnosticDynamicStaticGridMips) {
                     activeShadowMipLevels.assign(
-                            scene.mipSelectors.size(), 0u);
+                            bake.scene.mipSelectors.size(), 0u);
                     const NativeShadowProjection &projection =
-                            directionalShadowProjections[sampleIndex];
+                            bake.directionalShadowProjections[sampleIndex];
                     for (std::size_t selectorIndex = 0u;
-                         selectorIndex < scene.mipSelectors.size();
+                         selectorIndex < bake.scene.mipSelectors.size();
                          ++selectorIndex) {
-                        const auto &selector = scene.mipSelectors[selectorIndex];
+                        const auto &selector = bake.scene.mipSelectors[selectorIndex];
                         const std::size_t levelCount =
                                 selector.levelFarDistances.size();
                         if (!selector.hasBounds || levelCount <= 1u) continue;
@@ -3362,49 +3541,49 @@ bool BakeStandaloneLightMap(
                         }
                     }
                     if (NativeShadowVisible(
-                                bvh,
-                                directionalShadowProjections[sampleIndex],
+                                bake.bvh,
+                                bake.directionalShadowProjections[sampleIndex],
                                 record.position, nullptr,
                                 true, 0, 0, true,
-                                directionalUsesVpacker,
-                                diagnosticExcludeReceiverInstance
+                                bake.directionalUsesVpacker,
+                                bake.diagnosticExcludeReceiverInstance
                                         ? record.chart : InvalidIndex,
-                                0.5f, &scene, &activeShadowMipLevels)) {
+                                0.5f, &bake.scene, &activeShadowMipLevels)) {
                         ++directionalVisibleDynamicStaticGridMips;
                     }
                 }
                 NativeShadowProjection unbiasedProjection =
-                        directionalShadowProjections[sampleIndex];
+                        bake.directionalShadowProjections[sampleIndex];
                 unbiasedProjection.receiverDepthBias = 0.0f;
                 if (NativeShadowVisible(
-                            bvh, unbiasedProjection, record.position,
+                            bake.bvh, unbiasedProjection, record.position,
                             nullptr, true, 0, 0, true,
-                            directionalUsesVpacker,
-                            diagnosticExcludeReceiverInstance
+                            bake.directionalUsesVpacker,
+                            bake.diagnosticExcludeReceiverInstance
                                     ? record.chart : InvalidIndex,
                             0.5f,
-                            directionalUsesVpacker ? &scene : nullptr,
-                            directionalUsesVpacker
-                                    ? &directionalShadowMipLevels[sampleIndex]
+                            bake.directionalUsesVpacker ? &bake.scene : nullptr,
+                            bake.directionalUsesVpacker
+                                    ? &bake.directionalShadowMipLevels[sampleIndex]
                                     : nullptr)) {
                     ++directionalVisibleWithoutReceiverBias;
                 }
                 std::uint32_t hit = InvalidIndex;
                 const bool shadowVisible = NativeShadowVisible(
-                        bvh, directionalShadowProjections[sampleIndex],
+                        bake.bvh, bake.directionalShadowProjections[sampleIndex],
                         record.position, &hit, true,
                         0, 0, true,
-                        directionalUsesVpacker,
-                        diagnosticExcludeReceiverInstance
+                        bake.directionalUsesVpacker,
+                        bake.diagnosticExcludeReceiverInstance
                                 ? record.chart : InvalidIndex,
                         0.5f,
-                        directionalUsesVpacker ? &scene : nullptr,
-                        directionalUsesVpacker
-                                ? &directionalShadowMipLevels[sampleIndex]
+                        bake.directionalUsesVpacker ? &bake.scene : nullptr,
+                        bake.directionalUsesVpacker
+                                ? &bake.directionalShadowMipLevels[sampleIndex]
                                 : nullptr);
                 if (traceSampleVisibility) {
                     const auto &projection =
-                            directionalShadowProjections[sampleIndex];
+                            bake.directionalShadowProjections[sampleIndex];
                     const Vec3 receiver = NativeShadowLightSpace(
                             projection, record.position);
                     const Vec2 texturePixel = NativeShadowTexturePixel(
@@ -3418,16 +3597,16 @@ bool BakeStandaloneLightMap(
                             textureRows[2u].w);
                     std::uint32_t tracedHit = InvalidIndex;
                     const float shadowDepth = NativeShadowSampleDepth(
-                            bvh, projection,
+                            bake.bvh, projection,
                             static_cast<int>(std::floor(texturePixel.x)),
                             static_cast<int>(std::floor(texturePixel.y)), true,
-                            true, directionalUsesVpacker,
-                            diagnosticExcludeReceiverInstance
+                            true, bake.directionalUsesVpacker,
+                            bake.diagnosticExcludeReceiverInstance
                                     ? record.chart : InvalidIndex,
                             0.5f,
-                            directionalUsesVpacker ? &scene : nullptr,
-                            directionalUsesVpacker
-                                    ? &directionalShadowMipLevels[sampleIndex]
+                            bake.directionalUsesVpacker ? &bake.scene : nullptr,
+                            bake.directionalUsesVpacker
+                                    ? &bake.directionalShadowMipLevels[sampleIndex]
                                     : nullptr,
                             &tracedHit);
                     std::fprintf(
@@ -3452,10 +3631,10 @@ bool BakeStandaloneLightMap(
                             static_cast<double>(projection.nearZ),
                             static_cast<double>(projection.farZ));
                 }
-                if (hit != InvalidIndex && hit < bvh.Triangles().size()) {
+                if (hit != InvalidIndex && hit < bake.bvh.Triangles().size()) {
                     const float slopeBias = NativeShadowCasterSlopeBias(
-                            directionalShadowProjections[sampleIndex],
-                            bvh.Triangles()[hit]);
+                            bake.directionalShadowProjections[sampleIndex],
+                            bake.bvh.Triangles()[hit]);
                     directionalSlopeBiasMin = std::min(
                             directionalSlopeBiasMin, slopeBias);
                     directionalSlopeBiasMax = std::max(
@@ -3464,18 +3643,18 @@ bool BakeStandaloneLightMap(
                 }
                 if (shadowVisible) {
                     ++directionalVisible;
-                } else if (hit != InvalidIndex && hit < bvh.Triangles().size()) {
+                } else if (hit != InvalidIndex && hit < bake.bvh.Triangles().size()) {
                     const float edgeMargin =
                             NativeShadowProjectedEdgeMarginPixels(
-                                    directionalShadowProjections[sampleIndex],
-                                    bvh.Triangles()[hit], record.position);
+                                    bake.directionalShadowProjections[sampleIndex],
+                                    bake.bvh.Triangles()[hit], record.position);
                     directionalEdgeMarginMin = std::min(
                             directionalEdgeMarginMin, edgeMargin);
                     directionalEdgeMarginMax = std::max(
                             directionalEdgeMarginMax, edgeMargin);
                     if (edgeMargin < 0.5f) ++directionalEdgeMarginHalfPixel;
                     if (edgeMargin < 1.0f) ++directionalEdgeMarginOnePixel;
-                    const TraceTriangle &blocker = bvh.Triangles()[hit];
+                    const TraceTriangle &blocker = bake.bvh.Triangles()[hit];
                     ++directionalHits[blocker.instanceIndex];
                     ++directionalTriangleHits[
                             (static_cast<std::uint64_t>(blocker.instanceIndex)
@@ -3484,17 +3663,17 @@ bool BakeStandaloneLightMap(
                 }
                 float rayDistance = 100000.0f;
                 std::uint32_t rayHit = InvalidIndex;
-                if (!bvh.NearestIntersection(
-                            record.position, directionalSamples[sampleIndex],
+                if (!bake.bvh.NearestIntersection(
+                            record.position, bake.directionalSamples[sampleIndex],
                             0.001f, 100000.0f, &rayDistance, &rayHit)) {
                     ++directionalRayVisible;
                 } else if (rayHit != InvalidIndex &&
-                           rayHit < bvh.Triangles().size()) {
+                           rayHit < bake.bvh.Triangles().size()) {
                     directionalRayDistanceMin = std::min(
                             directionalRayDistanceMin, rayDistance);
                     directionalRayDistanceMax = std::max(
                             directionalRayDistanceMax, rayDistance);
-                    const TraceTriangle &blocker = bvh.Triangles()[rayHit];
+                    const TraceTriangle &blocker = bake.bvh.Triangles()[rayHit];
                     ++directionalRayHits[blocker.instanceIndex];
                     ++directionalRayTriangleHits[
                             (static_cast<std::uint64_t>(blocker.instanceIndex)
@@ -3508,7 +3687,7 @@ bool BakeStandaloneLightMap(
                         "standalone lightmap dynamic-staticgrid-mips "
                         "visible=%u/%zu selections=",
                         directionalVisibleDynamicStaticGridMips,
-                        directionalSamples.size());
+                        bake.directionalSamples.size());
                 for (std::size_t level = 0u;
                      level < dynamicMipLevelSelections.size(); ++level) {
                     std::fprintf(
@@ -3525,36 +3704,36 @@ bool BakeStandaloneLightMap(
                 unsigned visibleWithoutSlope = 0u;
                 unsigned visibleWithoutSlopeOrReceiverBias = 0u;
                 for (std::size_t sampleIndex = 0u;
-                     sampleIndex < directionalSamples.size(); ++sampleIndex) {
+                     sampleIndex < bake.directionalSamples.size(); ++sampleIndex) {
                     if (NativeShadowVisible(
-                                bvh,
-                                directionalShadowProjections[sampleIndex],
+                                bake.bvh,
+                                bake.directionalShadowProjections[sampleIndex],
                                 record.position, nullptr,
                                 true, 0, 0,
-                                false, directionalUsesVpacker,
-                                diagnosticExcludeReceiverInstance
+                                false, bake.directionalUsesVpacker,
+                                bake.diagnosticExcludeReceiverInstance
                                         ? record.chart : InvalidIndex,
                                 0.5f,
-                                directionalUsesVpacker ? &scene : nullptr,
-                                directionalUsesVpacker
-                                        ? &directionalShadowMipLevels[
+                                bake.directionalUsesVpacker ? &bake.scene : nullptr,
+                                bake.directionalUsesVpacker
+                                        ? &bake.directionalShadowMipLevels[
                                                   sampleIndex]
                                         : nullptr)) {
                         ++visibleWithoutSlope;
                     }
                     NativeShadowProjection projection =
-                            directionalShadowProjections[sampleIndex];
+                            bake.directionalShadowProjections[sampleIndex];
                     projection.receiverDepthBias = 0.0f;
                     if (NativeShadowVisible(
-                                bvh, projection, record.position, nullptr,
+                                bake.bvh, projection, record.position, nullptr,
                                 true, 0, 0, false,
-                                directionalUsesVpacker,
-                                diagnosticExcludeReceiverInstance
+                                bake.directionalUsesVpacker,
+                                bake.diagnosticExcludeReceiverInstance
                                         ? record.chart : InvalidIndex,
                                 0.5f,
-                                directionalUsesVpacker ? &scene : nullptr,
-                                directionalUsesVpacker
-                                        ? &directionalShadowMipLevels[
+                                bake.directionalUsesVpacker ? &bake.scene : nullptr,
+                                bake.directionalUsesVpacker
+                                        ? &bake.directionalShadowMipLevels[
                                                   sampleIndex]
                                         : nullptr)) {
                         ++visibleWithoutSlopeOrReceiverBias;
@@ -3564,29 +3743,29 @@ bool BakeStandaloneLightMap(
                         stderr,
                         "standalone lightmap shadow bias variants "
                         "noSlope=%u/%zu noSlopeNoReceiver=%u/%zu\n",
-                        visibleWithoutSlope, directionalSamples.size(),
+                        visibleWithoutSlope, bake.directionalSamples.size(),
                         visibleWithoutSlopeOrReceiverBias,
-                        directionalSamples.size());
+                        bake.directionalSamples.size());
                 for (int offsetY = -3; offsetY <= 3; ++offsetY) {
                     for (int offsetX = -3; offsetX <= 3; ++offsetX) {
                         unsigned visible = 0u;
                         for (std::size_t sampleIndex = 0u;
-                             sampleIndex < directionalSamples.size();
+                             sampleIndex < bake.directionalSamples.size();
                              ++sampleIndex) {
                             if (NativeShadowVisible(
-                                        bvh,
-                                        directionalShadowProjections[
+                                        bake.bvh,
+                                        bake.directionalShadowProjections[
                                                 sampleIndex],
                                         record.position, nullptr,
                                         true,
                                         offsetX, offsetY, true,
-                                        directionalUsesVpacker,
-                                        diagnosticExcludeReceiverInstance
+                                        bake.directionalUsesVpacker,
+                                        bake.diagnosticExcludeReceiverInstance
                                                 ? record.chart : InvalidIndex,
                                         0.5f,
-                                        directionalUsesVpacker ? &scene : nullptr,
-                                        directionalUsesVpacker
-                                                ? &directionalShadowMipLevels[
+                                        bake.directionalUsesVpacker ? &bake.scene : nullptr,
+                                        bake.directionalUsesVpacker
+                                                ? &bake.directionalShadowMipLevels[
                                                           sampleIndex]
                                                 : nullptr)) {
                                 ++visible;
@@ -3597,16 +3776,16 @@ bool BakeStandaloneLightMap(
                                 "standalone lightmap shadow offset x=%d y=%d "
                                 "visible=%u/%zu\n",
                                 offsetX, offsetY, visible,
-                                directionalSamples.size());
+                                bake.directionalSamples.size());
                     }
                 }
             }
-            const float ambientBase = ambientSamples.empty()
+            const float ambientBase = bake.ambientSamples.empty()
                     ? 0.0f : (totalWeight - blockedWeight) * 4.0f /
-                            static_cast<float>(ambientSamples.size());
-            const float directionalBase = directionalSamples.empty()
+                            static_cast<float>(bake.ambientSamples.size());
+            const float directionalBase = bake.directionalSamples.empty()
                     ? 0.0f : static_cast<float>(directionalVisible) /
-                            static_cast<float>(directionalSamples.size());
+                            static_cast<float>(bake.directionalSamples.size());
             float receiverBiasMin = std::numeric_limits<float>::infinity();
             float receiverBiasMax = 0.0f;
             float depthRangeMin = std::numeric_limits<float>::infinity();
@@ -3614,7 +3793,7 @@ bool BakeStandaloneLightMap(
             float receiverBiasWorldMin =
                     std::numeric_limits<float>::infinity();
             float receiverBiasWorldMax = 0.0f;
-            for (const auto &projection : directionalShadowProjections) {
+            for (const auto &projection : bake.directionalShadowProjections) {
                 const float depthRange = projection.farZ - projection.nearZ;
                 const float biasWorld =
                         projection.receiverDepthBias * depthRange;
@@ -3653,17 +3832,17 @@ bool BakeStandaloneLightMap(
                          candidateRays, totalWeight, blockedWeight,
                          selfBlockedRays, selfBlockedWeight, ambientBase,
                          std::pow(std::clamp(ambientBase, 0.0f, 1.0f),
-                                  options.ambientPower),
-                         directionalVisible, directionalSamples.size(),
+                                  bake.options.ambientPower),
+                         directionalVisible, bake.directionalSamples.size(),
                          directionalVisibleWithoutReceiverBias,
-                         directionalSamples.size(),
-                         directionalRayVisible, directionalSamples.size(),
+                         bake.directionalSamples.size(),
+                         directionalRayVisible, bake.directionalSamples.size(),
                          std::isfinite(directionalRayDistanceMin)
                                  ? directionalRayDistanceMin : 0.0f,
                          directionalRayDistanceMax,
                          directionalBase,
                          std::pow(std::clamp(directionalBase, 0.0f, 1.0f),
-                                  options.directionalPower),
+                                  bake.options.directionalPower),
                          std::isfinite(receiverBiasMin) ? receiverBiasMin : 0.0f,
                          receiverBiasMax,
                          std::isfinite(directionalEdgeMarginMin)
@@ -3684,16 +3863,16 @@ bool BakeStandaloneLightMap(
                     sortedHits.size(), 16u);
             for (std::size_t index = 0u; index < reportCount; ++index) {
                 const auto &hit = sortedHits[index];
-                const auto &blocker = scene.instances[hit.first];
-                const auto &material = blocker.materialIndex < scene.materials.size()
-                        ? scene.materials[blocker.materialIndex]
+                const auto &blocker = bake.scene.instances[hit.first];
+                const auto &material = blocker.materialIndex < bake.scene.materials.size()
+                        ? bake.scene.materials[blocker.materialIndex]
                         : sandbox::PhysicsSandboxRenderMaterial{};
                 std::fprintf(stderr,
                              "standalone lightmap blocker rank=%zu instance=%u "
                              "rays=%u weight=%g cell=%u block=%s object=%s material=%s "
                              "shader=%s\n",
                              index, hit.first, hit.second.first, hit.second.second,
-                             nativeVpackerCellLevels[hit.first],
+                             bake.nativeVpackerCellLevels[hit.first],
                              blocker.provenance.blockName.c_str(),
                              blocker.provenance.sceneObjectId.c_str(),
                              material.sourcePath.c_str(), material.shaderPath.c_str());
@@ -3709,7 +3888,7 @@ bool BakeStandaloneLightMap(
             for (std::size_t index = 0u;
                  index < directionalReportCount; ++index) {
                 const auto &hit = sortedDirectionalHits[index];
-                const auto &blocker = scene.instances[hit.first];
+                const auto &blocker = bake.scene.instances[hit.first];
                 std::fprintf(stderr,
                              "standalone lightmap directional blocker rank=%zu "
                              "instance=%u rays=%u staticVision=%u castsShadows=%u "
@@ -3722,14 +3901,14 @@ bool BakeStandaloneLightMap(
                              blocker.shadowTexCastedCount,
                              blocker.shadowTexCastedEnabled ? 1u : 0u,
                              blocker.visibleId,
-                             blocker.materialIndex < scene.materials.size()
-                                     ? scene.materials[blocker.materialIndex]
+                             blocker.materialIndex < bake.scene.materials.size()
+                                     ? bake.scene.materials[blocker.materialIndex]
                                                .shaderRequirementFlags
                                      : 0u,
                              blocker.provenance.blockName.c_str(),
                              blocker.provenance.sceneObjectId.c_str(),
-                             blocker.materialIndex < scene.materials.size()
-                                     ? scene.materials[blocker.materialIndex]
+                             blocker.materialIndex < bake.scene.materials.size()
+                                     ? bake.scene.materials[blocker.materialIndex]
                                                .sourcePath.c_str()
                                      : "");
             }
@@ -3746,9 +3925,9 @@ bool BakeStandaloneLightMap(
             for (std::size_t index = 0u;
                  index < directionalRayReportCount; ++index) {
                 const auto &hit = sortedDirectionalRayHits[index];
-                const auto &blocker = scene.instances[hit.first];
-                const auto &material = blocker.materialIndex < scene.materials.size()
-                        ? scene.materials[blocker.materialIndex]
+                const auto &blocker = bake.scene.instances[hit.first];
+                const auto &material = blocker.materialIndex < bake.scene.materials.size()
+                        ? bake.scene.materials[blocker.materialIndex]
                         : sandbox::PhysicsSandboxRenderMaterial{};
                 std::fprintf(stderr,
                              "standalone lightmap directional ray blocker "
@@ -3798,78 +3977,53 @@ bool BakeStandaloneLightMap(
             if (std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_ONLY") != nullptr &&
                 std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_INSTANCE_BAKE") ==
                         nullptr) {
-                SetDiagnostic(diagnostic, "standalone light-map trace-only stop");
+                SetDiagnostic(bake.diagnostic, "standalone light-map trace-only stop");
                 return false;
             }
     }
+    return true;
+}
 
+// The ambient and directional shadow hierarchies, and an RGB map's local
+// lights with their grid and shadows.
+static bool PrepareLocalLights(BakeRun &bake) {
     const auto activeShadowTriangles = [&](bool vpackerOnly,
                                            bool includeRootVpackerCell,
                                            bool highestDetailOnly = true) {
-        return NativeActiveShadowTriangles(bvh.Triangles(), scene,
+        return NativeActiveShadowTriangles(bake.bvh.Triangles(), bake.scene,
                 vpackerOnly, includeRootVpackerCell, highestDetailOnly);
     };
-    TriangleBvh ambientBvh(activeShadowTriangles(
-            ambientUsesVpacker, ambientIncludesRootVpackerCell), true, traceOnCpu);
-    std::optional<TriangleBvh> distinctDirectionalBvh;
+    bake.ambientBvh = TriangleBvh(activeShadowTriangles(
+            bake.ambientUsesVpacker, bake.ambientIncludesRootVpackerCell), true, bake.traceOnCpu);
+    
     const bool sharedShadowBvh =
-            ambientUsesVpacker == directionalUsesVpacker &&
-            ambientIncludesRootVpackerCell;
+            bake.ambientUsesVpacker == bake.directionalUsesVpacker &&
+            bake.ambientIncludesRootVpackerCell;
     if (!sharedShadowBvh) {
-        distinctDirectionalBvh.emplace(
-                activeShadowTriangles(directionalUsesVpacker, true), true, traceOnCpu);
+        bake.distinctDirectionalBvh.emplace(
+                activeShadowTriangles(bake.directionalUsesVpacker, true), true, bake.traceOnCpu);
     }
-    const TriangleBvh &directionalBvh = sharedShadowBvh
-            ? ambientBvh : *distinctDirectionalBvh;
+    bake.directionalBvh = &(sharedShadowBvh
+            ? bake.ambientBvh : *bake.distinctDirectionalBvh);
 
-    struct LocalLight {
-        const sandbox::PhysicsSandboxRenderLight *source = nullptr;
-        std::vector<Vec3> samplePositions;
-        std::vector<NativeSpotShadowProjection> spotShadowProjections;
-        std::vector<std::vector<std::uint32_t>> spotShadowMipLevels;
-        std::unordered_map<std::uint32_t, std::uint32_t>
-                spotReceiverFirstSample;
-    };
-    struct LocalLightCell {
-        int x = 0;
-        int y = 0;
-        int z = 0;
-
-        bool operator==(const LocalLightCell &other) const {
-            return x == other.x && y == other.y && z == other.z;
-        }
-    };
-    struct LocalLightCellHash {
-        std::size_t operator()(const LocalLightCell &cell) const {
-            std::size_t value = std::hash<int>{}(cell.x);
-            value ^= std::hash<int>{}(cell.y) + 0x9e3779b9u +
-                    (value << 6u) + (value >> 2u);
-            value ^= std::hash<int>{}(cell.z) + 0x9e3779b9u +
-                    (value << 6u) + (value >> 2u);
-            return value;
-        }
-    };
-    static constexpr float LocalLightCellSize = 32.0f;
-    std::vector<LocalLight> localLights;
-    std::vector<std::uint32_t> globalLocalLights;
-    std::unordered_map<LocalLightCell, std::vector<std::uint32_t>,
-                       LocalLightCellHash> localLightCells;
-    std::optional<TriangleBvh> localShadowBvh;
+    
+    
+    
+    
     std::vector<std::uint32_t> localShadowMipLevels;
-    std::optional<std::uint32_t> diagnosticLocalLightIndex;
-    const char *onlyLocalSource =
-            std::getenv("FOREVERVIEWER_LIGHTMAP_ONLY_LOCAL_SOURCE");
-    const bool ignoreLocalReceiverInstance = std::getenv(
+    
+    bake.onlyLocalSource = std::getenv("FOREVERVIEWER_LIGHTMAP_ONLY_LOCAL_SOURCE");
+    bake.ignoreLocalReceiverInstance = std::getenv(
             "FOREVERVIEWER_LIGHTMAP_IGNORE_LOCAL_RECEIVER_INSTANCE") !=
             nullptr;
-    if (!options.ambientDirectionalAsRedGreen &&
+    if (!bake.options.ambientDirectionalAsRedGreen &&
         std::getenv("FOREVERVIEWER_LIGHTMAP_DISABLE_LOCAL_LIGHTS") ==
                 nullptr) {
         // Accepted lights in scene order; each one's samples, receiver
         // bounds and projections are built on the workers, then the lights
         // are registered in that order.
         std::vector<const sandbox::PhysicsSandboxRenderLight *> acceptedLights;
-        for (const auto &light : scene.lights) {
+        for (const auto &light : bake.scene.lights) {
             if (!light.visible || light.dynamicVehicle ||
                 !HighestDetailLight(light) || (light.flags & 1u) == 0u ||
                 !(light.radius > 0.0f) ||
@@ -3877,14 +4031,14 @@ bool BakeStandaloneLightMap(
                  light.type != sandbox::PhysicsSandboxRenderLightType::Spot)) {
                 continue;
             }
-            if (onlyLocalSource != nullptr &&
-                light.sourcePath.find(onlyLocalSource) == std::string::npos) {
+            if (bake.onlyLocalSource != nullptr &&
+                light.sourcePath.find(bake.onlyLocalSource) == std::string::npos) {
                 continue;
             }
             const Vec3 position = ToVec3(light.position);
             const Vec3 radius{light.radius, light.radius, light.radius};
             const Aabb lightBounds{position - radius, position + radius};
-            if (!BoundsIntersect(lightBounds, shadowVolumeBounds)) continue;
+            if (!BoundsIntersect(lightBounds, bake.shadowVolumeBounds)) continue;
 
             acceptedLights.push_back(&light);
         }
@@ -3894,9 +4048,9 @@ bool BakeStandaloneLightMap(
             local.source = &light;
             if (light.type == sandbox::PhysicsSandboxRenderLightType::Spot &&
                 light.imageRadius >= 0.0099999998f &&
-                options.pointLightSampleCount > 3u) {
+                bake.options.pointLightSampleCount > 3u) {
                 const std::uint32_t side = NativeSpotSampleGridSide(
-                        options.pointLightSampleCount);
+                        bake.options.pointLightSampleCount);
                 if (side > 1u) {
                     local.samplePositions.reserve(side * side);
                     for (std::uint32_t y = 0u; y < side; ++y) {
@@ -3923,7 +4077,7 @@ bool BakeStandaloneLightMap(
                     std::unordered_set<std::uint32_t> sampleReceiverInstances;
                     const NativeAlignedBox sampleReceiverAlignedBounds =
                             NativeSpotReceiverBounds(
-                            nativeVpackerCullScene, light, samplePosition,
+                            bake.nativeVpackerCullScene, light, samplePosition,
                             &sampleReceiverInstances,
                             &accumulatedReceiverBounds,
                             &accumulatedReceiverObjects);
@@ -3945,10 +4099,10 @@ bool BakeStandaloneLightMap(
                     local.spotShadowProjections.push_back(
                             BuildNativeSpotShadowProjection(
                                     light, samplePosition,
-                                    accumulatedReceiverBounds, options.shadowMapSize));
+                                    accumulatedReceiverBounds, bake.options.shadowMapSize));
                     local.spotShadowMipLevels.push_back(
                             NativeSpotShadowMipLevels(
-                                    scene,
+                                    bake.scene,
                                     local.spotShadowProjections.back()));
                     if (std::getenv(
                                 "FOREVERVIEWER_LIGHTMAP_TRACE_LOCAL_PROJECTIONS") !=
@@ -4060,8 +4214,8 @@ bool BakeStandaloneLightMap(
             // Traced diagnostics print per light: keep them in order.
             const bool serialLights = std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_LOCAL_PROJECTIONS") != nullptr ||
                     std::getenv("FOREVERVIEWER_DIAGNOSTICS") != nullptr;
-            std::uint32_t lightThreads = options.threadCount != 0u
-                    ? options.threadCount : std::max(1u, std::thread::hardware_concurrency());
+            std::uint32_t lightThreads = bake.options.threadCount != 0u
+                    ? bake.options.threadCount : std::max(1u, std::thread::hardware_concurrency());
             lightThreads = std::clamp<std::uint32_t>(lightThreads, 1u, 64u);
             std::atomic<std::size_t> nextLight{0u};
             const auto work = [&]() {
@@ -4080,11 +4234,11 @@ bool BakeStandaloneLightMap(
         for (std::size_t built = 0u; built < builtLights.size(); ++built) {
             const auto &light = *acceptedLights[built];
             const Vec3 position = ToVec3(light.position);
-            localLights.push_back(std::move(builtLights[built]));
+            bake.localLights.push_back(std::move(builtLights[built]));
             const std::uint32_t localIndex =
-                    static_cast<std::uint32_t>(localLights.size() - 1u);
+                    static_cast<std::uint32_t>(bake.localLights.size() - 1u);
             if (light.radius > 128.0f) {
-                globalLocalLights.push_back(localIndex);
+                bake.globalLocalLights.push_back(localIndex);
             } else {
                 const float extent = light.radius + light.imageRadius;
                 const auto cell = [](float value) {
@@ -4100,15 +4254,15 @@ bool BakeStandaloneLightMap(
                 for (int z = minimumZ; z <= maximumZ; ++z) {
                     for (int y = minimumY; y <= maximumY; ++y) {
                         for (int x = minimumX; x <= maximumX; ++x) {
-                            localLightCells[{x, y, z}].push_back(localIndex);
+                            bake.localLightCells[{x, y, z}].push_back(localIndex);
                         }
                     }
                 }
             }
         }
         if (std::getenv("FOREVERVIEWER_LIGHTMAP_LIST_LOCAL_LIGHTS") != nullptr) {
-            for (std::size_t index = 0u; index < localLights.size(); ++index) {
-                const auto &local = localLights[index];
+            for (std::size_t index = 0u; index < bake.localLights.size(); ++index) {
+                const auto &local = bake.localLights[index];
                 const auto &light = *local.source;
                 std::fprintf(stderr, "standalone local light %zu type=%s radius=%g samples=%zu "
                         "position=%g,%g,%g source=%s\n", index,
@@ -4120,7 +4274,7 @@ bool BakeStandaloneLightMap(
         if (std::getenv(
                     "FOREVERVIEWER_LIGHTMAP_TRACE_LOCAL_PROJECTIONS") !=
             nullptr) {
-            SetDiagnostic(diagnostic,
+            SetDiagnostic(bake.diagnostic,
                           "standalone local-light projections traced");
             return false;
         }
@@ -4135,33 +4289,33 @@ bool BakeStandaloneLightMap(
             // deliberately skips the root VPacker cell.
             // Unlike forced-HQ orthographic casters, a spot keeps every
             // level here and selects the active member per sample below.
-            localShadowBvh.emplace(
-                    activeShadowTriangles(true, false, false), true, traceOnCpu);
+            bake.localShadowBvh.emplace(
+                    activeShadowTriangles(true, false, false), true, bake.traceOnCpu);
         }
-        localShadowMipLevels.assign(scene.mipSelectors.size(), 0u);
+        localShadowMipLevels.assign(bake.scene.mipSelectors.size(), 0u);
         if (const char *position = std::getenv(
                     "FOREVERVIEWER_LIGHTMAP_TRACE_LOCAL_LIGHT_POSITION")) {
             Vec3 target;
             if (std::sscanf(position, "%f,%f,%f", &target.x, &target.y,
-                            &target.z) == 3 && !localLights.empty()) {
+                            &target.z) == 3 && !bake.localLights.empty()) {
                 float nearest = std::numeric_limits<float>::infinity();
-                for (std::uint32_t index = 0u; index < localLights.size();
+                for (std::uint32_t index = 0u; index < bake.localLights.size();
                      ++index) {
                     const float distance = LengthSquared(
-                            ToVec3(localLights[index].source->position) -
+                            ToVec3(bake.localLights[index].source->position) -
                             target);
                     if (distance < nearest) {
                         nearest = distance;
-                        diagnosticLocalLightIndex = index;
+                        bake.diagnosticLocalLightIndex = index;
                     }
                 }
                 const auto &selected =
-                        localLights[*diagnosticLocalLightIndex];
+                        bake.localLights[*bake.diagnosticLocalLightIndex];
                 std::fprintf(
                         stderr,
                         "standalone RGB isolated local light=%u "
                         "position=%g,%g,%g samples=%zu source=%s\n",
-                        *diagnosticLocalLightIndex,
+                        *bake.diagnosticLocalLightIndex,
                         selected.source->position.x,
                         selected.source->position.y,
                         selected.source->position.z,
@@ -4212,7 +4366,7 @@ bool BakeStandaloneLightMap(
             std::size_t flattenedSample = 0u;
             float nearestTargetDistance =
                     std::numeric_limits<float>::infinity();
-            for (const LocalLight &light : localLights) {
+            for (const LocalLight &light : bake.localLights) {
                 for (std::size_t sampleIndex = 0u;
                      sampleIndex < light.samplePositions.size();
                      ++sampleIndex) {
@@ -4231,14 +4385,14 @@ bool BakeStandaloneLightMap(
                 }
                 flattenedSample += light.samplePositions.size();
             }
-            if (capturedLight == nullptr || !localShadowBvh.has_value() ||
+            if (capturedLight == nullptr || !bake.localShadowBvh.has_value() ||
                 capturedLight->source->type != sandbox::
                         PhysicsSandboxRenderLightType::Spot) {
-                SetDiagnostic(diagnostic,
+                SetDiagnostic(bake.diagnostic,
                               "standalone local shadow capture index is invalid");
                 return false;
             }
-            const std::uint32_t ShadowSize = options.shadowMapSize;
+            const std::uint32_t ShadowSize = bake.options.shadowMapSize;
             const NativeSpotShadowProjection &projection =
                     capturedLight->spotShadowProjections[capturedLocalSample];
             const std::vector<std::uint32_t> &mipLevels =
@@ -4256,9 +4410,9 @@ bool BakeStandaloneLightMap(
                     for (std::uint32_t x = 0u; x < ShadowSize; ++x) {
                         const std::size_t pixel = y * ShadowSize + x;
                         depths[pixel] = NativeSpotShadowSampleDepth(
-                                *localShadowBvh, projection,
+                                *bake.localShadowBvh, projection,
                                 static_cast<int>(x), static_cast<int>(y),
-                                scene, mipLevels, InvalidIndex,
+                                bake.scene, mipLevels, InvalidIndex,
                                 &shadowHits[pixel]);
                     }
                 }
@@ -4284,9 +4438,9 @@ bool BakeStandaloneLightMap(
             std::ofstream texelCapture(std::string(shadowCapture) + ".texels",
                                        std::ios::binary | std::ios::trunc);
             texelCapture.write(
-                    reinterpret_cast<const char *>(records.data()),
+                    reinterpret_cast<const char *>(bake.records.data()),
                     static_cast<std::streamsize>(
-                            records.size() * sizeof(records[0])));
+                            bake.records.size() * sizeof(bake.records[0])));
             struct CapturedTriangle {
                 std::array<float, 9u> geometry{};
                 std::uint32_t instance = InvalidIndex;
@@ -4294,9 +4448,9 @@ bool BakeStandaloneLightMap(
                 std::uint32_t flags = 0u;
             };
             std::vector<CapturedTriangle> capturedTriangles;
-            capturedTriangles.reserve(localShadowBvh->Triangles().size());
+            capturedTriangles.reserve(bake.localShadowBvh->Triangles().size());
             for (const TraceTriangle &triangle :
-                 localShadowBvh->Triangles()) {
+                 bake.localShadowBvh->Triangles()) {
                 capturedTriangles.push_back({
                         {triangle.a.x, triangle.a.y, triangle.a.z,
                          triangle.edge1.x, triangle.edge1.y, triangle.edge1.z,
@@ -4320,17 +4474,17 @@ bool BakeStandaloneLightMap(
                     std::string(shadowCapture) + ".instances",
                     std::ios::trunc);
             for (std::size_t instanceIndex = 0u;
-                 instanceIndex < scene.instances.size(); ++instanceIndex) {
-                const auto &instance = scene.instances[instanceIndex];
+                 instanceIndex < bake.scene.instances.size(); ++instanceIndex) {
+                const auto &instance = bake.scene.instances[instanceIndex];
                 instanceCapture << instanceIndex << '\t'
                                 << instance.meshIndex << '\t'
                                 << instance.materialIndex << '\t'
                                 << instance.provenance.blockName << '\t'
                                 << instance.provenance.descriptorPath << '\t'
                                 << instance.provenance.sceneObjectId;
-                if (instance.materialIndex < scene.materials.size()) {
+                if (instance.materialIndex < bake.scene.materials.size()) {
                     const auto &material =
-                            scene.materials[instance.materialIndex];
+                            bake.scene.materials[instance.materialIndex];
                     instanceCapture << '\t' << material.shaderRequirementFlags
                                     << '\t' << material.shaderFlags;
                     for (const auto &bitmap : material.bitmaps) {
@@ -4357,14 +4511,14 @@ bool BakeStandaloneLightMap(
                     projection.topSlope, projection.dov.x,
                     projection.dov.y, projection.dov.z,
                     capturedLight->source->sourcePath.c_str());
-            SetDiagnostic(diagnostic,
+            SetDiagnostic(bake.diagnostic,
                           "standalone local shadow map captured");
             return false;
         }
         if (std::getenv("FOREVERVIEWER_DIAGNOSTICS") != nullptr) {
             std::size_t sampleCount = 0u;
             std::map<std::string, std::array<float, 4u>> sources;
-            for (const LocalLight &light : localLights) {
+            for (const LocalLight &light : bake.localLights) {
                 sampleCount += light.samplePositions.size();
                 auto &source = sources[light.source->sourcePath];
                 source[0u] += 1.0f;
@@ -4375,7 +4529,7 @@ bool BakeStandaloneLightMap(
             }
             std::fprintf(stderr,
                          "standalone RGB local lights=%zu samples=%zu\n",
-                         localLights.size(), sampleCount);
+                         bake.localLights.size(), sampleCount);
             for (const auto &[path, values] : sources) {
                 std::fprintf(stderr,
                              "standalone RGB local source count=%g radius=%g "
@@ -4387,11 +4541,11 @@ bool BakeStandaloneLightMap(
         if (std::getenv(
                     "FOREVERVIEWER_LIGHTMAP_DUMP_LOCAL_CONSTANTS") !=
                 nullptr) {
-            for (std::size_t index = 0u; index < localLights.size(); ++index) {
-                const auto &light = *localLights[index].source;
+            for (std::size_t index = 0u; index < bake.localLights.size(); ++index) {
+                const auto &light = *bake.localLights[index].source;
                 const std::size_t validShadowSamples = std::count_if(
-                        localLights[index].spotShadowProjections.begin(),
-                        localLights[index].spotShadowProjections.end(),
+                        bake.localLights[index].spotShadowProjections.begin(),
+                        bake.localLights[index].spotShadowProjections.end(),
                         [](const NativeSpotShadowProjection &projection) {
                             return projection.valid;
                         });
@@ -4405,13 +4559,18 @@ bool BakeStandaloneLightMap(
                         light.direction.y, light.direction.z, light.color.x,
                         light.color.y, light.color.z, light.innerCosine,
                         light.outerCosine,
-                        localLights[index].samplePositions.size(),
+                        bake.localLights[index].samplePositions.size(),
                         validShadowSamples,
                         light.sourcePath.c_str());
             }
         }
     }
+    return true;
+}
 
+// The texels' ambient, directional and local light, traced on the workers
+// (or on the GPU).
+static bool TraceTexels(BakeRun &bake) {
     std::optional<std::uint32_t> traceWorkerTexel;
     if (const char *traceWorkerX =
                 std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_WORKER_X")) {
@@ -4425,53 +4584,53 @@ bool BakeStandaloneLightMap(
                     std::strtoul(traceWorkerY, &endY, 10);
             if (endX != traceWorkerX && *endX == '\0' &&
                 endY != traceWorkerY && *endY == '\0' &&
-                parsedX < options.atlasSize && parsedY < options.atlasSize) {
+                parsedX < bake.options.atlasSize && parsedY < bake.options.atlasSize) {
                 traceWorkerTexel = static_cast<std::uint32_t>(parsedY) *
-                        options.atlasSize + static_cast<std::uint32_t>(parsedX);
+                        bake.options.atlasSize + static_cast<std::uint32_t>(parsedX);
             }
         }
     }
     if (traceWorkerTexel.has_value() &&
         std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_WORKER_ONLY") != nullptr) {
-        covered.assign(1u, *traceWorkerTexel);
+        bake.covered.assign(1u, *traceWorkerTexel);
     }
 
-    const bool gpuGlobal = options.passes != nullptr;
-    if (gpuGlobal && (diagnosticExcludeReceiverInstance || ignoreLocalReceiverInstance ||
+    const bool gpuGlobal = bake.options.passes != nullptr;
+    if (gpuGlobal && (bake.diagnosticExcludeReceiverInstance || bake.ignoreLocalReceiverInstance ||
             std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_FULL_RASTER_PROJECTION") != nullptr)) {
-        SetDiagnostic(diagnostic, "GPU global passes do not support receiver exclusion/full-raster diagnostics");
+        SetDiagnostic(bake.diagnostic, "GPU global passes do not support receiver exclusion/full-raster diagnostics");
         return false;
     }
-    const auto traceStart = std::chrono::steady_clock::now();
+    bake.traceStart = std::chrono::steady_clock::now();
     if (std::getenv("FV_LOAD_PROFILE") != nullptr) {
         std::fprintf(stderr, "bake-setup: wall=%.3fs casters=%.3fs receivers=%.3fs after=%.3fs covered=%zu "
                 "caster-triangles=%zu local-lights=%zu\n",
-                std::chrono::duration<double>(traceStart - bakeStart).count(),
-                std::chrono::duration<double>(receiverRasterStart - bakeStart).count(),
-                std::chrono::duration<double>(receiverRasterEnd - receiverRasterStart).count(),
-                std::chrono::duration<double>(traceStart - receiverRasterEnd).count(),
-                covered.size(), bvh.Triangles().size(), localLights.size());
+                std::chrono::duration<double>(bake.traceStart - bake.bakeStart).count(),
+                std::chrono::duration<double>(bake.receiverRasterStart - bake.bakeStart).count(),
+                std::chrono::duration<double>(bake.receiverRasterEnd - bake.receiverRasterStart).count(),
+                std::chrono::duration<double>(bake.traceStart - bake.receiverRasterEnd).count(),
+                bake.covered.size(), bake.bvh.Triangles().size(), bake.localLights.size());
     }
-    const char *accumulationCapture = std::getenv(
+    bake.accumulationCapture = std::getenv(
             "FOREVERVIEWER_LIGHTMAP_TRACE_ACCUM_CAPTURE");
-    std::vector<std::uint16_t> ambientAccumulationCapture;
-    std::vector<std::uint16_t> directionalAccumulationCapture;
-    if (accumulationCapture != nullptr) {
-        ambientAccumulationCapture.resize(texelCount);
-        directionalAccumulationCapture.resize(texelCount);
+    
+    
+    if (bake.accumulationCapture != nullptr) {
+        bake.ambientAccumulationCapture.resize(bake.texelCount);
+        bake.directionalAccumulationCapture.resize(bake.texelCount);
     }
     std::atomic<std::size_t> next{0u};
-    std::atomic<std::uint64_t> tracedRays{0u};
-    std::atomic<std::uint64_t> blockedRays{0u};
-    std::uint32_t threadCount = options.threadCount;
+    bake.tracedRays = 0u;
+    bake.blockedRays = 0u;
+    std::uint32_t threadCount = bake.options.threadCount;
     if (threadCount == 0u) {
         threadCount = std::max(1u, std::thread::hardware_concurrency());
     }
     threadCount = std::min<std::uint32_t>(
-            threadCount, static_cast<std::uint32_t>(covered.size()));
+            threadCount, static_cast<std::uint32_t>(bake.covered.size()));
     threadCount = std::clamp(threadCount, 1u, 64u);
-    if (bakeCancelled()) {
-        SetDiagnostic(diagnostic, "cancelled");
+    if (bake.Cancelled()) {
+        SetDiagnostic(bake.diagnostic, "cancelled");
         return false;
     }
     ParallelExecutor executor(threadCount);
@@ -4480,10 +4639,10 @@ bool BakeStandaloneLightMap(
     // traversal order here so every worker walks one projection coherently,
     // rather than cycling the entire set of projections for every atlas
     // texel. The accumulation order for each texel remains unchanged.
-    std::vector<float> ambientAccumulations(texelCount, 0.0f);
-    std::vector<float> directionalAccumulations(texelCount, 0.0f);
+    std::vector<float> ambientAccumulations(bake.texelCount, 0.0f);
+    std::vector<float> directionalAccumulations(bake.texelCount, 0.0f);
     const bool usePreparedVisibility =
-            !diagnosticExcludeReceiverInstance &&
+            !bake.diagnosticExcludeReceiverInstance &&
             std::getenv("FOREVERVIEWER_LIGHTMAP_NO_SHADOW") == nullptr &&
             std::getenv(
                     "FOREVERVIEWER_LIGHTMAP_TRACE_FULL_RASTER_PROJECTION") ==
@@ -4498,7 +4657,7 @@ bool BakeStandaloneLightMap(
                                      std::vector<float> *accumulations,
                                      bool vpacker,
                                      bool includeRootVpackerCell) {
-        if (bakeCancelled()) return;
+        if (bake.Cancelled()) return;
         const AlphaRasterFootprint projectionFootprint =
                 NativeOrthographicShadowFootprint(projection, 0, 0);
         PreparedOrthographicProjection prepared =
@@ -4519,15 +4678,15 @@ bool BakeStandaloneLightMap(
             for (;;) {
                 const std::size_t first =
                         projectionNext.fetch_add(ProjectionChunkSize);
-                if (first >= covered.size() || bakeCancelled()) break;
+                if (first >= bake.covered.size() || bake.Cancelled()) break;
                 const std::size_t end = std::min(
-                        first + ProjectionChunkSize, covered.size());
+                        first + ProjectionChunkSize, bake.covered.size());
                 const auto sampleValueFor = [&](const TexelRecord &record) {
                     return ambientPass
                             ? std::max(0.0f, Dot(
                                       record.normal,
                                       lightSample * -1.0f))
-                            : options.ambientDirectionalAsRedGreen
+                            : bake.options.ambientDirectionalAsRedGreen
                                     ? 1.0f
                                     : std::max(0.0f, Dot(
                                               record.normal,
@@ -4552,8 +4711,8 @@ bool BakeStandaloneLightMap(
                         std::array<float, 4u> sampleValues{};
                         std::array<bool, 4u> trace{};
                         for (std::size_t lane = 0u; lane < 4u; ++lane) {
-                            texelIndices[lane] = covered[coveredIndex + lane];
-                            batchRecords[lane] = &records[texelIndices[lane]];
+                            texelIndices[lane] = bake.covered[coveredIndex + lane];
+                            batchRecords[lane] = &bake.records[texelIndices[lane]];
                             positions[lane] = &batchRecords[lane]->position;
                             sampleValues[lane] =
                                     sampleValueFor(*batchRecords[lane]);
@@ -4579,8 +4738,8 @@ bool BakeStandaloneLightMap(
                     }
                 }
                 for (; coveredIndex < end; ++coveredIndex) {
-                    const std::uint32_t texelIndex = covered[coveredIndex];
-                    const TexelRecord &record = records[texelIndex];
+                    const std::uint32_t texelIndex = bake.covered[coveredIndex];
+                    const TexelRecord &record = bake.records[texelIndex];
                     const float sampleValue = sampleValueFor(record);
                     bool visible = false;
                     if (!ambientPass || sampleValue > 0.0f) {
@@ -4595,11 +4754,11 @@ bool BakeStandaloneLightMap(
                                           record.position, nullptr,
                                           includeRootVpackerCell, 0, 0, true,
                                           vpacker,
-                                          diagnosticExcludeReceiverInstance
+                                          bake.diagnosticExcludeReceiverInstance
                                                   ? record.chart
                                                   : InvalidIndex,
                                           0.5f,
-                                          vpacker ? &scene : nullptr,
+                                          vpacker ? &bake.scene : nullptr,
                                           vpacker ? mipLevels : nullptr,
                                           &prepared);
                         if (!visible) ++localBlocked;
@@ -4613,10 +4772,10 @@ bool BakeStandaloneLightMap(
         executor.Run(projectionWorker);
         if (traceWorkerTexel.has_value()) {
             const auto index = *traceWorkerTexel;
-            const auto &record = records[index];
+            const auto &record = bake.records[index];
             const float cosine = ambientPass
                     ? std::max(0.0f, Dot(record.normal, lightSample * -1.0f))
-                    : options.ambientDirectionalAsRedGreen
+                    : bake.options.ambientDirectionalAsRedGreen
                             ? 1.0f
                             : std::max(0.0f, Dot(record.normal, lightSample));
             std::fprintf(stderr,
@@ -4625,7 +4784,7 @@ bool BakeStandaloneLightMap(
                     "position=%.9g,%.9g,%.9g normal=%.9g,%.9g,%.9g "
                     "cosine=%.9g scale=%.9g accumulated=%.9g\n",
                     ambientPass ? "ambient" : "directional", sampleIndex,
-                    index % options.atlasSize, index / options.atlasSize,
+                    index % bake.options.atlasSize, index / bake.options.atlasSize,
                     lightSample.x, lightSample.y, lightSample.z,
                     record.position.x, record.position.y, record.position.z,
                     record.normal.x, record.normal.y, record.normal.z,
@@ -4668,26 +4827,26 @@ bool BakeStandaloneLightMap(
                         row, value.x, value.y, value.z, value.w);
             }
         }
-        tracedRays.fetch_add(projectionRays.load());
-        blockedRays.fetch_add(projectionBlocked.load());
+        bake.tracedRays.fetch_add(projectionRays.load());
+        bake.blockedRays.fetch_add(projectionBlocked.load());
     };
-    if (options.ambientDirectionalAsRedGreen && !gpuGlobal) {
+    if (bake.options.ambientDirectionalAsRedGreen && !gpuGlobal) {
         const float ambientSampleScale =
-                4.0f / static_cast<float>(ambientCount);
+                4.0f / static_cast<float>(bake.ambientCount);
         for (std::size_t sampleIndex = 0u;
-             sampleIndex < ambientSamples.size(); ++sampleIndex) {
+             sampleIndex < bake.ambientSamples.size(); ++sampleIndex) {
             traceProjection(
-                    ambientBvh, ambientShadowProjections[sampleIndex],
-                    ambientUsesVpacker
-                            ? &ambientShadowMipLevels[sampleIndex] : nullptr,
-                    ambientSamples[sampleIndex], true, sampleIndex, ambientSampleScale,
-                    &ambientAccumulations, ambientUsesVpacker,
-                    ambientIncludesRootVpackerCell);
+                    bake.ambientBvh, bake.ambientShadowProjections[sampleIndex],
+                    bake.ambientUsesVpacker
+                            ? &bake.ambientShadowMipLevels[sampleIndex] : nullptr,
+                    bake.ambientSamples[sampleIndex], true, sampleIndex, ambientSampleScale,
+                    &ambientAccumulations, bake.ambientUsesVpacker,
+                    bake.ambientIncludesRootVpackerCell);
             if (sampleIndex == 0u) {
                 if (const char *capturePath = std::getenv(
                             "FOREVERVIEWER_LIGHTMAP_TRACE_FIRST_ACCUM_CAPTURE")) {
-                    std::vector<std::uint16_t> values(texelCount, 0u);
-                    for (const auto index : covered) {
+                    std::vector<std::uint16_t> values(bake.texelCount, 0u);
+                    for (const auto index : bake.covered) {
                         values[index] = static_cast<std::uint16_t>(std::lround(
                                 ambientAccumulations[index] * 65535.0f));
                     }
@@ -4695,30 +4854,30 @@ bool BakeStandaloneLightMap(
                     capture.write(reinterpret_cast<const char *>(values.data()),
                                   static_cast<std::streamsize>(values.size() * sizeof(values[0])));
                     std::ofstream mask(std::string(capturePath) + ".mask", std::ios::binary);
-                    mask.write(reinterpret_cast<const char *>(output.coverageMask.data()),
-                               static_cast<std::streamsize>(output.coverageMask.size()));
-                    SetDiagnostic(diagnostic, "standalone first shadowed accumulation captured");
+                    mask.write(reinterpret_cast<const char *>(bake.output.coverageMask.data()),
+                               static_cast<std::streamsize>(bake.output.coverageMask.size()));
+                    SetDiagnostic(bake.diagnostic, "standalone first shadowed accumulation captured");
                     return false;
                 }
             }
         }
     }
-    const float directionalSampleScale = directionalSamples.empty()
-            ? 0.0f : 1.0f / static_cast<float>(directionalSamples.size());
+    const float directionalSampleScale = bake.directionalSamples.empty()
+            ? 0.0f : 1.0f / static_cast<float>(bake.directionalSamples.size());
     for (std::size_t sampleIndex = 0u;
-         !gpuGlobal && sampleIndex < directionalSamples.size(); ++sampleIndex) {
+         !gpuGlobal && sampleIndex < bake.directionalSamples.size(); ++sampleIndex) {
         traceProjection(
-                directionalBvh, directionalShadowProjections[sampleIndex],
-                directionalUsesVpacker
-                        ? &directionalShadowMipLevels[sampleIndex] : nullptr,
-                directionalSamples[sampleIndex], false, sampleIndex,
+                (*bake.directionalBvh), bake.directionalShadowProjections[sampleIndex],
+                bake.directionalUsesVpacker
+                        ? &bake.directionalShadowMipLevels[sampleIndex] : nullptr,
+                bake.directionalSamples[sampleIndex], false, sampleIndex,
                 directionalSampleScale, &directionalAccumulations,
-                directionalUsesVpacker, true);
+                bake.directionalUsesVpacker, true);
         if (sampleIndex == 0u) {
             if (const char *capturePath = std::getenv(
                         "FOREVERVIEWER_LIGHTMAP_TRACE_FIRST_DIRECTIONAL_CAPTURE")) {
-                std::vector<std::uint16_t> values(texelCount, 0u);
-                for (const auto index : covered) {
+                std::vector<std::uint16_t> values(bake.texelCount, 0u);
+                for (const auto index : bake.covered) {
                     values[index] = static_cast<std::uint16_t>(std::lround(
                             directionalAccumulations[index] * 65535.0f));
                 }
@@ -4726,15 +4885,15 @@ bool BakeStandaloneLightMap(
                 capture.write(reinterpret_cast<const char *>(values.data()),
                               static_cast<std::streamsize>(values.size() * sizeof(values[0])));
                 std::ofstream mask(std::string(capturePath) + ".mask", std::ios::binary);
-                mask.write(reinterpret_cast<const char *>(output.coverageMask.data()),
-                           static_cast<std::streamsize>(output.coverageMask.size()));
-                SetDiagnostic(diagnostic, "standalone first directional accumulation captured");
+                mask.write(reinterpret_cast<const char *>(bake.output.coverageMask.data()),
+                           static_cast<std::streamsize>(bake.output.coverageMask.size()));
+                SetDiagnostic(bake.diagnostic, "standalone first directional accumulation captured");
                 return false;
             }
         }
     }
-    const bool gpuLocalLights = options.passes != nullptr &&
-            !options.ambientDirectionalAsRedGreen && !ignoreLocalReceiverInstance;
+    const bool gpuLocalLights = bake.options.passes != nullptr &&
+            !bake.options.ambientDirectionalAsRedGreen && !bake.ignoreLocalReceiverInstance;
     const auto worker = [&]() {
         std::uint64_t localRays = 0u;
         std::uint64_t localBlocked = 0u;
@@ -4746,13 +4905,13 @@ bool BakeStandaloneLightMap(
         constexpr std::size_t ChunkSize = 64u;
         for (;;) {
             const std::size_t first = next.fetch_add(ChunkSize);
-            if (first >= covered.size() || bakeCancelled())
+            if (first >= bake.covered.size() || bake.Cancelled())
                 break;
-            const std::size_t end = std::min(first + ChunkSize, covered.size());
+            const std::size_t end = std::min(first + ChunkSize, bake.covered.size());
             for (std::size_t coveredIndex = first;
                  coveredIndex < end; ++coveredIndex) {
-                const std::uint32_t texelIndex = covered[coveredIndex];
-                const TexelRecord &record = records[texelIndex];
+                const std::uint32_t texelIndex = bake.covered[coveredIndex];
+                const TexelRecord &record = bake.records[texelIndex];
                 const float ambientAccumulation =
                         ambientAccumulations[texelIndex];
                 const float directionalAccumulation =
@@ -4760,16 +4919,16 @@ bool BakeStandaloneLightMap(
                 const float ambientBase = ambientAccumulation;
                 if (traceWorkerTexel.has_value() &&
                     texelIndex == *traceWorkerTexel) {
-                    if (record.chart < scene.instances.size()) {
+                    if (record.chart < bake.scene.instances.size()) {
                         const auto &traceInstance =
-                                scene.instances[record.chart];
-                        if (diagnosticLocalLightIndex && std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_LOCAL_MIP")) {
-                            const auto &light = localLights[*diagnosticLocalLightIndex];
+                                bake.scene.instances[record.chart];
+                        if (bake.diagnosticLocalLightIndex && std::getenv("FOREVERVIEWER_LIGHTMAP_TRACE_LOCAL_MIP")) {
+                            const auto &light = bake.localLights[*bake.diagnosticLocalLightIndex];
                             if (!light.spotShadowProjections.empty()) {
                                 const auto &projection = light.spotShadowProjections.front();
                                 for (const auto &binding : traceInstance.mipBindings) {
-                                    if (binding.selectorIndex >= scene.mipSelectors.size()) continue;
-                                    const auto &selector = scene.mipSelectors[binding.selectorIndex];
+                                    if (binding.selectorIndex >= bake.scene.mipSelectors.size()) continue;
+                                    const auto &selector = bake.scene.mipSelectors[binding.selectorIndex];
                                     std::fprintf(stderr, "standalone local mip selector=%u hasBounds=%u aligned=%u level=%u center=%.9g,%.9g,%.9g half=%.9g,%.9g,%.9g near=%.9g fovHalf=%.9g dov=%.9g,%.9g,%.9g",
                                             binding.selectorIndex, selector.hasBounds, selector.hasAlignedBounds,
                                             light.spotShadowMipLevels.front()[binding.selectorIndex],
@@ -4796,12 +4955,12 @@ bool BakeStandaloneLightMap(
                                 traceInstance.worldTransform.translation.x,
                                 traceInstance.worldTransform.translation.y,
                                 traceInstance.worldTransform.translation.z);
-                        for (const auto &vpacker : scene.vpackerObjects) {
+                        for (const auto &vpacker : bake.scene.vpackerObjects) {
                             if (vpacker.sourceInstanceIndex >=
-                                scene.instances.size())
+                                bake.scene.instances.size())
                                 continue;
                             const auto &candidate =
-                                    scene.instances
+                                    bake.scene.instances
                                             [vpacker.sourceInstanceIndex];
                             if (candidate.corpusIdentity !=
                                 traceInstance.corpusIdentity)
@@ -4823,46 +4982,46 @@ bool BakeStandaloneLightMap(
                                  "standalone lightmap worker trace texel=%u,%u "
                                  "chart=%u pos=%a,%a,%a normal=%a,%a,%a "
                                  "ambientAccum=%g directionalAccum=%g/%zu\n",
-                                 texelIndex % options.atlasSize,
-                                 texelIndex / options.atlasSize, record.chart,
+                                 texelIndex % bake.options.atlasSize,
+                                 texelIndex / bake.options.atlasSize, record.chart,
                                  record.position.x, record.position.y,
                                  record.position.z, record.normal.x,
                                  record.normal.y, record.normal.z,
                                  ambientAccumulation, directionalAccumulation,
-                                 directionalSamples.size());
+                                 bake.directionalSamples.size());
                 }
                 const float directionalBase = directionalAccumulation;
-                if (accumulationCapture != nullptr) {
-                    ambientAccumulationCapture[texelIndex] =
+                if (bake.accumulationCapture != nullptr) {
+                    bake.ambientAccumulationCapture[texelIndex] =
                             static_cast<std::uint16_t>(
                                     std::lround(ambientBase * 65535.0f));
-                    directionalAccumulationCapture[texelIndex] =
+                    bake.directionalAccumulationCapture[texelIndex] =
                             static_cast<std::uint16_t>(
                                     std::lround(directionalBase * 65535.0f));
                 }
                 const std::size_t pixel =
                         static_cast<std::size_t>(texelIndex) * 4u;
-                if (options.ambientDirectionalAsRedGreen) {
+                if (bake.options.ambientDirectionalAsRedGreen) {
                     // Packed A/D cache storage contains the power-shaped
                     // masks. GlobalScaleTrans is applied by the consumer.
-                    output.rgbaPixels[pixel + 0u] = ToByte(std::pow(
-                            ambientBase, std::max(options.ambientPower, 0.0f)));
-                    output.rgbaPixels[pixel + 1u] = ToByte(
+                    bake.output.rgbaPixels[pixel + 0u] = ToByte(std::pow(
+                            ambientBase, std::max(bake.options.ambientPower, 0.0f)));
+                    bake.output.rgbaPixels[pixel + 1u] = ToByte(
                             std::pow(directionalBase,
-                                     std::max(options.directionalPower, 0.0f)));
-                    output.rgbaPixels[pixel + 2u] = 0u;
+                                     std::max(bake.options.directionalPower, 0.0f)));
+                    bake.output.rgbaPixels[pixel + 2u] = 0u;
                 } else {
                     const bool isolateLocal =
-                            diagnosticLocalLightIndex.has_value() ||
-                            onlyLocalSource != nullptr;
+                            bake.diagnosticLocalLightIndex.has_value() ||
+                            bake.onlyLocalSource != nullptr;
                     rgbReceiverFragments.clear();
-                    if (!overlappingRgbReceiverHeads.empty()) {
+                    if (!bake.overlappingRgbReceiverHeads.empty()) {
                         for (std::uint32_t overlap =
-                                     overlappingRgbReceiverHeads[texelIndex];
+                                     bake.overlappingRgbReceiverHeads[texelIndex];
                              overlap != InvalidIndex;
-                             overlap = overlappingRgbReceivers[overlap].next) {
+                             overlap = bake.overlappingRgbReceivers[overlap].next) {
                             rgbReceiverFragments.push_back(
-                                    &overlappingRgbReceivers[overlap].record);
+                                    &bake.overlappingRgbReceivers[overlap].record);
                         }
                         std::reverse(rgbReceiverFragments.begin(),
                                      rgbReceiverFragments.end());
@@ -4870,13 +5029,13 @@ bool BakeStandaloneLightMap(
                     rgbReceiverFragments.push_back(&record);
                     Vec3 ambientColor;
                     if (!isolateLocal &&
-                        record.chart < scene.instances.size()) {
-                        const auto &instance = scene.instances[record.chart];
-                        if (instance.materialIndex < scene.materials.size() &&
+                        record.chart < bake.scene.instances.size()) {
+                        const auto &instance = bake.scene.instances[record.chart];
+                        if (instance.materialIndex < bake.scene.materials.size() &&
                             NativeRgbAmbientMaterial(
-                                    scene.materials[instance.materialIndex])) {
+                                    bake.scene.materials[instance.materialIndex])) {
                             ambientColor = SampleRgbAmbientCube(
-                                    options.rgbAmbientCubeFaces, record.normal);
+                                    bake.options.rgbAmbientCubeFaces, record.normal);
                         }
                     }
                     std::array<float, 3u> target{};
@@ -4890,19 +5049,19 @@ bool BakeStandaloneLightMap(
                                         (isolateLocal
                                                  ? 0.0f
                                                  : directionalBase *
-                                                           options.directionalColor
+                                                           bake.options.directionalColor
                                                                    [channel]))) /
                                 255.0f;
                     }
                     const auto addLocalLight = [&](std::uint32_t localIndex) {
                         if (gpuLocalLights) return;
-                        if (diagnosticLocalLightIndex.has_value() &&
-                            localIndex != *diagnosticLocalLightIndex) {
+                        if (bake.diagnosticLocalLightIndex.has_value() &&
+                            localIndex != *bake.diagnosticLocalLightIndex) {
                             return;
                         }
                         const bool traceLocal = traceWorkerTexel.has_value() &&
                                                 texelIndex == *traceWorkerTexel;
-                        const LocalLight &local = localLights[localIndex];
+                        const LocalLight &local = bake.localLights[localIndex];
                         const auto &light = *local.source;
                         struct LocalLightContribution {
                             float accumulation = 0.0f;
@@ -4931,7 +5090,7 @@ bool BakeStandaloneLightMap(
                                             sandbox::
                                                     PhysicsSandboxRenderLightType::
                                                             Spot &&
-                                    receiver.chart < scene.instances.size()) {
+                                    receiver.chart < bake.scene.instances.size()) {
                                     const auto selected =
                                             local.spotReceiverFirstSample.find(
                                                     receiver.chart);
@@ -4999,20 +5158,20 @@ bool BakeStandaloneLightMap(
                                 // lights enter ShadowLight and sample a shadow
                                 // texture.
                                 if (value > 0.0f &&
-                                    localShadowBvh.has_value() &&
+                                    bake.localShadowBvh.has_value() &&
                                     light.type ==
                                             sandbox::
                                                     PhysicsSandboxRenderLightType::
                                                             Spot) {
                                     ++localRays;
                                     visible = NativeSpotShadowVisible(
-                                            *localShadowBvh,
+                                            *bake.localShadowBvh,
                                             local.spotShadowProjections
                                                     [sampleIndex],
-                                            receiverPosition, scene,
+                                            receiverPosition, bake.scene,
                                             local.spotShadowMipLevels
                                                     [sampleIndex],
-                                            ignoreLocalReceiverInstance
+                                            bake.ignoreLocalReceiverInstance
                                                     ? receiver.chart
                                                     : InvalidIndex,
                                             traceLocal ? &localHit : nullptr,
@@ -5043,10 +5202,10 @@ bool BakeStandaloneLightMap(
                                         local.samplePositions.size() == 1u);
                                 if (traceLocal) {
                                     const std::uint32_t hitInstance =
-                                            localHit < localShadowBvh
+                                            localHit < bake.localShadowBvh
                                                                     ->Triangles()
                                                                     .size()
-                                                    ? localShadowBvh
+                                                    ? bake.localShadowBvh
                                                               ->Triangles()
                                                                       [localHit]
                                                               .instanceIndex
@@ -5079,9 +5238,9 @@ bool BakeStandaloneLightMap(
                                             shadowX, shadowY,
                                             localHit, hitInstance, value,
                                             accumulation);
-                                    if (hitInstance < scene.instances.size()) {
+                                    if (hitInstance < bake.scene.instances.size()) {
                                         const auto &instance =
-                                                scene.instances[hitInstance];
+                                                bake.scene.instances[hitInstance];
                                         std::fprintf(
                                                 stderr,
                                                 "standalone local trace hit "
@@ -5095,9 +5254,9 @@ bool BakeStandaloneLightMap(
                                                 static_cast<unsigned long long>(
                                                         instance.corpusIdentity),
                                                 instance.materialIndex <
-                                                                scene.materials
+                                                                bake.scene.materials
                                                                         .size()
-                                                        ? scene.materials
+                                                        ? bake.scene.materials
                                                                   [instance.materialIndex]
                                                                           .sourcePath
                                                                           .c_str()
@@ -5161,7 +5320,7 @@ bool BakeStandaloneLightMap(
                             addReceiver(record);
                         }
                     };
-                    for (const std::uint32_t localIndex : globalLocalLights) {
+                    for (const std::uint32_t localIndex : bake.globalLocalLights) {
                         addLocalLight(localIndex);
                     }
                     rgbCellLights.clear();
@@ -5175,8 +5334,8 @@ bool BakeStandaloneLightMap(
                                                   static_cast<int>(std::floor(
                                                           receiver->position.z /
                                                           LocalLightCellSize))};
-                        const auto cellLights = localLightCells.find(cell);
-                        if (cellLights == localLightCells.end())
+                        const auto cellLights = bake.localLightCells.find(cell);
+                        if (cellLights == bake.localLightCells.end())
                             continue;
                         for (const std::uint32_t localIndex :
                              cellLights->second) {
@@ -5191,33 +5350,33 @@ bool BakeStandaloneLightMap(
                         addLocalLight(localIndex);
                     }
                     for (std::size_t channel = 0u; channel < 3u; ++channel) {
-                        output.rgbaPixels[pixel + channel] =
+                        bake.output.rgbaPixels[pixel + channel] =
                                 ToByte(target[channel]);
                     }
                 }
-                output.rgbaPixels[pixel + 3u] = 255u;
+                bake.output.rgbaPixels[pixel + 3u] = 255u;
             }
         }
-        tracedRays.fetch_add(localRays);
-        blockedRays.fetch_add(localBlocked);
+        bake.tracedRays.fetch_add(localRays);
+        bake.blockedRays.fetch_add(localBlocked);
     };
 
     if (gpuGlobal) {
         using Passes = LightMapBakePasses;
-        auto &passes = *options.passes;
+        auto &passes = *bake.options.passes;
         const auto gpuStart = std::chrono::steady_clock::now();
         std::vector<Passes::Receiver> receivers;
         std::vector<Passes::ReceiverRef> receiverRefs;
-        if (!gpuReceivers) {
-        receivers.reserve(covered.size());
-        receiverRefs.reserve(covered.size());
-        for (const auto pixel : covered) {
-            const auto &r = records[pixel];
+        if (!bake.gpuReceivers) {
+        receivers.reserve(bake.covered.size());
+        receiverRefs.reserve(bake.covered.size());
+        for (const auto pixel : bake.covered) {
+            const auto &r = bake.records[pixel];
             bool ambientEligible = false;
-            if (r.chart < scene.instances.size()) {
-                const auto &instance = scene.instances[r.chart];
-                ambientEligible = instance.materialIndex < scene.materials.size() &&
-                        NativeRgbAmbientMaterial(scene.materials[instance.materialIndex]);
+            if (r.chart < bake.scene.instances.size()) {
+                const auto &instance = bake.scene.instances[r.chart];
+                ambientEligible = instance.materialIndex < bake.scene.materials.size() &&
+                        NativeRgbAmbientMaterial(bake.scene.materials[instance.materialIndex]);
             }
             receiverRefs.push_back({static_cast<std::uint32_t>(receivers.size()), 0u});
             receivers.push_back({{r.position.x, r.position.y, r.position.z},
@@ -5225,11 +5384,11 @@ bool BakeStandaloneLightMap(
                     {r.directPosition.x, r.directPosition.y, r.directPosition.z},
                     {r.directNormal.x, r.directNormal.y, r.directNormal.z}, pixel, true, ambientEligible});
         }
-        if (!passes.SetGeometry({}, receivers, output.rgbaPixels, diagnostic)) return false;
+        if (!passes.SetGeometry({}, receivers, bake.output.rgbaPixels, bake.diagnostic)) return false;
         }
         const bool noShadow = std::getenv("FOREVERVIEWER_LIGHTMAP_NO_SHADOW") != nullptr;
-        passes.AddExpectedPasses((options.ambientDirectionalAsRedGreen ? ambientSamples.size() : 0u) +
-                                 directionalSamples.size());
+        passes.AddExpectedPasses((bake.options.ambientDirectionalAsRedGreen ? bake.ambientSamples.size() : 0u) +
+                                 bake.directionalSamples.size());
         const bool cull = std::getenv("FOREVERVIEWER_LIGHTMAP_GPU_NO_CULL") == nullptr;
         std::uint64_t shadowPasses = 0u, shadowDraws = 0u;
         double casterSeconds = 0.0, buildSeconds = 0.0, recordSeconds = 0.0;
@@ -5239,17 +5398,17 @@ bool BakeStandaloneLightMap(
                                const std::vector<Vec3> &samples, bool useMipLevels,
                                unsigned channel, float sampleScale, float power) {
             const auto casterStart = std::chrono::steady_clock::now();
-            const auto geometry = BuildGpuCasterGeometry(shadowBvh, true, meshCasters);
-            if (meshCasters) {
+            const auto geometry = BuildGpuCasterGeometry(shadowBvh, true, bake.meshCasters);
+            if (bake.meshCasters) {
                 std::vector<Passes::ShadowDraw> all;
                 all.reserve(geometry.groups.size());
-                for (const auto &group : geometry.groups) all.push_back(GpuCasterDraw(group, &scene));
-                if (!passes.PrepareCasters(all, diagnostic)) return false;
+                for (const auto &group : geometry.groups) all.push_back(GpuCasterDraw(group, &bake.scene));
+                if (!passes.PrepareCasters(all, bake.diagnostic)) return false;
             }
             casterSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - casterStart).count();
-            if ((!meshCasters && !passes.SetCasters(geometry.vertices, geometry.triangles, diagnostic)) ||
-                !(gpuReceivers ? passes.BeginAllReceivers(diagnostic)
-                               : passes.BeginLight(receiverRefs, diagnostic))) return false;
+            if ((!bake.meshCasters && !passes.SetCasters(geometry.vertices, geometry.triangles, bake.diagnostic)) ||
+                !(bake.gpuReceivers ? passes.BeginAllReceivers(bake.diagnostic)
+                               : passes.BeginLight(receiverRefs, bake.diagnostic))) return false;
             // Draw lists are built for a batch of samples at once on the
             // worker threads, then recorded in sample order.
             constexpr std::size_t DrawBatch = 16u;
@@ -5259,13 +5418,13 @@ bool BakeStandaloneLightMap(
                 const auto footprint = NativeOrthographicShadowFootprint(projection, 0, 0);
                 draws.clear();
                 for (const auto &group : geometry.groups) {
-                    const auto &instance = scene.instances[group.triangle->instanceIndex];
+                    const auto &instance = bake.scene.instances[group.triangle->instanceIndex];
                     if (useMipLevels && std::any_of(instance.mipBindings.begin(), instance.mipBindings.end(),
                                 [&](const auto &binding) {
                                     return binding.selectorIndex >= mipLevels[sampleIndex].size() ||
                                             mipLevels[sampleIndex][binding.selectorIndex] != binding.level;
                                 })) continue;
-                    auto draw = GpuOrthographicCasterDraw(group, footprint, meshCasters ? &scene : nullptr);
+                    auto draw = GpuOrthographicCasterDraw(group, footprint, bake.meshCasters ? &bake.scene : nullptr);
                     if (cull) {
                         std::array<NativeShaderRow, 4u> rows{};
                         for (std::size_t row = 0u; row < rows.size(); ++row) {
@@ -5305,20 +5464,20 @@ bool BakeStandaloneLightMap(
                 gpuProjection.inverseDepthRange = projection.inverseDepthRange;
                 if (!noShadow) {
                     const auto recordStart = std::chrono::steady_clock::now();
-                    if (!passes.RenderGlobalShadow(draws, gpuProjection, diagnostic)) return false;
+                    if (!passes.RenderGlobalShadow(draws, gpuProjection, bake.diagnostic)) return false;
                     recordSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - recordStart).count();
                     ++shadowPasses;
                     shadowDraws += draws.size();
-                    if (traceWorkerTexel && *traceWorkerTexel < records.size() &&
-                        records[*traceWorkerTexel].chart != InvalidIndex) {
+                    if (traceWorkerTexel && *traceWorkerTexel < bake.records.size() &&
+                        bake.records[*traceWorkerTexel].chart != InvalidIndex) {
                         // The GPU shadow texel the traced receiver reads, as the CPU trace prints it.
-                        const Vec3 &position = records[*traceWorkerTexel].position;
+                        const Vec3 &position = bake.records[*traceWorkerTexel].position;
                         std::array<NativePreparedShadowQuery, 4u> queries{};
                         NativeProjectPreparedShadowQueries4({{&position, &position, &position, &position}},
                                 NativeOrthographicShadowTextureRows(projection), &queries,
                                 projection.shadowMapSize);
                         float depth = 1.0f;
-                        if (!passes.ReadShadowPixel(queries[0].cacheX, queries[0].cacheY, &depth, diagnostic))
+                        if (!passes.ReadShadowPixel(queries[0].cacheX, queries[0].cacheY, &depth, bake.diagnostic))
                             return false;
                         std::fprintf(stderr, "gpu lightmap stage shadow kind=%s sample=%zu texel=%d,%d "
                                 "receiverDepth=%.9g depth=%.9g visible=%u\n", channel == 0u ? "ambient" : "directional",
@@ -5333,23 +5492,23 @@ bool BakeStandaloneLightMap(
                                 const std::vector<Passes::ShadowDraw> prefix(draws.begin(),
                                         draws.begin() + static_cast<std::ptrdiff_t>(middle + 1u));
                                 float prefixDepth = 1.0f;
-                                if (!passes.RenderGlobalShadow(prefix, gpuProjection, diagnostic) ||
+                                if (!passes.RenderGlobalShadow(prefix, gpuProjection, bake.diagnostic) ||
                                     !passes.ReadShadowPixel(queries[0].cacheX, queries[0].cacheY, &prefixDepth,
-                                                            diagnostic)) return false;
+                                                            bake.diagnostic)) return false;
                                 if (prefixDepth == depth) high = middle;
                                 else low = middle + 1u;
                             }
                             const auto &culprit = draws[low];
-                            const auto *instance = culprit.casterId < scene.instances.size()
-                                    ? &scene.instances[culprit.casterId] : nullptr;
+                            const auto *instance = culprit.casterId < bake.scene.instances.size()
+                                    ? &bake.scene.instances[culprit.casterId] : nullptr;
                             std::fprintf(stderr, "gpu-shadow-blame draw=%zu/%zu instance=%u mesh=%u material=%s "
                                     "alpha=%u doubleSided=%u lod=%u first=%u count=%u\n", low, draws.size(),
                                     culprit.casterId, instance ? instance->meshIndex : InvalidIndex,
-                                    instance && instance->materialIndex < scene.materials.size()
-                                            ? scene.materials[instance->materialIndex].sourcePath.c_str() : "",
+                                    instance && instance->materialIndex < bake.scene.materials.size()
+                                            ? bake.scene.materials[instance->materialIndex].sourcePath.c_str() : "",
                                     culprit.alpha != nullptr, culprit.doubleSided, instance ? instance->lodLevel : 0u,
                                     culprit.first, culprit.count);
-                            if (!passes.RenderGlobalShadow(draws, gpuProjection, diagnostic)) return false;
+                            if (!passes.RenderGlobalShadow(draws, gpuProjection, bake.diagnostic)) return false;
                         }
                     }
                 }
@@ -5362,76 +5521,76 @@ bool BakeStandaloneLightMap(
                 sample.direction = {samples[sampleIndex].x, samples[sampleIndex].y, samples[sampleIndex].z};
                 sample.scale = sampleScale;
                 sample.ambient = channel == 0u;
-                sample.directionalMask = options.ambientDirectionalAsRedGreen;
+                sample.directionalMask = bake.options.ambientDirectionalAsRedGreen;
                 sample.shadowed = !noShadow;
-                if (!passes.AccumulateGlobal(sample, diagnostic)) return false;
+                if (!passes.AccumulateGlobal(sample, bake.diagnostic)) return false;
                 if (sampleIndex == 0u) {
                     if (const char *capturePath = std::getenv(channel == 0u
                                 ? "FOREVERVIEWER_LIGHTMAP_TRACE_FIRST_ACCUM_CAPTURE"
                                 : "FOREVERVIEWER_LIGHTMAP_TRACE_FIRST_DIRECTIONAL_CAPTURE")) {
                         std::vector<std::uint16_t> units;
-                        if (!passes.ReadAccumulation(&units, diagnostic)) return false;
+                        if (!passes.ReadAccumulation(&units, bake.diagnostic)) return false;
                         std::ofstream capture(capturePath, std::ios::binary);
                         capture.write(reinterpret_cast<const char *>(units.data()),
                                 static_cast<std::streamsize>(units.size() * sizeof(units[0u])));
                         std::ofstream mask(std::string(capturePath) + ".mask", std::ios::binary);
-                        mask.write(reinterpret_cast<const char *>(output.coverageMask.data()),
-                                static_cast<std::streamsize>(output.coverageMask.size()));
-                        SetDiagnostic(diagnostic, "GPU first global accumulation captured");
+                        mask.write(reinterpret_cast<const char *>(bake.output.coverageMask.data()),
+                                static_cast<std::streamsize>(bake.output.coverageMask.size()));
+                        SetDiagnostic(bake.diagnostic, "GPU first global accumulation captured");
                         return false;
                     }
                 }
             }
-            if (accumulationCapture) {
-                auto &capture = channel == 0u ? ambientAccumulationCapture : directionalAccumulationCapture;
-                if (!passes.ReadAccumulation(&capture, diagnostic)) return false;
+            if (bake.accumulationCapture) {
+                auto &capture = channel == 0u ? bake.ambientAccumulationCapture : bake.directionalAccumulationCapture;
+                if (!passes.ReadAccumulation(&capture, bake.diagnostic)) return false;
             }
-            if (!options.ambientDirectionalAsRedGreen) {
+            if (!bake.options.ambientDirectionalAsRedGreen) {
                 std::array<Passes::AmbientCubeFace, 6u> cube{};
                 for (std::size_t face = 0u; face < cube.size(); ++face) {
-                    if (options.rgbAmbientCubeFaces[face].empty()) continue;
-                    const auto &source = options.rgbAmbientCubeFaces[face].front();
+                    if (bake.options.rgbAmbientCubeFaces[face].empty()) continue;
+                    const auto &source = bake.options.rgbAmbientCubeFaces[face].front();
                     cube[face] = {source.width, source.height, &source.rgbaPixels};
                 }
-                return passes.FinishGlobalRgb(cube, options.directionalColor,
-                        diagnosticLocalLightIndex.has_value() || onlyLocalSource != nullptr, diagnostic);
+                return passes.FinishGlobalRgb(cube, bake.options.directionalColor,
+                        bake.diagnosticLocalLightIndex.has_value() || bake.onlyLocalSource != nullptr, bake.diagnostic);
             }
             std::vector<std::uint8_t> powerCurve(65536u);
             for (std::uint32_t units = 0u; units < powerCurve.size(); ++units) {
                 const float decoded = static_cast<float>(units) * (1.0f / 65535.0f);
                 powerCurve[units] = ToByte(std::pow(decoded, std::max(power, 0.0f)));
             }
-            return passes.FinishGlobal(channel, powerCurve, diagnostic);
+            return passes.FinishGlobal(channel, powerCurve, bake.diagnostic);
         };
-        if ((options.ambientDirectionalAsRedGreen &&
-                    !phase(ambientBvh, ambientShadowProjections, ambientShadowMipLevels, ambientSamples,
-                    ambientUsesVpacker, 0u, 4.0f / static_cast<float>(ambientCount), options.ambientPower)) ||
-            !phase(directionalBvh, directionalShadowProjections, directionalShadowMipLevels, directionalSamples,
-                    directionalUsesVpacker, 1u, directionalSampleScale, options.directionalPower)) return false;
+        if ((bake.options.ambientDirectionalAsRedGreen &&
+                    !phase(bake.ambientBvh, bake.ambientShadowProjections, bake.ambientShadowMipLevels, bake.ambientSamples,
+                    bake.ambientUsesVpacker, 0u, 4.0f / static_cast<float>(bake.ambientCount), bake.options.ambientPower)) ||
+            !phase((*bake.directionalBvh), bake.directionalShadowProjections, bake.directionalShadowMipLevels, bake.directionalSamples,
+                    bake.directionalUsesVpacker, 1u, directionalSampleScale, bake.options.directionalPower)) return false;
         if (std::getenv("FV_LOAD_PROFILE")) {
             std::fprintf(stderr, "gpu-bake-global: wall=%.3fs casters=%.3fs draw-build=%.3fs record=%.3fs "
                     "samples=%zu/%zu shadow-passes=%llu draws=%llu\n",
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - gpuStart).count(),
                     casterSeconds, buildSeconds, recordSeconds,
-                    options.ambientDirectionalAsRedGreen ? ambientSamples.size() : 0u, directionalSamples.size(),
+                    bake.options.ambientDirectionalAsRedGreen ? bake.ambientSamples.size() : 0u, bake.directionalSamples.size(),
                     static_cast<unsigned long long>(shadowPasses), static_cast<unsigned long long>(shadowDraws));
         }
     } else {
         executor.Run(worker);
     }
-    if (gpuLocalLights && !localLights.empty()) {
+    if (gpuLocalLights && !bake.localLights.empty()) {
         const auto gpuStart = std::chrono::steady_clock::now();
         double prepareSeconds = 0.0, shadowSeconds = 0.0, lightSeconds = 0.0;
         std::uint64_t gpuShadowPasses = 0u, gpuShadowDraws = 0u;
         using Passes = LightMapBakePasses;
-        auto &passes = *options.passes;
-        const auto geometry = localShadowBvh ? BuildGpuCasterGeometry(*localShadowBvh, false, meshCasters)
+        auto &passes = *bake.options.passes;
+        const auto geometry = bake.localShadowBvh ? BuildGpuCasterGeometry(*bake.localShadowBvh, false, bake.meshCasters)
                                              : GpuCasterGeometry{};
-        if (meshCasters) {
+        if (bake.meshCasters) {
             std::vector<Passes::ShadowDraw> all;
             all.reserve(geometry.groups.size());
-            for (const auto &group : geometry.groups) all.push_back(GpuCasterDraw(group, &scene));
-            if (!passes.PrepareCasters(all, diagnostic)) return false;
+            for (const auto &group : geometry.groups) all.push_back(GpuCasterDraw(group, &bake.scene));
+            if (!passes.PrepareCasters(all, bake.diagnostic)) return false;
         }
         const auto &vertices = geometry.vertices;
         const auto &groups = geometry.groups;
@@ -5439,18 +5598,18 @@ bool BakeStandaloneLightMap(
         std::vector<Passes::Receiver> receivers;
         const bool generateReferences = passes.CanGenerateReceiverReferences();
         std::vector<std::uint32_t> receiverCharts;
-        std::vector<bool> generatedLights(localLights.size(), false);
+        std::vector<bool> generatedLights(bake.localLights.size(), false);
         std::vector<std::uint32_t> cpuGlobalLights;
         // Large-scope lights already select every pixel's fragments. Generate
         // only their chart references on the GPU; small-light cell unions and
         // direct-light overlap order stay on the existing path.
-        for (const auto index : globalLocalLights) {
-            if (generateReferences && localLights[index].samplePositions.size() > 1u &&
-                    (!diagnosticLocalLightIndex || index == *diagnosticLocalLightIndex))
+        for (const auto index : bake.globalLocalLights) {
+            if (generateReferences && bake.localLights[index].samplePositions.size() > 1u &&
+                    (!bake.diagnosticLocalLightIndex || index == *bake.diagnosticLocalLightIndex))
                 generatedLights[index] = true;
             else cpuGlobalLights.push_back(index);
         }
-        std::vector<std::vector<Passes::ReceiverRef>> lightReceivers(localLights.size());
+        std::vector<std::vector<Passes::ReceiverRef>> lightReceivers(bake.localLights.size());
         // Pixels are planned in chunks on the worker threads; the chunks
         // are then joined in pixel order, so receivers and every light's
         // references keep the serial order.
@@ -5460,7 +5619,7 @@ bool BakeStandaloneLightMap(
             std::vector<std::pair<std::uint32_t, Passes::ReceiverRef>> references;
         };
         const std::size_t chunkPixels = 4096u;
-        std::vector<ReceiverChunk> receiverChunks((covered.size() + chunkPixels - 1u) / chunkPixels);
+        std::vector<ReceiverChunk> receiverChunks((bake.covered.size() + chunkPixels - 1u) / chunkPixels);
         std::atomic<std::size_t> nextChunk{0u};
         executor.Run([&]() {
         std::vector<const TexelRecord *> fragments;
@@ -5470,26 +5629,26 @@ bool BakeStandaloneLightMap(
         ReceiverChunk &chunk = receiverChunks[chunkIndex];
         auto &receivers = chunk.receivers;
         auto &receiverCharts = chunk.charts;
-        const std::size_t chunkEnd = std::min(covered.size(), (chunkIndex + 1u) * chunkPixels);
+        const std::size_t chunkEnd = std::min(bake.covered.size(), (chunkIndex + 1u) * chunkPixels);
         for (std::size_t coveredIndex = chunkIndex * chunkPixels; coveredIndex < chunkEnd; ++coveredIndex) {
-            const auto pixel = covered[coveredIndex];
+            const auto pixel = bake.covered[coveredIndex];
             fragments.clear();
-            if (!overlappingRgbReceiverHeads.empty()) {
-                for (auto overlap = overlappingRgbReceiverHeads[pixel]; overlap != InvalidIndex;
-                     overlap = overlappingRgbReceivers[overlap].next) {
-                    fragments.push_back(&overlappingRgbReceivers[overlap].record);
+            if (!bake.overlappingRgbReceiverHeads.empty()) {
+                for (auto overlap = bake.overlappingRgbReceiverHeads[pixel]; overlap != InvalidIndex;
+                     overlap = bake.overlappingRgbReceivers[overlap].next) {
+                    fragments.push_back(&bake.overlappingRgbReceivers[overlap].record);
                 }
                 std::reverse(fragments.begin(), fragments.end());
             }
-            fragments.push_back(&records[pixel]);
+            fragments.push_back(&bake.records[pixel]);
             selectedLights = cpuGlobalLights;
             for (const auto *fragment : fragments) {
                 const LocalLightCell cell{
                         static_cast<int>(std::floor(fragment->position.x / LocalLightCellSize)),
                         static_cast<int>(std::floor(fragment->position.y / LocalLightCellSize)),
                         static_cast<int>(std::floor(fragment->position.z / LocalLightCellSize))};
-                const auto found = localLightCells.find(cell);
-                if (found == localLightCells.end()) continue;
+                const auto found = bake.localLightCells.find(cell);
+                if (found == bake.localLightCells.end()) continue;
                 for (const auto index : found->second) {
                     if (std::find(selectedLights.begin(), selectedLights.end(), index) == selectedLights.end())
                         selectedLights.push_back(index);
@@ -5502,14 +5661,14 @@ bool BakeStandaloneLightMap(
                         {r.normal.x, r.normal.y, r.normal.z},
                         {r.directPosition.x, r.directPosition.y, r.directPosition.z},
                         {r.directNormal.x, r.directNormal.y, r.directNormal.z},
-                        pixel, fragment == &records[pixel]});
+                        pixel, fragment == &bake.records[pixel]});
                 if (generateReferences) receiverCharts.push_back(r.chart);
                 for (const auto index : selectedLights) {
-                    if (diagnosticLocalLightIndex && index != *diagnosticLocalLightIndex) continue;
-                    const auto &local = localLights[index];
+                    if (bake.diagnosticLocalLightIndex && index != *bake.diagnosticLocalLightIndex) continue;
+                    const auto &local = bake.localLights[index];
                     std::uint32_t first = 0u;
                     if (local.source->type == sandbox::PhysicsSandboxRenderLightType::Spot &&
-                        r.chart < scene.instances.size()) {
+                        r.chart < bake.scene.instances.size()) {
                         const auto found = local.spotReceiverFirstSample.find(r.chart);
                         if (found == local.spotReceiverFirstSample.end()) continue;
                         first = found->second;
@@ -5557,8 +5716,8 @@ bool BakeStandaloneLightMap(
         receiverChunks.clear();
         if (generateReferences) {
             if (!passes.SetGeometryWithReceiverCharts(vertices, receivers, receiverCharts,
-                    {}, diagnostic)) return false;
-        } else if (!passes.SetGeometry(vertices, receivers, {}, diagnostic)) return false;
+                    {}, bake.diagnostic)) return false;
+        } else if (!passes.SetGeometry(vertices, receivers, {}, bake.diagnostic)) return false;
         const auto submitStart = std::chrono::steady_clock::now();
         const auto rowValues = [](const NativeShaderRow &r) {
             return std::array<float, 4u>{r.x, r.y, r.z, r.w};
@@ -5611,7 +5770,7 @@ bool BakeStandaloneLightMap(
             return sample;
         };
         const auto chartFirstSamples = [&](const LocalLight &local) {
-            std::vector<std::uint32_t> firstSamples(scene.instances.size(), InvalidIndex);
+            std::vector<std::uint32_t> firstSamples(bake.scene.instances.size(), InvalidIndex);
             for (const auto &entry : local.spotReceiverFirstSample)
                 if (entry.first < firstSamples.size()) firstSamples[entry.first] = entry.second;
             return firstSamples;
@@ -5619,12 +5778,12 @@ bool BakeStandaloneLightMap(
         // Shadowed spot samples: the shadow-map texels their receivers read,
         // for every light at once (one wait), so each pass renders and
         // draws only what covers them.
-        std::vector<std::vector<Passes::SpotBounds>> spotRects(localLights.size());
+        std::vector<std::vector<Passes::SpotBounds>> spotRects(bake.localLights.size());
         const auto boundsStart = std::chrono::steady_clock::now();
-        if (localShadowBvh && passes.CanQuerySpotBounds()) {
+        if (bake.localShadowBvh && passes.CanQuerySpotBounds()) {
             std::vector<std::pair<std::uint32_t, std::uint32_t>> queried;
-            for (std::size_t lightIndex = 0u; lightIndex < localLights.size(); ++lightIndex) {
-                const auto &local = localLights[lightIndex];
+            for (std::size_t lightIndex = 0u; lightIndex < bake.localLights.size(); ++lightIndex) {
+                const auto &local = bake.localLights[lightIndex];
                 if (local.source->type != sandbox::PhysicsSandboxRenderLightType::Spot) continue;
                 if (!generatedLights[lightIndex] && lightReceivers[lightIndex].empty()) continue;
                 bool selected = false;
@@ -5634,19 +5793,19 @@ bool BakeStandaloneLightMap(
                         const auto firstSamples = generatedLights[lightIndex] ? chartFirstSamples(local)
                                                                               : std::vector<std::uint32_t>{};
                         if (!passes.SelectLight(generatedLights[lightIndex] ? nullptr : &lightReceivers[lightIndex],
-                                    &firstSamples, true, diagnostic)) return false;
+                                    &firstSamples, true, bake.diagnostic)) return false;
                         selected = true;
                     }
-                    if (!passes.QuerySpotBounds(makeSample(local, sampleIndex), diagnostic)) return false;
+                    if (!passes.QuerySpotBounds(makeSample(local, sampleIndex), bake.diagnostic)) return false;
                     queried.push_back({static_cast<std::uint32_t>(lightIndex), static_cast<std::uint32_t>(sampleIndex)});
                 }
             }
             std::vector<Passes::SpotBounds> rects;
-            if (!passes.ReadSpotBounds(&rects, diagnostic)) return false;
+            if (!passes.ReadSpotBounds(&rects, bake.diagnostic)) return false;
             for (std::size_t index = 0u; index < queried.size() && index < rects.size(); ++index) {
                 auto &lightRects = spotRects[queried[index].first];
                 if (lightRects.empty())
-                    lightRects.assign(localLights[queried[index].first].samplePositions.size(), Passes::SpotBounds{});
+                    lightRects.assign(bake.localLights[queried[index].first].samplePositions.size(), Passes::SpotBounds{});
                 lightRects[queried[index].second] = rects[index];
             }
         }
@@ -5656,7 +5815,7 @@ bool BakeStandaloneLightMap(
         // submission order.
         const auto prepareSample = [&](std::size_t lightIndex, std::size_t sampleIndex, Passes::LightSample &sample,
                                        std::vector<Passes::ShadowDraw> &draws) {
-            const auto &local = localLights[lightIndex];
+            const auto &local = bake.localLights[lightIndex];
             sample = makeSample(local, sampleIndex);
             draws.clear();
             static const bool tileCull = std::getenv("FOREVERVIEWER_LIGHTMAP_GPU_NO_SPOT_TILES") == nullptr;
@@ -5681,7 +5840,7 @@ bool BakeStandaloneLightMap(
             std::vector<OrderedGroup> ordered;
             const auto &levels = local.spotShadowMipLevels[sampleIndex];
             for (const auto &group : groups) {
-                const auto &instance = scene.instances[group.triangle->instanceIndex];
+                const auto &instance = bake.scene.instances[group.triangle->instanceIndex];
                 if (std::any_of(instance.mipBindings.begin(), instance.mipBindings.end(),
                             [&](const auto &binding) {
                                 return binding.selectorIndex >= levels.size() || levels[binding.selectorIndex] != binding.level;
@@ -5714,7 +5873,7 @@ bool BakeStandaloneLightMap(
             const float translation = -projection.nearZ * inverse;
             const bool clockwise = Dot(Cross(projection.side, projection.up), projection.dov) > 0.0f;
             for (const auto &entry : ordered) {
-                auto draw = GpuCasterDraw(*entry.group, meshCasters ? &scene : nullptr);
+                auto draw = GpuCasterDraw(*entry.group, bake.meshCasters ? &bake.scene : nullptr);
                 for (std::size_t row = 0u; row < 4u; ++row) draw.rows[row] = rowValues(entry.rows[row]);
                 const auto &z = entry.rows[3u];
                 const float w = z.w * inverse;
@@ -5730,9 +5889,9 @@ bool BakeStandaloneLightMap(
             std::uint32_t sample;
         };
         std::vector<WorkItem> work;
-        for (std::size_t lightIndex = 0u; lightIndex < localLights.size(); ++lightIndex) {
+        for (std::size_t lightIndex = 0u; lightIndex < bake.localLights.size(); ++lightIndex) {
             if (!generatedLights[lightIndex] && lightReceivers[lightIndex].empty()) continue;
-            for (std::size_t sampleIndex = 0u; sampleIndex < localLights[lightIndex].samplePositions.size(); ++sampleIndex)
+            for (std::size_t sampleIndex = 0u; sampleIndex < bake.localLights[lightIndex].samplePositions.size(); ++sampleIndex)
                 work.push_back({static_cast<std::uint32_t>(lightIndex), static_cast<std::uint32_t>(sampleIndex)});
         }
         constexpr std::size_t WorkBatch = 64u;
@@ -5770,7 +5929,7 @@ bool BakeStandaloneLightMap(
             for (std::size_t index = first; index < end; ++index) {
                 const std::size_t lightIndex = work[index].light;
                 const std::size_t sampleIndex = work[index].sample;
-                const auto &local = localLights[lightIndex];
+                const auto &local = bake.localLights[lightIndex];
                 const auto &light = *local.source;
                 const bool spot = light.type == sandbox::PhysicsSandboxRenderLightType::Spot;
                 if (sampleIndex == 0u) {
@@ -5790,9 +5949,9 @@ bool BakeStandaloneLightMap(
                     if (!finiteSamples) receiverBounds.radius = std::numeric_limits<float>::quiet_NaN();
                     receiverBounds.sampleCount = static_cast<std::uint32_t>(local.samplePositions.size());
                     if (generatedLights[lightIndex]) {
-                        if (!passes.BeginGeneratedLight(chartFirstSamples(local), spot, receiverBounds, diagnostic))
+                        if (!passes.BeginGeneratedLight(chartFirstSamples(local), spot, receiverBounds, bake.diagnostic))
                             return false;
-                    } else if (!passes.BeginLight(lightReceivers[lightIndex], diagnostic, &receiverBounds)) {
+                    } else if (!passes.BeginLight(lightReceivers[lightIndex], bake.diagnostic, &receiverBounds)) {
                         return false;
                     }
                 }
@@ -5809,26 +5968,26 @@ bool BakeStandaloneLightMap(
                         const auto &projection = local.spotShadowProjections[sampleIndex];
                         const auto &levels = local.spotShadowMipLevels[sampleIndex];
                         const auto shadowStart = std::chrono::steady_clock::now();
-                        if (!passes.RenderSpotShadow(draws, sample, diagnostic)) return false;
+                        if (!passes.RenderSpotShadow(draws, sample, bake.diagnostic)) return false;
                         shadowSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - shadowStart).count();
                         ++gpuShadowPasses;
                         gpuShadowDraws += draws.size();
-                        sample.shadowed = projection.valid && localShadowBvh.has_value();
+                        sample.shadowed = projection.valid && bake.localShadowBvh.has_value();
                         if (sample.shadowed && traceWorkerTexel &&
                             std::getenv("FOREVERVIEWER_LIGHTMAP_GPU_SHADOW_COMPARE")) {
-                            const auto &record = records[*traceWorkerTexel];
+                            const auto &record = bake.records[*traceWorkerTexel];
                             const Vec3 &receiver = sample.direct ? record.directPosition : record.position;
                             float receiverDepth = 0.0f, cpuDepth = 1.0f, gpuDepth = 1.0f;
                             int x = 0, y = 0;
                             std::uint32_t hit = InvalidIndex;
-                            const bool cpuVisible = NativeSpotShadowVisible(*localShadowBvh, projection,
-                                    receiver, scene, levels, InvalidIndex, &hit, &receiverDepth, &cpuDepth, &x, &y);
+                            const bool cpuVisible = NativeSpotShadowVisible(*bake.localShadowBvh, projection,
+                                    receiver, bake.scene, levels, InvalidIndex, &hit, &receiverDepth, &cpuDepth, &x, &y);
                             const int size = static_cast<int>(projection.shadowMapSize);
                             if (x >= 0 && y >= 0 && x < size && y < size &&
-                                !passes.ReadShadowPixel(x, y, &gpuDepth, diagnostic)) return false;
+                                !passes.ReadShadowPixel(x, y, &gpuDepth, bake.diagnostic)) return false;
                             if (cpuVisible != (receiverDepth < gpuDepth)) {
-                                const auto *triangle = hit < localShadowBvh->Triangles().size()
-                                        ? &localShadowBvh->Triangles()[hit] : nullptr;
+                                const auto *triangle = hit < bake.localShadowBvh->Triangles().size()
+                                        ? &bake.localShadowBvh->Triangles()[hit] : nullptr;
                                 std::fprintf(stderr, "gpu-shadow-compare light=%zu sample=%zu visible=%u/%u "
                                         "receiver=%a cpu=%a gpu=%a texel=%d,%d lightPosition=%.9g,%.9g,%.9g "
                                         "hit=%u/%u alpha=%u source=%s\n", lightIndex, sampleIndex,
@@ -5845,22 +6004,22 @@ bool BakeStandaloneLightMap(
                                         const std::vector<Passes::ShadowDraw> prefix(draws.begin(),
                                                 draws.begin() + static_cast<std::ptrdiff_t>(middle + 1u));
                                         float depth = 1.0f;
-                                        if (!passes.RenderSpotShadow(prefix, sample, diagnostic) ||
-                                            !passes.ReadShadowPixel(x, y, &depth, diagnostic)) return false;
+                                        if (!passes.RenderSpotShadow(prefix, sample, bake.diagnostic) ||
+                                            !passes.ReadShadowPixel(x, y, &depth, bake.diagnostic)) return false;
                                         if (depth == gpuDepth) high = middle;
                                         else low = middle + 1u;
                                     }
                                     const auto &culprit = draws[low];
                                     const auto instanceIndex = culprit.casterId;
-                                    const auto *instance = instanceIndex < scene.instances.size()
-                                            ? &scene.instances[instanceIndex] : nullptr;
+                                    const auto *instance = instanceIndex < bake.scene.instances.size()
+                                            ? &bake.scene.instances[instanceIndex] : nullptr;
                                     std::fprintf(stderr, "gpu-shadow-blame draw=%zu/%zu instance=%u mesh=%u "
                                             "material=%s alpha=%u doubleSided=%u lod=%u\n", low, draws.size(),
                                             instanceIndex, instance ? instance->meshIndex : InvalidIndex,
-                                            instance && instance->materialIndex < scene.materials.size()
-                                                    ? scene.materials[instance->materialIndex].sourcePath.c_str() : "",
+                                            instance && instance->materialIndex < bake.scene.materials.size()
+                                                    ? bake.scene.materials[instance->materialIndex].sourcePath.c_str() : "",
                                             culprit.alpha != nullptr, culprit.doubleSided, instance ? instance->lodLevel : 0u);
-                                    if (instance != nullptr && instance->meshIndex < scene.meshes.size()) {
+                                    if (instance != nullptr && instance->meshIndex < bake.scene.meshes.size()) {
                                         // The culprit's triangles on the texel's centre ray.
                                         const float size = static_cast<float>(projection.shadowMapSize);
                                         const float scale = -(size - 2.0f) * 0.5f / size;
@@ -5873,7 +6032,7 @@ bool BakeStandaloneLightMap(
                                                 projection.topSlope + projection.bottomSlope);
                                         Vec3 ray{};
                                         NativeSpotRayDirection(projection.side, projection.up, projection.dov, sx, sy, &ray);
-                                        const auto &mesh = scene.meshes[instance->meshIndex];
+                                        const auto &mesh = bake.scene.meshes[instance->meshIndex];
                                         for (std::size_t t = 0u; t + 2u < mesh.indices.size(); t += 3u) {
                                             const Vec3 a = TransformPoint(instance->worldTransform,
                                                     ToVec3(mesh.vertices[mesh.indices[t]].position));
@@ -5899,17 +6058,17 @@ bool BakeStandaloneLightMap(
                                         std::fprintf(stderr, "gpu-shadow-blame receiver=%g,%g,%g near=%g far=%g\n",
                                                 receiver.x, receiver.y, receiver.z, projection.nearZ, projection.farZ);
                                     }
-                                    if (!passes.RenderSpotShadow(draws, sample, diagnostic)) return false;
+                                    if (!passes.RenderSpotShadow(draws, sample, bake.diagnostic)) return false;
                                 }
                             }
                         }
                     }
                     const auto lightStart = std::chrono::steady_clock::now();
-                    if (!passes.Accumulate(sample, diagnostic)) return false;
+                    if (!passes.Accumulate(sample, bake.diagnostic)) return false;
                     lightSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - lightStart).count();
                 }
                 if (sampleIndex + 1u == local.samplePositions.size() && local.samplePositions.size() > 1u &&
-                    !passes.FinishLight({light.color.x, light.color.y, light.color.z}, diagnostic)) {
+                    !passes.FinishLight({light.color.x, light.color.y, light.color.z}, bake.diagnostic)) {
                     return false;
                 }
             }
@@ -5923,7 +6082,7 @@ bool BakeStandaloneLightMap(
         if (std::getenv("FV_LOAD_PROFILE") != nullptr) {
             const auto end = std::chrono::steady_clock::now();
             std::fprintf(stderr, "gpu-bake: global-pass=%.3fs gpu-local=%.3fs shadow-passes=%llu draws=%llu\n",
-                    std::chrono::duration<double>(gpuStart - traceStart).count(),
+                    std::chrono::duration<double>(gpuStart - bake.traceStart).count(),
                     std::chrono::duration<double>(end - gpuStart).count(),
                     static_cast<unsigned long long>(gpuShadowPasses),
                     static_cast<unsigned long long>(gpuShadowDraws));
@@ -5936,63 +6095,91 @@ bool BakeStandaloneLightMap(
                     static_cast<unsigned long long>(skippedSpotSamples));
         }
     }
-    if (bakeCancelled()) {
-        SetDiagnostic(diagnostic, "cancelled");
+    return true;
+}
+
+// The bake's captures, statistics and report; the result handed over.
+static bool FinishBake(BakeRun &bake) {
+    if (bake.Cancelled()) {
+        SetDiagnostic(bake.diagnostic, "cancelled");
         return false;
     }
-    if (accumulationCapture != nullptr) {
-        std::ofstream ambientCapture(std::string(accumulationCapture) +
+    if (bake.accumulationCapture != nullptr) {
+        std::ofstream ambientCapture(std::string(bake.accumulationCapture) +
                                              ".ambient",
                                      std::ios::binary | std::ios::trunc);
         ambientCapture.write(reinterpret_cast<const char *>(
-                                     ambientAccumulationCapture.data()),
+                                     bake.ambientAccumulationCapture.data()),
                              static_cast<std::streamsize>(
-                                     ambientAccumulationCapture.size() *
-                                     sizeof(ambientAccumulationCapture[0])));
-        std::ofstream directionalCapture(std::string(accumulationCapture) +
+                                     bake.ambientAccumulationCapture.size() *
+                                     sizeof(bake.ambientAccumulationCapture[0])));
+        std::ofstream directionalCapture(std::string(bake.accumulationCapture) +
                                                  ".directional",
                                          std::ios::binary | std::ios::trunc);
         directionalCapture.write(
                 reinterpret_cast<const char *>(
-                        directionalAccumulationCapture.data()),
+                        bake.directionalAccumulationCapture.data()),
                 static_cast<std::streamsize>(
-                        directionalAccumulationCapture.size() *
-                        sizeof(directionalAccumulationCapture[0])));
+                        bake.directionalAccumulationCapture.size() *
+                        sizeof(bake.directionalAccumulationCapture[0])));
     }
-    output.statistics.tracedRays = tracedRays.load();
-    output.statistics.blockedRays = blockedRays.load();
-    output.statistics.traceSeconds =
+    bake.output.statistics.tracedRays = bake.tracedRays.load();
+    bake.output.statistics.blockedRays = bake.blockedRays.load();
+    bake.output.statistics.traceSeconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                          traceStart)
+                                          bake.traceStart)
                     .count();
 
-    if (options.passes != nullptr) {
+    if (bake.options.passes != nullptr) {
         // The atlas is still on the GPU: dilate it there.
-        if (!options.passes->Finish(options.gutterTexelCount, &output.rgbaPixels,
-                                    &output.statistics.dilatedTexels, diagnostic)) {
+        if (!bake.options.passes->Finish(bake.options.gutterTexelCount, &bake.output.rgbaPixels,
+                                    &bake.output.statistics.dilatedTexels, bake.diagnostic)) {
             return false;
         }
     } else {
-        DilateFourNeighbours(options.atlasSize, options.gutterTexelCount,
-                             &output.rgbaPixels, &output.statistics.dilatedTexels);
+        DilateFourNeighbours(bake.options.atlasSize, bake.options.gutterTexelCount,
+                             &bake.output.rgbaPixels, &bake.output.statistics.dilatedTexels);
     }
 
     std::ostringstream report;
-    report << "standalone light map atlas=" << options.atlasSize
-           << " samples=" << ambientCount
-           << " receivers=" << output.statistics.receiverTriangles
-           << " occluders=" << output.statistics.occluderTriangles
-           << " covered=" << output.statistics.coveredTexels
-           << " dilated=" << output.statistics.dilatedTexels
-           << " rays=" << output.statistics.tracedRays
-           << " blocked=" << output.statistics.blockedRays
+    report << "standalone light map atlas=" << bake.options.atlasSize
+           << " samples=" << bake.ambientCount
+           << " receivers=" << bake.output.statistics.receiverTriangles
+           << " occluders=" << bake.output.statistics.occluderTriangles
+           << " covered=" << bake.output.statistics.coveredTexels
+           << " dilated=" << bake.output.statistics.dilatedTexels
+           << " rays=" << bake.output.statistics.tracedRays
+           << " blocked=" << bake.output.statistics.blockedRays
            << " raster=" << std::fixed << std::setprecision(3)
-           << output.statistics.rasterSeconds
-           << "s trace=" << output.statistics.traceSeconds
-           << "s shadow=" << options.shadowMapSize << "-r32f-point";
-    SetDiagnostic(diagnostic, report.str());
-    output.backend = "cpu";
-    *result = std::move(output);
+           << bake.output.statistics.rasterSeconds
+           << "s trace=" << bake.output.statistics.traceSeconds
+           << "s shadow=" << bake.options.shadowMapSize << "-r32f-point";
+    SetDiagnostic(bake.diagnostic, report.str());
+    bake.output.backend = "cpu";
+    *bake.result = std::move(bake.output);
+    return true;
+}
+
+bool BakeStandaloneLightMap(
+        const sandbox::PhysicsSandboxRenderScene &scene,
+        const StandaloneLightMapBakeOptions &options,
+        StandaloneLightMapBakeResult *result,
+        std::string *diagnostic) {
+    BakeRun bake{scene, options, result, diagnostic};
+    if (!StartBake(bake)) return false;
+    CullVpackerScene(bake);
+    if (!BoundShadowVolume(bake)) return false;
+    CollectVpackerCells(bake);
+    if (!BuildCasters(bake)) return false;
+    if (!RasterReceivers(bake)) return false;
+    if (!PrepareLightSamples(bake)) return false;
+    BuildCasterBvh(bake);
+    if (!CompareVisibilityOracle(bake)) return false;
+    if (!CaptureShadowMaps(bake)) return false;
+    if (!TraceOnlyInstance(bake)) return false;
+    if (!PrepareLocalLights(bake)) return false;
+    if (!TraceTexels(bake)) return false;
+    if (!FinishBake(bake)) return false;
     return true;
 }
 

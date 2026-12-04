@@ -86,10 +86,10 @@ bool Renderer::BuildCloudLightOccProgram(std::string *error) {
     cloudLightOccProgram_.copyTextureSlot = cloudLightOccProgram_.copyProgram->Uniform("uTexture");
     vk::ImageDesc target;
     target.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-    target.width = target.height = static_cast<std::uint32_t>(cloudLightOccTargetSize_);
+    target.width = target.height = static_cast<std::uint32_t>(cloudLightOcc_.targetSize);
     target.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    cloudLightOccTexture_ = gpu_->CreateTexture(target, "cloud light occlusion");
-    vk::SamplerDesc &occlusion = gpu_->Sampling(cloudLightOccTexture_);
+    cloudLightOcc_.texture = gpu_->CreateTexture(target, "cloud light occlusion");
+    vk::SamplerDesc &occlusion = gpu_->Sampling(cloudLightOcc_.texture);
     occlusion.minFilter = occlusion.magFilter = VK_FILTER_LINEAR;
     occlusion.mipmaps = false;
     occlusion.addressU = occlusion.addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -588,15 +588,15 @@ bool Renderer::BuildProgram(std::string *error) {
     // Only with the specialized race program: the pre-pass selects its
     // outputs by pipeline (FOREVERVIEWER_SPECIALIZE=0 leaves it off).
     // FOREVERVIEWER_DEFERRED=0 leaves it out (measurements).
-    deferredImageSpace_ = (CACHED_GETENV("FOREVERVIEWER_DEFERRED") == nullptr ||
+    deferred_.imageSpace = (CACHED_GETENV("FOREVERVIEWER_DEFERRED") == nullptr ||
                            std::strcmp(CACHED_GETENV("FOREVERVIEWER_DEFERRED"), "0") != 0) &&
             std::any_of(worldProgram_.program->Specializations().begin(), worldProgram_.program->Specializations().end(),
                         [&](const vk::Specialization &s) { return s.offset == worldProgram_.deferredPrepassSlot.offset; });
-    deferredDepthRule_ = {};
-    deferredDepthRule_.program = worldProgram_.program.get();
-    deferredDepthRule_.forced = worldProgram_.deferredPrepassSlot;
-    deferredDepthRule_.forcedValue = 1u;
-    if (deferredImageSpace_ && !worldProgram_.deferredFlipProgram) {
+    deferred_.depthRule = {};
+    deferred_.depthRule.program = worldProgram_.program.get();
+    deferred_.depthRule.forced = worldProgram_.deferredPrepassSlot;
+    deferred_.depthRule.forcedValue = 1u;
+    if (deferred_.imageSpace && !worldProgram_.deferredFlipProgram) {
         // Row-reversing copy (the pre-pass targets are stored bottom row first).
         static const char *const flipFragment = R"glsl(
 #version 330 core
@@ -614,19 +614,19 @@ void main() {
         constexpr std::array<float, 30> quad{{
                 1.0f, -1.0f, 0.0f, 0.0f, 0.0f,   -1.0f, -1.0f, 0.0f, 1.0f, 0.0f,   -1.0f, 1.0f, 0.0f, 1.0f, 1.0f,
                 1.0f, -1.0f, 0.0f, 0.0f, 0.0f,   -1.0f,  1.0f, 0.0f, 1.0f, 1.0f,    1.0f, 1.0f, 0.0f, 0.0f, 1.0f}};
-        deferredQuadBuffer_ = gpu_->CreateBuffer(sizeof(quad), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        deferred_.quadBuffer = gpu_->CreateBuffer(sizeof(quad), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                                                 vk::MemoryUse::Device, quad.data());
-        deferredQuadInput_.Clear();
-        deferredQuadInput_.Binding(0u, gpu_->Handle(deferredQuadBuffer_), 0u, 5u * sizeof(float));
-        deferredQuadInput_.Attribute(0u, 0u, VK_FORMAT_R32G32B32_SFLOAT, 0u);
-        deferredQuadInput_.Attribute(1u, 0u, VK_FORMAT_R32G32_SFLOAT, 3u * sizeof(float));
-        deferredEffects_ = std::make_unique<NativeDeferredEffectsRenderer>(*gpu_,
+        deferred_.quadInput.Clear();
+        deferred_.quadInput.Binding(0u, gpu_->Handle(deferred_.quadBuffer), 0u, 5u * sizeof(float));
+        deferred_.quadInput.Attribute(0u, 0u, VK_FORMAT_R32G32B32_SFLOAT, 0u);
+        deferred_.quadInput.Attribute(1u, 0u, VK_FORMAT_R32G32_SFLOAT, 3u * sizeof(float));
+        deferred_.effects = std::make_unique<NativeDeferredEffectsRenderer>(*gpu_,
                 NativeDeferredOcclusionArithmetic::ShaderDefined, NativeDeferredBlurArithmetic::ShaderDefined);
     }
-    if (deferredImageSpace_ && deferredRandomTexture_ == 0u) {
+    if (deferred_.imageSpace && deferred_.randomTexture == 0u) {
         const auto randomNormals = NativeDeferredRandomNormals(64u, 64u);
-        deferredRandomTexture_ = UploadRgbaTexture(*gpu_, 64u, 64u, randomNormals.data(), false, "deferred random normals");
-        vk::SamplerDesc &sampling = gpu_->Sampling(deferredRandomTexture_);
+        deferred_.randomTexture = UploadRgbaTexture(*gpu_, 64u, 64u, randomNormals.data(), false, "deferred random normals");
+        vk::SamplerDesc &sampling = gpu_->Sampling(deferred_.randomTexture);
         sampling.minFilter = sampling.magFilter = VK_FILTER_NEAREST;
         sampling.addressU = sampling.addressV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
         sampling.mipmaps = false;
@@ -711,10 +711,10 @@ bool Renderer::BuildHemiProgram(std::string *error) {
                          column] = red | (green << 10u) | (blue << 20u);
         }
     }
-    hemiNormalTexture_ = CreateRenderTexture(*gpu_, VK_FORMAT_A2B10G10R10_UNORM_PACK32, NormalSize, NormalSize,
+    hemi_.normalTexture = CreateRenderTexture(*gpu_, VK_FORMAT_A2B10G10R10_UNORM_PACK32, NormalSize, NormalSize,
                                              VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                              "hemisphere normals");
-    gpu_->Upload(hemiNormalTexture_, 0u, 0u, 0u, 0u, NormalSize, NormalSize, normalPixels.data(),
+    gpu_->Upload(hemi_.normalTexture, 0u, 0u, 0u, 0u, NormalSize, NormalSize, normalPixels.data(),
                  normalPixels.size() * sizeof(std::uint32_t));
 
     // UploadScene resizes the generated bitmap for the active texture quality.
@@ -722,11 +722,11 @@ bool Renderer::BuildHemiProgram(std::string *error) {
     // visible at the bottom edge of the active atlas cell: bilinear samples
     // near V=1 blend its highlight with the empty opposite edge instead of
     // clamping the last texel.
-    hemiSpecTexture_ = CreateRenderTexture(*gpu_, VK_FORMAT_R8G8B8A8_UNORM,
-                                           static_cast<std::uint32_t>(hemiSpecTargetSize_),
-                                           static_cast<std::uint32_t>(hemiSpecTargetSize_), VK_FILTER_LINEAR,
+    hemi_.specTexture = CreateRenderTexture(*gpu_, VK_FORMAT_R8G8B8A8_UNORM,
+                                           static_cast<std::uint32_t>(hemi_.specTargetSize),
+                                           static_cast<std::uint32_t>(hemi_.specTargetSize), VK_FILTER_LINEAR,
                                            VK_SAMPLER_ADDRESS_MODE_REPEAT, "hemisphere specular");
-    hemiVertexInput_.Clear();
+    hemi_.vertexInput.Clear();
     return true;
 }
 
@@ -741,7 +741,7 @@ bool Renderer::BuildSkyProgram(std::string *error) {
     skyProgram_.hasColorTextureSlot = skyProgram_.program->Uniform("uHasSkyColorTexture");
     skyProgram_.cloudsMinFallbackSlot = skyProgram_.program->Uniform("uSkyCloudsMin");
     skyProgram_.cloudsMaxFallbackSlot = skyProgram_.program->Uniform("uSkyCloudsMax");
-    skyVertexInput_.Clear();
+    geometry_.skyVertexInput.Clear();
     return true;
 }
 
@@ -755,7 +755,7 @@ bool Renderer::BuildLampReflectionProgram(std::string *error) {
     if (!lampReflectionProgram_.program) return false;
     lampReflectionProgram_.viewProjectionSlot = lampReflectionProgram_.program->Uniform("uViewProjection");
     lampReflectionProgram_.textureSlot = lampReflectionProgram_.program->Uniform("uTexture");
-    vk::VertexInputState &input = lampReflectionVertexInput_;
+    vk::VertexInputState &input = geometry_.lampReflectionVertexInput;
     input.Clear();
     constexpr std::uint32_t stride = 10u * sizeof(float);
     input.Binding(0u, VK_NULL_HANDLE, 0u, stride);
@@ -848,11 +848,11 @@ bool Renderer::BuildShadowProgram(std::string *error) {
     // The five view-dependent PSSM splits retain the group default 1280 square.
     for (std::size_t cascade = 0u; cascade < ShadowCascadeCount; ++cascade) {
         const std::uint32_t shadowSize = cascade == 0u ? baseWorldShadowMapSize_ : 1280u;
-        shadowDepthTextures_[cascade] = CreateRenderTexture(*gpu_, VK_FORMAT_D16_UNORM, shadowSize, shadowSize,
+        shadow_.depthTextures[cascade] = CreateRenderTexture(*gpu_, VK_FORMAT_D16_UNORM, shadowSize, shadowSize,
                                                             VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                                             "shadow cascade");
-        shadowCascadeCleared_[cascade] = false;
-        vk::SamplerDesc &sampling = gpu_->Sampling(shadowDepthTextures_[cascade]);
+        shadow_.cascadeCleared[cascade] = false;
+        vk::SamplerDesc &sampling = gpu_->Sampling(shadow_.depthTextures[cascade]);
         sampling.compare = true;
         sampling.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
     }
@@ -924,15 +924,15 @@ bool Renderer::BuildVehicleShadowProgram(std::string *error) {
     vehicleShadowPrograms_.receiverClipVolumeSlot = vehicleShadowPrograms_.receiverProgram->Uniform("uClipVolume");
 
     constexpr std::uint32_t Size = NativeDirectionalVehicleShadowTextureSize;
-    vehicleShadowVertexInput_.Clear();
-    for (vk::TextureId &texture : vehicleShadowTextures_) {
+    vehicleShadow_.vertexInput.Clear();
+    for (vk::TextureId &texture : vehicleShadow_.textures) {
         texture = CreateRenderTexture(*gpu_, VK_FORMAT_R8G8B8A8_UNORM, Size, Size, VK_FILTER_LINEAR,
                                       VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, "vehicle shadow");
     }
-    vehicleShadowScratchTexture_ = CreateRenderTexture(*gpu_, VK_FORMAT_R8G8B8A8_UNORM, Size, Size,
+    vehicleShadow_.scratchTexture = CreateRenderTexture(*gpu_, VK_FORMAT_R8G8B8A8_UNORM, Size, Size,
                                                        VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                                        "vehicle shadow scratch");
-    vehicleShadowDepthTexture_ = CreateRenderTexture(*gpu_, VK_FORMAT_D16_UNORM, Size, Size, VK_FILTER_NEAREST,
+    vehicleShadow_.depthTexture = CreateRenderTexture(*gpu_, VK_FORMAT_D16_UNORM, Size, Size, VK_FILTER_NEAREST,
                                                      VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, "vehicle shadow depth");
     std::array<std::uint8_t,
                NativeDirectionalVehicleShadowTextureSize * 4u> ramp{};
@@ -950,12 +950,12 @@ bool Renderer::BuildVehicleShadowProgram(std::string *error) {
     rampDesc.format = VK_FORMAT_R8G8B8A8_UNORM;
     rampDesc.width = NativeDirectionalVehicleShadowTextureSize;
     rampDesc.height = 1u;
-    vehicleShadowDistanceRampTexture_ = gpu_->CreateTexture(rampDesc, "vehicle shadow distance ramp");
-    vk::SamplerDesc &rampSampling = gpu_->Sampling(vehicleShadowDistanceRampTexture_);
+    vehicleShadow_.distanceRampTexture = gpu_->CreateTexture(rampDesc, "vehicle shadow distance ramp");
+    vk::SamplerDesc &rampSampling = gpu_->Sampling(vehicleShadow_.distanceRampTexture);
     rampSampling.minFilter = rampSampling.magFilter = VK_FILTER_LINEAR;
     rampSampling.mipmaps = false;
     rampSampling.addressU = rampSampling.addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    gpu_->Upload(vehicleShadowDistanceRampTexture_, 0u, 0u, 0u, 0u, NativeDirectionalVehicleShadowTextureSize, 1u,
+    gpu_->Upload(vehicleShadow_.distanceRampTexture, 0u, 0u, 0u, 0u, NativeDirectionalVehicleShadowTextureSize, 1u,
                  ramp.data(), ramp.size());
     return true;
 }
@@ -1005,12 +1005,12 @@ bool Renderer::BuildVehicleFlareProgram(std::string *error) {
              1.0f,  1.0f, 1.0f, 0.0f,
             -1.0f,  1.0f, 0.0f, 0.0f,
     }};
-    vehicleFlareVertexBuffer_ = gpu_->CreateBuffer(sizeof(vertices), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+    vehicleFlare_.vertexBuffer = gpu_->CreateBuffer(sizeof(vertices), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
                                                   vk::MemoryUse::Device, vertices.data());
-    vehicleFlareVertexInput_.Clear();
-    vehicleFlareVertexInput_.Binding(0u, gpu_->Handle(vehicleFlareVertexBuffer_), 0u, 4u * sizeof(float));
-    vehicleFlareVertexInput_.Attribute(0u, 0u, VK_FORMAT_R32G32_SFLOAT, 0u);
-    vehicleFlareVertexInput_.Attribute(1u, 0u, VK_FORMAT_R32G32_SFLOAT, 2u * sizeof(float));
+    vehicleFlare_.vertexInput.Clear();
+    vehicleFlare_.vertexInput.Binding(0u, gpu_->Handle(vehicleFlare_.vertexBuffer), 0u, 4u * sizeof(float));
+    vehicleFlare_.vertexInput.Attribute(0u, 0u, VK_FORMAT_R32G32_SFLOAT, 0u);
+    vehicleFlare_.vertexInput.Attribute(1u, 0u, VK_FORMAT_R32G32_SFLOAT, 2u * sizeof(float));
 
     vehicleFlareProgram_.occlusionProgram = BuildGlslProgram(*gpu_, VehicleFlareOcclusionVertexShader,
                                                      VehicleFlareOcclusionFragmentShader, "vehicle flare occlusion",
@@ -1019,7 +1019,7 @@ bool Renderer::BuildVehicleFlareProgram(std::string *error) {
     vehicleFlareProgram_.occlusionViewProjectionSlot = vehicleFlareProgram_.occlusionProgram->Uniform("uViewProjection");
     vehicleFlareProgram_.occlusionPositionSlot = vehicleFlareProgram_.occlusionProgram->Uniform("uPosition");
     vehicleFlareProgram_.occlusionInverseViewportSlot = vehicleFlareProgram_.occlusionProgram->Uniform("uInverseViewport");
-    vehicleFlareOcclusionVertexInput_.Clear();
+    vehicleFlare_.occlusionVertexInput.Clear();
     return true;
 }
 
@@ -1062,13 +1062,13 @@ bool Renderer::BuildPostProgram(std::string *error) {
     vk::ProgramSources resolve;
     resolve.name = "water resolve";
     resolve.compute = NativeWaterResolveShader();
-    waterResolve_ = std::make_unique<NativeWaterResolveProgram>();
-    waterResolve_->program = vk::Program::Build(gpu_->GetDevice(), resolve, error);
-    if (!waterResolve_->program) return false;
-    waterResolve_->samples = waterResolve_->program->Uniform("uSamples");
-    waterResolve_->source = waterResolve_->program->Sampler("uSource");
-    waterResolve_->destination = waterResolve_->program->StorageImage("uDestination");
-    waterSupportedSamples_ = NativeWaterSupportedSamples(gpu_->GetDevice());
+    water_.resolve = std::make_unique<NativeWaterResolveProgram>();
+    water_.resolve->program = vk::Program::Build(gpu_->GetDevice(), resolve, error);
+    if (!water_.resolve->program) return false;
+    water_.resolve->samples = water_.resolve->program->Uniform("uSamples");
+    water_.resolve->source = water_.resolve->program->Sampler("uSource");
+    water_.resolve->destination = water_.resolve->program->StorageImage("uDestination");
+    water_.supportedSamples = NativeWaterSupportedSamples(gpu_->GetDevice());
     return true;
 }
 

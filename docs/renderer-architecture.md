@@ -13,6 +13,21 @@ are spread over one file per subsystem, and two methods drive everything:
 `renderer_internals.h` makes Renderer's nested types complete; every file
 that implements Renderer methods includes it.
 
+Renderer's state is grouped by what owns it:
+
+- Each GPU program and the uniform slots and bindings its draws set is one
+  struct of `draw/programs.h` (`WorldProgram`, `SkyProgram`,
+  `ShadowPrograms`, `PostProgram`...), held as `worldProgram_`,
+  `skyProgram_` and so on.
+- Each subsystem's state is a nested struct of Renderer: `shadow_`,
+  `vehicleParticle_`, `lightFromMap_`, `hud_`, `water_`, `vdep_`,
+  `deferred_`, `resident_`, `materials_` (per material tables, with
+  `TexturesOf` for a material's textures), `mood_` (the mood's lighting),
+  `options_` (the display settings from the system config), `geometry_`,
+  `lists_` (the classified scene lists), `targets_` (the frame's render
+  targets), `clock_` (the race and presentation clocks), `host_` (window
+  or headless target) and others beside them in `renderer.h`.
+
 ## A frame
 
 `Draw` builds the frame's state, then runs the stages in order (each name is
@@ -55,12 +70,19 @@ also the stage's mark in the draw profile, `FOREVERVIEWER_DRAW_PROFILE`):
 ### Drawing an instance
 
 `DrawInstance` (`draw/instance_draw.cpp`) sets an instance's material
-program, textures and dynamic values and draws its mesh. Instances draw in
-windows: `DrawInstancesAfter` cuts a list into chunks the draw workers
-record, replaying each instance's captured packet with this frame's values
-where it can. The main opaque list draws from resident windows
+program, textures and dynamic values and draws its mesh. Its local lights
+are `SetInstanceLights`, its samplers `SetInstanceSamplers`; the texture
+units it binds are a `TextureUnitBindings` (`draw/texture_unit_bindings.h`).
+Instances draw in windows: `DrawInstancesAfter` cuts a list into chunks the
+draw workers record, replaying each instance's captured packet with this
+frame's values where it can.
+
+The main opaque list draws from resident windows
 (`renderer_resident_window.cpp`): recorded once, drawn each frame with GPU
-visibility tests.
+visibility tests. `DrawResidentWindow` runs its steps over a
+`ResidentWindowRun` (`renderer_resident_window.h`: what the window draws and
+what its steps share): start, reset recordings, check verification, record
+ranges, verify, prepare range commands, draw bundles, draw ranges, profile.
 
 ## Scene upload
 
@@ -77,7 +99,10 @@ which carries the request and what the stages share:
    `scene/material_textures.cpp`.
 4. `UploadSceneLightMap` (`scene/lightmap_upload.cpp`): the installed light
    map, else one baked by the standalone baker (`standalone_lightmap_baker.cpp`
-   and `lightmap/`).
+   and `lightmap/`). `BakeStandaloneLightMap` runs its stages over a
+   `BakeRun`: cull the VPacker scene, bound the shadow volume, build the
+   casters, raster the receivers, prepare the light samples and local
+   lights, trace the texels (on the GPU through `LightMapBakePasses`).
 5. Texture filtering, static light interactions, vertex prelight
    (`scene/prelight.cpp`) and pipeline prewarm.
 
@@ -86,7 +111,10 @@ which carries the request and what the stages share:
 The GLSL programs are files in `shaders/`, embedded at build time (the
 `fv_embedded_shaders` list in `CMakeLists.txt`, one generated header each).
 `world.vert`/`world.frag` draw the world, vehicles and clouds; the others
-are single-purpose passes. Programs are built in `draw/programs.cpp`.
+are single-purpose passes. `world.frag` lists its pieces
+(`shaders/world/*.glsl`, by material family) as `#pragma fv_include` lines
+that the embedding replaces by their text. Programs are built in
+`draw/programs.cpp`.
 
 ## Making changes
 
@@ -103,4 +131,6 @@ are single-purpose passes. Programs are built in `draw/programs.cpp`.
 
 Every change to the renderer can be checked frame by frame: the module
 probe renders a map at a time and writes its frame
-(`forevertas-render-module-probe`, see `module-tests.md`).
+(`forevertas-render-module-probe`, see `module-tests.md`). A change to the
+baker can be checked by baking a map into an empty light-map cache and
+comparing the entry with the one made before.

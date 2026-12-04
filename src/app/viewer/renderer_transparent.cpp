@@ -198,16 +198,16 @@ namespace sandbox = forevervalidator::experimental;
 void Renderer::DrawTransparent(TransparentFrame &frame) {
     const FrameContext &context = frame.context;
     vk::DrawState &ds = MainState();
-    drawFrameLists_.windowInstances.clear();
-    for (const sandbox::PhysicsSandboxRenderInstance *instance : drawFrameLists_.transparent) {
-        if (mainRealSelected_[instance - scene_->instances.data()]) continue;
+    lists_.drawFrameLists.windowInstances.clear();
+    for (const sandbox::PhysicsSandboxRenderInstance *instance : lists_.drawFrameLists.transparent) {
+        if (lists_.mainRealSelected[instance - scene_->instances.data()]) continue;
         if (const auto *binding = NativeWorldBinding(*instance)) {
             if (binding->delayedBuffer != NativeWorldMainDelayedBuffer::Distance424) continue;
         }
         // CellCullAndRenderObjects rejects physical providers before +424
         // enqueue. Keep legacy sort inputs and all other passes unchanged.
         if (MainWorldPlaneRejected(frame.culling, context, *instance)) continue;
-        drawFrameLists_.windowInstances.push_back(instance);
+        lists_.drawFrameLists.windowInstances.push_back(instance);
     }
     // As a resident window of the scene's classified list, drawn in this
     // frame's order: each recorded draw a run of its own, drawn alone where
@@ -222,34 +222,34 @@ void Renderer::DrawTransparent(TransparentFrame &frame) {
         const char *value = std::getenv("FOREVERVIEWER_RESIDENT_TRANSPARENT");
         return value != nullptr && std::strcmp(value, "0") != 0;
     }();
-    if (residentTransparent && residentSorted_.commands && !drawFrameLists_.windowInstances.empty()) {
-        ResidentAdditive &window = residentSorted_;
-        std::vector<std::uint32_t> &masterIndex = sortedMasterIndex_;
-        const std::uint64_t key = reinterpret_cast<std::uint64_t>(scene_.get()) ^ classifiedGeneration_ << 1u;
+    if (residentTransparent && resident_.sorted.commands && !lists_.drawFrameLists.windowInstances.empty()) {
+        ResidentAdditive &window = resident_.sorted;
+        std::vector<std::uint32_t> &masterIndex = resident_.sortedMasterIndex;
+        const std::uint64_t key = reinterpret_cast<std::uint64_t>(scene_.get()) ^ lists_.classifiedGeneration << 1u;
         if (window.masterKey != key || masterIndex.size() != scene_->instances.size()) {
             window.masterKey = key;
             ++window.masterVersion;
             window.master.clear();
             masterIndex.assign(scene_->instances.size(), ~0u);
-            for (const auto *instance : classifiedLists_.transparent) {
+            for (const auto *instance : lists_.classifiedLists.transparent) {
                 std::uint32_t &at = masterIndex[instance - scene_->instances.data()];
                 if (at != ~0u || NativeWorldBinding(*instance) != nullptr || MainRealKey(*instance)) continue;
                 at = static_cast<std::uint32_t>(window.master.size());
                 window.master.push_back(instance);
             }
         }
-        std::vector<std::uint32_t> &order = sortedOrder_;
+        std::vector<std::uint32_t> &order = resident_.sortedOrder;
         order.clear();
         bool byCode = false;
-        for (const auto *instance : drawFrameLists_.windowInstances) {
+        for (const auto *instance : lists_.drawFrameLists.windowInstances) {
             const std::uint32_t at = masterIndex[instance - scene_->instances.data()];
             byCode = byCode || at == ~0u;
             order.push_back(at);
         }
         if (byCode) {
-            DrawInstances(context, drawFrameLists_.windowInstances);
+            DrawInstances(context, lists_.drawFrameLists.windowInstances);
         } else {
-            std::vector<std::uint8_t> &drawn = sortedDrawn_;
+            std::vector<std::uint8_t> &drawn = resident_.sortedDrawn;
             drawn.assign(window.master.size(), 0u);
             for (const std::uint32_t at : order) drawn[at] = 1u;
             const auto visible = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
@@ -260,12 +260,12 @@ void Renderer::DrawTransparent(TransparentFrame &frame) {
                              [](const sandbox::PhysicsSandboxRenderInstance &) { return false; }, false, nullptr, nullptr, nullptr, &order);
         }
     } else {
-        DrawInstances(context, drawFrameLists_.windowInstances);
+        DrawInstances(context, lists_.drawFrameLists.windowInstances);
     }
     context.pass.localVehicleCamera = true;
     for (const sandbox::PhysicsSandboxRenderInstance *instance :
-         drawFrameLists_.vehicleDistance) {
-        if (mainRealSelected_[instance - scene_->instances.data()]) continue;
+         lists_.drawFrameLists.vehicleDistance) {
+        if (lists_.mainRealSelected[instance - scene_->instances.data()]) continue;
         DrawInstance(*instance, MainState(), context);
     }
     context.pass.localVehicleCamera = false;
@@ -277,7 +277,7 @@ void Renderer::DrawTransparent(TransparentFrame &frame) {
     // those not bound to the world's queues.
     const auto drawResidentList = [&](ResidentAdditive &window,
                                       const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &list) {
-        const std::uint64_t key = reinterpret_cast<std::uint64_t>(scene_.get()) ^ classifiedGeneration_ << 1u;
+        const std::uint64_t key = reinterpret_cast<std::uint64_t>(scene_.get()) ^ lists_.classifiedGeneration << 1u;
         if (window.masterKey != key) {
             window.masterKey = key;
             ++window.masterVersion;
@@ -290,24 +290,24 @@ void Renderer::DrawTransparent(TransparentFrame &frame) {
         DrawResidentMain(frame.residentFrame, window.window, MainState(), window.masterVersion, window.commands.get(), false, window.master, all, all,
                          [](const sandbox::PhysicsSandboxRenderInstance &) { return false; }, false, nullptr, nullptr, nullptr);
     };
-    drawResidentList(residentAdditive_, classifiedLists_.additive);
+    drawResidentList(resident_.additive, lists_.classifiedLists.additive);
     context.pass.localVehicleCamera = true;
     for (const sandbox::PhysicsSandboxRenderInstance *instance :
-         drawFrameLists_.vehicleAdditive) {
+         lists_.drawFrameLists.vehicleAdditive) {
         if (NativeWorldBinding(*instance) != nullptr) continue;
         DrawInstance(*instance, MainState(), context);
     }
     context.pass.localVehicleCamera = false;
     ds.BlendFunc(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE);
-    drawFrameLists_.windowInstances.clear();
+    lists_.drawFrameLists.windowInstances.clear();
     for (const sandbox::PhysicsSandboxRenderInstance *instance :
-         classifiedLists_.alphaAdditive) {
-        if (NativeWorldBinding(*instance) == nullptr) drawFrameLists_.windowInstances.push_back(instance);
+         lists_.classifiedLists.alphaAdditive) {
+        if (NativeWorldBinding(*instance) == nullptr) lists_.drawFrameLists.windowInstances.push_back(instance);
     }
-    DrawInstances(context, drawFrameLists_.windowInstances);
+    DrawInstances(context, lists_.drawFrameLists.windowInstances);
     context.pass.localVehicleCamera = true;
     for (const sandbox::PhysicsSandboxRenderInstance *instance :
-         drawFrameLists_.vehicleAlphaAdditive) {
+         lists_.drawFrameLists.vehicleAlphaAdditive) {
         if (NativeWorldBinding(*instance) != nullptr) continue;
         DrawInstance(*instance, MainState(), context);
     }

@@ -193,7 +193,7 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         if (retained) {
             auto owner = retained.Enter();
             auto *shader = retained.Shader();
-            materialNativeShaders_[materialIndex] = shader;
+            materials_.nativeShaders[materialIndex] = shader;
             for (const auto &bitmap : material.bitmaps) {
                 if (!bitmap.waterFrustum || !bitmap.shaderTextureApplyIndex) continue;
                 auto *address = shader->GetBitmapAdrToRenderFromId(*bitmap.shaderTextureApplyIndex);
@@ -202,9 +202,9 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
                         address->SamplerName() != CMwId::CreateFromLocalName(bitmap.samplerName.c_str()) ||
                         dynamic_cast<CPlugBitmapRenderWater *>(native->RenderPayload()) == nullptr) continue;
                 if (bitmap.samplerName == "Reflect" || bitmap.samplerName == "RenderEnv")
-                    materialNativeWaterTargets_[materialIndex][0] = native;
+                    materials_.nativeWaterTargets[materialIndex][0] = native;
                 else if (bitmap.samplerName == "Refrac")
-                    materialNativeWaterTargets_[materialIndex][1] = native;
+                    materials_.nativeWaterTargets[materialIndex][1] = native;
             }
         }
     }
@@ -213,7 +213,7 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
             [](const auto &bitmap) { return bitmap.shaderTextureApplyIndex == 0u; });
     materials.shadowBitmap = shadowSampler != material.bitmaps.end() ? &*shadowSampler : nullptr;
     materials.shadowTextureIndex = -1;
-    materialUsesVisualProjection_[materialIndex] =
+    materials_.usesVisualProjection[materialIndex] =
             NativeMaterialUsesVisualProjection(material, materials.upload.systemDisplay.shaderQuality);
     materials.outputAlphaEligibility.reset();
     auto cloudBitmap = std::find_if(material.bitmaps.begin(), material.bitmaps.end(),
@@ -229,7 +229,7 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
                     cloudBitmap->samplerName, function.decoded,
                     function.signalFlags, function.inputId);
             if (action == NativeShaderUvSelectionAction::Ignore) return;
-            materialCloudUvFunctions_[materialIndex].reset();
+            materials_.cloudUvFunctions[materialIndex].reset();
             if (action == NativeShaderUvSelectionAction::Invalidate) return;
             sandbox::PhysicsSandboxShaderUvFunction selected;
             selected.hasLayerBinding = true;
@@ -247,7 +247,7 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
                         materialIndex, selected.selectedPath.c_str(),
                         selected.period, selected.scale[0], selected.scale[1]);
             }
-            materialCloudUvFunctions_[materialIndex] = std::move(selected);
+            materials_.cloudUvFunctions[materialIndex] = std::move(selected);
         };
         for (const auto &function : material.shaderUvFunctions) {
             const auto replacement = materials.remappedUvFunctions.find(function.sourcePath);
@@ -258,10 +258,10 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
             }
         }
     }
-    if (const auto &selected = materialCloudUvFunctions_[materialIndex]) {
+    if (const auto &selected = materials_.cloudUvFunctions[materialIndex]) {
         // CMotionShader::InstallNewMotionOnShader (00570349) eagerly
         // evaluates once, then scheme 10 owns subsequent updates.
-        materialCloudUvCaches_[materialIndex].Install(
+        materials_.cloudUvCaches[materialIndex].Install(
                 {selected->base, selected->velocity, selected->scale,
                  selected->period, selected->signalFlags},
                 shaderFunctionAdapterTimeMs_);
@@ -327,7 +327,7 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
                 std::string::npos ||
         material.modelPath.find("StadiumCarSkin.Material") !=
                 std::string::npos) {
-        materialUsesVehicleSkin_[materialIndex] = true;
+        materials_.usesVehicleSkin[materialIndex] = true;
     }
     for (const auto &bitmap : material.bitmaps) {
         std::string imagePath = bitmap.imageSourcePath;
@@ -336,7 +336,7 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
                            return static_cast<char>(std::tolower(value));
                        });
         if (imagePath.find("stadiumcarskin.dds") != std::string::npos) {
-            materialUsesVehicleSkin_[materialIndex] = true;
+            materials_.usesVehicleSkin[materialIndex] = true;
         }
         const int priority = SamplerPriority(bitmap.samplerName);
         if (shadowSkirt == nullptr && bitmap.samplerName.empty() &&
@@ -420,8 +420,8 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
             fogBitmap.imageSourcePath = bitmap.waterFogImageSourcePath;
             fogBitmap.archivedFlags4c = bitmap.waterFogBitmapFlags4c;
             fogBitmap.archivedFlags50 = bitmap.waterFogBitmapFlags50;
-            materialWaterFogTextureIndices_[materialIndex] =
-                    UploadMaterialBitmap(materials, fogBitmap, false, textureMipSkipCount_, true);
+            materials_.waterFogTextureIndices[materialIndex] =
+                    UploadMaterialBitmap(materials, fogBitmap, false, options_.textureMipSkipCount, true);
         }
         if (bitmap.samplerName == "Stripe") stripe = &bitmap;
         if (bitmap.samplerName == "Soil") soil = &bitmap;
@@ -429,7 +429,7 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         if (bitmap.samplerName == "Occlusion") occlusion = &bitmap;
         if (bitmap.samplerName == "PreLightGen") {
             preLight = &bitmap;
-            materialHasPreLightGen_[materialIndex] = true;
+            materials_.hasPreLightGen[materialIndex] = true;
         }
         if (bitmap.samplerName == "Mask") mask = &bitmap;
         if (bitmap.samplerName == "DirtMarks") dirt = &bitmap;
@@ -464,24 +464,24 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
             bitmap.fileGenKind && *bitmap.fileGenKind == 0x0eu) {
             specularLut = &bitmap;
         }
-        materialReflectionStrengths_[materialIndex] = std::max(
-                materialReflectionStrengths_[materialIndex],
+        materials_.reflectionStrengths[materialIndex] = std::max(
+                materials_.reflectionStrengths[materialIndex],
                 EnvironmentSamplerStrength(bitmap.samplerName));
     }
     if (color != nullptr)
-        materialTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *color, true, textureMipSkipCount_,
+        materials_.textureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *color, true, options_.textureMipSkipCount,
                 materials.vehicleParticleMaterials[materialIndex]);
     if (normal != nullptr)
-        materialNormalTextureIndices_[materialIndex] =
-                UploadMaterialBitmap(materials, *normal, false, textureMipSkipCount_);
+        materials_.normalTextureIndices[materialIndex] =
+                UploadMaterialBitmap(materials, *normal, false, options_.textureMipSkipCount);
     if (specular != nullptr)
-        materialSpecularTextureIndices_[materialIndex] =
-                UploadMaterialBitmap(materials, *specular, false, textureMipSkipCount_);
+        materials_.specularTextureIndices[materialIndex] =
+                UploadMaterialBitmap(materials, *specular, false, options_.textureMipSkipCount);
     if (specularLut != nullptr) {
-        materialSpecularTextureIndices_[materialIndex] =
+        materials_.specularTextureIndices[materialIndex] =
                 UploadGeneratedSpecularLut(materials, *specularLut);
-        if (materialSpecularTextureIndices_[materialIndex] >= 0 &&
+        if (materials_.specularTextureIndices[materialIndex] >= 0 &&
             specularLut->archivedFlags54 &&
             NativeGeneratedSpecularSamplerSupported(specularLut->fileGenIntegerParameters[0],
                     specularLut->archivedFlags4c, specularLut->archivedFlags50,
@@ -495,18 +495,18 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
             float maximum = 1.0f;
             const bool anisotropy = gpu_->GetDevice().Capabilities().samplerAnisotropy;
             if (anisotropy) maximum = gpu_->GetDevice().Capabilities().maxAnisotropy;
-            materialGeneratedSpecularSamplers_[materialIndex] = SharedWorldSampler(state,
-                    anisotropy, static_cast<float>(anisotropicSampleCount_), maximum);
+            materials_.generatedSpecularSamplers[materialIndex] = SharedWorldSampler(state,
+                    anisotropy, static_cast<float>(options_.anisotropicSampleCount), maximum);
         }
     }
     if (selfIllum != nullptr)
-        materialSelfIllumTextureIndices_[materialIndex] =
-                UploadMaterialBitmap(materials, *selfIllum, true, textureMipSkipCount_);
+        materials_.selfIllumTextureIndices[materialIndex] =
+                UploadMaterialBitmap(materials, *selfIllum, true, options_.textureMipSkipCount);
     if (lighting != nullptr)
-        materialLightingTextureIndices_[materialIndex] =
+        materials_.lightingTextureIndices[materialIndex] =
                 UploadMaterialBitmap(materials, *lighting, false,
                              (lighting->archivedFlags50 & 1u) != 0u
-                                     ? textureMipSkipCount_
+                                     ? options_.textureMipSkipCount
                                      : 0u);
     if (fresnel != nullptr) {
         // Water and Bay sample Fresnel with a procedural eye/normal dot, not an
@@ -525,8 +525,8 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         const std::int32_t fresnelIndex = UploadMaterialBitmap(materials, 
                 *fresnel, false,
                 (fresnel->archivedFlags50 & 1u) != 0u
-                        ? textureMipSkipCount_ : 0u, material.water || nativeBayFresnel);
-        materialFresnelTextureIndices_[materialIndex] = fresnelIndex;
+                        ? options_.textureMipSkipCount : 0u, material.water || nativeBayFresnel);
+        materials_.fresnelTextureIndices[materialIndex] = fresnelIndex;
         if (fresnelIndex >= 0 &&
             static_cast<std::size_t>(fresnelIndex) < textures_.size()) {
             // Live CarSkinMultiSpecPC3 stage 5 binds EnvFresnelPC3 with
@@ -552,8 +552,8 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         float maximum = 1.0f;
         const bool anisotropy = gpu_->GetDevice().Capabilities().samplerAnisotropy;
         if (anisotropy) maximum = gpu_->GetDevice().Capabilities().maxAnisotropy;
-        materialEnvironmentCubeSamplers_[materialIndex] = SharedWorldSampler(state,
-                anisotropy, static_cast<float>(anisotropicSampleCount_), maximum);
+        materials_.environmentCubeSamplers[materialIndex] = SharedWorldSampler(state,
+                anisotropy, static_cast<float>(options_.anisotropicSampleCount), maximum);
     }
     if (reflection != nullptr) {
         // Recognize the default environment sampler's packed reflection-UV
@@ -564,91 +564,91 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         if (!reflection->generatedUv ||
             *reflection->generatedUv !=
                     DefaultEnvironmentCubeUv) {
-            materialReflectionTextureIndices_[materialIndex] =
+            materials_.reflectionTextureIndices[materialIndex] =
                     UploadCubeBitmap(materials, *reflection);
         }
     }
     if (specularCube != nullptr) {
-        materialReflectionTextureIndices_[materialIndex] =
+        materials_.reflectionTextureIndices[materialIndex] =
                 UploadGeneratedSpecularCube(materials, *specularCube);
         // The draw binds the cube for reflective materials only;
         // TDiffG_SelfI CSpecL names its generated lobe "Specular",
         // which no strength rule matches.
-        materialReflectionStrengths_[materialIndex] = std::max(
-                materialReflectionStrengths_[materialIndex], EnvironmentSamplerStrength("SpecularCubeL"));
+        materials_.reflectionStrengths[materialIndex] = std::max(
+                materials_.reflectionStrengths[materialIndex], EnvironmentSamplerStrength("SpecularCubeL"));
     }
     if (rearLightSpecularCube != nullptr)
-        materialReflectionTextureIndices_[materialIndex] =
+        materials_.reflectionTextureIndices[materialIndex] =
                 UploadGeneratedSpecularCube(materials, *rearLightSpecularCube);
     if (paraSphere != nullptr)
-        materialParaSphereTextureIndices_[materialIndex] =
+        materials_.paraSphereTextureIndices[materialIndex] =
                 UploadCubeBitmap(materials, *paraSphere);
     if (cubeInvHemi != nullptr)
-        materialCubeInvHemiTextureIndices_[materialIndex] =
+        materials_.cubeInvHemiTextureIndices[materialIndex] =
                 UploadGeneratedCubeInvHemi(materials, *cubeInvHemi);
     if (normalizationCube != nullptr)
-        materialNormalizationCubeTextureIndices_[materialIndex] =
+        materials_.normalizationCubeTextureIndices[materialIndex] =
                 UploadGeneratedNormalizationCube(materials, *normalizationCube);
     if (blend2 != nullptr)
-        materialBlend2TextureIndices_[materialIndex] =
-                UploadMaterialBitmap(materials, *blend2, true, textureMipSkipCount_);
+        materials_.blend2TextureIndices[materialIndex] =
+                UploadMaterialBitmap(materials, *blend2, true, options_.textureMipSkipCount);
     if (blendMask != nullptr)
-        materialBlendMaskTextureIndices_[materialIndex] =
-                UploadMaterialBitmap(materials, *blendMask, false, textureMipSkipCount_);
+        materials_.blendMaskTextureIndices[materialIndex] =
+                UploadMaterialBitmap(materials, *blendMask, false, options_.textureMipSkipCount);
     if (stripe != nullptr)
-        materialStripeTextureIndices_[materialIndex] =
-                UploadMaterialBitmap(materials, *stripe, false, textureMipSkipCount_);
+        materials_.stripeTextureIndices[materialIndex] =
+                UploadMaterialBitmap(materials, *stripe, false, options_.textureMipSkipCount);
     if (blend3 != nullptr)
-        materialStripeTextureIndices_[materialIndex] =
-                UploadMaterialBitmap(materials, *blend3, true, textureMipSkipCount_);
+        materials_.stripeTextureIndices[materialIndex] =
+                UploadMaterialBitmap(materials, *blend3, true, options_.textureMipSkipCount);
     if (occlusion != nullptr)
-        materialOcclusionTextureIndices_[materialIndex] =
-                UploadMaterialBitmap(materials, *occlusion, false, textureMipSkipCount_);
+        materials_.occlusionTextureIndices[materialIndex] =
+                UploadMaterialBitmap(materials, *occlusion, false, options_.textureMipSkipCount);
     if (preLight != nullptr) {
-        materialPreLightTextureIndices_[materialIndex] =
+        materials_.preLightTextureIndices[materialIndex] =
                 UploadMaterialBitmap(materials, *preLight, false, 0u);
-        materialPreLightUvIndices_[materialIndex] = static_cast<std::int32_t>(
+        materials_.preLightUvIndices[materialIndex] = static_cast<std::int32_t>(
                 preLight->textureCoordinateIndex.value_or(0u));
     }
     if (mask != nullptr)
-        materialMaskTextureIndices_[materialIndex] =
-                UploadMaterialBitmap(materials, *mask, false, textureMipSkipCount_);
+        materials_.maskTextureIndices[materialIndex] =
+                UploadMaterialBitmap(materials, *mask, false, options_.textureMipSkipCount);
     if (dirt != nullptr)
-        materialDirtTextureIndices_[materialIndex] =
-                UploadMaterialBitmap(materials, *dirt, true, textureMipSkipCount_);
+        materials_.dirtTextureIndices[materialIndex] =
+                UploadMaterialBitmap(materials, *dirt, true, options_.textureMipSkipCount);
     if (translucent != nullptr)
-        materialTranslucentTextureIndices_[materialIndex] =
-                UploadMaterialBitmap(materials, *translucent, true, textureMipSkipCount_);
+        materials_.translucentTextureIndices[materialIndex] =
+                UploadMaterialBitmap(materials, *translucent, true, options_.textureMipSkipCount);
     if (transluRgb != nullptr)
-        materialTranslucentTextureIndices_[materialIndex] =
-                UploadMaterialBitmap(materials, *transluRgb, true, textureMipSkipCount_);
+        materials_.translucentTextureIndices[materialIndex] =
+                UploadMaterialBitmap(materials, *transluRgb, true, options_.textureMipSkipCount);
     if (skyHorizon != nullptr) {
         // Native SkyDayPC2 retains the packed 128x32 DXT5 resource at
         // mip 1 (64x16), independently of the launcher's global
         // three-mip texture-quality reduction.
-        materialSkyHorizonTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
+        materials_.skyHorizonTextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
                 *skyHorizon, true,
-                std::min(textureMipSkipCount_, 1u));
+                std::min(options_.textureMipSkipCount, 1u));
     }
     if (skyGradient != nullptr) {
         if (skyGradient->textureCoordinateTransform) {
-            materialSkyGradientTransforms_[materialIndex] =
+            materials_.skyGradientTransforms[materialIndex] =
                     *skyGradient->textureCoordinateTransform;
         }
     }
     if (blend2 != nullptr && blendMask != nullptr && stripe != nullptr &&
         fresnel != nullptr) {
         if (lighting != nullptr) {
-            materialModes_[materialIndex] = 1;
+            materials_.modes[materialIndex] = 1;
         } else if (occlusion != nullptr && preLight != nullptr) {
-            materialModes_[materialIndex] = 3;
+            materials_.modes[materialIndex] = 3;
         } else if (preLight != nullptr) {
-            materialModes_[materialIndex] = 2;
+            materials_.modes[materialIndex] = 2;
         }
     }
     if (color != nullptr && color->samplerName == "Advert" &&
         mask != nullptr) {
-        materialModes_[materialIndex] = 4;
+        materials_.modes[materialIndex] = 4;
     }
     const bool exactIceProgram = std::any_of(
             material.shaderPasses.begin(), material.shaderPasses.end(),
@@ -663,15 +663,15 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
     if (exactIceProgram && fresnel != nullptr) {
         const auto *iceDiffuse = iceGrass != nullptr ? iceGrass : color;
         if (iceDiffuse != nullptr) {
-            materialTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                    *iceDiffuse, true, textureMipSkipCount_);
+            materials_.textureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                    *iceDiffuse, true, options_.textureMipSkipCount);
             if (iceBorders != nullptr) {
-                materialBlend2TextureIndices_[materialIndex] =
+                materials_.blend2TextureIndices[materialIndex] =
                         UploadMaterialBitmap(materials, *iceBorders, true,
-                                     textureMipSkipCount_);
-                materialModes_[materialIndex] = 11;
+                                     options_.textureMipSkipCount);
+                materials_.modes[materialIndex] = 11;
             } else {
-                materialModes_[materialIndex] = 10;
+                materials_.modes[materialIndex] = 10;
             }
         }
     }
@@ -684,16 +684,16 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
             });
     if (exactDiffuseBorderProgram && iceGrass != nullptr &&
         iceBorders != nullptr) {
-        materialTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *iceGrass, true, textureMipSkipCount_);
-        materialBlend2TextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *iceBorders, true, textureMipSkipCount_);
-        materialModes_[materialIndex] = 29;
+        materials_.textureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *iceGrass, true, options_.textureMipSkipCount);
+        materials_.blend2TextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *iceBorders, true, options_.textureMipSkipCount);
+        materials_.modes[materialIndex] = 29;
     }
     if (material.shaderPath ==
             "Techno\\Media\\Shader\\VSelfI PC0.Shader.Gbx" ||
             NativeUntexturedVertexColorMaterial(material)) {
-        materialModes_[materialIndex] = 12;
+        materials_.modes[materialIndex] = 12;
     }
     if (((material.shaderPath ==
                   "Techno2\\Media\\Shader\\TSelfI Add PC0.Shader.Gbx" &&
@@ -704,19 +704,19 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         material.shaderApplyField == 0x06000021u &&
         material.shaderApplyField2 == 0x007f007fu &&
         material.shaderTextureOperationConstant == 0x01010101u) {
-        materialModes_[materialIndex] = 21;
+        materials_.modes[materialIndex] = 21;
     }
     if (material.sourcePath ==
             "Stadium\\Media\\Material\\"
             "StadiumStartSignGlow.Material.Gbx") {
-        materialModes_[materialIndex] = 59;
+        materials_.modes[materialIndex] = 59;
     }
     if (color != nullptr &&
         (material.shaderPath ==
                  "Techno\\Media\\Shader\\TAdd.Shader.Gbx" ||
          material.shaderPath ==
                  "Techno\\Media\\Shader\\TAdd ZBias.Shader.Gbx")) {
-        materialModes_[materialIndex] = 21;
+        materials_.modes[materialIndex] = 21;
     }
     if (material.shaderPath ==
                 "Techno2\\Media\\Shader\\VDep Fence PC3.Shader.Gbx" &&
@@ -724,48 +724,48 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         vdepFade != nullptr && vdepDiffuse->fileGenKind &&
         *vdepDiffuse->fileGenKind == 5u &&
         vdepDiffuse->fileGenIntegerParameters.size() >= 2u) {
-        materialTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *vdepFence, true, textureMipSkipCount_);
-        materialBlend2TextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *vdepFade, false, textureMipSkipCount_);
-        materialModes_[materialIndex] = 22;
-        requestedVDepTargetWidth_ = std::max(
-                requestedVDepTargetWidth_, static_cast<int>(
+        materials_.textureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *vdepFence, true, options_.textureMipSkipCount);
+        materials_.blend2TextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *vdepFade, false, options_.textureMipSkipCount);
+        materials_.modes[materialIndex] = 22;
+        vdep_.requestedVDepTargetWidth = std::max(
+                vdep_.requestedVDepTargetWidth, static_cast<int>(
                         vdepDiffuse->fileGenIntegerParameters[0]));
-        requestedVDepTargetHeight_ = std::max(
-                requestedVDepTargetHeight_, static_cast<int>(
+        vdep_.requestedVDepTargetHeight = std::max(
+                vdep_.requestedVDepTargetHeight, static_cast<int>(
                         vdepDiffuse->fileGenIntegerParameters[1]));
-        vdepCameraFlags_ = vdepDiffuse->cameraRenderFlags.value_or(0u);
-        vdepGutterPassCount_ = foreverviewer::NativeVDepGutterPassCount(
+        vdep_.cameraFlags = vdepDiffuse->cameraRenderFlags.value_or(0u);
+        vdep_.gutterPassCount = foreverviewer::NativeVDepGutterPassCount(
                 vdepDiffuse->cameraRenderPostFlags.value_or(0x7800u));
-        vdepVisibleFilters_ = vdepDiffuse->cameraRenderVisibleFilters.value_or(
+        vdep_.visibleFilters = vdepDiffuse->cameraRenderVisibleFilters.value_or(
                 std::array<std::uint16_t, 4u>{824u, 0u, 824u, 0u});
     }
     if (shadowSkirt != nullptr) {
-        materialTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *shadowSkirt, true, textureMipSkipCount_);
-        materialModes_[materialIndex] = 23;
+        materials_.textureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *shadowSkirt, true, options_.textureMipSkipCount);
+        materials_.modes[materialIndex] = 23;
     }
     if (displacementHeight != nullptr && color != nullptr &&
         material.shaderPath ==
                 "Techno\\Media\\Shader\\PDisp PDiff PX2 PC3.Shader.Gbx") {
-        materialBlend2TextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *displacementHeight, false, textureMipSkipCount_);
-        materialModes_[materialIndex] = 24;
+        materials_.blend2TextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *displacementHeight, false, options_.textureMipSkipCount);
+        materials_.modes[materialIndex] = 24;
     }
     if (displacementHeight != nullptr && displacementBorders != nullptr &&
         color != nullptr && material.shaderPath ==
                 "Techno\\Media\\Shader\\PDisp PDiff TDiffA PX2 PC3.Shader.Gbx") {
-        materialBlend2TextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *displacementHeight, false, textureMipSkipCount_);
-        materialBlendMaskTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *displacementBorders, true, textureMipSkipCount_);
-        materialModes_[materialIndex] = 25;
+        materials_.blend2TextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *displacementHeight, false, options_.textureMipSkipCount);
+        materials_.blendMaskTextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *displacementBorders, true, options_.textureMipSkipCount);
+        materials_.modes[materialIndex] = 25;
     }
     if (material.shaderPath ==
                 "Vehicles\\Media\\Shader\\SportCarRearLightsPC2.Shader.Gbx" &&
         rearLightSpecularCube != nullptr) {
-        materialModes_[materialIndex] = 26;
+        materials_.modes[materialIndex] = 26;
     }
     const bool exactBayBuildingProgram = std::any_of(
             material.shaderPasses.begin(), material.shaderPasses.end(),
@@ -777,7 +777,7 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
     if (exactBayBuildingProgram && color != nullptr &&
         selfIllum != nullptr && fresnel != nullptr &&
         reflection != nullptr && specularLut != nullptr) {
-        materialModes_[materialIndex] = 31;
+        materials_.modes[materialIndex] = 31;
     }
     const bool exactBayFlatProgram = std::any_of(
             material.shaderPasses.begin(), material.shaderPasses.end(),
@@ -790,7 +790,7 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         transluRgb != nullptr && fresnel != nullptr &&
         reflection != nullptr && paraSphere != nullptr &&
         rotate3D != nullptr && specularLut != nullptr) {
-        materialModes_[materialIndex] = 32;
+        materials_.modes[materialIndex] = 32;
     }
     const bool exactOriginalTunnelProgram = std::any_of(
             material.shaderPasses.begin(), material.shaderPasses.end(),
@@ -802,9 +802,9 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
     if (exactOriginalTunnelProgram && color != nullptr &&
         lighting != nullptr) {
         if (fakeSpec != nullptr) {
-            materialBlend2TextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                    *fakeSpec, true, textureMipSkipCount_);
-            materialModes_[materialIndex] = 27;
+            materials_.blend2TextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                    *fakeSpec, true, options_.textureMipSkipCount);
+            materials_.modes[materialIndex] = 27;
             const bool nativeTunnelVertex = std::any_of(
                     material.shaderPasses.begin(), material.shaderPasses.end(),
                     [](const auto &pass) {
@@ -813,68 +813,68 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
                     });
             // Cubic/projective generators and runtime UV functions need
             // their own proven transport. Retain the existing fallback.
-            materialNativeTunnelReflection_[materialIndex] = nativeTunnelVertex &&
+            materials_.nativeTunnelReflection[materialIndex] = nativeTunnelVertex &&
                     fakeSpec->generatedUv && NativeShaderUvGenerateMode(*fakeSpec->generatedUv) == 9u &&
                     (fakeSpec->archivedFlags4c & 0x80000u) == 0u &&
                     !fakeSpec->textureCoordinateMatrix && material.shaderUvFunctions.empty();
-            materialTunnelReflectionXy_[materialIndex] = fakeSpec->textureCoordinateTransform;
+            materials_.tunnelReflectionXy[materialIndex] = fakeSpec->textureCoordinateTransform;
         } else {
-            materialModes_[materialIndex] = 28;
+            materials_.modes[materialIndex] = 28;
         }
     }
     if (material.shaderPath ==
                 "Techno\\Media\\Shader\\TDiffG PX2 CSpecL PC3.Shader.Gbx" &&
         specularCube != nullptr) {
-        materialModes_[materialIndex] = 13;
+        materials_.modes[materialIndex] = 13;
     }
     if (material.shaderPath ==
                 "Techno\\Media\\Shader\\TDiffG PX2 CSpecL Trans PC3.Shader.Gbx" &&
         specularCube != nullptr) {
-        materialModes_[materialIndex] = 15;
+        materials_.modes[materialIndex] = 15;
     }
     if (material.shaderPath ==
                 "Techno\\Media\\Shader\\TDiffG_SelfI CSpecL PC3.Shader.Gbx" &&
         specularCube != nullptr && selfIllum != nullptr) {
-        materialModes_[materialIndex] = 13;
-        materialSelfIllumCSpecL_[materialIndex] = true;
+        materials_.modes[materialIndex] = 13;
+        materials_.selfIllumCSpecL[materialIndex] = true;
     }
     if (material.shaderPath ==
                 "Techno\\Media\\Shader\\TDiffG PX2 CSpecL_Pixel PC3.Shader.Gbx" &&
         specularLut != nullptr) {
-        materialModes_[materialIndex] = 14;
+        materials_.modes[materialIndex] = 14;
     }
     if (material.shaderPath ==
                 "Techno\\Media\\Shader\\TDiffG PX2 CSpecL_Pixel TurboRoulette PC3.Shader.Gbx" &&
         color != nullptr && turboMask != nullptr &&
         specularLut != nullptr) {
-        materialBlend2TextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *turboMask, true, textureMipSkipCount_);
-        materialModes_[materialIndex] = 34;
+        materials_.blend2TextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *turboMask, true, options_.textureMipSkipCount);
+        materials_.modes[materialIndex] = 34;
     }
     if (IsWorldSpecularMaterialShader(material.shaderPath)) {
-        materialModes_[materialIndex] = 5;
+        materials_.modes[materialIndex] = 5;
     }
     if (material.shaderPath ==
             "Techno2\\Media\\Shader\\TDiff_Spec_Nrm TOcc CSpecSoft TurboRoulette PC3.Shader.Gbx") {
-        materialModes_[materialIndex] = 36;
+        materials_.modes[materialIndex] = 36;
     }
     if (material.shaderPath ==
             "Techno2\\Media\\Shader\\Tween TDiff_Spec CSpecSoft PC3.Shader.Gbx") {
-        materialModes_[materialIndex] = 37;
+        materials_.modes[materialIndex] = 37;
     }
     if (material.shaderPath ==
                 "Alpine\\Media\\Shader\\AlpineSignsSelfIllumPC0.Shader.Gbx" &&
         selfIllum != nullptr && alpineSignsAnim != nullptr) {
-        materialBlend2TextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *alpineSignsAnim, true, textureMipSkipCount_);
-        materialModes_[materialIndex] = 35;
+        materials_.blend2TextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *alpineSignsAnim, true, options_.textureMipSkipCount);
+        materials_.modes[materialIndex] = 35;
     }
     if (material.shaderPath ==
                 "Island\\Media\\Shader\\IslandLightSignsPC0.Shader.Gbx" &&
         selfIllum != nullptr && alpineSignsAnim != nullptr) {
-        materialBlend2TextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *alpineSignsAnim, true, textureMipSkipCount_);
-        materialModes_[materialIndex] = 56;
+        materials_.blend2TextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *alpineSignsAnim, true, options_.textureMipSkipCount);
+        materials_.modes[materialIndex] = 56;
     }
     if (color != nullptr && tunnelEnvmap != nullptr &&
         color->samplerName == "Diffuse" &&
@@ -883,20 +883,20 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         material.shaderPath ==
                 "Alpine\\Media\\Shader\\AlpineTunnelGlowVolumePC2."
                 "Shader.Gbx") {
-        materialBlend2TextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *tunnelEnvmap, true, textureMipSkipCount_);
-        materialModes_[materialIndex] = 57;
+        materials_.blend2TextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *tunnelEnvmap, true, options_.textureMipSkipCount);
+        materials_.modes[materialIndex] = 57;
     }
     if (color != nullptr && color->samplerName == "Diffuse" &&
         color->textureCoordinateIndex.value_or(0u) == 1u &&
         material.shaderPath ==
                 "Rally\\Media\\Shader\\RallyTunnelGlowVolumePC2."
                 "Shader.Gbx") {
-        materialModes_[materialIndex] = 58;
+        materials_.modes[materialIndex] = 58;
     }
     if (material.shaderPath ==
             "Techno\\Media\\Shader\\TDiff PX2 PC3.Shader.Gbx") {
-        materialModes_[materialIndex] = 16;
+        materials_.modes[materialIndex] = 16;
     }
     const bool authoredPreLightMaterial = material.shaderPath ==
             "Techno\\Media\\Shader\\PreLight PC3.Shader.Gbx";
@@ -906,9 +906,9 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
     authoredCloudMaterial = AuthoredTSelfI::Supports(material);
 #endif
-    if (authoredPreLightMaterial) materialModes_[materialIndex] = 39;
+    if (authoredPreLightMaterial) materials_.modes[materialIndex] = 39;
     if (authoredPreLightMaterial || authoredPreLightAnimation || authoredCloudMaterial) {
-        const auto index = materialTextureIndices_[materialIndex];
+        const auto index = materials_.textureIndices[materialIndex];
         if (color != nullptr && color->samplerName == "Diffuse" && index >= 0 &&
                 !textures_[static_cast<std::size_t>(index)].cube) {
             const VkFormat format =
@@ -918,12 +918,12 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
                 // DDS_ImportFromBuffer (008793c0) calls DDS_InvertY before
                 // GPU upload. Keep the legacy resource for other passes;
                 // authored main-camera programs consume unmodified UVs.
-                materialNativeDiffuseTextureIndices_[materialIndex] =
-                        UploadBitmapResource(materials, *color, true, textureMipSkipCount_, true);
+                materials_.nativeDiffuseTextureIndices[materialIndex] =
+                        UploadBitmapResource(materials, *color, true, options_.textureMipSkipCount, true);
             }
         }
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
-        if (materialNativeDiffuseTextureIndices_[materialIndex] >= 0 &&
+        if (materials_.nativeDiffuseTextureIndices[materialIndex] >= 0 &&
                 AuthoredPreLight::Supports(material)) {
             LoadAuthoredCommon(materials);
             const auto &pass = material.shaderPasses.front();
@@ -939,10 +939,10 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
             }
             // The collector already emits a classic ordered draw for
             // authored passes. Batching is not a shader specialization.
-            materialAuthoredPreLight_[materialIndex] = cached->second;
+            materials_.authoredPreLight[materialIndex] = cached->second;
         }
-        if (authoredCloudMaterial && materialCloudUvCaches_[materialIndex].Value() &&
-                materialNativeDiffuseTextureIndices_[materialIndex] >= 0 && nativeCloudTexture_ != 0u &&
+        if (authoredCloudMaterial && materials_.cloudUvCaches[materialIndex].Value() &&
+                materials_.nativeDiffuseTextureIndices[materialIndex] >= 0 && sceneTextures_.nativeCloudTexture != 0u &&
                 !NativeWorldSkipsPlainSampler(material.shaderPasses.size(), cloudFileGenKind_) &&
                 materials.upload.moodCloudBitmap && materials.upload.moodCloudBitmap->archivedFlags54 && material.bitmaps[0].archivedFlags54 &&
                 (material.bitmaps[0].archivedSamplerFlags & 0x80u) == 0u &&
@@ -958,12 +958,12 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
                 if (!cached->second)
                     std::fprintf(stderr, "Authored TSelfI fallback: %s\n", diagnostic.c_str());
             }
-            materialAuthoredTSelfI_[materialIndex] = cached->second;
+            materials_.authoredTSelfI[materialIndex] = cached->second;
             if (cached->second) {
                 float maximumAnisotropy = 1.0f;
                 const bool anisotropySupported = gpu_->GetDevice().Capabilities().samplerAnisotropy;
                 if (anisotropySupported) maximumAnisotropy = gpu_->GetDevice().Capabilities().maxAnisotropy;
-                auto &samplers = materialAuthoredTSelfISamplers_[materialIndex];
+                auto &samplers = materials_.authoredTSelfISamplers[materialIndex];
                 for (std::size_t slot = 0; slot < samplers.size(); ++slot) {
                     const auto &bitmap = material.bitmaps[slot];
                     // Stage/address flags stay with the material, while
@@ -977,46 +977,46 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
                             bitmap.archivedSamplerBorderColor,
                             NativeWorldMaximumFiltering(materials.upload.systemDisplay.anisotropicFilterQuality));
                     samplers[slot] = SharedWorldSampler(state, anisotropySupported,
-                            static_cast<float>(anisotropicSampleCount_), maximumAnisotropy);
+                            static_cast<float>(options_.anisotropicSampleCount), maximumAnisotropy);
                 }
             }
         }
         if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
             std::fprintf(stderr, "authored-prelight-material material=%zu supported=%d ready=%d passes=%zu\n",
                     materialIndex, AuthoredPreLight::Supports(material),
-                    materialAuthoredPreLight_[materialIndex] != nullptr, material.shaderPasses.size());
-        if (materialNativeDiffuseTextureIndices_[materialIndex] >= 0 &&
-                (!authoredCloudMaterial || materialAuthoredTSelfI_[materialIndex])) {
-            materialAuthoredWorld_[materialIndex] = RetainedBasePass(materials, material);
+                    materials_.authoredPreLight[materialIndex] != nullptr, material.shaderPasses.size());
+        if (materials_.nativeDiffuseTextureIndices[materialIndex] >= 0 &&
+                (!authoredCloudMaterial || materials_.authoredTSelfI[materialIndex])) {
+            materials_.authoredWorld[materialIndex] = RetainedBasePass(materials, material);
             if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
                 std::fprintf(stderr, "authored-world-material material=%zu ready=%d path=%s\n",
-                        materialIndex, materialAuthoredWorld_[materialIndex] != nullptr,
+                        materialIndex, materials_.authoredWorld[materialIndex] != nullptr,
                         material.sourcePath.c_str());
         }
 #endif
     }
     if (color != nullptr && material.shaderPath ==
                 "Clouds\\Media\\Shader\\CloudsPC2.Shader.Gbx") {
-        materialModes_[materialIndex] = 60;
+        materials_.modes[materialIndex] = 60;
     }
     if (color != nullptr &&
         material.sourcePath.find("BayShopsSigns") != std::string::npos &&
         material.shaderPath ==
                 "Techno\\Media\\Shader\\PreLightAnim PC3.Shader.Gbx") {
-        materialModes_[materialIndex] = 54;
+        materials_.modes[materialIndex] = 54;
     }
     if (color != nullptr && material.shaderPath ==
                 "Techno\\Media\\Shader\\TDiff TSelfI PX2 PC3.Shader.Gbx") {
-        materialModes_[materialIndex] = 46;
+        materials_.modes[materialIndex] = 46;
     }
     if (color != nullptr && material.shaderPath ==
                 "Techno\\Media\\Shader\\TSelfI PX2 PC3.Shader.Gbx") {
-        materialModes_[materialIndex] = 47;
+        materials_.modes[materialIndex] = 47;
     }
     if (color != nullptr && color->generatedUv == 0x000f9004u &&
         material.shaderPath ==
                 "Techno\\Media\\Shader\\PDiff PX2 PC3.Shader.Gbx") {
-        materialModes_[materialIndex] = 48;
+        materials_.modes[materialIndex] = 48;
     }
     if (color != nullptr && normal != nullptr && specular != nullptr &&
         occlusion != nullptr && preLight != nullptr &&
@@ -1024,13 +1024,13 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         material.shaderPath ==
                 "Techno2\\Media\\Shader\\TDiff_Occ TSpec_Nrm "
                 "CSpecSoft PC3.Shader.Gbx") {
-        materialModes_[materialIndex] = 52;
+        materials_.modes[materialIndex] = 52;
     }
     if (color != nullptr && normal != nullptr && specular != nullptr &&
         lighting != nullptr && preLight != nullptr &&
         fresnel != nullptr && reflection != nullptr &&
         IsWorldSeparateSpecularRgbMaterialShader(material.shaderPath)) {
-        materialModes_[materialIndex] = 61;
+        materials_.modes[materialIndex] = 61;
     }
     if (color != nullptr && color->generatedUv == 0x000f9004u &&
         normal != nullptr && specular != nullptr && preLight != nullptr &&
@@ -1038,7 +1038,7 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         material.shaderPath ==
                 "Techno2\\Media\\Shader\\PDiff_Spec_Nrm CSpecSoft "
                 "PC3.Shader.Gbx") {
-        materialModes_[materialIndex] = 53;
+        materials_.modes[materialIndex] = 53;
     }
     if (specular != nullptr && fresnel != nullptr &&
         reflection != nullptr &&
@@ -1047,14 +1047,14 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
          // The night mood's shader runs the same IslandWindows programs.
          material.shaderPath ==
                 "Island\\Media\\Shader\\IslandWindowsMipNightPC3.Shader.Gbx")) {
-        materialModes_[materialIndex] = 55;
+        materials_.modes[materialIndex] = 55;
     }
     if (color != nullptr && color->generatedUv == 0x000f9004u &&
         normal != nullptr && specular != nullptr && preLight != nullptr &&
         occlusion == nullptr && lighting == nullptr &&
         fresnel != nullptr && reflection != nullptr &&
         IsWorldProjectedRgbMaterialShader(material.shaderPath)) {
-        materialModes_[materialIndex] = 62;
+        materials_.modes[materialIndex] = 62;
     }
     if (color != nullptr && blend2 != nullptr && blendMask != nullptr &&
         preLight != nullptr &&
@@ -1067,14 +1067,14 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
          // bitmap (TerrainModifier grass).
          material.shaderPath ==
                 "Techno2\\Media\\Shader\\SoilGen21NoOcc PC3.Shader.Gbx")) {
-        materialModes_[materialIndex] = 49;
+        materials_.modes[materialIndex] = 49;
     }
     if (soil != nullptr && occlusion != nullptr && preLight != nullptr &&
         material.shaderPath ==
                 "Techno2\\Media\\Shader\\SoilFix PC3.Shader.Gbx") {
-        materialTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *soil, true, textureMipSkipCount_);
-        materialModes_[materialIndex] = 50;
+        materials_.textureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *soil, true, options_.textureMipSkipCount);
+        materials_.modes[materialIndex] = 50;
     }
     if (color != nullptr && blend2 != nullptr && blendMask != nullptr &&
         soilFix != nullptr && occlusion != nullptr &&
@@ -1083,9 +1083,9 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         blendMask->generatedUv == 0x000f9004u &&
         material.shaderPath ==
                 "Techno2\\Media\\Shader\\SoilFixToGen21 PC3.Shader.Gbx") {
-        materialStripeTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *soilFix, true, textureMipSkipCount_);
-        materialModes_[materialIndex] = 51;
+        materials_.stripeTextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *soilFix, true, options_.textureMipSkipCount);
+        materials_.modes[materialIndex] = 51;
     }
     if (material.shaderPath ==
                 "Island\\Media\\Shader\\IslandBeachFoamPC3.Shader.Gbx" &&
@@ -1102,15 +1102,15 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
                 });
         if (vertexColor != material.bitmaps.end() &&
             vertexColor->archivedTextureOperation == 0x801u) {
-            materialTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                    *foam1, true, textureMipSkipCount_);
-            materialBlend2TextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                    *foam3, true, textureMipSkipCount_);
-            materialBlendMaskTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                    *foam2, true, textureMipSkipCount_);
-            materialStripeTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                    *foamClouds, true, textureMipSkipCount_);
-            materialModes_[materialIndex] = 40;
+            materials_.textureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                    *foam1, true, options_.textureMipSkipCount);
+            materials_.blend2TextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                    *foam3, true, options_.textureMipSkipCount);
+            materials_.blendMaskTextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                    *foam2, true, options_.textureMipSkipCount);
+            materials_.stripeTextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                    *foamClouds, true, options_.textureMipSkipCount);
+            materials_.modes[materialIndex] = 40;
         }
     }
     const bool exactYachtAlphaProgram = std::any_of(
@@ -1123,9 +1123,9 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
     if (exactYachtAlphaProgram && color != nullptr &&
         reflection != nullptr && specular != nullptr &&
         fresnel != nullptr) {
-        materialParaSphereTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *specular, false, textureMipSkipCount_);
-        materialModes_[materialIndex] = 41;
+        materials_.paraSphereTextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *specular, false, options_.textureMipSkipCount);
+        materials_.modes[materialIndex] = 41;
     }
     const bool exactYachtProgram = std::any_of(
             material.shaderPasses.begin(), material.shaderPasses.end(),
@@ -1137,7 +1137,7 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
     if (exactYachtProgram && color != nullptr &&
         reflection != nullptr && specular != nullptr &&
         fresnel != nullptr) {
-        materialModes_[materialIndex] = 42;
+        materials_.modes[materialIndex] = 42;
     }
     if ((material.shaderPath ==
                  "Island\\Media\\Shader\\IslandSkyPC1.Shader.Gbx" ||
@@ -1146,24 +1146,24 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         foamClouds != nullptr && panorama != nullptr &&
         foamClouds->archivedTextureOperation == 0u &&
         panorama->archivedTextureOperation == 4u) {
-        materialTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *foamClouds, true, textureMipSkipCount_);
-        materialBlend2TextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *panorama, true, textureMipSkipCount_);
+        materials_.textureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *foamClouds, true, options_.textureMipSkipCount);
+        materials_.blend2TextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *panorama, true, options_.textureMipSkipCount);
         if (foamClouds->textureCoordinateTransform) {
-            materialSkyCloudTransforms_[materialIndex] =
+            materials_.skyCloudTransforms[materialIndex] =
                     *foamClouds->textureCoordinateTransform;
         }
-        materialModes_[materialIndex] = 43;
-        hasNativeSkyMaterial_ = true;
+        materials_.modes[materialIndex] = 43;
+        mood_.hasNativeSkyMaterial = true;
         for (const auto &function : material.shaderUvFunctions) {
             const auto action = NativeShaderUvSelectType4(
                     function.hasLayerBinding, function.layerName, "Clouds",
                     function.decoded, function.signalFlags, function.inputId);
             if (action == NativeShaderUvSelectionAction::Ignore) continue;
-            materialSkyCloudFunctions_[materialIndex].reset();
+            materials_.skyCloudFunctions[materialIndex].reset();
             if (action == NativeShaderUvSelectionAction::Invalidate) continue;
-            materialSkyCloudFunctions_[materialIndex] = NativeShaderUvType4Parameters{
+            materials_.skyCloudFunctions[materialIndex] = NativeShaderUvType4Parameters{
                     function.base, function.velocity, function.scale,
                     function.period, function.signalFlags};
         }
@@ -1175,11 +1175,11 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         trafficDiffuse->archivedTextureOperation == 1u &&
         foamClouds->archivedTextureOperation == 2u &&
         glow->archivedTextureOperation == 3u) {
-        materialTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *trafficDiffuse, true, textureMipSkipCount_);
-        materialBlendMaskTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *glow, true, textureMipSkipCount_);
-        materialModes_[materialIndex] = 44;
+        materials_.textureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *trafficDiffuse, true, options_.textureMipSkipCount);
+        materials_.blendMaskTextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *glow, true, options_.textureMipSkipCount);
+        materials_.modes[materialIndex] = 44;
     }
     if (material.shaderPath ==
                 "Speed\\Media\\Shader\\SpeedAnimatedTrafficLight.Shader.Gbx" &&
@@ -1187,44 +1187,44 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         trafficDiffuse->archivedTextureOperation == 1u &&
         envmap->archivedTextureOperation == 2u &&
         glow->archivedTextureOperation == 3u) {
-        materialTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *trafficDiffuse, true, textureMipSkipCount_);
-        materialBlend2TextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *envmap, true, textureMipSkipCount_);
-        materialBlendMaskTextureIndices_[materialIndex] = UploadMaterialBitmap(materials, 
-                *glow, true, textureMipSkipCount_);
-        materialModes_[materialIndex] = 45;
+        materials_.textureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *trafficDiffuse, true, options_.textureMipSkipCount);
+        materials_.blend2TextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *envmap, true, options_.textureMipSkipCount);
+        materials_.blendMaskTextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
+                *glow, true, options_.textureMipSkipCount);
+        materials_.modes[materialIndex] = 45;
     }
     if (material.shaderPath ==
             "Techno\\Media\\Shader\\TDiff PX2 Trans NormY PC3.Shader.Gbx") {
-        materialModes_[materialIndex] = 38;
+        materials_.modes[materialIndex] = 38;
     }
     if (NativeIndexedWorldOutputAlphaShader(material.shaderPath) &&
         material.shaderPath != "Techno\\Media\\Shader\\TDiffG PX2 CSpecL Trans PC3.Shader.Gbx") {
-        materialModes_[materialIndex] = 17;
+        materials_.modes[materialIndex] = 17;
     }
     if (material.shaderPath ==
             "Techno\\Media\\Shader\\PDiff PDiff PA PX2 PC3.Shader.Gbx") {
-        materialModes_[materialIndex] = 18;
+        materials_.modes[materialIndex] = 18;
     }
     if (material.shaderPath ==
             "Techno\\Media\\Shader\\PDiff PDiff PA TDiffA PX2 PC3.Shader.Gbx") {
-        materialModes_[materialIndex] = 19;
+        materials_.modes[materialIndex] = 19;
     }
     if (material.shaderPath ==
                 "Techno\\Media\\Shader\\SeaTransPC3.Shader.Gbx" &&
         waterReflect != nullptr && waterRefract != nullptr &&
         normal != nullptr && fresnel != nullptr) {
-        materialModes_[materialIndex] = 20;
+        materials_.modes[materialIndex] = 20;
         const auto setWaterSize = [&](const auto *bitmap) {
             if (bitmap->fileGenKind && *bitmap->fileGenKind == 5u &&
                 bitmap->fileGenIntegerParameters.size() >= 2u) {
-                requestedWaterTargetWidth_ = std::max(
-                        requestedWaterTargetWidth_,
+                water_.requestedWaterTargetWidth = std::max(
+                        water_.requestedWaterTargetWidth,
                         static_cast<int>(
                                 bitmap->fileGenIntegerParameters[0]));
-                requestedWaterTargetHeight_ = std::max(
-                        requestedWaterTargetHeight_,
+                water_.requestedWaterTargetHeight = std::max(
+                        water_.requestedWaterTargetHeight,
                         static_cast<int>(
                                 bitmap->fileGenIntegerParameters[1]));
             }
@@ -1236,16 +1236,16 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
                 "Techno\\Media\\Shader\\SeaTransMultiY_PC3.Shader.Gbx" &&
         waterReflect != nullptr && waterRefract != nullptr &&
         normal != nullptr && fresnel != nullptr) {
-        materialModes_[materialIndex] = 30;
+        materials_.modes[materialIndex] = 30;
         const auto setWaterSize = [&](const auto *bitmap) {
             if (bitmap->fileGenKind && *bitmap->fileGenKind == 5u &&
                 bitmap->fileGenIntegerParameters.size() >= 2u) {
-                requestedWaterTargetWidth_ = std::max(
-                        requestedWaterTargetWidth_,
+                water_.requestedWaterTargetWidth = std::max(
+                        water_.requestedWaterTargetWidth,
                         static_cast<int>(
                                 bitmap->fileGenIntegerParameters[0]));
-                requestedWaterTargetHeight_ = std::max(
-                        requestedWaterTargetHeight_,
+                water_.requestedWaterTargetHeight = std::max(
+                        water_.requestedWaterTargetHeight,
                         static_cast<int>(
                                 bitmap->fileGenIntegerParameters[1]));
             }
@@ -1256,55 +1256,55 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
     if (material.shaderPath ==
                 "Rally\\Media\\Shader\\RallyWarpLakePC3.Shader.Gbx" &&
         lakeRenderEnvironment != nullptr) {
-        materialModes_[materialIndex] = 33;
+        materials_.modes[materialIndex] = 33;
         if (lakeRenderEnvironment->fileGenKind &&
             *lakeRenderEnvironment->fileGenKind == 5u &&
             lakeRenderEnvironment->fileGenIntegerParameters.size() >= 2u) {
-            requestedWaterTargetWidth_ = std::max(
-                    requestedWaterTargetWidth_,
+            water_.requestedWaterTargetWidth = std::max(
+                    water_.requestedWaterTargetWidth,
                     static_cast<int>(lakeRenderEnvironment
                                              ->fileGenIntegerParameters[0]));
-            requestedWaterTargetHeight_ = std::max(
-                    requestedWaterTargetHeight_,
+            water_.requestedWaterTargetHeight = std::max(
+                    water_.requestedWaterTargetHeight,
                     static_cast<int>(lakeRenderEnvironment
                                              ->fileGenIntegerParameters[1]));
         }
     }
     if (IsVehicleDetailsMaterialShader(material.shaderPath)) {
-        materialModes_[materialIndex] = 6;
+        materials_.modes[materialIndex] = 6;
     } else if (material.shaderPath ==
             "Vehicles\\Media\\Shader\\SportCarSkinPC3.Shader.Gbx") {
-        materialModes_[materialIndex] = 7;
+        materials_.modes[materialIndex] = 7;
         // NewApplyGeomSkin replaces the Skin material's Diffuse bitmap
         // for every environment, not only Stadium's named material.
-        materialUsesVehicleSkin_[materialIndex] = true;
+        materials_.usesVehicleSkin[materialIndex] = true;
     } else if (material.shaderPath ==
             "Vehicles\\Media\\Shader\\SportCarGlassPC3.Shader.Gbx") {
-        materialModes_[materialIndex] = 8;
+        materials_.modes[materialIndex] = 8;
     } else if (skyGradient != nullptr && skyHorizon != nullptr &&
-               skyColorTexture_ != 0u &&
-               materialSkyHorizonTextureIndices_[materialIndex] >= 0 &&
+               sceneTextures_.skyColorTexture != 0u &&
+               materials_.skyHorizonTextureIndices[materialIndex] >= 0 &&
                material.shaderPath ==
                        "Sky\\Media\\Shader\\SkyDayPC2.Shader.Gbx") {
         // CMotionWeather replaces GradientV with the active mood's
         // SkyColor image before the native sky corpus is rendered.
-        materialModes_[materialIndex] = 9;
-        hasNativeSkyMaterial_ = true;
+        materials_.modes[materialIndex] = 9;
+        mood_.hasNativeSkyMaterial = true;
         // The captured GradientV and HorizonClouds descriptors both use
         // D3D clamp/clamp. UploadBitmap otherwise retains the world
         // texture default (wrap), which changes samples on the authored
         // zero TEXCOORD1 channel and at the dome's vertical endpoints.
-        gpu_->Sampling(skyColorTexture_).addressU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        gpu_->Sampling(skyColorTexture_).addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        gpu_->Sampling(sceneTextures_.skyColorTexture).addressU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        gpu_->Sampling(sceneTextures_.skyColorTexture).addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         const std::int32_t horizonIndex =
-                materialSkyHorizonTextureIndices_[materialIndex];
+                materials_.skyHorizonTextureIndices[materialIndex];
         gpu_->Sampling(textures_[static_cast<std::size_t>(
                               horizonIndex)].name).addressU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         gpu_->Sampling(textures_[static_cast<std::size_t>(
                               horizonIndex)].name).addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         if (RenderDiagnostics::Get().diagnostics) {
             const auto &transform =
-                    materialSkyGradientTransforms_[materialIndex];
+                    materials_.skyGradientTransforms[materialIndex];
             std::fprintf(stderr,
                          "native sky material index=%zu transform="
                          "%g,%g,%g,%g,%g,%g\n",
@@ -1317,7 +1317,7 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
             material.shaderApplyField, materials.outputAlphaEligibility,
             materials.outputAlphaBitmap != nullptr ? materials.outputAlphaBitmap->archivedFlags54
                                          : std::nullopt);
-    materialEffectiveShaderApplyFields_[materialIndex] = effectiveApply;
+    materials_.effectiveShaderApplyFields[materialIndex] = effectiveApply;
     if (CACHED_GETENV("FOREVERVIEWER_TRACE_OPACITY_NORMALIZATION") != nullptr) {
         std::fprintf(stderr,
                 "native-opacity-material material=%zu raw=%08x effective=%08x "
@@ -1335,9 +1335,9 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
     // been resolved. The raw scene field remains the authored archive value.
     const auto effectiveRequirements = NativeWorldPreparedShaderRequirements(
             material, materials.outputAlphaEligibility);
-    materialPreparedShaderRequirements_[materialIndex] = effectiveRequirements;
+    materials_.preparedShaderRequirements[materialIndex] = effectiveRequirements;
     // Undirty applies the same requirement/pass rule to sky and world shaders.
-    materialDoubleSided_[materialIndex] = NativeWorldDisablesFaceCulling(
+    materials_.doubleSided[materialIndex] = NativeWorldDisablesFaceCulling(
             effectiveRequirements.value_or(material.shaderRequirementFlags),
             material.shaderPasses.empty()
                     ? 0u : material.shaderPasses.front().renderState);
@@ -1348,7 +1348,7 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         // DDS_ImportFromBuffer owns compressed-row inversion, including
         // the partial mip tails that a vertex-side V flip cannot match.
         materials.shadowTextureIndex = UploadBitmapResource(materials, 
-                *materials.shadowBitmap, false, textureMipSkipCount_, true);
+                *materials.shadowBitmap, false, options_.textureMipSkipCount, true);
     }
     if (shadowShader.kind == NativeShadowShaderKind::Alpha &&
         (!effectiveApply || materials.shadowTextureIndex < 0 || !materials.shadowBitmap ||
@@ -1357,9 +1357,9 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         // Unresolved resources and per-tree LOD producers remain unknown.
         shadowShader = {};
     }
-    materialShadowShaders_[materialIndex] = shadowShader;
-    materialShadowTextureIndices_[materialIndex] = materials.shadowTextureIndex;
-    const auto classicBindings = NativeWorldClassicSamplerBindings(materialModes_[materialIndex]);
+    materials_.shadowShaders[materialIndex] = shadowShader;
+    materials_.shadowTextureIndices[materialIndex] = materials.shadowTextureIndex;
+    const auto classicBindings = NativeWorldClassicSamplerBindings(materials_.modes[materialIndex]);
     for (std::size_t slot = 0u; slot < classicBindings.size(); ++slot) {
         if (classicBindings[slot].samplerName.empty()) continue;
         const auto bitmap = std::find_if(material.bitmaps.begin(), material.bitmaps.end(),
@@ -1376,11 +1376,11 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         float maximumAnisotropy = 1.0f;
         const bool anisotropySupported = gpu_->GetDevice().Capabilities().samplerAnisotropy;
         if (anisotropySupported) maximumAnisotropy = gpu_->GetDevice().Capabilities().maxAnisotropy;
-        auto &sampler = materialClassicSamplers_[materialIndex][slot];
+        auto &sampler = materials_.classicSamplers[materialIndex][slot];
         sampler = SharedWorldSampler(state, anisotropySupported,
-                static_cast<float>(anisotropicSampleCount_), maximumAnisotropy);
+                static_cast<float>(options_.anisotropicSampleCount), maximumAnisotropy);
     }
-    const auto surfaceBindings = NativeWorldSurfaceSamplerBindings(materialModes_[materialIndex]);
+    const auto surfaceBindings = NativeWorldSurfaceSamplerBindings(materials_.modes[materialIndex]);
     for (std::size_t slot = 0; slot < surfaceBindings.size(); ++slot) {
         const auto &binding = surfaceBindings[slot];
         if (binding.samplerName.empty()) continue;
@@ -1397,18 +1397,18 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         const bool anisotropy = gpu_->GetDevice().Capabilities().samplerAnisotropy;
         if (anisotropy) maximum = gpu_->GetDevice().Capabilities().maxAnisotropy;
         const vk::SamplerDesc sampler = SharedWorldSampler(state, anisotropy,
-                static_cast<float>(anisotropicSampleCount_), maximum);
-        materialSurfaceSamplers_[materialIndex][slot] = sampler;
+                static_cast<float>(options_.anisotropicSampleCount), maximum);
+        materials_.surfaceSamplers[materialIndex][slot] = sampler;
         if (CACHED_GETENV("FOREVERVIEWER_TRACE_SURFACE_SAMPLERS") != nullptr) {
             std::fprintf(stderr, "surface-sampler material=%zu mode=%d unit=%u name=%s "
                     "filter=%u mip=%u aniso=%g bias=%g minlod=%g vkfilter=%d,%d mipmap=%d wrap=%d,%d\n",
-                    materialIndex, materialModes_[materialIndex], binding.textureUnit,
+                    materialIndex, materials_.modes[materialIndex], binding.textureUnit,
                     bitmap->samplerName.c_str(), state.filtering, state.mipFiltering,
                     sampler.anisotropy, sampler.lodBias, sampler.minLod, sampler.minFilter, sampler.magFilter,
                     sampler.mipmaps ? sampler.mipmap : -1, sampler.addressU, sampler.addressV);
         }
     }
-    const auto waterBindings = NativeWorldWaterSamplerBindings(materialModes_[materialIndex]);
+    const auto waterBindings = NativeWorldWaterSamplerBindings(materials_.modes[materialIndex]);
     for (std::size_t slot = 0u; slot < waterBindings.size(); ++slot) {
         if (waterBindings[slot].samplerName.empty()) continue;
         const auto bitmap = std::find_if(material.bitmaps.begin(), material.bitmaps.end(),
@@ -1423,9 +1423,9 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         float maximumAnisotropy = 1.0f;
         const bool anisotropySupported = gpu_->GetDevice().Capabilities().samplerAnisotropy;
         if (anisotropySupported) maximumAnisotropy = gpu_->GetDevice().Capabilities().maxAnisotropy;
-        auto &sampler = materialWaterSamplers_[materialIndex][slot];
+        auto &sampler = materials_.waterSamplers[materialIndex][slot];
         sampler = SharedWorldSampler(state, anisotropySupported,
-                static_cast<float>(anisotropicSampleCount_), maximumAnisotropy);
+                static_cast<float>(options_.anisotropicSampleCount), maximumAnisotropy);
     }
     if (shadowShader.kind == NativeShadowShaderKind::Alpha) {
         const auto samplerState = NativeWorldSampler(
@@ -1437,17 +1437,17 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         float maximumAnisotropy = 1.0f;
         const bool anisotropySupported = gpu_->GetDevice().Capabilities().samplerAnisotropy;
         if (anisotropySupported) maximumAnisotropy = gpu_->GetDevice().Capabilities().maxAnisotropy;
-        materialShadowSamplers_[materialIndex] = SharedWorldSampler(samplerState,
-                anisotropySupported, static_cast<float>(anisotropicSampleCount_), maximumAnisotropy);
+        materials_.shadowSamplers[materialIndex] = SharedWorldSampler(samplerState,
+                anisotropySupported, static_cast<float>(options_.anisotropicSampleCount), maximumAnisotropy);
     }
     // FogRender binds the output-alpha bitmap with the replacement
     // shader's bitmap-default sampler, not the original diffuse sampler.
     if ((effectiveRequirements.value_or(material.shaderRequirementFlags) & 0x80u) != 0u &&
             materials.outputAlphaBitmap && materials.outputAlphaBitmap->archivedFlags54) {
-        const auto index = UploadBitmapResource(materials, *materials.outputAlphaBitmap, false, textureMipSkipCount_, true);
+        const auto index = UploadBitmapResource(materials, *materials.outputAlphaBitmap, false, options_.textureMipSkipCount, true);
         if (index >= 0 && !textures_[index].cube &&
                 textures_[index].nativeBlendFromOpacityEligible.value_or(false)) {
-            materialWaterFogAlphaTextureIndices_[materialIndex] = index;
+            materials_.waterFogAlphaTextureIndices[materialIndex] = index;
             const auto state = NativeWorldSampler(1u, materials.outputAlphaBitmap->archivedFlags4c,
                     materials.outputAlphaBitmap->archivedFlags50, *materials.outputAlphaBitmap->archivedFlags54,
                     0.0f, materials.outputAlphaBitmap->archivedBitmapMipMapLodBias,
@@ -1456,9 +1456,9 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
             float maximumAnisotropy = 1.0f;
             const bool supported = gpu_->GetDevice().Capabilities().samplerAnisotropy;
             if (supported) maximumAnisotropy = gpu_->GetDevice().Capabilities().maxAnisotropy;
-            auto &sampler = materialWaterFogAlphaSamplers_[materialIndex];
+            auto &sampler = materials_.waterFogAlphaSamplers[materialIndex];
             sampler = SharedWorldSampler(state, supported,
-                    static_cast<float>(anisotropicSampleCount_), maximumAnisotropy);
+                    static_cast<float>(options_.anisotropicSampleCount), maximumAnisotropy);
         }
     }
     const bool indexedOpacity = NativeIndexedWorldOpacityShader(material.shaderPath) &&
@@ -1466,9 +1466,9 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
             effectiveRequirements && NativeWorldMainDelayedBufferForRequirementFlags(
                     *effectiveRequirements) == NativeWorldMainDelayedBuffer::Distance424;
     const bool fixedFunctionAdditive = NativeFixedFunctionWorldAdditiveShader(material.shaderPath) &&
-            (materialModes_[materialIndex] == 21 || materialModes_[materialIndex] == 35 ||
-             materialModes_[materialIndex] == 40 || materialModes_[materialIndex] == 56 ||
-             materialModes_[materialIndex] == 59) &&
+            (materials_.modes[materialIndex] == 21 || materials_.modes[materialIndex] == 35 ||
+             materials_.modes[materialIndex] == 40 || materials_.modes[materialIndex] == 56 ||
+             materials_.modes[materialIndex] == 59) &&
             material.shaderPasses.empty() &&
             effectiveRequirements &&
             NativeWorldMainDelayedBufferForRequirementFlags(
@@ -1476,7 +1476,7 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
     // Admit the implemented SkyDay program only in its proved custom
     // phase. Other special programs/phases still need their own bindings.
     const bool specialSky = NativeIndexedWorldSpecialShader(material.shaderPath) &&
-            materialModes_[materialIndex] == 9 && effectiveRequirements &&
+            materials_.modes[materialIndex] == 9 && effectiveRequirements &&
             NativeSpecialShaderDelayedPhase(*effectiveRequirements) ==
                     NativeSpecialShaderPhase::BeforeOutputAlpha412;
     if ((NativeWorldSpriteShader(material.shaderPath) ||
@@ -1503,7 +1503,7 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
                 input.passRenderStateAvailable = true;
             }
             const auto state = NativeWorldAutomaticRenderState(input);
-            if (state.IsSupported()) materialNativeWorldStates_[materialIndex] = state;
+            if (state.IsSupported()) materials_.nativeWorldStates[materialIndex] = state;
         }
     }
     return true;
@@ -1511,67 +1511,67 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
 
 bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
     MaterialUpload materials{upload};
-    materialTextureIndices_.assign(scene_->materials.size(), -1);
-    materialNativeDiffuseTextureIndices_.assign(scene_->materials.size(), -1);
-    materialAuthoredPreLight_.assign(scene_->materials.size(), nullptr);
-    materialAuthoredTSelfI_.assign(scene_->materials.size(), nullptr);
-    materialAuthoredWorld_.assign(scene_->materials.size(), nullptr);
-    particleAuthoredPasses_.assign(scene_->materials.size(), {});
-    particleBitmapBindings_.assign(scene_->materials.size(), {});
-    particleViewportShadowQuality_ = upload.systemDisplay.shadowQuality;
-    materialNativeShaders_.assign(scene_->materials.size(), nullptr);
-    materialNativeWaterTargets_.assign(scene_->materials.size(), {});
-    waterTargets_.reset();
-    waterTargetViewportWidth_ = waterTargetViewportHeight_ = 0;
+    materials_.textureIndices.assign(scene_->materials.size(), -1);
+    materials_.nativeDiffuseTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.authoredPreLight.assign(scene_->materials.size(), nullptr);
+    materials_.authoredTSelfI.assign(scene_->materials.size(), nullptr);
+    materials_.authoredWorld.assign(scene_->materials.size(), nullptr);
+    materials_.particleAuthoredPasses.assign(scene_->materials.size(), {});
+    materials_.particleBitmapBindings.assign(scene_->materials.size(), {});
+    options_.particleViewportShadowQuality = upload.systemDisplay.shadowQuality;
+    materials_.nativeShaders.assign(scene_->materials.size(), nullptr);
+    materials_.nativeWaterTargets.assign(scene_->materials.size(), {});
+    water_.targets.reset();
+    water_.targetViewportWidth = water_.targetViewportHeight = 0;
     nativeWorldResources_.reset();
-    materialAuthoredTSelfISamplers_.assign(scene_->materials.size(), {});
-    materialNormalTextureIndices_.assign(scene_->materials.size(), -1);
-    materialSpecularTextureIndices_.assign(scene_->materials.size(), -1);
-    materialSelfIllumTextureIndices_.assign(scene_->materials.size(), -1);
-    materialLightingTextureIndices_.assign(scene_->materials.size(), -1);
-    materialFresnelTextureIndices_.assign(scene_->materials.size(), -1);
-    materialWaterFogTextureIndices_.assign(scene_->materials.size(), -1);
-    materialWaterFogAlphaTextureIndices_.assign(scene_->materials.size(), -1);
-    materialWaterFogAlphaSamplers_.assign(scene_->materials.size(), {});
-    materialReflectionTextureIndices_.assign(scene_->materials.size(), -1);
-    materialParaSphereTextureIndices_.assign(scene_->materials.size(), -1);
-    materialCubeInvHemiTextureIndices_.assign(scene_->materials.size(), -1);
-    materialNormalizationCubeTextureIndices_.assign(scene_->materials.size(), -1);
-    materialBlend2TextureIndices_.assign(scene_->materials.size(), -1);
-    materialBlendMaskTextureIndices_.assign(scene_->materials.size(), -1);
-    materialStripeTextureIndices_.assign(scene_->materials.size(), -1);
-    materialOcclusionTextureIndices_.assign(scene_->materials.size(), -1);
-    materialPreLightTextureIndices_.assign(scene_->materials.size(), -1);
-    materialPreLightUvIndices_.assign(scene_->materials.size(), 0);
-    materialMaskTextureIndices_.assign(scene_->materials.size(), -1);
-    materialDirtTextureIndices_.assign(scene_->materials.size(), -1);
-    materialTranslucentTextureIndices_.assign(scene_->materials.size(), -1);
-    materialSkyHorizonTextureIndices_.assign(scene_->materials.size(), -1);
-    materialSkyGradientTransforms_.assign(
+    materials_.authoredTSelfISamplers.assign(scene_->materials.size(), {});
+    materials_.normalTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.specularTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.selfIllumTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.lightingTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.fresnelTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.waterFogTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.waterFogAlphaTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.waterFogAlphaSamplers.assign(scene_->materials.size(), {});
+    materials_.reflectionTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.paraSphereTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.cubeInvHemiTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.normalizationCubeTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.blend2TextureIndices.assign(scene_->materials.size(), -1);
+    materials_.blendMaskTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.stripeTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.occlusionTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.preLightTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.preLightUvIndices.assign(scene_->materials.size(), 0);
+    materials_.maskTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.dirtTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.translucentTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.skyHorizonTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.skyGradientTransforms.assign(
             scene_->materials.size(),
             std::array<float, 6u>{0.0f, 0.0f, 0.0f, 0.00006f,
                                   0.5f, 0.0f});
-    materialSkyCloudTransforms_.assign(
+    materials_.skyCloudTransforms.assign(
             scene_->materials.size(),
             std::array<float, 6u>{1.0f, 0.0f, 0.0f, 1.0f,
                                   0.0f, 0.0f});
-    materialCloudUvFunctions_.assign(scene_->materials.size(), std::nullopt);
-    materialCloudUvCaches_.assign(scene_->materials.size(), {});
-    materialNativeTunnelReflection_.assign(scene_->materials.size(), false);
-    materialTunnelReflectionXy_.assign(scene_->materials.size(), std::nullopt);
-    materialEffectiveShaderApplyFields_.assign(scene_->materials.size(), std::nullopt);
-    materialPreparedShaderRequirements_.assign(scene_->materials.size(), std::nullopt);
-    materialShadowShaders_.assign(scene_->materials.size(), {});
-    materialShadowTextureIndices_.assign(scene_->materials.size(), -1);
-    materialShadowSamplers_.assign(scene_->materials.size(), {});
-    materialGeneratedSpecularSamplers_.assign(scene_->materials.size(), {});
-    materialEnvironmentCubeSamplers_.assign(scene_->materials.size(), {});
-    materialSkyCloudFunctions_.assign(scene_->materials.size(), {});
-    materialClassicSamplers_.assign(scene_->materials.size(), {});
-    materialSurfaceSamplers_.assign(scene_->materials.size(), {});
-    materialWaterSamplers_.assign(scene_->materials.size(), {});
-    materialNativeWorldStates_.assign(scene_->materials.size(), std::nullopt);
-    materialUsesVisualProjection_.assign(scene_->materials.size(), false);
+    materials_.cloudUvFunctions.assign(scene_->materials.size(), std::nullopt);
+    materials_.cloudUvCaches.assign(scene_->materials.size(), {});
+    materials_.nativeTunnelReflection.assign(scene_->materials.size(), false);
+    materials_.tunnelReflectionXy.assign(scene_->materials.size(), std::nullopt);
+    materials_.effectiveShaderApplyFields.assign(scene_->materials.size(), std::nullopt);
+    materials_.preparedShaderRequirements.assign(scene_->materials.size(), std::nullopt);
+    materials_.shadowShaders.assign(scene_->materials.size(), {});
+    materials_.shadowTextureIndices.assign(scene_->materials.size(), -1);
+    materials_.shadowSamplers.assign(scene_->materials.size(), {});
+    materials_.generatedSpecularSamplers.assign(scene_->materials.size(), {});
+    materials_.environmentCubeSamplers.assign(scene_->materials.size(), {});
+    materials_.skyCloudFunctions.assign(scene_->materials.size(), {});
+    materials_.classicSamplers.assign(scene_->materials.size(), {});
+    materials_.surfaceSamplers.assign(scene_->materials.size(), {});
+    materials_.waterSamplers.assign(scene_->materials.size(), {});
+    materials_.nativeWorldStates.assign(scene_->materials.size(), std::nullopt);
+    materials_.usesVisualProjection.assign(scene_->materials.size(), false);
     materials.nativeCloudUvMaterials = std::vector<bool>(scene_->materials.size(), false);
     for (const auto &instance : scene_->instances) {
         if (!instance.visible || instance.meshIndex >= scene_->meshes.size() ||
@@ -1674,40 +1674,40 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
             }
         }
     }
-    materialModes_.assign(scene_->materials.size(), 0);
-    captureCullEntries_.clear();
-    ++captureCullVersion_;
+    materials_.modes.assign(scene_->materials.size(), 0);
+    capture_.cullEntries.clear();
+    ++capture_.cullVersion;
     instanceTable_.Clear();
-    materialReflectionStrengths_.assign(scene_->materials.size(), 0.0f);
-    materialUsesVehicleSkin_.assign(scene_->materials.size(), false);
-    materialDoubleSided_.assign(scene_->materials.size(), false);
-    materialHasPreLightGen_.assign(scene_->materials.size(), false);
-    materialSelfIllumCSpecL_.assign(scene_->materials.size(), false);
-    materialAmbientOcclusion_.assign(scene_->materials.size(), false);
+    materials_.reflectionStrengths.assign(scene_->materials.size(), 0.0f);
+    materials_.usesVehicleSkin.assign(scene_->materials.size(), false);
+    materials_.doubleSided.assign(scene_->materials.size(), false);
+    materials_.hasPreLightGen.assign(scene_->materials.size(), false);
+    materials_.selfIllumCSpecL.assign(scene_->materials.size(), false);
+    materials_.ambientOcclusion.assign(scene_->materials.size(), false);
     for (std::size_t index = 0; index < scene_->materials.size(); ++index) {
         for (const auto &pass : scene_->materials[index].shaderPasses) {
             // DGbxPGenCodePC3_Shadow defines VDepAmbOcc from the light mask.
-            if (pass.pixelProgram.source.find("VDepAmbOcc") != std::string::npos) materialAmbientOcclusion_[index] = true;
+            if (pass.pixelProgram.source.find("VDepAmbOcc") != std::string::npos) materials_.ambientOcclusion[index] = true;
         }
     }
-    requestedWaterTargetWidth_ = 0;
-    requestedWaterTargetHeight_ = 0;
-    waterTargetViewportWidth_ = 0;
-    waterTargetViewportHeight_ = 0;
-    requestedVDepTargetWidth_ = 0;
-    requestedVDepTargetHeight_ = 0;
-    vdepCameraFlags_ = 0u;
-    vdepGutterPassCount_ = 0u;
-    vdepVisibleFilters_ = {824u, 0u, 824u, 0u};
-    hasNativeSkyMaterial_ = false;
+    water_.requestedWaterTargetWidth = 0;
+    water_.requestedWaterTargetHeight = 0;
+    water_.targetViewportWidth = 0;
+    water_.targetViewportHeight = 0;
+    vdep_.requestedVDepTargetWidth = 0;
+    vdep_.requestedVDepTargetHeight = 0;
+    vdep_.cameraFlags = 0u;
+    vdep_.gutterPassCount = 0u;
+    vdep_.visibleFilters = {824u, 0u, 824u, 0u};
+    mood_.hasNativeSkyMaterial = false;
     if (!upload.vehicleSkinPath.empty()) {
         const assets::GameFile skinArchive =
                 ResolveUserContent(upload.files, upload.vehicleSkinPath);
         std::vector<unsigned char> diffuse;
         if (!skinArchive.empty() &&
             ExtractZipFile(skinArchive, "Diffuse.dds", &diffuse) &&
-            UploadDdsBytes(*gpu_, diffuse, true, &vehicleSkinTexture_,
-                           textureMipSkipCount_)) {
+            UploadDdsBytes(*gpu_, diffuse, true, &sceneTextures_.vehicleSkinTexture,
+                           options_.textureMipSkipCount)) {
             if (RenderDiagnostics::Get().diagnostics) {
                 std::fprintf(stderr, "vehicle skin uploaded: %s\n",
                              skinArchive.c_str());
@@ -1724,8 +1724,8 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
         if (!skinArchive.empty() &&
             ExtractZipFile(skinArchive, "Diffuse.dds", &diffuse) &&
             UploadDdsBytes(*gpu_, 
-                    diffuse, true, &ghostVehicleSkinTexture_,
-                    textureMipSkipCount_)) {
+                    diffuse, true, &ghost_.vehicleSkinTexture,
+                    options_.textureMipSkipCount)) {
             if (RenderDiagnostics::Get().diagnostics) {
                 std::fprintf(stderr, "replay ghost skin uploaded: %s\n",
                              skinArchive.c_str());
@@ -1763,9 +1763,9 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
         for (const auto &bitmap : scene_->materials[materialIndex].bitmaps) {
             if (bitmap.samplerName != "Fresnel") continue;
             if (bitmap.imageSourcePath == projectedFresnelPath &&
-                materialFresnelTextureIndices_[materialIndex] >= 0) {
+                materials_.fresnelTextureIndices[materialIndex] >= 0) {
                 projectedFresnelTextureIndex =
-                        materialFresnelTextureIndices_[materialIndex];
+                        materials_.fresnelTextureIndices[materialIndex];
             }
             if (projectedFresnel == nullptr &&
                 IsWorldProjectedRgbMaterialShader(
@@ -1781,21 +1781,21 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
         projectedFresnelTextureIndex = UploadMaterialBitmap(materials, 
                 bitmap, false,
                 (bitmap.archivedFlags50 & 1u) != 0u
-                        ? textureMipSkipCount_ : 0u);
+                        ? options_.textureMipSkipCount : 0u);
     }
     for (std::size_t materialIndex = 0u;
          materialIndex < scene_->materials.size(); ++materialIndex) {
-        materialFresnelTextureIndices_[materialIndex] =
+        materials_.fresnelTextureIndices[materialIndex] =
                 NativeWorldFresnelTextureIndex(
                         scene_->materials[materialIndex].shaderPath,
-                        materialFresnelTextureIndices_[materialIndex],
+                        materials_.fresnelTextureIndices[materialIndex],
                         projectedFresnelTextureIndex);
     }
     for (std::size_t materialIndex = 0u;
-         materialIndex < materialModes_.size(); ++materialIndex) {
-        const int mode = materialModes_[materialIndex];
+         materialIndex < materials_.modes.size(); ++materialIndex) {
+        const int mode = materials_.modes[materialIndex];
         if (mode == 43 &&
-            (skyCeilingTexture_ == 0u || skyTexture_ == 0u)) {
+            (sceneTextures_.skyCeilingTexture == 0u || sceneTextures_.skyTexture == 0u)) {
             if (upload.error != nullptr) {
                 *upload.error = "native mood sky textures are missing for " +
                         scene_->materials[materialIndex].sourcePath;
@@ -1806,7 +1806,7 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
             continue;
         }
         const std::int32_t cubeIndex =
-                materialCubeInvHemiTextureIndices_[materialIndex];
+                materials_.cubeInvHemiTextureIndices[materialIndex];
         const bool hasNativeHemiLookup = cubeIndex >= 0 &&
                 static_cast<std::size_t>(cubeIndex) < textures_.size() &&
                 textures_[static_cast<std::size_t>(cubeIndex)].name != 0u &&
@@ -1829,9 +1829,9 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
          materialIndex < scene_->materials.size(); ++materialIndex) {
         if (scene_->materials[materialIndex].shaderPath.find("Grass") !=
                     std::string::npos &&
-            materialFresnelTextureIndices_[materialIndex] >= 0) {
+            materials_.fresnelTextureIndices[materialIndex] >= 0) {
             grassFresnelTextureIndex =
-                    materialFresnelTextureIndices_[materialIndex];
+                    materials_.fresnelTextureIndices[materialIndex];
             break;
         }
     }
@@ -1842,21 +1842,21 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
                     std::string::npos) {
                 continue;
             }
-            if (materialFresnelTextureIndices_[materialIndex] < 0) {
-                materialFresnelTextureIndices_[materialIndex] =
+            if (materials_.fresnelTextureIndices[materialIndex] < 0) {
+                materials_.fresnelTextureIndices[materialIndex] =
                         grassFresnelTextureIndex;
             }
-            if (materialBlend2TextureIndices_[materialIndex] >= 0 &&
-                materialBlendMaskTextureIndices_[materialIndex] >= 0 &&
-                materialStripeTextureIndices_[materialIndex] >= 0) {
-                if (materialLightingTextureIndices_[materialIndex] >= 0) {
-                    materialModes_[materialIndex] = 1;
-                } else if (lightMapTexture_ != 0u &&
-                           materialOcclusionTextureIndices_[materialIndex] >=
+            if (materials_.blend2TextureIndices[materialIndex] >= 0 &&
+                materials_.blendMaskTextureIndices[materialIndex] >= 0 &&
+                materials_.stripeTextureIndices[materialIndex] >= 0) {
+                if (materials_.lightingTextureIndices[materialIndex] >= 0) {
+                    materials_.modes[materialIndex] = 1;
+                } else if (lightMap_.texture != 0u &&
+                           materials_.occlusionTextureIndices[materialIndex] >=
                                    0) {
-                    materialModes_[materialIndex] = 3;
-                } else if (lightMapTexture_ != 0u) {
-                    materialModes_[materialIndex] = 2;
+                    materials_.modes[materialIndex] = 3;
+                } else if (lightMap_.texture != 0u) {
+                    materials_.modes[materialIndex] = 2;
                 }
             }
         }
@@ -1868,7 +1868,7 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
 // A material vehicle particles draw with: its bitmaps' particle bindings.
 bool Renderer::PrepareVehicleParticleMaterial(MaterialUpload &materials, std::size_t materialIndex, const sandbox::PhysicsSandboxRenderMaterial &material) {
     if (materials.vehicleParticleMaterials[materialIndex]) {
-        auto &bindings = particleBitmapBindings_[materialIndex];
+        auto &bindings = materials_.particleBitmapBindings[materialIndex];
         bindings.resize(material.bitmaps.size());
         float maxAnisotropy = 1.0f;
         const bool anisotropy = gpu_->GetDevice().Capabilities().samplerAnisotropy;
@@ -1914,14 +1914,14 @@ bool Renderer::PrepareVehicleParticleMaterial(MaterialUpload &materials, std::si
                 }
             }
             bindings[i].texture = UploadMaterialBitmap(materials, bitmap, false,
-                    (bitmap.archivedFlags50 & 1u) ? textureMipSkipCount_ : 0u, true);
+                    (bitmap.archivedFlags50 & 1u) ? options_.textureMipSkipCount : 0u, true);
             const auto sampler = NativeWorldSampler(bitmap.archivedSamplerFlags,
                     bitmap.archivedFlags4c, bitmap.archivedFlags50,
                     bitmap.archivedFlags54.value_or(0u), bitmap.archivedMipMapLodBias,
                     bitmap.archivedBitmapMipMapLodBias, bitmap.archivedSamplerBorderColor,
                     NativeWorldMaximumFiltering(materials.upload.systemDisplay.anisotropicFilterQuality));
             bindings[i].sampler = SharedWorldSampler(sampler, anisotropy,
-                    static_cast<float>(anisotropicSampleCount_), maxAnisotropy);
+                    static_cast<float>(options_.anisotropicSampleCount), maxAnisotropy);
             bindings[i].d3dIsotropicLod = sampler.filtering != 3u || !anisotropy;
             bindings[i].lodBias = sampler.lodBias;
         }
@@ -1947,7 +1947,7 @@ bool Renderer::PrepareVehicleParticleMaterial(MaterialUpload &materials, std::si
             for (std::size_t pass = 0; pass < material.shaderPasses.size(); ++pass) {
                 std::string diagnostic;
                 auto authored = AuthoredWorldPass::Create(*gpu_, retained, pass, &diagnostic);
-                particleAuthoredPasses_[materialIndex].push_back(std::move(authored));
+                materials_.particleAuthoredPasses[materialIndex].push_back(std::move(authored));
                 if (!diagnostic.empty()) std::fprintf(stderr,
                         "particle authored pass %zu/%zu: %s\n", materialIndex, pass, diagnostic.c_str());
             }

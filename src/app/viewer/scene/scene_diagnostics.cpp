@@ -176,11 +176,11 @@ void Renderer::ReportVehicleParticleModels() {
 void Renderer::ReportSky() {
     if (RenderDiagnostics::Get().diagnostics) {
         std::fprintf(stderr, "native sky material=%d\n",
-                     hasNativeSkyMaterial_ ? 1 : 0);
+                     mood_.hasNativeSkyMaterial ? 1 : 0);
         for (const auto &instance : scene_->instances) {
-            if (instance.materialIndex >= materialModes_.size() ||
-                (materialModes_[instance.materialIndex] != 9 &&
-                 materialModes_[instance.materialIndex] != 43) ||
+            if (instance.materialIndex >= materials_.modes.size() ||
+                (materials_.modes[instance.materialIndex] != 9 &&
+                 materials_.modes[instance.materialIndex] != 43) ||
                 instance.meshIndex >= scene_->meshes.size()) {
                 continue;
             }
@@ -258,7 +258,7 @@ void Renderer::ReportShaderCoverage() {
         }
         for (std::size_t materialIndex = 0u;
              materialIndex < scene_->materials.size(); ++materialIndex) {
-            const int mode = materialModes_[materialIndex];
+            const int mode = materials_.modes[materialIndex];
             if (mode >= 0 && static_cast<std::size_t>(mode) <
                                      modeMaterials.size()) {
                 ++modeMaterials[static_cast<std::size_t>(mode)];
@@ -272,14 +272,14 @@ void Renderer::ReportShaderCoverage() {
         }
         for (const auto &instance : scene_->instances) {
             if (!instance.visible ||
-                instance.materialIndex >= materialModes_.size() ||
+                instance.materialIndex >= materials_.modes.size() ||
                 !HasRaceColorMaterialDefinition(
                         scene_->materials[instance.materialIndex]) ||
                 IsRaceColorHiddenMaterial(
                         scene_->materials[instance.materialIndex])) {
                 continue;
             }
-            const int mode = materialModes_[instance.materialIndex];
+            const int mode = materials_.modes[instance.materialIndex];
             if (mode >= 0 && static_cast<std::size_t>(mode) <
                                      modeInstances.size()) {
                 ++modeInstances[static_cast<std::size_t>(mode)];
@@ -292,7 +292,7 @@ void Renderer::ReportShaderCoverage() {
         }
         for (std::size_t materialIndex = 0u;
              materialIndex < scene_->materials.size(); ++materialIndex) {
-            if (materialModes_[materialIndex] != 0 ||
+            if (materials_.modes[materialIndex] != 0 ||
                 firstMaterialInstance[materialIndex] ==
                         scene_->instances.size()) {
                 continue;
@@ -335,7 +335,7 @@ void Renderer::ReportShaderCoverage() {
                          "shader coverage pixel=%s materials=%zu firstMaterial=%zu "
                          "mode=%d firstInstance=%zu source=%s bitmaps=",
                          path.empty() ? "<none>" : path.c_str(), count,
-                         materialIndex, materialModes_[materialIndex],
+                         materialIndex, materials_.modes[materialIndex],
                          firstMaterialInstance[materialIndex],
                          material.sourcePath.c_str());
             for (const auto &bitmap : material.bitmaps) {
@@ -498,8 +498,8 @@ void Renderer::ReportStartVisual() {
                          instance.materialIndex, mesh.vertices.size(),
                          mesh.indices.size(), material.transparent ? 1 : 0,
                          material.additive ? 1 : 0,
-                         instance.materialIndex < materialHasPreLightGen_.size() &&
-                                 materialHasPreLightGen_[instance.materialIndex]
+                         instance.materialIndex < materials_.hasPreLightGen.size() &&
+                                 materials_.hasPreLightGen[instance.materialIndex]
                                  ? 1 : 0,
                          instance.visible ? 1 : 0);
         }
@@ -509,12 +509,12 @@ void Renderer::ReportStartVisual() {
                 std::fprintf(stderr,
                              "viewer material[%zu] gpu color=%d normal=%d specular=%d lighting=%d fresnel=%d reflection=%d\n",
                              materialIndex,
-                             materialTextureIndices_[materialIndex],
-                             materialNormalTextureIndices_[materialIndex],
-                             materialSpecularTextureIndices_[materialIndex],
-                             materialLightingTextureIndices_[materialIndex],
-                             materialFresnelTextureIndices_[materialIndex],
-                             materialReflectionTextureIndices_[materialIndex]);
+                             materials_.textureIndices[materialIndex],
+                             materials_.normalTextureIndices[materialIndex],
+                             materials_.specularTextureIndices[materialIndex],
+                             materials_.lightingTextureIndices[materialIndex],
+                             materials_.fresnelTextureIndices[materialIndex],
+                             materials_.reflectionTextureIndices[materialIndex]);
             }
         }
     }
@@ -596,13 +596,13 @@ void Renderer::ReportMipSelectors() {
                      levelCounts[1], levelCounts[2], levelCounts[3],
                      levelCounts[4], levelCounts[5], levelCounts[6],
                      levelCounts[7], larger, missingBounds,
-                     boundVehicleInstances, treeMipScaleZ_);
+                     boundVehicleInstances, options_.treeMipScaleZ);
     }
 }
 
 // FOREVERVIEWER_DIAGNOSTICS: the vehicle's visual bounds.
 void Renderer::ReportVehicleBounds() {
-    if (hasVehicleVisual_ &&
+    if (vehicle_.hasVehicleVisual &&
         RenderDiagnostics::Get().diagnostics) {
         glm::vec3 boundsMin(std::numeric_limits<float>::max());
         glm::vec3 boundsMax(std::numeric_limits<float>::lowest());

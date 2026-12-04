@@ -108,7 +108,7 @@ bool Renderer::EvaluateInstanceDynamics(const FrameContext &frame, const WorldPa
         auto visualModelView = preparedSprite || visualCoordinates != 0
                 ? (visualCoordinates == 2 || packedLowQualitySprite ? NativeVisualViewPose(instanceView)
                    : visualCoordinates == 3 ? NativeVisualTransform::Compose(
-                             *worldPackedPositionFrames_[instanceIndex], NativeVisualViewPose(instanceView))
+                             *worldPacked_.positionFrames[instanceIndex], NativeVisualViewPose(instanceView))
                    : frame.poses.ModelView(instance, model, NativeVisualViewPose(instanceView)))
                 : NativeVisualTransform::Pose{};
         const bool nativeScenePass = frame.pass.mainSceneColor || frame.pass.water.viewProjection != nullptr;
@@ -184,7 +184,7 @@ bool Renderer::EvaluateInstanceDynamics(const FrameContext &frame, const WorldPa
     }
     if ((set & V::VDepViewProjection) != 0u) copyMatrix(frame.vdepViewProjection, out.vdepViewProjection);
     if ((set & V::CloudUvRows) != 0u) {
-        const auto &cloudUv = materialCloudUvCaches_[instance.materialIndex].Value();
+        const auto &cloudUv = materials_.cloudUvCaches[instance.materialIndex].Value();
         if (!cloudUv) return false;
         const auto rows = NativeProjectedCloudUvRows(in.cloudWorld, *cloudUv);
         std::memcpy(out.cloudUvRows.data(), rows[0].data(), sizeof(float) * 8u);
@@ -296,19 +296,19 @@ static const bool vehicleDrawsOnFrameThread =
     // Authored shaders draw only in the scene's color pass (not in
     // captures, fog, headlight or deferred pre-passes): elsewhere their
     // materials take the world program, drawn anywhere.
-    if (!frame.pass.mainSceneColor || frame.pass.water.fogPass || headlightPassActive_ || deferredPrepassActive_) return false;
-    const std::uint8_t needs = instance.materialIndex < materialDrawsOnFrameThread_.size()
-            ? materialDrawsOnFrameThread_[instance.materialIndex] : 0u;
+    if (!frame.pass.mainSceneColor || frame.pass.water.fogPass || headlightPassActive_ || deferred_.prepassActive) return false;
+    const std::uint8_t needs = instance.materialIndex < materials_.drawsOnFrameThread.size()
+            ? materials_.drawsOnFrameThread[instance.materialIndex] : 0u;
     return (instance.dynamicVehicle ? needs & 1u : needs) != 0u;
 }
 
 // Per window key met this frame, how many windows had it (few keys: a list,
 // kept from frame to frame).
 std::uint32_t Renderer::NextWindowOrdinal(std::uint64_t key) {
-    for (auto &[seen, count] : packetWindowOrdinals_) {
+    for (auto &[seen, count] : packetCache_.packetWindowOrdinals) {
         if (seen == key) return count++;
     }
-    packetWindowOrdinals_.emplace_back(key, 1u);
+    packetCache_.packetWindowOrdinals.emplace_back(key, 1u);
     return 0u;
 }
 
@@ -363,7 +363,7 @@ std::vector<WorldPacket> *Renderer::WindowPackets(const FrameContext &frame,
     } else {
         key ^= static_cast<std::uint64_t>(NextWindowOrdinal(key)) << 56u;
     }
-    std::vector<WorldPacket> &window = worldPackets_[key];
+    std::vector<WorldPacket> &window = packetCache_.packets[key];
     if (window.size() != scene_->instances.size()) window.assign(scene_->instances.size(), WorldPacket{});
     return &window;
 }
@@ -374,17 +374,17 @@ void Renderer::BindStreams(vk::DrawState &state, bool bind) {
     if (worldProgram_.drawDataBindings[1] < 0 || worldProgram_.drawDataBindings[2] < 0) return;
     streamBlocksBound = bind;
     state.StorageBuffer(static_cast<std::uint32_t>(worldProgram_.drawDataBindings[1]),
-                        bind ? gpu_->Handle(worldVertexPrelightBuffer_) : VkBuffer{VK_NULL_HANDLE});
+                        bind ? gpu_->Handle(geometry_.worldVertexPrelightBuffer) : VkBuffer{VK_NULL_HANDLE});
     state.StorageBuffer(static_cast<std::uint32_t>(worldProgram_.drawDataBindings[2]),
-                        bind ? gpu_->Handle(worldPackedPositionBuffer_) : VkBuffer{VK_NULL_HANDLE});
+                        bind ? gpu_->Handle(worldPacked_.positionBuffer) : VkBuffer{VK_NULL_HANDLE});
 }
 
 // Counts the changes of the resident main window's packets (its ranges'
 // coverage holds while there are none).
 void Renderer::CountResidentPacketChange(const WorldPacket &packet) {
-    const auto *packets = static_cast<const std::vector<WorldPacket> *>(residentMain_.packets);
+    const auto *packets = static_cast<const std::vector<WorldPacket> *>(resident_.main.packets);
     if (packets != nullptr && &packet >= packets->data() && &packet < packets->data() + packets->size()) {
-        packetCaptures_.fetch_add(1u, std::memory_order_relaxed);
+        capture_.packetCaptures.fetch_add(1u, std::memory_order_relaxed);
     }
 }
 
@@ -471,13 +471,13 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
     // in the window draws as before the second time.
     std::vector<WorldPacket> *const packets = WindowPackets(frame, main);
     if (packets != nullptr) {
-        const std::uint32_t serial = ++worldPacketSerial_;
-        packetDraws_.assign(instances.size(), 0u);
+        const std::uint32_t serial = ++packetCache_.serial;
+        packetCache_.packetDraws.assign(instances.size(), 0u);
         for (std::size_t index = 0u; index < instances.size(); ++index) {
             const auto sceneIndex = static_cast<std::size_t>(instances[index] - scene_->instances.data());
-            if (worldPacketStamps_[sceneIndex] == serial) continue;
-            worldPacketStamps_[sceneIndex] = serial;
-            packetDraws_[index] = 1u;
+            if (packetCache_.stamps[sceneIndex] == serial) continue;
+            packetCache_.stamps[sceneIndex] = serial;
+            packetCache_.packetDraws[index] = 1u;
         }
     }
     const std::uint64_t generation = gpu_->ResourceGeneration();
@@ -528,7 +528,7 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
         for (std::size_t draw = chunk.first; draw < chunk.last; ++draw) {
             const auto &instance = *instances[draw];
             beforeEach(ds, instance);
-            WorldPacket *packet = packets != nullptr && packetDraws_[draw] != 0u
+            WorldPacket *packet = packets != nullptr && packetCache_.packetDraws[draw] != 0u
                     ? &(*packets)[static_cast<std::size_t>(&instance - scene_->instances.data())] : nullptr;
             if (packet == nullptr) {
                 DrawInstance(instance, ds, frame);
@@ -625,25 +625,25 @@ void Renderer::DrawInstances(const FrameContext &frame,
 void Renderer::DrawVisibleAfter(const FrameContext &frame, const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &master,
                                 FunctionRef<bool(const sandbox::PhysicsSandboxRenderInstance &)> visible,
                                 FunctionRef<void(vk::DrawState &, const sandbox::PhysicsSandboxRenderInstance &)> beforeEach) {
-    drawFrameLists_.visibleInstances.clear();
+    lists_.drawFrameLists.visibleInstances.clear();
     if (master.size() < 2u * VisibleChunk) {
         for (const auto *instance : master) {
-            if (visible(*instance)) drawFrameLists_.visibleInstances.push_back(instance);
+            if (visible(*instance)) lists_.drawFrameLists.visibleInstances.push_back(instance);
         }
     } else {
         // Big lists (the main opaque one) are tested by the workers in
         // slices; those kept draw in list order. visible must be safe to
         // call from several threads.
-        std::vector<std::uint8_t> &kept = drawFrameLists_.visibleKept;
+        std::vector<std::uint8_t> &kept = lists_.drawFrameLists.visibleKept;
         kept.assign(master.size(), 0u);
         frame.scheduler.Chunks(master.size(), VisibleChunk, [&](std::size_t, std::size_t first, std::size_t last) {
             for (std::size_t index = first; index < last; ++index) kept[index] = visible(*master[index]) ? 1u : 0u;
         });
         for (std::size_t index = 0u; index < master.size(); ++index) {
-            if (kept[index] != 0u) drawFrameLists_.visibleInstances.push_back(master[index]);
+            if (kept[index] != 0u) lists_.drawFrameLists.visibleInstances.push_back(master[index]);
         }
     }
-    DrawInstancesAfter(frame, drawFrameLists_.visibleInstances, beforeEach);
+    DrawInstancesAfter(frame, lists_.drawFrameLists.visibleInstances, beforeEach);
 }
 
 }  // namespace foreverviewer

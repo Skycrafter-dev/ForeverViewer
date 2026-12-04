@@ -38,22 +38,22 @@ glm::mat3 Renderer::RenderVehicleHemisphere(vk::DrawState &ds, const forevervali
     std::size_t hemiLightCount = 0u;
     // The lights that may light it: the scene's, in order, but those
     // these per-scene tests leave out.
-    if (hemiLightsScene_ != scene_.get() || hemiLightsCount_ != scene_->lights.size() ||
-        hemiLightsNight_ != moodIsNight_) {
-        hemiLights_.clear();
+    if (hemi_.lightsScene != scene_.get() || hemi_.lightsCount != scene_->lights.size() ||
+        hemi_.lightsNight != mood_.isNight) {
+        hemi_.lights.clear();
         for (std::size_t index = 0u; index < scene_->lights.size(); ++index) {
             const auto &light = scene_->lights[index];
-            if ((light.flags & 8u) == 0u || light.dynamicVehicle || (light.nightOnly && !moodIsNight_) ||
+            if ((light.flags & 8u) == 0u || light.dynamicVehicle || (light.nightOnly && !mood_.isNight) ||
                 !(light.specularRadius > 0.0f)) {
                 continue;
             }
-            hemiLights_.push_back(static_cast<std::uint32_t>(index));
+            hemi_.lights.push_back(static_cast<std::uint32_t>(index));
         }
-        hemiLightsScene_ = scene_.get();
-        hemiLightsCount_ = scene_->lights.size();
-        hemiLightsNight_ = moodIsNight_;
+        hemi_.lightsScene = scene_.get();
+        hemi_.lightsCount = scene_->lights.size();
+        hemi_.lightsNight = mood_.isNight;
     }
-    for (const std::uint32_t lightIndex : hemiLights_) {
+    for (const std::uint32_t lightIndex : hemi_.lights) {
         const auto &light = scene_->lights[lightIndex];
         if (hemiLightCount >= MaximumHemiLights) continue;
         const glm::vec3 delta = glm::vec3(
@@ -139,20 +139,20 @@ glm::mat3 Renderer::RenderVehicleHemisphere(vk::DrawState &ds, const forevervali
                          worldToHemi[2][2]);
         }
     }
-    gpu_->SetTarget(TextureTarget(*gpu_, hemiSpecTexture_));
-    const std::int32_t HemiTargetSize = hemiSpecTargetSize_;
+    gpu_->SetTarget(TextureTarget(*gpu_, hemi_.specTexture));
+    const std::int32_t HemiTargetSize = hemi_.specTargetSize;
     const std::int32_t HemiCellSize = HemiTargetSize / 2;
     ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(HemiTargetSize), static_cast<float>(HemiTargetSize));
     ds.Scissor(false);
     ds.ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     ds.UseProgram(hemiProgram_.program.get());
     ds.Set(hemiProgram_.passInverseTargetSizeSlot, 1.0f / static_cast<float>(HemiTargetSize));
-    ds.SetTexture(hemiProgram_.normalTextureSlot, hemiNormalTexture_);
+    ds.SetTexture(hemiProgram_.normalTextureSlot, hemi_.normalTexture);
     ds.SetMatrix3(hemiProgram_.passWorldToHemiSlot, glm::value_ptr(worldToHemi), 1, false);
     // The first hemisphere bitmap's parameters, the scene's own: found
     // once per scene.
-    if (hemiParametersScene_ != scene_.get() || hemiParametersMaterials_ != scene_->materials.size()) {
-        hemiParameters_ = {1.0f, 50.0f};
+    if (hemi_.parametersScene != scene_.get() || hemi_.parametersMaterials != scene_->materials.size()) {
+        hemi_.parameters = {1.0f, 50.0f};
         bool foundHemisphereParameters = false;
         for (const auto &material : scene_->materials) {
             for (const auto &bitmap : material.bitmaps) {
@@ -161,17 +161,17 @@ glm::mat3 Renderer::RenderVehicleHemisphere(vk::DrawState &ds, const forevervali
                     !bitmap.hemisphereRadius || !bitmap.hemisphereUnderBlend) {
                     continue;
                 }
-                hemiParameters_ = {*bitmap.hemisphereRadius, *bitmap.hemisphereUnderBlend};
+                hemi_.parameters = {*bitmap.hemisphereRadius, *bitmap.hemisphereUnderBlend};
                 foundHemisphereParameters = true;
                 break;
             }
             if (foundHemisphereParameters) break;
         }
-        hemiParametersScene_ = scene_.get();
-        hemiParametersMaterials_ = scene_->materials.size();
+        hemi_.parametersScene = scene_.get();
+        hemi_.parametersMaterials = scene_->materials.size();
     }
-    const float hemiDiffuseExponent = hemiParameters_[0];
-    const float hemiAlphaExponent = hemiParameters_[1];
+    const float hemiDiffuseExponent = hemi_.parameters[0];
+    const float hemiAlphaExponent = hemi_.parameters[1];
     ds.Set(hemiProgram_.passDiffuseExponentSlot, hemiDiffuseExponent);
     ds.Set(hemiProgram_.passAlphaExponentSlot, hemiAlphaExponent);
     ds.DepthTest(false);
@@ -180,7 +180,7 @@ glm::mat3 Renderer::RenderVehicleHemisphere(vk::DrawState &ds, const forevervali
     ds.BlendEnable(true);
     ds.BlendEquation(VK_BLEND_OP_ADD);
     ds.BlendFunc(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE);
-    ds.Vertices() = hemiVertexInput_;
+    ds.Vertices() = hemi_.vertexInput;
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     const auto drawHemiLight = [&](const glm::vec4 &colorAttenuation,
                                    const glm::vec3 &direction) {
@@ -207,17 +207,17 @@ glm::mat3 Renderer::RenderVehicleHemisphere(vk::DrawState &ds, const forevervali
     // vertex path uses the unscaled weather color.
     const float DirectionalSpecularMultiplier = 0.8f;
     drawHemiLight(glm::vec4(
-            sunColor_[0] * DirectionalSpecularMultiplier,
-            sunColor_[1] * DirectionalSpecularMultiplier,
-            sunColor_[2] * DirectionalSpecularMultiplier,
+            mood_.sunColor[0] * DirectionalSpecularMultiplier,
+            mood_.sunColor[1] * DirectionalSpecularMultiplier,
+            mood_.sunColor[2] * DirectionalSpecularMultiplier,
             1.0f), sunDirection);
     for (std::size_t index = 0u; index < hemiLightCount; ++index) {
         drawHemiLight(hemiLightColors[index], hemiLightDirections[index]);
     }
     if (const char *capturePath =
                 CACHED_GETENV("FOREVERVIEWER_HEMI_CAPTURE")) {
-        const std::size_t TargetSize = static_cast<std::size_t>(hemiSpecTargetSize_);
-        const auto texels = gpu_->Read(gpu_->ImageOf(hemiSpecTexture_), 0u, 0u, 0, 0,
+        const std::size_t TargetSize = static_cast<std::size_t>(hemi_.specTargetSize);
+        const auto texels = gpu_->Read(gpu_->ImageOf(hemi_.specTexture), 0u, 0u, 0, 0,
                                        static_cast<std::uint32_t>(TargetSize),
                                        static_cast<std::uint32_t>(TargetSize));
         std::vector<unsigned char> pixels(TargetSize * TargetSize * 4u);
@@ -249,7 +249,7 @@ glm::mat3 Renderer::RenderVehicleHemisphere(vk::DrawState &ds, const forevervali
             }
         }
     }
-    gpu_->SetTarget(TextureTarget(*gpu_, sceneColorTexture_, sceneDepthTexture_));
+    gpu_->SetTarget(TextureTarget(*gpu_, targets_.sceneColorTexture, targets_.sceneDepthTexture));
     ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(width), static_cast<float>(height));
     ds.DepthWrite(true);
     ds.DepthTest(true);

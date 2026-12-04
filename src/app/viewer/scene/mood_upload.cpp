@@ -122,33 +122,33 @@ bool Renderer::ApplySceneSystemConfig(SceneUpload &upload) {
         }
     }
     scene_ = upload.configuredScene;
-    ++sceneGeneration_;
+    ++lists_.sceneGeneration;
     {
         std::vector<RaceHologramOverlay::Vertex> vertices;
         std::vector<std::uint32_t> indices;
         BuildCarHologram(*scene_, vertices, indices);
         raceHolograms_.SetCarMesh(vertices, indices);
     }
-    shadowStaticKey_.clear();
-    shadowCasterCandidatesReady_ = false;
-    shadowCasterCandidatesSorted_ = false;
-    for (auto &key : shadowBuiltKeys_) key.clear();
-    for (auto &key : shadowRecordKeys_) key.clear();
-    for (auto &records : shadowCasterRecords_) records.clear();
-    for (auto &builds : shadowRecordBuilds_) ++builds;
-    shadowBaseLists_.clear();
-    shadowBaseOthersKey_.clear();
-    shadowBaseStaticKey_.clear();
-    for (auto &casters : shadowBuiltCasters_) casters.clear();
+    shadow_.staticKey.clear();
+    shadow_.casterCandidatesReady = false;
+    shadow_.casterCandidatesSorted = false;
+    for (auto &key : shadow_.builtKeys) key.clear();
+    for (auto &key : shadow_.recordKeys) key.clear();
+    for (auto &records : shadow_.casterRecords) records.clear();
+    for (auto &builds : shadow_.recordBuilds) ++builds;
+    shadow_.baseLists.clear();
+    shadow_.baseOthersKey.clear();
+    shadow_.baseStaticKey.clear();
+    for (auto &casters : shadow_.builtCasters) casters.clear();
     worldShadowCasterCache_ = NativeShadowCasterCache::Build(scene_->vpackerHistory);
     directionalShadowBias_ = NativeDefaultDirectionalShadowBias(upload.environment);
     // Occlusion queries are taken from each frame's pool as flares draw.
-    directionalFlareState_ = {};
-    vehicleFlareStates_.clear();
-    flarePresentation_.Reset();
-    vehicleFlareStates_.resize(scene_->lights.size());
-    ghostVehicleFlareStates_.clear();
-    ghostVehicleFlareStates_.resize(scene_->lights.size());
+    directionalFlare_.state = {};
+    vehicleFlare_.states.clear();
+    vehicle_.flarePresentation.Reset();
+    vehicleFlare_.states.resize(scene_->lights.size());
+    ghost_.vehicleFlareStates.clear();
+    ghost_.vehicleFlareStates.resize(scene_->lights.size());
     if (CACHED_GETENV("FOREVERVIEWER_FLARE_DIAGNOSTICS") != nullptr) {
         for (std::size_t index = 0u; index < scene_->lights.size(); ++index) {
             const auto &light = scene_->lights[index];
@@ -171,62 +171,62 @@ bool Renderer::ApplySceneSystemConfig(SceneUpload &upload) {
                          light.sourcePath.c_str());
         }
     }
-    lastVehicleFlareFrameTime_.reset();
-    prestartFlareFirstInterfaceTimeMs_.reset();
-    prestartFlareLastInterfaceTimeMs_.reset();
-    prestartFlareHistoryPending_ = false;
-    vehicleVisualRandomState_ = 1u;
-    vehicleParticleRandomState_ = vehicleParticleInitialRandomState_;
-    vehicleParticleBirthSequence_ = 0u;
-    vehicleParticleTimeline_.Reset();
-    vehicleWaterPresentation_.Reset();
-    vehicleParticlePreparedDrawCount_ = 0u;
-    vehicleParticleLightingPrepared_ = false;
-    vehicleParticlePublishedCachedEmitterLightFromMapColors_.reset();
-    deferredVehicleParticlePresentations_.clear();
-    deferredVehicleParticleEmitterPresentations_.clear();
-    deferredVehicleParticleDistanceReactivationDeferrals_.clear();
-    deferredVehicleParticleGeometryTimes_.clear();
-    deferredVehicleParticlePreparedDrawCount_ = 0u;
-    vehicleParticlePriorPreparedParticles_.clear();
-    vehicleParticlePriorPreparedPresentationTimeMs_.reset();
-    vehicleParticles_.clear();
-    vehicleParticleEmissionAccumulators_.assign(
+    vehicle_.lastVehicleFlareFrameTime.reset();
+    vehicle_.prestartFlareFirstInterfaceTimeMs.reset();
+    vehicle_.prestartFlareLastInterfaceTimeMs.reset();
+    vehicle_.prestartFlareHistoryPending = false;
+    vehicle_.vehicleVisualRandomState = 1u;
+    vehicleParticle_.randomState = vehicleParticle_.initialRandomState;
+    vehicleParticle_.birthSequence = 0u;
+    vehicleParticle_.timeline.Reset();
+    vehicle_.vehicleWaterPresentation.Reset();
+    vehicleParticle_.preparedDrawCount = 0u;
+    vehicleParticle_.lightingPrepared = false;
+    vehicleParticle_.publishedCachedEmitterLightFromMapColors.reset();
+    vehicle_.deferredVehicleParticlePresentations.clear();
+    vehicle_.deferredVehicleParticleEmitterPresentations.clear();
+    vehicle_.deferredVehicleParticleDistanceReactivationDeferrals.clear();
+    vehicle_.deferredVehicleParticleGeometryTimes.clear();
+    vehicle_.deferredVehicleParticlePreparedDrawCount = 0u;
+    vehicleParticle_.priorPreparedParticles.clear();
+    vehicleParticle_.priorPreparedPresentationTimeMs.reset();
+    vehicleParticle_.particles.clear();
+    vehicleParticle_.emissionAccumulators.assign(
             scene_->vehicleParticleEmitters.size(), {});
-    vehicleParticleEmitterLastPositions_.assign(
+    vehicleParticle_.emitterLastPositions.assign(
             scene_->vehicleParticleEmitters.size(), {});
-    vehicleParticleEmitterLastEmissionTimes_.assign(
+    vehicleParticle_.emitterLastEmissionTimes.assign(
             scene_->vehicleParticleEmitters.size(), {});
-    vehicleParticleEmitterScheduleStates_.assign(
+    vehicleParticle_.emitterScheduleStates.assign(
             scene_->vehicleParticleEmitters.size(), {});
-    vehicleParticleGroupNextSlots_.assign(
+    vehicleParticle_.groupNextSlots.assign(
             scene_->vehicleParticleModels.size(), {});
-    vehicleParticleGroupBirthSequences_.assign(
+    vehicleParticle_.groupBirthSequences.assign(
             scene_->vehicleParticleModels.size(), 0u);
-    vehicleParticleEmitterBirthSequences_.assign(
+    vehicleParticle_.emitterBirthSequences.assign(
             scene_->vehicleParticleEmitters.size(), 0u);
     for (std::size_t modelIndex = 0u;
          modelIndex < scene_->vehicleParticleModels.size(); ++modelIndex) {
-        vehicleParticleGroupNextSlots_[modelIndex].assign(
+        vehicleParticle_.groupNextSlots[modelIndex].assign(
                 scene_->vehicleParticleModels[modelIndex].particleTypes.size(),
                 0u);
     }
     // Native Stadium/Sunset supplies IsNight=1 to CPlugTreeLight, as observed
     // from the live candidate buffer for the night-only checkpoint lights.
-    moodIsNight_ = upload.moodName == "Sunset" || upload.moodName == "Night";
+    mood_.isNight = upload.moodName == "Sunset" || upload.moodName == "Night";
     // Sunset keeps the opponent trail's default red, but actual Race samples
     // show that it still supplies the idle 0.5 input to CarRearLight.
-    vehicleNightLightsEnabled_ = upload.moodName == "Night";
-    vehicleRearRunningLightEnabled_ =
+    mood_.vehicleNightLightsEnabled = upload.moodName == "Night";
+    mood_.vehicleRearRunningLightEnabled =
             VehicleRearRunningLightEnabled(upload.moodName);
     // CGameCtnDecoration pushes that same IsNight parameter while loading the
     // vehicle tree. It selects the RGB LightFromMap shader permutation for
     // every vehicle environment, not a Stadium-specific material path.
-    vehicleRgbLightFromMap_ = moodIsNight_;
-    vehicleLightFromMapAdMapping_[0] = 1.0f;
-    vehicleLightFromMapAdMapping_[1] = 1.0f;
-    vehicleLightFromMapAdMapping_[2] = 0.0f;
-    vehicleLightFromMapAdMapping_[3] = 0.0f;
+    mood_.vehicleRgbLightFromMap = mood_.isNight;
+    mood_.vehicleLightFromMapAdMapping[0] = 1.0f;
+    mood_.vehicleLightFromMapAdMapping[1] = 1.0f;
+    mood_.vehicleLightFromMapAdMapping[2] = 0.0f;
+    mood_.vehicleLightFromMapAdMapping[3] = 0.0f;
     bool hasVehicleLightFromMapAdMapping = false;
     for (const auto &material : scene_->materials) {
         for (const auto &bitmap : material.bitmaps) {
@@ -238,28 +238,28 @@ bool Renderer::ApplySceneSystemConfig(SceneUpload &upload) {
                     BuildVehicleLightFromMapAdMapping(
                             *bitmap.lightFromMapAmbientDiffuseRange,
                             *bitmap.lightFromMapDynamicRange);
-            vehicleLightFromMapAdMapping_[0] = mapping.ambientScale;
-            vehicleLightFromMapAdMapping_[1] = mapping.directionalScale;
-            vehicleLightFromMapAdMapping_[2] =
+            mood_.vehicleLightFromMapAdMapping[0] = mapping.ambientScale;
+            mood_.vehicleLightFromMapAdMapping[1] = mapping.directionalScale;
+            mood_.vehicleLightFromMapAdMapping[2] =
                     mapping.directionalTranslation;
-            vehicleLightFromMapAdMapping_[3] = mapping.ambientTranslation;
+            mood_.vehicleLightFromMapAdMapping[3] = mapping.ambientTranslation;
             hasVehicleLightFromMapAdMapping = true;
             break;
         }
         if (hasVehicleLightFromMapAdMapping) break;
     }
-    directionalBodyEnabled_ = false;
-    directionalFlareEnabled_ = false;
+    mood_.directionalBodyEnabled = false;
+    directionalFlare_.enabled = false;
     if (RenderDiagnostics::Get().diagnostics) {
         std::fprintf(stderr, "viewer mood=%s night=%u rgb-light-map=%u\n",
-                     upload.moodName.c_str(), moodIsNight_ ? 1u : 0u,
-                     vehicleRgbLightFromMap_ ? 1u : 0u);
+                     upload.moodName.c_str(), mood_.isNight ? 1u : 0u,
+                     mood_.vehicleRgbLightFromMap ? 1u : 0u);
         std::fprintf(stderr,
                      "viewer vehicle light-map AD=%g,%g,%g,%g\n",
-                     vehicleLightFromMapAdMapping_[0],
-                     vehicleLightFromMapAdMapping_[1],
-                     vehicleLightFromMapAdMapping_[2],
-                     vehicleLightFromMapAdMapping_[3]);
+                     mood_.vehicleLightFromMapAdMapping[0],
+                     mood_.vehicleLightFromMapAdMapping[1],
+                     mood_.vehicleLightFromMapAdMapping[2],
+                     mood_.vehicleLightFromMapAdMapping[3]);
     }
     ReportInstanceSource();
     ReportMaterialUse();
@@ -278,21 +278,21 @@ bool Renderer::ApplySceneSystemConfig(SceneUpload &upload) {
                      upload.systemDisplay.stadiumWaterGeometry ? 1 : 0, upload.systemDisplay.treeAlwaysHighQuality ? 1 : 0,
                      upload.systemDisplay.zClipMode, upload.systemDisplay.geometryDetailScale);
     }
-    worldShadowMapsEnabled_ =
+    options_.worldShadowMapsEnabled =
             NativeWorldShadowMapsEnabled(upload.systemDisplay.shadowQuality);
-    directionalVehicleShadowProjectorEnabled_ =
+    options_.directionalVehicleShadowProjectorEnabled =
             UsesDirectionalVehicleShadowProjector(
                     upload.systemDisplay.shadowQuality);
-    vehicleContactShadowProjectorEnabled_ =
+    options_.vehicleContactShadowProjectorEnabled =
             UsesVehicleContactShadowProjector(upload.systemDisplay.shadowQuality);
-    directionalVehicleShadowLayerCount_ =
+    options_.directionalVehicleShadowLayerCount =
             NativeDirectionalVehicleShadowLayerCount(
                     upload.systemDisplay.shadowQuality);
-    waterGeometry_ = upload.systemDisplay.WaterGeometryEnabled(upload.environment == "Stadium");
-    positionalVehicleShadowProjectorsEnabled_ =
+    water_.geometry = upload.systemDisplay.WaterGeometryEnabled(upload.environment == "Stadium");
+    options_.positionalVehicleShadowProjectorsEnabled =
             UsesPositionalVehicleShadowProjectors(
                     upload.systemDisplay.shadowQuality);
-    positionalVehicleShadowFaded_ =
+    options_.positionalVehicleShadowFaded =
             UsesFadedPositionalVehicleShadowProjectors(
                     upload.systemDisplay.shadowQuality);
     return true;
@@ -302,46 +302,46 @@ bool Renderer::ApplySceneSystemConfig(SceneUpload &upload) {
 // archive.
 void Renderer::ConfigureScenePostEffectsAndLightMap(SceneUpload &upload) {
     const bool postProcessCapable = upload.systemDisplay.postProcessEffects;
-    postEffectsEnabled_ = postProcessCapable &&
+    options_.postEffectsEnabled = postProcessCapable &&
             CACHED_GETENV("FOREVERVIEWER_DISABLE_POST") == nullptr;
-    colorsEffectsEnabled_ = upload.systemDisplay.colorEffects ||
+    options_.colorsEffectsEnabled = upload.systemDisplay.colorEffects ||
             CACHED_GETENV("FOREVERVIEWER_FORCE_COLORS") != nullptr;
     // Bloom follows the selected profile/target, independently of authored
     // additive lamp-flare sprites.
-    bloomEnabled_ = upload.systemDisplay.bloom ||
+    options_.bloomEnabled = upload.systemDisplay.bloom ||
             CACHED_GETENV("FOREVERVIEWER_FORCE_BLOOM") != nullptr;
     // Enabled modes still require a LightFromMap resource in the selected
     // local vehicle shader; check that owner after visual selection below.
-    lightFromMapEnabled_ =
+    lightFromMap_.enabled =
             upload.systemDisplay.LightFromMapAppliesToLocalVehicle();
-    textureMipSkipCount_ = 3u - upload.systemDisplay.textureQuality;
-    hemiSpecTargetSize_ = static_cast<std::int32_t>(upload.systemDisplay.HemiSpecTargetSize());
-    gpu_->DestroyTexture(hemiSpecTexture_);
-    hemiSpecTexture_ = CreateRenderTexture(*gpu_, VK_FORMAT_R8G8B8A8_UNORM,
-                                           static_cast<std::uint32_t>(hemiSpecTargetSize_),
-                                           static_cast<std::uint32_t>(hemiSpecTargetSize_), VK_FILTER_LINEAR,
+    options_.textureMipSkipCount = 3u - upload.systemDisplay.textureQuality;
+    hemi_.specTargetSize = static_cast<std::int32_t>(upload.systemDisplay.HemiSpecTargetSize());
+    gpu_->DestroyTexture(hemi_.specTexture);
+    hemi_.specTexture = CreateRenderTexture(*gpu_, VK_FORMAT_R8G8B8A8_UNORM,
+                                           static_cast<std::uint32_t>(hemi_.specTargetSize),
+                                           static_cast<std::uint32_t>(hemi_.specTargetSize), VK_FILTER_LINEAR,
                                            VK_SAMPLER_ADDRESS_MODE_REPEAT, "hemisphere specular");
-    cloudLightOccTargetSize_ = static_cast<int>(
+    cloudLightOcc_.targetSize = static_cast<int>(
             upload.systemDisplay.CloudLightOccTargetSize());
     // CPlugBitmapRenderLightOcc starts from a 256-square render bitmap and
     // applies at most two launcher texture-quality mip skips. Native captures
     // expose 64 at low quality and 256 for the active quality-three profile.
-    gpu_->DestroyTexture(cloudLightOccTexture_);
-    cloudLightOccTexture_ = CreateRenderTexture(*gpu_, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
-                                                static_cast<std::uint32_t>(cloudLightOccTargetSize_),
-                                                static_cast<std::uint32_t>(cloudLightOccTargetSize_),
+    gpu_->DestroyTexture(cloudLightOcc_.texture);
+    cloudLightOcc_.texture = CreateRenderTexture(*gpu_, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                                                static_cast<std::uint32_t>(cloudLightOcc_.targetSize),
+                                                static_cast<std::uint32_t>(cloudLightOcc_.targetSize),
                                                 VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                                 "cloud light occlusion");
-    anisotropicSampleCount_ = upload.systemDisplay.AnisotropicSampleCount();
-    treeMipScaleZ_ = upload.systemDisplay.geometryDetailScale;
+    options_.anisotropicSampleCount = upload.systemDisplay.AnisotropicSampleCount();
+    options_.treeMipScaleZ = upload.systemDisplay.geometryDetailScale;
     ReportMipSelectors();
-    vehicleParticleQuality_ = upload.systemDisplay.vehicleParticleQuality;
-    activeVehicleVisualIndex_ = 0u;
+    vehicleParticle_.quality = upload.systemDisplay.vehicleParticleQuality;
+    vehicle_.activeVehicleVisualIndex = 0u;
     for (std::size_t index = 0u;
          index < scene_->vehicleVisualQualities.size(); ++index) {
         if (scene_->vehicleVisualQualities[index] ==
             upload.systemDisplay.vehicleQuality) {
-            activeVehicleVisualIndex_ = static_cast<std::uint32_t>(index);
+            vehicle_.activeVehicleVisualIndex = static_cast<std::uint32_t>(index);
             break;
         }
     }
@@ -351,11 +351,11 @@ void Renderer::ConfigureScenePostEffectsAndLightMap(SceneUpload &upload) {
         const unsigned long value = std::strtoul(overrideIndex, &end, 10);
         if (end != overrideIndex && *end == '\0' &&
             value < scene_->vehicleVisualQualities.size()) {
-            activeVehicleVisualIndex_ = static_cast<std::uint32_t>(value);
+            vehicle_.activeVehicleVisualIndex = static_cast<std::uint32_t>(value);
         }
     }
-    lightFromMapEnabled_ = lightFromMapEnabled_ &&
-            NativeVehicleHasLightFromMapSource(*scene_, activeVehicleVisualIndex_);
+    lightFromMap_.enabled = lightFromMap_.enabled &&
+            NativeVehicleHasLightFromMapSource(*scene_, vehicle_.activeVehicleVisualIndex);
     ReportVehicleParticleModels();
     if (RenderDiagnostics::Get().diagnostics) {
         std::fprintf(stderr,
@@ -370,22 +370,22 @@ void Renderer::ConfigureScenePostEffectsAndLightMap(SceneUpload &upload) {
                      upload.systemDisplay.lightMapCompute, upload.systemDisplay.lightFromMap,
                      upload.systemDisplay.shadowQuality,
                      upload.systemDisplay.AntiAliasSampleCount(),
-                     anisotropicSampleCount_, upload.systemDisplay.vehicleQuality,
+                     options_.anisotropicSampleCount, upload.systemDisplay.vehicleQuality,
                      upload.systemDisplay.vehicleParticleQuality,
-                     activeVehicleVisualIndex_, postProcessCapable ? 1 : 0,
+                     vehicle_.activeVehicleVisualIndex, postProcessCapable ? 1 : 0,
                      upload.systemDisplay.postProcessQuality,
                      upload.systemDisplay.zClipMode, upload.systemDisplay.zClipAutoMode,
                      upload.systemDisplay.zClipBlockCount,
-                     colorsEffectsEnabled_ ? 1 : 0,
+                     options_.colorsEffectsEnabled ? 1 : 0,
                      upload.systemDisplay.motionBlur ? 1 : 0,
                      upload.systemDisplay.fullScreenGammaEnabled ? 1 : 0,
                      upload.systemDisplay.fullScreenGamma,
-                     bloomEnabled_ ? 1 : 0);
+                     options_.bloomEnabled ? 1 : 0);
     }
     const std::uint32_t qualityAtlasSize =
             LightMapQualitySize(upload.systemDisplay.lightMapQuality);
-    upload.lightMapAtlasSize = lightMapAtlasLimit_ != 0u
-            ? std::min(qualityAtlasSize, lightMapAtlasLimit_)
+    upload.lightMapAtlasSize = lightMap_.atlasLimit != 0u
+            ? std::min(qualityAtlasSize, lightMap_.atlasLimit)
             : qualityAtlasSize;
     upload.forceStandaloneLightMap = CACHED_GETENV("FOREVERVIEWER_FORCE_STANDALONE_LIGHTMAP") != nullptr;
     const assets::GameFile lightMapArchive = upload.forceStandaloneLightMap
@@ -397,19 +397,19 @@ void Renderer::ConfigureScenePostEffectsAndLightMap(SceneUpload &upload) {
     // The light-map keeper caps launcher texture reduction at one level.
     // With the active quality-zero config, native materializes the archived
     // 2048-square A01 atlas as a 1024-square BC1 resource.
-    upload.lightMapMipSkip = std::min(textureMipSkipCount_, 1u);
+    upload.lightMapMipSkip = std::min(options_.textureMipSkipCount, 1u);
     if (!lightMapArchive.empty() &&
         ExtractZipFile(lightMapArchive, "LightMap0.dds", &lightMapBytes) &&
-        UploadDdsBytes(*gpu_, lightMapBytes, false, &lightMapTexture_,
+        UploadDdsBytes(*gpu_, lightMapBytes, false, &lightMap_.texture,
                        upload.lightMapMipSkip)) {
-        gpu_->Sampling(lightMapTexture_).addressU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        gpu_->Sampling(lightMapTexture_).addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        gpu_->Sampling(lightMapTexture_).minFilter = VK_FILTER_LINEAR; gpu_->Sampling(lightMapTexture_).mipmaps = true; gpu_->Sampling(lightMapTexture_).mipmap = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-        gpu_->Sampling(lightMapTexture_).magFilter = VK_FILTER_LINEAR;
+        gpu_->Sampling(lightMap_.texture).addressU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        gpu_->Sampling(lightMap_.texture).addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        gpu_->Sampling(lightMap_.texture).minFilter = VK_FILTER_LINEAR; gpu_->Sampling(lightMap_.texture).mipmaps = true; gpu_->Sampling(lightMap_.texture).mipmap = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        gpu_->Sampling(lightMap_.texture).magFilter = VK_FILTER_LINEAR;
         // Installed Stadium caches use the native packed ambient/directional
         // mask representation for Day/Sunrise and RGB lighting for
         // Sunset/Night. The standalone baker follows the packed mask path.
-        lightMapTexturePackedAd_ =
+        lightMap_.texturePackedAd =
                 upload.moodName == "Day" || upload.moodName == "Sunrise";
         if (RenderDiagnostics::Get().diagnostics) {
             std::fprintf(stderr, "light map uploaded: %s atlas=%u\n",
@@ -477,14 +477,14 @@ bool Renderer::LoadMoodWeatherAndClouds(SceneUpload &upload) {
             return false;
         }
     }
-    moodAmbientSettings_ = std::move(ambientSettings);
+    mood_.ambientSettings = std::move(ambientSettings);
     if (RenderDiagnostics::Get().diagnostics) {
-        const auto &parameters = moodAmbientSettings_.parameters;
+        const auto &parameters = mood_.ambientSettings.parameters;
         std::fprintf(stderr,
                      "mood AO parameters radius=%.9g power=%.9g taps=%u midgray=%.9g %.9g %.9g light-map-pack=%s\n",
                      parameters.radius, parameters.power, parameters.blurTapCount,
                      parameters.midGray[0], parameters.midGray[1], parameters.midGray[2],
-                     moodAmbientSettings_.lightMapPackPath.c_str());
+                     mood_.ambientSettings.lightMapPackPath.c_str());
     }
     
     u32 moodClass = 0u;
@@ -533,7 +533,7 @@ bool Renderer::LoadMoodWeatherAndClouds(SceneUpload &upload) {
                               "MotionManagerWeathers.Gbx"
                             : std::string{};
     std::vector<unsigned char> weatherBytes;
-    cloudFunction_ = {};
+    mood_.cloudFunction = {};
     if (std::any_of(scene_->instances.begin(), scene_->instances.end(),
                     [](const auto &instance) { return instance.dynamicCloud; })) {
         const std::string cloudPath = (*upload.moodEnvironment) +
@@ -542,7 +542,7 @@ bool Renderer::LoadMoodWeatherAndClouds(SceneUpload &upload) {
         if (!ExtractInstalledPackFile(upload.files, (*upload.moodEnvironment).c_str(),
                                       cloudPath.c_str(), &cloudBytes) ||
             !forevervalidator::config::DecodeCloudFunctionGbx(
-                    cloudBytes.data(), cloudBytes.size(), &cloudFunction_)) {
+                    cloudBytes.data(), cloudBytes.size(), &mood_.cloudFunction)) {
             if (upload.error != nullptr) {
                 *upload.error = "installed cloud function could not be decoded from " +
                         cloudPath;
@@ -550,7 +550,7 @@ bool Renderer::LoadMoodWeatherAndClouds(SceneUpload &upload) {
             return false;
         }
     }
-    waterFogDayTime_ = upload.directionalState.imageSampleU;
+    water_.fogDayTime = upload.directionalState.imageSampleU;
     DecorationWeatherFogCycle weatherCycle;
     DecorationWeatherFog weatherFog;
     if (weatherPath.empty() ||
@@ -576,8 +576,8 @@ bool Renderer::LoadMoodWeatherAndClouds(SceneUpload &upload) {
         if (upload.error != nullptr) *upload.error = "could not decode weather light image references: " + weatherPath;
         return false;
     }
-    directionalBodyHalfAngle_ = upload.weatherImages.moonHalfAngle;
-    directionalFlareHalfAngle_ = upload.weatherImages.sunHalfAngle;
+    mood_.directionalBodyHalfAngle = upload.weatherImages.moonHalfAngle;
+    directionalFlare_.halfAngle = upload.weatherImages.sunHalfAngle;
     std::array<float, 3> moodFogColor{};
     if (LoadTgaWrappedSample(
                 upload.moodDirectory / "CloudsMinColor.tga",
@@ -629,7 +629,7 @@ bool Renderer::LoadMoodWeatherAndClouds(SceneUpload &upload) {
         }
     }
     const std::string fallbackCloudImage = (*upload.moodEnvironment) + "\\Media\\Moods\\" +
-            (*upload.moodEnvironment) + (moodIsNight_ && neutralCloudPath.Exists()
+            (*upload.moodEnvironment) + (mood_.isNight && neutralCloudPath.Exists()
                     ? "FXCloudsNight.dds" : "FXClouds.dds");
     const std::string cloudImage = std::string(NativeMoodCloudImageSourcePath(
             upload.moodCloudBitmap ? upload.moodCloudBitmap->imagePlainPath : std::string{}, fallbackCloudImage));
@@ -640,7 +640,7 @@ bool Renderer::LoadMoodWeatherAndClouds(SceneUpload &upload) {
             ExtractInstalledPackFile(upload.files, cloudPack.c_str(), cloudImage.c_str(), &cloudBytes);
     // The replacement bitmap owns mipmapping, not its DefaultClouds template
     // or the number of levels stored in the replacement DDS.
-    if (!cloudRead || !UploadDdsBytes(*gpu_, cloudBytes, false, &cloudTexture_, 0u)) {
+    if (!cloudRead || !UploadDdsBytes(*gpu_, cloudBytes, false, &sceneTextures_.cloudTexture, 0u)) {
         if (upload.error != nullptr) {
             *upload.error = "installed mood cloud lighting could not be loaded from " +
                     cloudPath.string();
@@ -651,8 +651,8 @@ bool Renderer::LoadMoodWeatherAndClouds(SceneUpload &upload) {
     // active vehicle PC3 keeper materializes launcher-quality mip 3 as a
     // separate 64-square, seven-level texture. Rebase that mip chain so its
     // implicit derivatives and reported level zero match the native draw.
-    if (!UploadDdsBytes(*gpu_, cloudBytes, false, &vehicleCloudTexture_,
-                        textureMipSkipCount_, false, true)) {
+    if (!UploadDdsBytes(*gpu_, cloudBytes, false, &sceneTextures_.vehicleCloudTexture,
+                        options_.textureMipSkipCount, false, true)) {
         if (upload.error != nullptr) {
             *upload.error =
                     "installed vehicle cloud lighting could not be loaded from " +
@@ -661,17 +661,17 @@ bool Renderer::LoadMoodWeatherAndClouds(SceneUpload &upload) {
         return false;
     }
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
-    gpu_->DestroyTexture(nativeCloudTexture_);
-    nativeCloudTexture_ = 0u;
+    gpu_->DestroyTexture(sceneTextures_.nativeCloudTexture);
+    sceneTextures_.nativeCloudTexture = 0u;
     const auto cloudFourCc = ReadU32Le(cloudBytes, 84u);
     if (cloudFourCc == 0x31545844u || cloudFourCc == 0x33545844u || cloudFourCc == 0x35545844u) {
         // Authored programs consume the original coordinates. DDS_InvertY
         // changes compressed rows before upload, including the narrow mips.
-        UploadDdsBytes(*gpu_, cloudBytes, false, &nativeCloudTexture_, 0u, false, false, true);
-        if (nativeCloudTexture_ != 0u && !cloudMipmapped) {
-            gpu_->Tex(nativeCloudTexture_).baseLevel = static_cast<std::uint32_t>(0);
-            gpu_->Tex(nativeCloudTexture_).maxLevel = static_cast<std::uint32_t>(0);
-            gpu_->Sampling(nativeCloudTexture_).minFilter = VK_FILTER_LINEAR; gpu_->Sampling(nativeCloudTexture_).mipmaps = false;
+        UploadDdsBytes(*gpu_, cloudBytes, false, &sceneTextures_.nativeCloudTexture, 0u, false, false, true);
+        if (sceneTextures_.nativeCloudTexture != 0u && !cloudMipmapped) {
+            gpu_->Tex(sceneTextures_.nativeCloudTexture).baseLevel = static_cast<std::uint32_t>(0);
+            gpu_->Tex(sceneTextures_.nativeCloudTexture).maxLevel = static_cast<std::uint32_t>(0);
+            gpu_->Sampling(sceneTextures_.nativeCloudTexture).minFilter = VK_FILTER_LINEAR; gpu_->Sampling(sceneTextures_.nativeCloudTexture).mipmaps = false;
         }
     }
 #endif
@@ -679,21 +679,21 @@ bool Renderer::LoadMoodWeatherAndClouds(SceneUpload &upload) {
         // CDx9TextureKeeper::Create (00966c60) exposes one level when the
         // remapped bitmap's bit 20 is clear; RecordSamplerStates disables
         // mip filtering. Keep any additional DDS levels inaccessible.
-        gpu_->Tex(cloudTexture_).baseLevel = static_cast<std::uint32_t>(0);
-        gpu_->Tex(cloudTexture_).maxLevel = static_cast<std::uint32_t>(0);
-        gpu_->Sampling(cloudTexture_).minFilter = VK_FILTER_LINEAR; gpu_->Sampling(cloudTexture_).mipmaps = false;
+        gpu_->Tex(sceneTextures_.cloudTexture).baseLevel = static_cast<std::uint32_t>(0);
+        gpu_->Tex(sceneTextures_.cloudTexture).maxLevel = static_cast<std::uint32_t>(0);
+        gpu_->Sampling(sceneTextures_.cloudTexture).minFilter = VK_FILTER_LINEAR; gpu_->Sampling(sceneTextures_.cloudTexture).mipmaps = false;
     }
     // The installed DefaultClouds sampler is repeat-addressed. Generated
     // world UVs routinely cross the unit boundary; clamping them darkens
     // every consumer with the DDS edge row instead of the wrapped texel.
-    gpu_->Sampling(cloudTexture_).addressU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    gpu_->Sampling(cloudTexture_).addressV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    gpu_->Sampling(sceneTextures_.cloudTexture).addressU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    gpu_->Sampling(sceneTextures_.cloudTexture).addressV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     // The live GradientV replacement is a 256x256, nine-level resource even
     // though the global launcher quality requests three skipped mips. The
     // weather path retains the 1024-square TGA's mip 2 as its physical base.
-    skyHasColorTexture_ = UploadTga(*gpu_, 
+    mood_.skyHasColorTexture = UploadTga(*gpu_, 
             upload.moodDirectory / "SkyColor.tga", true,
-            &skyColorTexture_, std::min(textureMipSkipCount_, 2u));
+            &sceneTextures_.skyColorTexture, std::min(options_.textureMipSkipCount, 2u));
     std::array<float, 3> skyCloudsMin{};
     std::array<float, 3> skyCloudsMax{};
     const auto loadInstalledColorImage = [&]
@@ -715,16 +715,16 @@ bool Renderer::LoadMoodWeatherAndClouds(SceneUpload &upload) {
                              upload.directionalState.imageSampleU, &skyCloudsMin) &&
         LoadTgaWrappedSample(dayMoodDirectory / "CloudsMaxColor.tga",
                              upload.directionalState.imageSampleU, &skyCloudsMax)) {
-        std::copy(skyCloudsMin.begin(), skyCloudsMin.end(), skyCloudsMin_);
-        std::copy(skyCloudsMax.begin(), skyCloudsMax.end(), skyCloudsMax_);
+        std::copy(skyCloudsMin.begin(), skyCloudsMin.end(), mood_.skyCloudsMin);
+        std::copy(skyCloudsMax.begin(), skyCloudsMax.end(), mood_.skyCloudsMax);
     } else if (loadInstalledColorImage(
                 "Sky\\Media\\Texture\\Image\\CloudsMinRGBCloudy.tga",
                 &skyCloudsMin) &&
         loadInstalledColorImage(
                 "Sky\\Media\\Texture\\Image\\CloudsMaxRGBCloudy.tga",
                 &skyCloudsMax)) {
-        std::copy(skyCloudsMin.begin(), skyCloudsMin.end(), skyCloudsMin_);
-        std::copy(skyCloudsMax.begin(), skyCloudsMax.end(), skyCloudsMax_);
+        std::copy(skyCloudsMin.begin(), skyCloudsMin.end(), mood_.skyCloudsMin);
+        std::copy(skyCloudsMax.begin(), skyCloudsMax.end(), mood_.skyCloudsMax);
     }
     return true;
 }
@@ -733,17 +733,17 @@ bool Renderer::LoadMoodWeatherAndClouds(SceneUpload &upload) {
 bool Renderer::LoadSkyColors(SceneUpload &upload) {
     if (RenderDiagnostics::Get().diagnostics) {
         std::fprintf(stderr, "sky clouds min=%g,%g,%g max=%g,%g,%g sample=%g\n",
-                     skyCloudsMin_[0], skyCloudsMin_[1], skyCloudsMin_[2],
-                     skyCloudsMax_[0], skyCloudsMax_[1], skyCloudsMax_[2],
+                     mood_.skyCloudsMin[0], mood_.skyCloudsMin[1], mood_.skyCloudsMin[2],
+                     mood_.skyCloudsMax[0], mood_.skyCloudsMax[1], mood_.skyCloudsMax[2],
                      upload.directionalState.imageSampleU);
     }
     const bool hasSkyPanorama = UploadDds(*gpu_, 
             upload.moodDirectory / "SkyPanoramic.dds", true,
-            &skyTexture_, textureMipSkipCount_);
+            &sceneTextures_.skyTexture, options_.textureMipSkipCount);
     UploadDds(*gpu_, 
             upload.moodDirectory / "SkyCeiling.dds", true,
-            &skyCeilingTexture_, textureMipSkipCount_);
-    if (!hasSkyPanorama && !skyHasColorTexture_) {
+            &sceneTextures_.skyCeilingTexture, options_.textureMipSkipCount);
+    if (!hasSkyPanorama && !mood_.skyHasColorTexture) {
         if (upload.error != nullptr) {
             *upload.error = "installed mood sky could not be loaded from " +
                     upload.moodDirectory.string();
@@ -843,11 +843,11 @@ bool Renderer::LoadLightMapMood(SceneUpload &upload) {
         }
         return false;
     }
-    lightGenScaleTrans_[0] = upload.lightMapMood.ambientMaximum -
+    mood_.lightGenScaleTrans[0] = upload.lightMapMood.ambientMaximum -
             upload.lightMapMood.ambientMinimum;
-    lightGenScaleTrans_[1] = upload.lightMapMood.directionalScale;
-    lightGenScaleTrans_[2] = 0.0f;
-    lightGenScaleTrans_[3] = upload.lightMapMood.ambientMinimum;
+    mood_.lightGenScaleTrans[1] = upload.lightMapMood.directionalScale;
+    mood_.lightGenScaleTrans[2] = 0.0f;
+    mood_.lightGenScaleTrans[3] = upload.lightMapMood.ambientMinimum;
     if (RenderDiagnostics::Get().diagnostics) {
         std::fprintf(stderr,
                      "light-map mood render=%g,%g ambient=%g,%g "
@@ -857,19 +857,19 @@ bool Renderer::LoadLightMapMood(SceneUpload &upload) {
                      upload.lightMapMood.ambientMinimum,
                      upload.lightMapMood.ambientMaximum,
                      upload.lightMapMood.directionalScale,
-                     lightGenScaleTrans_[0], lightGenScaleTrans_[1],
-                     lightGenScaleTrans_[2], lightGenScaleTrans_[3]);
+                     mood_.lightGenScaleTrans[0], mood_.lightGenScaleTrans[1],
+                     mood_.lightGenScaleTrans[2], mood_.lightGenScaleTrans[3]);
     }
     // The native RACE viewport presents its race target directly. The default
     // A01 start sequence does not attach DepthOfFieldMRT to this viewport;
     // its low-resolution map textures must not be mistaken for a scene blur.
-    depthOfFieldEnabled_ = false;
+    depthOfField_.enabled = false;
     return true;
 }
 
 // The SceneFx depth of field's settings.
 bool Renderer::LoadDepthOfField(SceneUpload &upload) {
-    if (depthOfFieldEnabled_) {
+    if (depthOfField_.enabled) {
         std::vector<unsigned char> depthOfFieldBytes;
         forevervalidator::effects::DepthOfFieldConfig depthOfField;
         std::string depthOfFieldError;
@@ -888,17 +888,17 @@ bool Renderer::LoadDepthOfField(SceneUpload &upload) {
             }
             return false;
         }
-        depthOfFieldFocusDistance_ = depthOfField.focusDistance;
+        depthOfField_.focusDistance = depthOfField.focusDistance;
         // The race intro activates this node through
         // CGameCtnMediaBlockFxBlurDepth. Its SKeyVal::Reset value replaces
         // CSceneFxDepthOfField+100 (LensSize) with 1.5; the SceneFx
         // constructor's unarchived 3.0 is only the inactive-node default.
-        depthOfFieldFocalBlur_ = 1.5f;
+        depthOfField_.focalBlur = 1.5f;
         // DOF_MultiRT has twelve FilterTaps. FxRender uploads MaxCoC as the
         // serialized CoC scale times that fixed tap count and the base scene
         // effect intensity.
         constexpr float MultiRtDepthBlurTapCount = 12.0f;
-        depthOfFieldMaximumCoc_ =
+        depthOfField_.maximumCoc =
                 depthOfField.maximumCircleOfConfusion *
                 MultiRtDepthBlurTapCount *
                 depthOfField.effectIntensity;
@@ -912,7 +912,7 @@ bool Renderer::LoadDepthOfField(SceneUpload &upload) {
                          depthOfField.maximumCircleOfConfusion,
                          depthOfField.sampleCount,
                          depthOfField.effectIntensity,
-                         depthOfFieldMaximumCoc_);
+                         depthOfField_.maximumCoc);
             std::uint32_t effectClass = 0u;
             GbxBodyReferenceTable effectReferences;
             if (GbxBodyOffsetReader::TryParseWithReferences(
@@ -973,13 +973,13 @@ bool Renderer::LoadColorsAndSceneFx(SceneUpload &upload) {
         }
         return false;
     }
-    colorsTileSpatialScale_ = colors.cameraVerticalInput;
-    colorsTileWeightRange_ = colors.tileWeightRange;
-    colorsTileWeight_ = colors.tileWeight;
-    colorsTileChannelRanges_ = colors.tileChannelRanges;
-    colorsTileWidth_ = colorsTile->width;
-    colorsTileHeight_ = colorsTile->height;
-    colorsTilePixels_ = colorsTile->pixels;
+    colorsTile_.spatialScale = colors.cameraVerticalInput;
+    colorsTile_.weightRange = colors.tileWeightRange;
+    colorsTile_.weight = colors.tileWeight;
+    colorsTile_.channelRanges = colors.tileChannelRanges;
+    colorsTile_.width = colorsTile->width;
+    colorsTile_.height = colorsTile->height;
+    colorsTile_.pixels = colorsTile->pixels;
     // Import the renderer's existing activity policy without pretending it
     // evaluates native hardware predicates. InitAll binds persistent activity
     // in archive order; enabled ancestors need not own the camera callback.
@@ -990,18 +990,18 @@ bool Renderer::LoadColorsAndSceneFx(SceneUpload &upload) {
         switch (NativeSceneFxEffectKindFromClassId(
                 node.effectClassId.value_or(0u))) {
         case NativeSceneFxEffectKind::Colors:
-            active = colorsEffectsEnabled_;
+            active = options_.colorsEffectsEnabled;
             break;
         case NativeSceneFxEffectKind::Bloom:
-            active = bloomEnabled_;
+            active = options_.bloomEnabled;
             break;
         case NativeSceneFxEffectKind::DepthOfField:
-            active = depthOfFieldEnabled_;
+            active = depthOfField_.enabled;
             break;
         default:
             break;
         }
-        sceneFxActivity.push_back(postEffectsEnabled_ && active);
+        sceneFxActivity.push_back(options_.postEffectsEnabled && active);
     }
     auto sceneFxBinding = NativeSceneFxBuildRuntimeGraph(
             sceneFxArchive_.archive.graph, sceneFxActivity);
@@ -1017,8 +1017,8 @@ bool Renderer::LoadColorsAndSceneFx(SceneUpload &upload) {
         const auto callback = sceneFxRuntime_.CallbackNode();
         std::fprintf(stderr,
                      "scene fx binding post=%d requestedColors=%d requestedBloom=%d callback=%d route=",
-                     postEffectsEnabled_ ? 1 : 0, colorsEffectsEnabled_ ? 1 : 0,
-                     bloomEnabled_ ? 1 : 0,
+                     options_.postEffectsEnabled ? 1 : 0, options_.colorsEffectsEnabled ? 1 : 0,
+                     options_.bloomEnabled ? 1 : 0,
                      callback ? static_cast<int>(*callback) : -1);
         for (const auto index : sceneFxRuntime_.BuildRenderRouteFromCallback()) {
             std::fprintf(stderr, "%u,", static_cast<unsigned>(
@@ -1058,11 +1058,11 @@ bool Renderer::LoadDirectionalFlares(SceneUpload &upload) {
         if (!read(path, &bytes)) return false;
         const auto bitmap = DecodeBitmapRenderArchive(bytes.data(), bytes.size(), path.c_str());
         if (!bitmap || !read(bitmap->imagePlainPath, &bytes)) return false;
-        return UploadDdsBytes(*gpu_, bytes, true, texture, textureMipSkipCount_);
+        return UploadDdsBytes(*gpu_, bytes, true, texture, options_.textureMipSkipCount);
     };
     const bool loadedDirectionalFlares =
-            loadDirectionalBitmap(upload.weatherImages.sunFlare, &sunFlareTexture_) &&
-            loadDirectionalBitmap(upload.weatherImages.moonSprite, &moonFlareTexture_);
+            loadDirectionalBitmap(upload.weatherImages.sunFlare, &sceneTextures_.sunFlareTexture) &&
+            loadDirectionalBitmap(upload.weatherImages.moonSprite, &sceneTextures_.moonFlareTexture);
     if (!loadedDirectionalFlares) {
         if (upload.error != nullptr) {
             *upload.error = "installed directional-light flare textures could not be "
@@ -1071,7 +1071,7 @@ bool Renderer::LoadDirectionalFlares(SceneUpload &upload) {
         return false;
     }
     for (const std::uint32_t flareTexture :
-         {sunFlareTexture_, moonFlareTexture_}) {
+         {sceneTextures_.sunFlareTexture, sceneTextures_.moonFlareTexture}) {
         if (flareTexture == 0u) continue;
         gpu_->Sampling(flareTexture).addressU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         gpu_->Sampling(flareTexture).addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -1089,16 +1089,16 @@ bool Renderer::LoadDefaultFlareAndVehicleProjector(SceneUpload &upload) {
                 upload.files, "Resource",
                 "Media\\Texture\\Image\\WhiteFlare1.tga",
                 &upload.defaultFlareBytes) ||
-        !UploadTgaBytes(*gpu_, upload.defaultFlareBytes, true, &defaultFlareTexture_,
-                        textureMipSkipCount_)) {
+        !UploadTgaBytes(*gpu_, upload.defaultFlareBytes, true, &sceneTextures_.defaultFlareTexture,
+                        options_.textureMipSkipCount)) {
         if (upload.error != nullptr) {
             *upload.error = "installed viewport default lens flare could not be "
                      "loaded from the packs";
         }
         return false;
     }
-    gpu_->Sampling(defaultFlareTexture_).addressU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    gpu_->Sampling(defaultFlareTexture_).addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    gpu_->Sampling(sceneTextures_.defaultFlareTexture).addressU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    gpu_->Sampling(sceneTextures_.defaultFlareTexture).addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     const std::unordered_map<std::string, std::string> shadowNames{
             {"Stadium", "Stadium"}, {"Alpine", "Snow"},
             {"Speed", "Speed"}, {"Rally", "Rally"},
@@ -1114,9 +1114,9 @@ bool Renderer::LoadDefaultFlareAndVehicleProjector(SceneUpload &upload) {
         if (UploadDds(*gpu_, 
                     upload.gameData / "Vehicles" / "Media" / "Texture" / "Image" /
                             (shadowName->second + "CarShadowProj.dds"),
-                    false, &vehicleProjectorTexture_, textureMipSkipCount_)) {
+                    false, &sceneTextures_.vehicleProjectorTexture, options_.textureMipSkipCount)) {
             const auto sampler = NativeVehicleProjectorSampler();
-            vk::SamplerDesc &projector = gpu_->Sampling(vehicleProjectorTexture_);
+            vk::SamplerDesc &projector = gpu_->Sampling(sceneTextures_.vehicleProjectorTexture);
             projector.addressU = sampler.clampU ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
             projector.addressV = sampler.clampV ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
             projector.minFilter = sampler.linearMinification ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
@@ -1128,8 +1128,8 @@ bool Renderer::LoadDefaultFlareAndVehicleProjector(SceneUpload &upload) {
     }
     // The vehicle headlight projector's bitmap (a perspective GxLightFrustum
     // of the vehicle with a projector bitmap; native samples it clamped).
-    gpu_->DestroyTexture(headlightTexture_);
-    headlightTexture_ = 0u;
+    gpu_->DestroyTexture(sceneTextures_.headlightTexture);
+    sceneTextures_.headlightTexture = 0u;
     return true;
 }
 
@@ -1149,8 +1149,8 @@ void Renderer::LoadHeadlightProjector(SceneUpload &upload) {
         if (!ReadFileBytes(InstalledPath(upload.files, bitmap->imagePlainPath), &imageBytes) &&
             !ExtractInstalledPackFile(upload.files, upload.vehicleEnvironment.c_str(), bitmap->imagePlainPath.c_str(), &imageBytes) &&
             !ExtractInstalledPackFile(upload.files, "Game", bitmap->imagePlainPath.c_str(), &imageBytes)) break;
-        if (UploadDdsBytes(*gpu_, imageBytes, false, &headlightTexture_, textureMipSkipCount_)) {
-            vk::SamplerDesc &sampling = gpu_->Sampling(headlightTexture_);
+        if (UploadDdsBytes(*gpu_, imageBytes, false, &sceneTextures_.headlightTexture, options_.textureMipSkipCount)) {
+            vk::SamplerDesc &sampling = gpu_->Sampling(sceneTextures_.headlightTexture);
             sampling.addressU = sampling.addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
             sampling.minFilter = sampling.magFilter = VK_FILTER_LINEAR;
             sampling.mipmaps = true;
@@ -1164,10 +1164,10 @@ void Renderer::LoadHeadlightProjector(SceneUpload &upload) {
 void Renderer::LoadVehicleFxFlare(SceneUpload &upload) {
     UploadDds(*gpu_, upload.gameData / "Vehicles" / "Media" / "Texture" / "Image" /
                       "VehicleFXFlare.dds",
-              true, &vehicleFlareTexture_, textureMipSkipCount_);
-    if (vehicleFlareTexture_ != 0u) {
-        gpu_->Sampling(vehicleFlareTexture_).addressU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        gpu_->Sampling(vehicleFlareTexture_).addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+              true, &vehicleFlare_.texture, options_.textureMipSkipCount);
+    if (vehicleFlare_.texture != 0u) {
+        gpu_->Sampling(vehicleFlare_.texture).addressU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        gpu_->Sampling(vehicleFlare_.texture).addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     }
 }
 
@@ -1178,12 +1178,12 @@ bool Renderer::LoadMoodEnvironmentCube(SceneUpload &upload) {
     // quality-selected skip here (three levels in the reference config); the
     // captured sampler starts at level zero of that physical resource.
     const std::uint32_t deferredEnvironmentCubeMipSkip =
-            textureMipSkipCount_;
+            options_.textureMipSkipCount;
     if (!UploadDdsCube(*gpu_, upload.moodDirectory / "EnvCubic.dds", true,
-                       &environmentTexture_,
+                       &sceneTextures_.environmentTexture,
                        deferredEnvironmentCubeMipSkip) &&
         !UploadDdsCube(*gpu_, upload.moodDirectory / "EnvCubicPC1.dds", true,
-                       &environmentTexture_,
+                       &sceneTextures_.environmentTexture,
                        deferredEnvironmentCubeMipSkip)) {
         if (upload.error != nullptr) {
             *upload.error = "installed mood environment cube could not be loaded from " +
@@ -1219,13 +1219,13 @@ bool Renderer::LoadSceneEnvironmentAndHud(SceneUpload &upload) {
     // world draws), which samples as this copy of those levels does: a draw
     // binding it does not change the cube's base level, which the GL takes
     // as a change of every draw's texture state.
-    environmentTextureFromLevel3_ = CopyCubeLevels(*gpu_, environmentTexture_, 3);
+    sceneTextures_.environmentTextureFromLevel3 = CopyCubeLevels(*gpu_, sceneTextures_.environmentTexture, 3);
     // Mode-5's sampler is named EnvCubicSoft in the shader source, but its
     // live t4 resource matches EnvCubicSpecA byte-for-byte after decoding.
     // Keep it separate because the vehicle sampler intentionally starts at
     // mip 5 of plain EnvCubic.
     if (!UploadDdsCube(*gpu_, upload.moodDirectory / "EnvCubicSpecA.dds", true,
-                       &materialEnvironmentTexture_)) {
+                       &sceneTextures_.materialEnvironmentTexture)) {
         if (upload.error != nullptr) {
             *upload.error = "installed mood material environment cube could not be loaded from " +
                     upload.moodDirectory.string();
@@ -1238,23 +1238,23 @@ bool Renderer::LoadSceneEnvironmentAndHud(SceneUpload &upload) {
     // the draw-time selection falls through to that authored texture rather
     // than rejecting an otherwise complete installed mood.
     UploadDdsCube(*gpu_, upload.moodDirectory / "EnvCubicSoft.dds", true,
-                  &softEnvironmentTexture_);
+                  &sceneTextures_.softEnvironmentTexture);
     if (!UploadDdsCube(*gpu_, upload.moodDirectory / "AmbCubeP.dds", false,
-                       &ambientCubeTexture_, DeferredAmbientCubeMipSkip) &&
+                       &sceneTextures_.ambientCubeTexture, DeferredAmbientCubeMipSkip) &&
         !UploadDdsCube(*gpu_, upload.moodDirectory / "AmbCube.dds", false,
-                       &ambientCubeTexture_, DeferredAmbientCubeMipSkip)) {
+                       &sceneTextures_.ambientCubeTexture, DeferredAmbientCubeMipSkip)) {
         if (upload.error != nullptr) {
             *upload.error = "installed mood ambient cube could not be loaded from " +
                     upload.moodDirectory.string();
         }
         return false;
     }
-    if (skyTexture_ != 0u) {
-        gpu_->Sampling(skyTexture_).addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (sceneTextures_.skyTexture != 0u) {
+        gpu_->Sampling(sceneTextures_.skyTexture).addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     }
-    if (skyCeilingTexture_ != 0u) {
-        gpu_->Sampling(skyCeilingTexture_).addressU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-        gpu_->Sampling(skyCeilingTexture_).addressV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    if (sceneTextures_.skyCeilingTexture != 0u) {
+        gpu_->Sampling(sceneTextures_.skyCeilingTexture).addressU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        gpu_->Sampling(sceneTextures_.skyCeilingTexture).addressV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     }
     std::array<float, 3> sun{};
     std::array<float, 3> moon{};
@@ -1307,14 +1307,14 @@ bool Renderer::LoadSceneEnvironmentAndHud(SceneUpload &upload) {
         }
         return false;
     }
-    directionalLightCastsShadows_ =
+    mood_.directionalLightCastsShadows =
             DecorationMoodDirectionalLightCastsShadows(sun, moon);
-    const bool moonDominant = !directionalLightCastsShadows_;
+    const bool moonDominant = !mood_.directionalLightCastsShadows;
     const std::array<float, 3> &direct = moonDominant ? moon : sun;
     const auto directionalPresentation = NativeDirectionalPresentationFor(upload.directionalState.phase,
             moonDominant, !upload.weatherImages.sunFlare.empty(), !upload.weatherImages.moonSprite.empty());
-    directionalBodyEnabled_ = directionalPresentation.body;
-    directionalFlareEnabled_ = directionalPresentation.flare;
+    mood_.directionalBodyEnabled = directionalPresentation.body;
+    directionalFlare_.enabled = directionalPresentation.flare;
     // UpdateAsync uses the optional weather +0x84 image, otherwise sun, even
     // when the separate directional-light dominance test has selected moon.
     std::array<float, 3> doubleSided = sun;
@@ -1375,15 +1375,15 @@ bool Renderer::LoadSceneEnvironmentAndHud(SceneUpload &upload) {
             return false;
         }
     }
-    directionalFlareParameter_ = upload.directionalState.initialFlareParameter;
+    directionalFlare_.parameter = upload.directionalState.initialFlareParameter;
     const auto cloudFlare = NativeDirectionalFlare::Color(
             direct, upload.directionalState.initialFlareParameter);
     for (std::size_t channel = 0u; channel < 3u; ++channel) {
-        sunColor_[channel] = direct[channel];
-        cloudLightOccColor_[channel] = cloudFlare[channel];
-        doubleSidedLightColor_[channel] = doubleSided[channel];
-        ambientColor_[channel] = ambient[channel];
-        sunDirection_[channel] = upload.directionalState.direction[channel];
+        mood_.sunColor[channel] = direct[channel];
+        cloudLightOcc_.color[channel] = cloudFlare[channel];
+        mood_.doubleSidedLightColor[channel] = doubleSided[channel];
+        mood_.ambientColor[channel] = ambient[channel];
+        mood_.sunDirection[channel] = upload.directionalState.direction[channel];
     }
     // A sun this low draws no world shadow maps: no world shader samples
     // one in the game's Bay and Island Sunset frames (sun y 0.042, 0.047),
@@ -1394,9 +1394,9 @@ bool Renderer::LoadSceneEnvironmentAndHud(SceneUpload &upload) {
         // CMotionManagerWeathers initializes the moon DOV from
         // normalize(0.8,-0.4,0.8); LensFlaresFindVisible places a
         // directional source along its negated axis.
-        sunDirection_[0] = -2.0f / 3.0f;
-        sunDirection_[1] = 1.0f / 3.0f;
-        sunDirection_[2] = -2.0f / 3.0f;
+        mood_.sunDirection[0] = -2.0f / 3.0f;
+        mood_.sunDirection[1] = 1.0f / 3.0f;
+        mood_.sunDirection[2] = -2.0f / 3.0f;
     }
     if (RenderDiagnostics::Get().diagnostics) {
         std::fprintf(stderr, "ambient weather image=%s rgb=%.9g %.9g %.9g\n",
@@ -1410,15 +1410,15 @@ bool Renderer::LoadSceneEnvironmentAndHud(SceneUpload &upload) {
                      upload.decorationMood.remappedTime,
                      upload.directionalState.imageSampleU,
                      moonDominant ? 1u : 0u,
-                     sunDirection_[0], sunDirection_[1], sunDirection_[2],
-                     sunColor_[0], sunColor_[1], sunColor_[2],
-                     ambientColor_[0], ambientColor_[1], ambientColor_[2],
-                     directionalLightCastsShadows_ ? 1u : 0u);
+                     mood_.sunDirection[0], mood_.sunDirection[1], mood_.sunDirection[2],
+                     mood_.sunColor[0], mood_.sunColor[1], mood_.sunColor[2],
+                     mood_.ambientColor[0], mood_.ambientColor[1], mood_.ambientColor[2],
+                     mood_.directionalLightCastsShadows ? 1u : 0u);
     }
     upload.interfaceDirectory = upload.gameData / "Interface" / "Media";
     const assets::GameFile menuDirectory = upload.gameData / "Menu" / "Media";
     const assets::GameFile menuForeverDirectory = upload.gameData / "MenuForever" / "Media";
-    unitedFontTextures_.clear();
+    sceneTextures_.unitedFontTextures.clear();
     for (std::uint32_t page = 0u; page < 15u; ++page) {
         char pageName[32]{};
         std::snprintf(pageName, sizeof(pageName), "United_%02u.dds", page);
@@ -1432,46 +1432,46 @@ bool Renderer::LoadSceneEnvironmentAndHud(SceneUpload &upload) {
             }
             return false;
         }
-        unitedFontTextures_.push_back(texture);
+        sceneTextures_.unitedFontTextures.push_back(texture);
     }
     if (!UploadDds(*gpu_, upload.interfaceDirectory / "Font" / "Led_Textures" /
                            "Led_00.dds",
-                   true, &ledFontTexture_) ||
+                   true, &sceneTextures_.ledFontTexture) ||
         !UploadDds(*gpu_, upload.interfaceDirectory / "Texture" / "Image" /
                            "UiBgBottom.dds",
-                   true, &hudBottomTexture_) ||
+                   true, &hud_.bottomTexture) ||
         !UploadDds(*gpu_, upload.interfaceDirectory / "Texture" / "Image" /
                            "UiBgBottomCenterRace.dds",
-                   true, &hudRaceTimerTexture_,
-                   std::min(textureMipSkipCount_, 2u)) ||
+                   true, &hud_.raceTimerTexture,
+                   std::min(options_.textureMipSkipCount, 2u)) ||
         !UploadDds(*gpu_, menuForeverDirectory / "Texture" / "Image" /
                            "321Go.dds",
-                   true, &hudCountdownTexture_,
-                   std::min(textureMipSkipCount_, 2u)) ||
+                   true, &hud_.countdownTexture,
+                   std::min(options_.textureMipSkipCount, 2u)) ||
         !UploadDds(*gpu_, upload.interfaceDirectory / "Texture" / "Image" /
                            "UiBgCard.dds",
-                   true, &hudChallengeTexture_) ||
+                   true, &hud_.challengeTexture) ||
         !UploadDds(*gpu_, menuForeverDirectory / "Texture" / "Image" /
                            "Bgs1.dds",
-                   true, &hudBgs1Texture_) ||
+                   true, &hud_.bgs1Texture) ||
         !UploadDds(*gpu_, menuForeverDirectory / "Texture" / "Image" /
                            "Icons64x64_1.dds",
-                   true, &hudIconsTexture_) ||
+                   true, &hud_.iconsTexture) ||
         !UploadDds(*gpu_, menuForeverDirectory / "Texture" / "Image" /
                            "BgsPlayerCard.dds",
-                   true, &hudPlayerCardTexture_) ||
+                   true, &hud_.playerCardTexture) ||
         !UploadDds(*gpu_, menuForeverDirectory / "Texture" / "Image" /
                            "BgsPlayerCard2.dds",
-                   true, &hudPlayerCardSecondaryTexture_) ||
+                   true, &hud_.playerCardSecondaryTexture) ||
         !UploadDds(*gpu_, upload.interfaceDirectory / "Texture" / "Image" /
                            "SilverMedal.dds",
-                   true, &silverMedalTexture_) ||
+                   true, &sceneTextures_.silverMedalTexture) ||
         !UploadDds(*gpu_, upload.interfaceDirectory / "Texture" / "Image" /
                            "GoldMedal.dds",
-                   true, &goldMedalTexture_) ||
+                   true, &sceneTextures_.goldMedalTexture) ||
         !UploadDds(*gpu_, upload.interfaceDirectory / "Texture" / "Image" /
                            "NadeoMedal.dds",
-                   true, &authorMedalTexture_)) {
+                   true, &sceneTextures_.authorMedalTexture)) {
         if (upload.error != nullptr) {
             *upload.error = "installed race HUD textures could not be loaded";
         }
@@ -1483,8 +1483,8 @@ bool Renderer::LoadSceneEnvironmentAndHud(SceneUpload &upload) {
     // wrap for world materials; carrying that default into these screen
     // quads blended the opposite texture edge into each plate boundary.
     const std::uint32_t clampedHudTextures[]{
-            ledFontTexture_, hudRaceTimerTexture_, hudCountdownTexture_,
-            hudChallengeTexture_, hudBgs1Texture_, hudIconsTexture_};
+            sceneTextures_.ledFontTexture, hud_.raceTimerTexture, hud_.countdownTexture,
+            hud_.challengeTexture, hud_.bgs1Texture, hud_.iconsTexture};
     for (const std::uint32_t texture : clampedHudTextures) {
         gpu_->Sampling(texture).addressU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         gpu_->Sampling(texture).addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -1499,10 +1499,10 @@ bool Renderer::LoadSceneEnvironmentAndHud(SceneUpload &upload) {
     // UI textures leaks the opposite DDS edge into the panel boundary (most
     // visibly as a one-pixel line above UiBgBottomCenterRace).
     const std::uint32_t hudTextures[]{
-            ledFontTexture_, hudBottomTexture_, hudRaceTimerTexture_,
-            hudCountdownTexture_, hudChallengeTexture_,
-            hudPlayerCardTexture_, hudPlayerCardSecondaryTexture_,
-            silverMedalTexture_, goldMedalTexture_, authorMedalTexture_};
+            sceneTextures_.ledFontTexture, hud_.bottomTexture, hud_.raceTimerTexture,
+            hud_.countdownTexture, hud_.challengeTexture,
+            hud_.playerCardTexture, hud_.playerCardSecondaryTexture,
+            sceneTextures_.silverMedalTexture, sceneTextures_.goldMedalTexture, sceneTextures_.authorMedalTexture};
     for (const std::uint32_t texture : hudTextures) {
         gpu_->Sampling(texture).addressU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         gpu_->Sampling(texture).addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -1510,14 +1510,14 @@ bool Renderer::LoadSceneEnvironmentAndHud(SceneUpload &upload) {
     const assets::GameFile resolvedAvatar =
             ResolveUserContent(upload.files, upload.avatarPath);
     if (!resolvedAvatar.empty()) {
-        UploadDds(*gpu_, resolvedAvatar, true, &avatarTexture_);
+        UploadDds(*gpu_, resolvedAvatar, true, &sceneTextures_.avatarTexture);
     }
-    if (avatarTexture_ == 0u) {
+    if (sceneTextures_.avatarTexture == 0u) {
         UploadDds(*gpu_, upload.interfaceDirectory / "Texture" / "Image" /
                           "DefaultAvatar.dds",
-                  true, &avatarTexture_);
+                  true, &sceneTextures_.avatarTexture);
     }
-    hasVehicleVisual_ = std::any_of(
+    vehicle_.hasVehicleVisual = std::any_of(
             scene_->instances.begin(), scene_->instances.end(),
             [](const sandbox::PhysicsSandboxRenderInstance &instance) {
                 return instance.dynamicVehicle;

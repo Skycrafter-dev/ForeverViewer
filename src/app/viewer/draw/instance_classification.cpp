@@ -25,22 +25,22 @@ namespace sandbox = forevervalidator::experimental;
 // lists: the other lists are made once per scene and copied, and only
 // the instances that may join those are classified in each frame.
 void Renderer::ClassifyFrameInstances(const FrameContext &frame) {
-    const std::uint64_t classifyKey = sceneGeneration_;
-    const bool classifyAll = classifyKey != classifiedKey_ || frame.diagnostics.cloudDiagnostics;
-    ClassifiedLists &classified = classifiedLists_;
+    const std::uint64_t classifyKey = lists_.sceneGeneration;
+    const bool classifyAll = classifyKey != lists_.classifiedKey || frame.diagnostics.cloudDiagnostics;
+    ClassifiedLists &classified = lists_.classifiedLists;
     if (classifyAll) {
-        frameClassifiedInstances_.clear();
+        lists_.frameClassifiedInstances.clear();
         classified = {};
-        ++classifiedGeneration_;
+        ++lists_.classifiedGeneration;
     } else {
-        drawFrameLists_.clouds = classified.clouds;
-        drawFrameLists_.transparent = classified.transparent;
+        lists_.drawFrameLists.clouds = classified.clouds;
+        lists_.drawFrameLists.transparent = classified.transparent;
     }
     const std::size_t classifyCount = classifyAll
-            ? scene_->instances.size() : frameClassifiedInstances_.size();
+            ? scene_->instances.size() : lists_.frameClassifiedInstances.size();
     for (std::size_t position = 0u; position < classifyCount; ++position) {
         const sandbox::PhysicsSandboxRenderInstance &instance = scene_->instances[
-                classifyAll ? position : frameClassifiedInstances_[position]];
+                classifyAll ? position : lists_.frameClassifiedInstances[position]];
         const bool ordinaryWorld = !instance.dynamicVehicle && !instance.dynamicCloud &&
                 instance.renderLayer == sandbox::PhysicsSandboxRenderLayer::World &&
                 instance.materialIndex < scene_->materials.size() &&
@@ -53,13 +53,13 @@ void Renderer::ClassifyFrameInstances(const FrameContext &frame) {
                   state->delayedBuffer == NativeWorldMainDelayedBuffer::OutputAlpha415 ||
                   (state->delayedBuffer == NativeWorldMainDelayedBuffer::Distance424 &&
                    !scene_->materials[instance.materialIndex].transparent)))) {
-                frameClassifiedInstances_.push_back(static_cast<std::uint32_t>(position));
+                lists_.frameClassifiedInstances.push_back(static_cast<std::uint32_t>(position));
             }
         }
         // A hidden car takes the ghost visual with it unless a ghost is
         // shown: without a pose of its own the ghost stands where the car
         // does.
-        if (!localVehicleVisible_ && instance.dynamicVehicle &&
+        if (!vehicle_.localVehicleVisible && instance.dynamicVehicle &&
             (instance.dynamicVehicleIndex == 0u ||
              (instance.dynamicVehicleIndex == 1u && !frame.poses.Ghost().present))) {
             continue;
@@ -69,8 +69,8 @@ void Renderer::ClassifyFrameInstances(const FrameContext &frame) {
                 state && state->specialDelayedPhase == NativeSpecialShaderPhase::BeforeOutputAlpha412) {
                 // Each RenderZone owns its delayed queue. Do not discard
                 // capture candidates using the main camera's admission.
-                drawFrameLists_.worldSpecial412.push_back({NativeSpecialShaderSortKey(
-                        *materialPreparedShaderRequirements_[instance.materialIndex], 0u),
+                lists_.drawFrameLists.worldSpecial412.push_back({NativeSpecialShaderSortKey(
+                        *materials_.preparedShaderRequirements[instance.materialIndex], 0u),
                         static_cast<std::size_t>(&instance - scene_->instances.data())});
                 continue;
             }
@@ -80,10 +80,10 @@ void Renderer::ClassifyFrameInstances(const FrameContext &frame) {
             // Native visibility and active-MIP gates precede delayed enqueue.
             if (const auto *state = NativeWorldBinding(instance)) {
                 if (state->delayedBuffer == NativeWorldMainDelayedBuffer::OutputAlpha415)
-                    drawFrameLists_.worldOutputAlpha.push_back(&instance);
+                    lists_.drawFrameLists.worldOutputAlpha.push_back(&instance);
                 else if (state->delayedBuffer == NativeWorldMainDelayedBuffer::Distance424) {
                     if (!scene_->materials[instance.materialIndex].transparent)
-                        drawFrameLists_.worldDistance.push_back(&instance);
+                        lists_.drawFrameLists.worldDistance.push_back(&instance);
                 }
             }
         }
@@ -95,7 +95,7 @@ void Renderer::ClassifyFrameInstances(const FrameContext &frame) {
                         NativeWorldMainDelayedBuffer::Distance424)) {
                 // Retain tree traversal order across blend classifications;
                 // concatenating glass and brake-disc buckets changes ties.
-                drawFrameLists_.vehicleDistance.push_back(&instance);
+                lists_.drawFrameLists.vehicleDistance.push_back(&instance);
             }
             if (instance.materialIndex < scene_->materials.size() &&
                 scene_->materials[instance.materialIndex].transparent) {
@@ -103,12 +103,12 @@ void Renderer::ClassifyFrameInstances(const FrameContext &frame) {
             } else if (instance.materialIndex < scene_->materials.size() &&
                        UsesSourceAlphaAdditiveBlend(
                                EffectiveShaderApplyFor(instance.materialIndex))) {
-                drawFrameLists_.vehicleAlphaAdditive.push_back(&instance);
+                lists_.drawFrameLists.vehicleAlphaAdditive.push_back(&instance);
             } else if (instance.materialIndex < scene_->materials.size() &&
                        scene_->materials[instance.materialIndex].additive) {
-                drawFrameLists_.vehicleAdditive.push_back(&instance);
+                lists_.drawFrameLists.vehicleAdditive.push_back(&instance);
             } else {
-                drawFrameLists_.vehicleOpaque.push_back(&instance);
+                lists_.drawFrameLists.vehicleOpaque.push_back(&instance);
             }
         } else if (!classifyAll) {
             // Its list was copied from the scene's.
@@ -164,13 +164,13 @@ void Renderer::ClassifyFrameInstances(const FrameContext &frame) {
                              material.shaderPath.c_str(),
                              material.modelPath.c_str());
             }
-            drawFrameLists_.clouds.push_back(&instance);
+            lists_.drawFrameLists.clouds.push_back(&instance);
         } else if (instance.materialIndex < scene_->materials.size() &&
                    scene_->materials[instance.materialIndex].water) {
             classified.water.push_back(&instance);
         } else if (instance.materialIndex < scene_->materials.size() &&
             scene_->materials[instance.materialIndex].transparent) {
-            drawFrameLists_.transparent.push_back(&instance);
+            lists_.drawFrameLists.transparent.push_back(&instance);
         } else if (instance.materialIndex < scene_->materials.size() &&
                    UsesSourceAlphaAdditiveBlend(
                            EffectiveShaderApplyFor(instance.materialIndex))) {
@@ -192,20 +192,20 @@ void Renderer::ClassifyFrameInstances(const FrameContext &frame) {
     };
     // Per instance, whether it is the start line's logo (1) or road border
     // (2), found once per scene.
-    if (startLineScene_ != scene_.get() || startLineParts_.size() != scene_->instances.size()) {
-        startLineParts_.assign(scene_->instances.size(), 0u);
+    if (lists_.startLineScene != scene_.get() || lists_.startLineParts.size() != scene_->instances.size()) {
+        lists_.startLineParts.assign(scene_->instances.size(), 0u);
         for (const auto &instance : scene_->instances) {
             const std::size_t index = static_cast<std::size_t>(&instance - scene_->instances.data());
             if (startLineMaterial(&instance, "Stadium\\Media\\Material\\StadiumStartLogo.Material.Gbx")) {
-                startLineParts_[index] = 1u;
+                lists_.startLineParts[index] = 1u;
             } else if (startLineMaterial(&instance, "Stadium\\Media\\Material\\StadiumRoadBorder.Material.Gbx")) {
-                startLineParts_[index] = 2u;
+                lists_.startLineParts[index] = 2u;
             }
         }
-        startLineScene_ = scene_.get();
+        lists_.startLineScene = scene_.get();
     }
     const auto startLinePart = [&](const auto *instance) {
-        return startLineParts_[static_cast<std::size_t>(instance - scene_->instances.data())];
+        return lists_.startLineParts[static_cast<std::size_t>(instance - scene_->instances.data())];
     };
     // A copied opaque list was ordered when it was made.
     auto &classifiedOpaque = classified.worldOpaque;
@@ -226,10 +226,10 @@ void Renderer::ClassifyFrameInstances(const FrameContext &frame) {
     // resolve as natively; between blocks only exact depth ties can change,
     // a few pixels per frame. The order is kept while the opaque list is.
     if (classifyAll && CACHED_GETENV("FOREVERVIEWER_NATIVE_DRAW_ORDER") == nullptr) {
-        if (classifiedLists_.worldOpaque == opaqueOrderInput_) {
-            classifiedOpaque = opaqueOrderOutput_;
+        if (lists_.classifiedLists.worldOpaque == lists_.opaqueOrderInput) {
+            classifiedOpaque = lists_.opaqueOrderOutput;
         } else {
-            opaqueOrderInput_ = classifiedLists_.worldOpaque;
+            lists_.opaqueOrderInput = lists_.classifiedLists.worldOpaque;
             // Within a material, draws of one mesh are consecutive, so that
             // they go as instances of one draw (FOREVERVIEWER_INSTANCE_ORDER=0:
             // by position only).
@@ -239,39 +239,39 @@ void Renderer::ClassifyFrameInstances(const FrameContext &frame) {
             }();
             // Level 16 bits, material 24, mesh 24; then position.
             std::vector<std::pair<std::uint64_t, std::uint32_t>> keys;
-            keys.reserve(classifiedLists_.worldOpaque.size());
-            for (std::size_t position = 0u; position < classifiedLists_.worldOpaque.size(); ++position) {
-                const auto *instance = classifiedLists_.worldOpaque[position];
-                const std::uint32_t chain = instanceChains_[
+            keys.reserve(lists_.classifiedLists.worldOpaque.size());
+            for (std::size_t position = 0u; position < lists_.classifiedLists.worldOpaque.size(); ++position) {
+                const auto *instance = lists_.classifiedLists.worldOpaque[position];
+                const std::uint32_t chain = lists_.instanceChains[
                         static_cast<std::size_t>(instance - scene_->instances.data())];
-                const std::uint64_t level = std::min<std::uint32_t>(chainPositions_[chain]++, 0xffffu);
+                const std::uint64_t level = std::min<std::uint32_t>(lists_.chainPositions[chain]++, 0xffffu);
                 const std::uint64_t mesh = meshOrder ? instance->meshIndex & 0xffffffu : 0u;
                 keys.emplace_back((level << 48u) |
                                   (static_cast<std::uint64_t>(instance->materialIndex & 0xffffffu) << 24u) | mesh,
                                   static_cast<std::uint32_t>(position));
             }
-            for (const auto *instance : classifiedLists_.worldOpaque) {
-                chainPositions_[instanceChains_[static_cast<std::size_t>(
+            for (const auto *instance : lists_.classifiedLists.worldOpaque) {
+                lists_.chainPositions[lists_.instanceChains[static_cast<std::size_t>(
                         instance - scene_->instances.data())]] = 0u;
             }
             std::sort(keys.begin(), keys.end());
-            opaqueOrderOutput_.clear();
+            lists_.opaqueOrderOutput.clear();
             for (const auto &key : keys) {
-                opaqueOrderOutput_.push_back(opaqueOrderInput_[key.second]);
+                lists_.opaqueOrderOutput.push_back(lists_.opaqueOrderInput[key.second]);
             }
-            classifiedOpaque = opaqueOrderOutput_;
+            classifiedOpaque = lists_.opaqueOrderOutput;
         }
     }
     if (classifyAll) {
-        classified.clouds = drawFrameLists_.clouds;
-        classified.transparent = drawFrameLists_.transparent;
-        classifiedKey_ = classifyKey;
+        classified.clouds = lists_.drawFrameLists.clouds;
+        classified.transparent = lists_.drawFrameLists.transparent;
+        lists_.classifiedKey = classifyKey;
     }
 }
 
 // A material's shader apply fields as its draws take them.
 std::uint32_t Renderer::EffectiveShaderApplyFor(std::uint32_t materialIndex) const {
-    return materialEffectiveShaderApplyFields_[materialIndex].value_or(scene_->materials[materialIndex].shaderApplyField);
+    return materials_.effectiveShaderApplyFields[materialIndex].value_or(scene_->materials[materialIndex].shaderApplyField);
 }
 
 }  // namespace foreverviewer

@@ -1105,6 +1105,7 @@ struct PreparedOrthographicProjection {
 
 class TriangleBvh {
 public:
+    TriangleBvh() = default;
     // Without nodes (buildNodes false) the BVH only holds the triangles:
     // the GPU bake rasterizes them and never traces rays.
     explicit TriangleBvh(std::vector<TraceTriangle> triangles,

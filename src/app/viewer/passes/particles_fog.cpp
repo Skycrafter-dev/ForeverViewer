@@ -27,10 +27,10 @@ vk::TextureId Renderer::DrawParticlesAndFog(vk::DrawState &ds, const FrameContex
     ds.DepthTest(false);
     ds.CullEnable(false);
     ds.BlendEnable(false);
-    ds.Vertices() = skyVertexInput_;
+    ds.Vertices() = geometry_.skyVertexInput;
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-    vk::TextureId foggedSceneTexture = sceneColorTexture_;
-    const vk::PassTarget fogTarget = TextureTarget(*gpu_, fogTexture_, backgroundDepthTexture_);
+    vk::TextureId foggedSceneTexture = targets_.sceneColorTexture;
+    const vk::PassTarget fogTarget = TextureTarget(*gpu_, targets_.fogTexture, targets_.backgroundDepthTexture);
     if (scene_->fog.has_value()) {
         const sandbox::PhysicsSandboxRenderFog &fog = *scene_->fog;
         const int fogMode = static_cast<int>((fog.flags >> 1u) & 3u);
@@ -46,8 +46,8 @@ vk::TextureId Renderer::DrawParticlesAndFog(vk::DrawState &ds, const FrameContex
             gpu_->SetTarget(fogTarget);
             ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(frame.width), static_cast<float>(frame.height));
             ds.UseProgram(fogProgram_.program.get());
-            ds.SetTexture(fogProgram_.sceneTextureSlot, sceneColorTexture_);
-            ds.SetTexture(fogProgram_.depthTextureSlot, sceneDepthTexture_);
+            ds.SetTexture(fogProgram_.sceneTextureSlot, targets_.sceneColorTexture);
+            ds.SetTexture(fogProgram_.depthTextureSlot, targets_.sceneDepthTexture);
             ds.Set(fogProgram_.nearFarSlot, frame.camera.nearDistance, frame.camera.farDistance);
             ds.Set(fogProgram_.rangeDensitySlot, fogStart, fogEnd, fogDensity);
             ds.SetFloats(fogProgram_.colorSlot, frame.fog.packedColor.data(), 3u, 1);
@@ -55,7 +55,7 @@ vk::TextureId Renderer::DrawParticlesAndFog(vk::DrawState &ds, const FrameContex
             // Keep this copy boundary for the fog-disabled particle groups.
             ds.Set(fogProgram_.modeSlot, frame.fog.worldEnabled ? 0 : fogMode);
             ds.Draw(3u);
-            foggedSceneTexture = fogTexture_;
+            foggedSceneTexture = targets_.fogTexture;
             if (CACHED_GETENV("FOREVERVIEWER_FOG_DIAGNOSTICS") != nullptr) {
                 static bool reportedFog = false;
                 if (!reportedFog) {
@@ -109,7 +109,7 @@ vk::TextureId Renderer::DrawParticlesAndFog(vk::DrawState &ds, const FrameContex
                     glm::value_ptr(particleFogColor));
         }
         ds.DepthWrite(true);
-        foggedSceneTexture = fogTexture_;
+        foggedSceneTexture = targets_.fogTexture;
     }
     if (flareFrame.values.flareColorTarget == VehicleFlareColorTarget::FogResolvedColor) {
         // D3D9 applies fixed-function fog to scene fragments as they are

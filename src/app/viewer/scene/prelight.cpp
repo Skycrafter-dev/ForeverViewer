@@ -45,20 +45,20 @@ bool Renderer::BuildWorldVertexPrelight(
     const std::vector<GameSkinImageRemap> &imageRemaps,
     std::uint32_t shaderQuality, std::string *error) {
     LoadMarks marks("prelight");
-    worldVertexPrelightOffsets_.assign(scene_->instances.size(),
+    geometry_.worldVertexPrelightOffsets.assign(scene_->instances.size(),
                                        std::numeric_limits<std::size_t>::max());
-    worldPackedInstances_.assign(scene_->instances.size(), false);
-    worldIdentityPackedInstances_.assign(scene_->instances.size(), false);
+    worldPacked_.instances.assign(scene_->instances.size(), false);
+    geometry_.worldIdentityPackedInstances.assign(scene_->instances.size(), false);
     const auto packedGroups = NativeVpackerPackedPrelightGroups(*scene_);
     auto packedSprites = BuildNativePackedSpriteCenters(*scene_, packedGroups);
-    worldPackedSpriteCenters_ = std::move(packedSprites.positions);
-    worldPackedSpriteOffsets_ = std::move(packedSprites.instanceOffsets);
+    worldPacked_.spriteCenters = std::move(packedSprites.positions);
+    worldPacked_.spriteOffsets = std::move(packedSprites.instanceOffsets);
     auto packedPositions = BuildNativePackedVisualPositions(*scene_, packedGroups);
-    worldPackedPositionOffsets_ = std::move(packedPositions.instanceOffsets);
-    worldPackedPositionFrames_ = std::move(packedPositions.instanceFrames);
-    worldPackedPositionBoxes_.assign(scene_->instances.size(), {});
+    worldPacked_.positionOffsets = std::move(packedPositions.instanceOffsets);
+    worldPacked_.positionFrames = std::move(packedPositions.instanceFrames);
+    worldPacked_.positionBoxes.assign(scene_->instances.size(), {});
     for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
-        const std::size_t first = worldPackedPositionOffsets_[index];
+        const std::size_t first = worldPacked_.positionOffsets[index];
         const auto meshIndex = scene_->instances[index].meshIndex;
         if (first == NativePackedWorldPositions::Missing || meshIndex >= scene_->meshes.size()) continue;
         const std::size_t end = std::min(packedPositions.positions.size(),
@@ -73,7 +73,7 @@ bool Renderer::BuildWorldVertexPrelight(
                 high[axis] = std::max(high[axis], packedPositions.positions[vertex][axis]);
             }
         }
-        auto &box = worldPackedPositionBoxes_[index];
+        auto &box = worldPacked_.positionBoxes[index];
         for (int axis = 0; axis < 3; ++axis) {
             box[axis] = 0.5f * (low[axis] + high[axis]);
             box[4 + axis] = 0.5f * (high[axis] - low[axis]) +
@@ -81,10 +81,10 @@ bool Renderer::BuildWorldVertexPrelight(
         }
         box[7] = std::isfinite(box[4] + box[5] + box[6]) ? 1.0f : 0.0f;
     }
-    gpu_->DestroyBuffer(worldPackedPositionBuffer_);
-    worldPackedPositionBuffer_ = 0u;
+    gpu_->DestroyBuffer(worldPacked_.positionBuffer);
+    worldPacked_.positionBuffer = 0u;
     if (!packedPositions.positions.empty()) {
-        worldPackedPositionBuffer_ = gpu_->CreateBuffer(
+        worldPacked_.positionBuffer = gpu_->CreateBuffer(
                 packedPositions.positions.size() * sizeof(packedPositions.positions[0]),
                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, vk::MemoryUse::Device,
                 packedPositions.positions.data());
@@ -94,8 +94,8 @@ bool Renderer::BuildWorldVertexPrelight(
     for (const auto &group : packedGroups) {
         for (const auto index : group.sourceInstanceIndices) {
             if (index >= scene_->instances.size()) continue;
-            worldPackedInstances_[index] = true;
-            worldIdentityPackedInstances_[index] = group.packingMode == 0u;
+            worldPacked_.instances[index] = true;
+            geometry_.worldIdentityPackedInstances[index] = group.packingMode == 0u;
         }
         // Mode 2 uses a plane-relative merge transform. Only mode 0's
         // identity TreePacked and complete source split ranges are handled.
@@ -104,14 +104,14 @@ bool Renderer::BuildWorldVertexPrelight(
             packedPrelightGroups[index] = &group;
     }
     marks.Next("packed groups");
-    tunnelPackedNormalOffsets_.assign(scene_->instances.size(), NativePackedWorldPositions::Missing);
+    geometry_.tunnelPackedNormalOffsets.assign(scene_->instances.size(), NativePackedWorldPositions::Missing);
     std::vector<std::uint32_t> tunnelNormals;
     for (std::size_t index = 0; index < scene_->instances.size(); ++index) {
         const auto &instance = scene_->instances[index];
-        if (!worldIdentityPackedInstances_[index] ||
-            worldPackedPositionOffsets_[index] == NativePackedWorldPositions::Missing ||
-            instance.materialIndex >= materialNativeTunnelReflection_.size() ||
-            !materialNativeTunnelReflection_[instance.materialIndex]) continue;
+        if (!geometry_.worldIdentityPackedInstances[index] ||
+            worldPacked_.positionOffsets[index] == NativePackedWorldPositions::Missing ||
+            instance.materialIndex >= materials_.nativeTunnelReflection.size() ||
+            !materials_.nativeTunnelReflection[instance.materialIndex]) continue;
         const auto world = NativeVisualWorldPose(ToMatrix(instance.worldTransform));
         const auto first = tunnelNormals.size();
         bool complete = true;
@@ -121,19 +121,19 @@ bool Renderer::BuildWorldVertexPrelight(
             if (!packed) { complete = false; break; }
             tunnelNormals.push_back(*packed);
         }
-        if (complete) tunnelPackedNormalOffsets_[index] = first;
+        if (complete) geometry_.tunnelPackedNormalOffsets[index] = first;
         else tunnelNormals.resize(first);
     }
-    gpu_->DestroyBuffer(tunnelPackedNormalBuffer_);
-    tunnelPackedNormalBuffer_ = 0u;
+    gpu_->DestroyBuffer(geometry_.tunnelPackedNormalBuffer);
+    geometry_.tunnelPackedNormalBuffer = 0u;
     if (!tunnelNormals.empty()) {
-        tunnelPackedNormalBuffer_ = gpu_->CreateBuffer(
+        geometry_.tunnelPackedNormalBuffer = gpu_->CreateBuffer(
                 tunnelNormals.size() * sizeof(tunnelNormals[0]),
                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, vk::MemoryUse::Device,
                 tunnelNormals.data());
     }
     marks.Next("tunnel normals");
-    worldMipRefreshCells_ = BuildNativeVpackerMipRefreshCells(*scene_);
+    mipPacked_.worldMipRefreshCells = BuildNativeVpackerMipRefreshCells(*scene_);
     marks.Next("mip refresh cells");
     worldPlaneCullScene_ = BuildNativeVpackerWorldPlaneCullScene(*scene_);
     marks.Next("plane cull scene");
@@ -143,15 +143,15 @@ bool Renderer::BuildWorldVertexPrelight(
     worldOutsideOnlySources_ = worldPlaneCullScene_
             ? NativeWorldOutsideOnlySources(*worldPlaneCullScene_) : std::vector<std::uint8_t>{};
     worldBaseFrameCache_ = {};
-    worldMipRuntime_ = worldPlaneCullScene_
-            ? BuildNativeVpackerWorldMipRuntime(*scene_, worldPlaneCullScene_->grid, worldMipRefreshCells_)
+    mipPacked_.worldMipRuntime = worldPlaneCullScene_
+            ? BuildNativeVpackerWorldMipRuntime(*scene_, worldPlaneCullScene_->grid, mipPacked_.worldMipRefreshCells)
             : std::nullopt;
     if (RenderDiagnostics::Get().traceWorldPrelight) {
         std::fprintf(stderr,
                 "world-prelight cells=%zu supported=%zu collection-mode=%u shader-quality=%u\n",
-                worldMipRefreshCells_.size(),
+                mipPacked_.worldMipRefreshCells.size(),
                 static_cast<std::size_t>(std::count_if(
-                        worldMipRefreshCells_.begin(), worldMipRefreshCells_.end(),
+                        mipPacked_.worldMipRefreshCells.begin(), mipPacked_.worldMipRefreshCells.end(),
                         [](const auto &cell) { return cell.supported; })),
                 scene_->collectionPrelightMode, shaderQuality);
     }
@@ -160,9 +160,9 @@ bool Renderer::BuildWorldVertexPrelight(
     marks.Next("shadow sources+mip runtime");
     if (scene_->collectionPrelightMode != 1u || shaderQuality < 3u)
         return true;
-    const auto lightTree = BuildNativeVpackerLightTree(*scene_, moodIsNight_);
+    const auto lightTree = BuildNativeVpackerLightTree(*scene_, mood_.isNight);
     if (!lightTree) return true;
-    const auto instanceCells = NativeVpackerPrelightInstanceCells(*scene_, worldMipRefreshCells_);
+    const auto instanceCells = NativeVpackerPrelightInstanceCells(*scene_, mipPacked_.worldMipRefreshCells);
     const std::array<float, 3u> finestCellHalf{{
             ((scene_->vpackerBoundsMax.x - scene_->vpackerBoundsMin.x) * 0.5f) /
                     static_cast<float>(1u << scene_->vpackerLevelX),
@@ -170,19 +170,19 @@ bool Renderer::BuildWorldVertexPrelight(
                     static_cast<float>(1u << scene_->vpackerLevelY),
             ((scene_->vpackerBoundsMax.z - scene_->vpackerBoundsMin.z) * 0.5f) /
                     static_cast<float>(1u << scene_->vpackerLevelZ)}};
-    std::vector<NativeWorldLightGatherResult> cellLights(worldMipRefreshCells_.size());
-    for (std::size_t index = 0u; index < worldMipRefreshCells_.size(); ++index) {
-        const auto &cell = worldMipRefreshCells_[index];
+    std::vector<NativeWorldLightGatherResult> cellLights(mipPacked_.worldMipRefreshCells.size());
+    for (std::size_t index = 0u; index < mipPacked_.worldMipRefreshCells.size(); ++index) {
+        const auto &cell = mipPacked_.worldMipRefreshCells[index];
         // PrecalcLighting (0x562200) always shades the overflow cell, but
         // gathers its local lights only when the mood's create flag is set.
         if (!cell.supported ||
-            (cell.key[0] == 1u && !moodAmbientSettings_.lightOutsideVpacker)) continue;
+            (cell.key[0] == 1u && !mood_.ambientSettings.lightOutsideVpacker)) continue;
         cellLights[index] = NativeGatherWorldLights(*lightTree,
                 {{cell.center[0], cell.center[1], cell.center[2],
                   cell.halfExtents[0], cell.halfExtents[1], cell.halfExtents[2]}}, 1u);
     }
     const auto *ambient = scene_->ambient ? &*scene_->ambient : nullptr;
-    const std::array<float, 3> runtimeAmbient{ambientColor_[0], ambientColor_[1], ambientColor_[2]};
+    const std::array<float, 3> runtimeAmbient{mood_.ambientColor[0], mood_.ambientColor[1], mood_.ambientColor[2]};
     const auto readImage = [&](const std::string &path,
                                std::vector<unsigned char> *bytes) {
         const auto installed = InstalledPath(files, path);
@@ -232,58 +232,58 @@ bool Renderer::BuildWorldVertexPrelight(
         // vertex color x (ambient + sun N.L), never a prelight stream.
         if (instance.dynamicVehicle || instance.dynamicCloud || instance.funcTreeAnimation ||
             instance.meshIndex >= scene_->meshes.size() ||
-            instance.materialIndex >= materialModes_.size() ||
-            ((materialModes_[instance.materialIndex] < 13 ||
-              materialModes_[instance.materialIndex] > 15) &&
-             materialModes_[instance.materialIndex] != 16 &&
-             materialModes_[instance.materialIndex] != 17 &&
-             materialModes_[instance.materialIndex] != 18 &&
-             materialModes_[instance.materialIndex] != 19 &&
-             materialModes_[instance.materialIndex] != 24 &&
-             materialModes_[instance.materialIndex] != 25 &&
-             materialModes_[instance.materialIndex] != 29 &&
-             materialModes_[instance.materialIndex] != 31 &&
-             materialModes_[instance.materialIndex] != 32 &&
-             materialModes_[instance.materialIndex] != 38 &&
-             materialModes_[instance.materialIndex] != 42 &&
-             materialModes_[instance.materialIndex] != 46 &&
-             materialModes_[instance.materialIndex] != 48) ||
-            (worldPackedInstances_[index] && !packedGroup) ||
-            instanceCells[index] >= worldMipRefreshCells_.size())
+            instance.materialIndex >= materials_.modes.size() ||
+            ((materials_.modes[instance.materialIndex] < 13 ||
+              materials_.modes[instance.materialIndex] > 15) &&
+             materials_.modes[instance.materialIndex] != 16 &&
+             materials_.modes[instance.materialIndex] != 17 &&
+             materials_.modes[instance.materialIndex] != 18 &&
+             materials_.modes[instance.materialIndex] != 19 &&
+             materials_.modes[instance.materialIndex] != 24 &&
+             materials_.modes[instance.materialIndex] != 25 &&
+             materials_.modes[instance.materialIndex] != 29 &&
+             materials_.modes[instance.materialIndex] != 31 &&
+             materials_.modes[instance.materialIndex] != 32 &&
+             materials_.modes[instance.materialIndex] != 38 &&
+             materials_.modes[instance.materialIndex] != 42 &&
+             materials_.modes[instance.materialIndex] != 46 &&
+             materials_.modes[instance.materialIndex] != 48) ||
+            (worldPacked_.instances[index] && !packedGroup) ||
+            instanceCells[index] >= mipPacked_.worldMipRefreshCells.size())
             return;
         const auto &transform = instance.worldTransform;
         const auto &mesh = scene_->meshes[instance.meshIndex];
         const auto &material = scene_->materials[instance.materialIndex];
-        if ((materialModes_[instance.materialIndex] == 31 ||
-             materialModes_[instance.materialIndex] == 32) &&
+        if ((materials_.modes[instance.materialIndex] == 31 ||
+             materials_.modes[instance.materialIndex] == 32) &&
             !NativeBayProgramPairMatches(material.shaderPasses,
-                    materialModes_[instance.materialIndex]))
+                    materials_.modes[instance.materialIndex]))
             return;
         // Mode-0 TDiff uses the same merged prelight stream as other PC3
         // diffuse shaders. Faded variants still need their alpha witness.
-        if (materialModes_[instance.materialIndex] == 16 &&
+        if (materials_.modes[instance.materialIndex] == 16 &&
             material.shaderTransTreeMipEnabled)
             return;
-        if ((materialModes_[instance.materialIndex] == 18 ||
-             materialModes_[instance.materialIndex] == 24 ||
-             materialModes_[instance.materialIndex] == 25 ||
-             materialModes_[instance.materialIndex] == 46 ||
-             materialModes_[instance.materialIndex] == 48) &&
+        if ((materials_.modes[instance.materialIndex] == 18 ||
+             materials_.modes[instance.materialIndex] == 24 ||
+             materials_.modes[instance.materialIndex] == 25 ||
+             materials_.modes[instance.materialIndex] == 46 ||
+             materials_.modes[instance.materialIndex] == 48) &&
             material.shaderTransTreeMipEnabled)
             return;
         // TDiffG_SelfI CSpecL's vertex program reads the same streams.
-        if (materialModes_[instance.materialIndex] == 13 && material.shaderPath !=
+        if (materials_.modes[instance.materialIndex] == 13 && material.shaderPath !=
                     "Techno\\Media\\Shader\\TDiffG PX2 CSpecL PC3.Shader.Gbx" &&
-            !materialSelfIllumCSpecL_[instance.materialIndex])
+            !materials_.selfIllumCSpecL[instance.materialIndex])
             return;
-        if (packedGroup && materialModes_[instance.materialIndex] == 38 &&
+        if (packedGroup && materials_.modes[instance.materialIndex] == 38 &&
             !NativeWorldPackedNormYPrelightShader(material))
             return;
-        const bool twoSided = materialModes_[instance.materialIndex] == 17 &&
+        const bool twoSided = materials_.modes[instance.materialIndex] == 17 &&
                 NativeWorldTwoSidedDiffusePrelightShader(material);
         // NoDot ignores the material's fade request because its source does
         // not declare TransTreeMip. Ordinary faded shaders remain separate.
-        if (materialModes_[instance.materialIndex] == 17 &&
+        if (materials_.modes[instance.materialIndex] == 17 &&
             !twoSided &&
             (material.shaderTransTreeMipEnabled || material.shaderPath !=
                     "Techno\\Media\\Shader\\TDiff PX2 Trans PC3.Shader.Gbx"))
@@ -450,7 +450,7 @@ bool Renderer::BuildWorldVertexPrelight(
                 // independently of its compiled vertex inputs. Preserve the
                 // existing normal contracts for the other qualified paths.
                 GmVec3 ambientDirection{0.0f, 1.0f, 0.0f};
-                if (useNormals && (twoSided ? *ambientNormal : materialModes_[instance.materialIndex] != 38)) {
+                if (useNormals && (twoSided ? *ambientNormal : materials_.modes[instance.materialIndex] != 38)) {
                     ambientDirection = GmMath::TransformDirection(world.rotation,
                             {vertex.normal.x, vertex.normal.y, vertex.normal.z});
                 }
@@ -490,11 +490,11 @@ bool Renderer::BuildWorldVertexPrelight(
     std::vector<std::uint32_t> colors;
     for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
         if (!instanceShaded[index]) continue;
-        worldVertexPrelightOffsets_[index] = colors.size() * sizeof(colors[0]);
+        geometry_.worldVertexPrelightOffsets[index] = colors.size() * sizeof(colors[0]);
         colors.insert(colors.end(), instanceColors[index].begin(), instanceColors[index].end());
     }
     if (!colors.empty()) {
-        worldVertexPrelightBuffer_ = gpu_->CreateBuffer(
+        geometry_.worldVertexPrelightBuffer = gpu_->CreateBuffer(
                 colors.size() * sizeof(colors[0]), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 vk::MemoryUse::Device, colors.data());
     }
@@ -539,7 +539,7 @@ void Renderer::BuildStaticLightInteractions() {
              lightIndex < scene_->lights.size(); ++lightIndex) {
             const auto &light = scene_->lights[lightIndex];
             const float lightRadius = light.radius;
-            if (light.dynamicVehicle || (light.nightOnly && !moodIsNight_) ||
+            if (light.dynamicVehicle || (light.nightOnly && !mood_.isNight) ||
                 (light.flags & 1u) == 0u || !(lightRadius > 0.0f) ||
                 !(light.interactionBoundsRadius > 0.0f)) {
                 continue;

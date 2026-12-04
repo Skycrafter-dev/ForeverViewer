@@ -50,20 +50,20 @@ SceneFxOutput Renderer::DrawSceneFx(vk::DrawState &ds, const FrameContext &frame
         // GmLensVal::parameter1 into that field.
         const float focusDistance = std::max(
                 camera.lens.parameter1, frame.camera.nearDistance * 1.01f);
-        const float focalBlur = std::max(depthOfFieldFocalBlur_, 0.01f);
+        const float focalBlur = std::max(depthOfField_.focalBlur, 0.01f);
         const float focalScale = focalBlur / std::max(
                 std::abs(frame.camera.frustum[4] / focalBlur -
                          1.0f / focusDistance),
                 1e-5f);
-        gpu_->SetTarget(TextureTarget(*gpu_, depthBlurTexture_));
+        gpu_->SetTarget(TextureTarget(*gpu_, targets_.depthBlurTexture));
         ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(frame.width), static_cast<float>(frame.height));
         ds.UseProgram(postProgram_.depthBlurProgram.get());
-        ds.SetTexture(postProgram_.depthBlurDepthTextureSlot, sceneDepthTexture_);
+        ds.SetTexture(postProgram_.depthBlurDepthTextureSlot, targets_.sceneDepthTexture);
         ds.Set(postProgram_.depthBlurNearFarSlot, frame.camera.nearDistance, frame.camera.farDistance);
         ds.Set(postProgram_.depthBlurFocusScaleSlot, focusDistance, focalScale);
         ds.Draw(3u);
 
-        gpu_->SetTarget(TextureTarget(*gpu_, depthOfFieldTexture_));
+        gpu_->SetTarget(TextureTarget(*gpu_, depthOfField_.texture));
         ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(frame.width), static_cast<float>(frame.height));
         ds.UseProgram(postProgram_.program.get());
         // CSceneFxDepthOfField::CreateShaders assigns filtering mode zero to
@@ -71,7 +71,7 @@ SceneFxOutput Renderer::DrawSceneFx(vk::DrawState &ds, const FrameContext &frame
         vk::SamplerDesc pointScene = gpu_->Sampling(foggedSceneTexture);
         pointScene.minFilter = pointScene.magFilter = VK_FILTER_NEAREST;
         ds.SetTexture(postProgram_.sceneTextureSlot, foggedSceneTexture, pointScene);
-        ds.SetTexture(postProgram_.depthTextureSlot, depthBlurTexture_);
+        ds.SetTexture(postProgram_.depthTextureSlot, targets_.depthBlurTexture);
         ds.Set(postProgram_.texelSizeSlot, 1.0f / frame.width, 1.0f / frame.height);
         if (frame.diagnostics.diagnostics) {
             static bool loggedDepthOfFieldFrame = false;
@@ -82,16 +82,16 @@ SceneFxOutput Renderer::DrawSceneFx(vk::DrawState &ds, const FrameContext &frame
                              frame.camera.fieldOfViewDegrees, frame.camera.nearDistance, frame.camera.farDistance,
                              camera.lens.parameter1, camera.lens.parameter2,
                              focusDistance, focalScale,
-                             depthOfFieldMaximumCoc_);
+                             depthOfField_.maximumCoc);
                 loggedDepthOfFieldFrame = true;
             }
         }
-        ds.Set(postProgram_.maximumCocSlot, depthOfFieldMaximumCoc_);
+        ds.Set(postProgram_.maximumCocSlot, depthOfField_.maximumCoc);
         ds.Set(postProgram_.effectsEnabledSlot, true);
         ds.Draw(3u);
-        sceneFxTexture = depthOfFieldTexture_;
+        sceneFxTexture = depthOfField_.texture;
     }
-    const bool runColorsComposite = postEffectsEnabled_ &&
+    const bool runColorsComposite = options_.postEffectsEnabled &&
             (renderBloom || renderColors);
     if (runColorsComposite) {
         ds.UseProgram(postProgram_.bloomProgram.get());
@@ -99,7 +99,7 @@ SceneFxOutput Renderer::DrawSceneFx(vk::DrawState &ds, const FrameContext &frame
                                    bool extract, bool horizontal,
                                    float sourceWidth, float sourceHeight) {
             gpu_->SetTarget(TextureTarget(*gpu_, destination));
-            ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(bloomTargetWidth_), static_cast<float>(bloomTargetHeight_));
+            ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(targets_.bloomTargetWidth), static_cast<float>(targets_.bloomTargetHeight));
             ds.SetTexture(postProgram_.bloomSourceTextureSlot, source);
             ds.Set(postProgram_.bloomTexelSizeSlot, 1.0f / sourceWidth, 1.0f / sourceHeight);
             ds.Set(postProgram_.bloomExtractSlot, extract ? true : false);
@@ -107,17 +107,17 @@ SceneFxOutput Renderer::DrawSceneFx(vk::DrawState &ds, const FrameContext &frame
             ds.Draw(3u);
         };
         if (renderBloom) {
-            bloomPass(sceneFxTexture, bloomTextures_[0], true, true,
+            bloomPass(sceneFxTexture, targets_.bloomTextures[0], true, true,
                       static_cast<float>(frame.width), static_cast<float>(frame.height));
-            bloomPass(bloomTextures_[0], bloomTextures_[1], false, true,
-                      static_cast<float>(bloomTargetWidth_),
-                      static_cast<float>(bloomTargetHeight_));
-            bloomPass(bloomTextures_[1], bloomTextures_[0], false, false,
-                      static_cast<float>(bloomTargetWidth_),
-                      static_cast<float>(bloomTargetHeight_));
+            bloomPass(targets_.bloomTextures[0], targets_.bloomTextures[1], false, true,
+                      static_cast<float>(targets_.bloomTargetWidth),
+                      static_cast<float>(targets_.bloomTargetHeight));
+            bloomPass(targets_.bloomTextures[1], targets_.bloomTextures[0], false, false,
+                      static_cast<float>(targets_.bloomTargetWidth),
+                      static_cast<float>(targets_.bloomTargetHeight));
         } else {
-            gpu_->SetTarget(TextureTarget(*gpu_, bloomTextures_[0]));
-            ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(bloomTargetWidth_), static_cast<float>(bloomTargetHeight_));
+            gpu_->SetTarget(TextureTarget(*gpu_, targets_.bloomTextures[0]));
+            ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(targets_.bloomTargetWidth), static_cast<float>(targets_.bloomTargetHeight));
             ds.Scissor(false);
             ds.ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
         }
@@ -133,26 +133,26 @@ SceneFxOutput Renderer::DrawSceneFx(vk::DrawState &ds, const FrameContext &frame
         const float colorsTime = NativeSceneAdapterTimeSeconds(frame.times.presentationAdapterTimeMs);
         const auto tileUv = NativeColorsTileUv(
                 {{glm::dot(tileAxisU, frame.camera.position), glm::dot(tileAxisV, frame.camera.position)}},
-                colorsTileSpatialScale_, colorsTileWeightRange_, colorsTime);
+                colorsTile_.spatialScale, colorsTile_.weightRange, colorsTime);
         const float tileU = tileUv[0];
         const float tileV = tileUv[1];
         const std::array<std::uint8_t, 4> tilePixel = FilterWrappedPixel(
-                colorsTilePixels_, colorsTileWidth_, colorsTileHeight_,
+                colorsTile_.pixels, colorsTile_.width, colorsTile_.height,
                 tileU, tileV);
         std::array<float, 12> colorsParameter{{
                 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
                 1.0f, 1.0f, 1.0f,
                 0.0f, 0.0f, 0.0f, 0.0f}};
-        const float tileWeight = colorsTileWeight_;
+        const float tileWeight = colorsTile_.weight;
         if (renderColors) {
             colorsParameter[2] += NativeColorsMapChannel(
-                    colorsTileChannelRanges_[0], tilePixel[0]) * tileWeight;
+                    colorsTile_.channelRanges[0], tilePixel[0]) * tileWeight;
             colorsParameter[3] += NativeColorsMapChannel(
-                    colorsTileChannelRanges_[1], tilePixel[1]) * tileWeight;
+                    colorsTile_.channelRanges[1], tilePixel[1]) * tileWeight;
             colorsParameter[4] += NativeColorsMapChannel(
-                    colorsTileChannelRanges_[2], tilePixel[2]) * tileWeight;
+                    colorsTile_.channelRanges[2], tilePixel[2]) * tileWeight;
             colorsParameter[1] += NativeColorsMapChannel(
-                    colorsTileChannelRanges_[3], tilePixel[3]) * tileWeight;
+                    colorsTile_.channelRanges[3], tilePixel[3]) * tileWeight;
             colorsParameter[8] += tileWeight;
             colorsParameter[9] += tileWeight;
             colorsParameter[10] += tileWeight;
@@ -184,12 +184,12 @@ SceneFxOutput Renderer::DrawSceneFx(vk::DrawState &ds, const FrameContext &frame
             }
         }
 
-        gpu_->SetTarget(TextureTarget(*gpu_, colorsTexture_));
+        gpu_->SetTarget(TextureTarget(*gpu_, targets_.colorsTexture));
         ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(frame.width), static_cast<float>(frame.height));
         ds.UseProgram(postProgram_.colorsProgram.get());
         ds.SetTexture(postProgram_.colorsSceneTextureSlot, sceneFxTexture);
-        ds.SetTexture(postProgram_.colorsBloomTextureSlot, bloomTextures_[0]);
-        ds.SetTexture(postProgram_.colorsDepthTextureSlot, sceneDepthTexture_);
+        ds.SetTexture(postProgram_.colorsBloomTextureSlot, targets_.bloomTextures[0]);
+        ds.SetTexture(postProgram_.colorsDepthTextureSlot, targets_.sceneDepthTexture);
         ds.Set(postProgram_.colorsNearFarSlot, frame.camera.nearDistance, frame.camera.farDistance);
         ds.Set(postProgram_.colorsDepthRangeSlot, 100.0f, 1000.0f);
         ds.SetFloats(postProgram_.colorsContrastSlot, colorsValues.contrast.data(), 3u, 1);
