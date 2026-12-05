@@ -18,7 +18,9 @@ struct RenderDiagnostics {
     // FOREVERVIEWER_CLOUD_DIAGNOSTICS: prints the clouds' poses and lists.
     bool cloudDiagnostics = false;
     // FOREVERVIEWER_INSTANCE_IDS: draws each scene instance in a flat color
-    // encoding its index plus one (vehicles white) instead of its material.
+    // encoding its index plus one (vehicles white) instead of its material;
+    // "triangles": index plus one in red and green, the triangle in blue and
+    // alpha.
     bool instanceIds = false;
     // FOREVERVIEWER_INSTANCE_INCLUDE / _EXCLUDE: index ranges ("3,10-20")
     // of the scene instances drawn / left out; null: none.

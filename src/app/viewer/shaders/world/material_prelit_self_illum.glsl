@@ -11,16 +11,16 @@
                 shadowDiffuse;
         vec3 prelight;
         if (uMaterialMode == 1) {
-            // Grass TOcc NoLightGenP: the material's Lighting bitmap is
-            // MapOcclusion on TEXCOORD0. Common.VHlsl supplies ambient and
-            // directional colors per vertex when PreLightGen is skipped.
-            // NoLightV uses the complete authored RGB light term, not a
-            // scalar occlusion value multiplied by vertex lighting again.
-            prelight = uNativeWarpLighting
-                    ? texture(uLightingTexture, vUv).rgb
-                    : clamp(
-                    uAmbientColor + uSunColor * directional,
-                    0.0, 1.0) * texture(uLightingTexture, vUv).r;
+            // Grass TOcc NoLightGenP: MapOcclusion (the material's Occlusion
+            // bitmap) on TEXCOORD0, its red channel. The vertex program
+            // passes the ambient (COLOR0) and the clamped ambient plus sun
+            // term (COLOR1); the pixel program blends them by the remapped
+            // shadow mask, lerp(COLOR0, COLOR1, sat(0.85 s + 0.15)).
+            vec3 sunLit = clamp(uAmbientColor + uSunColor * max(
+                    dot(grassNormal, normalize(uSunDirection)), 0.0),
+                    0.0, 1.0);
+            prelight = mix(uAmbientColor, sunLit, shadowDiffuse) *
+                    texture(uOcclusionTexture, vUv).r;
         } else if (uMaterialMode == 3) {
             vec2 prelightUv = uGeneratedLighting && uHasPreLightMapping
                     ? vPreLightUv : vUv1;

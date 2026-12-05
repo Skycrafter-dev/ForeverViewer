@@ -27,7 +27,7 @@ void Renderer::ReportInstanceTable() {
     // index, mesh, material, layer, lod, vehicle, world box (min, max),
     // block, object, material source, shader, visible, background branch
     // (1 High, 2 Low) and its visibility, vertices, triangles, casts shadows,
-    // material mode and the material's samplers.
+    // material mode and the material's samplers (name=bitmap path).
     if (const char *tablePath = std::getenv("FOREVERVIEWER_INSTANCE_TABLE")) {
         if (std::FILE *table = std::fopen(tablePath, "w")) {
             for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
@@ -61,6 +61,8 @@ void Renderer::ReportInstanceTable() {
                     for (const auto &bitmap : material->bitmaps) {
                         if (!samplers.empty()) samplers += ',';
                         samplers += bitmap.samplerName;
+                        const std::string &path = bitmap.imageSourcePath.empty() ? bitmap.sourcePath : bitmap.imageSourcePath;
+                        if (!path.empty()) samplers += "=" + path;
                     }
                 }
                 const int mode = instance.materialIndex < materials_.modes.size()

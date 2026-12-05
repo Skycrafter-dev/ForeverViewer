@@ -300,6 +300,13 @@ bool Renderer::BuildProgram(std::string *error) {
     race.name = "race";
     race.vertex = sources.first;
     race.fragment = sources.second;
+    // FOREVERVIEWER_INSTANCE_IDS=triangles: ids name the triangle too (gl_PrimitiveID).
+    if (const char *ids = std::getenv("FOREVERVIEWER_INSTANCE_IDS"); ids != nullptr && std::strcmp(ids, "triangles") == 0)
+    {
+        const std::size_t version = race.fragment.find("#version");
+        const std::size_t at = version == std::string::npos ? 0u : race.fragment.find('\n', version) + 1u;
+        race.fragment.insert(at, "#define FV_TRIANGLE_IDS 1\n");
+    }
     // Each material mode gets its own pipelines, compiled without the
     // other modes' code (FOREVERVIEWER_SPECIALIZE=0: one program for all).
     const char *specialize = CACHED_GETENV("FOREVERVIEWER_SPECIALIZE");

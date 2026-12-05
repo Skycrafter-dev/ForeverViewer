@@ -2369,6 +2369,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     if (nativeWorldState != nullptr) {
         BindNativeWorldState(*nativeWorldState, ds);
     }
+    // Instance ids replace what lies behind: a blend would mix two ids.
+    if (debugInstance) ds.BlendEnable(false);
     if (headlightPassActive_) {
         // The headlight pass adds its term to what the scene drew;
         // a translucent surface's, weighed by its output alpha.

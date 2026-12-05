@@ -1539,7 +1539,7 @@ void main() {
                         for (unsigned channel = 0u; channel < 4u; ++channel) {
                             const float expected = channel == 3u ? 1.f :
                                     grass[channel] * light[channel] * stripe[channel] * fresnel[channel] *
-                                    (mode == 1 && authored ? 8.f : 4.f) *
+                                    4.f *
                                     (passes == 1u && generator == 2u ? 1.f : clouds[channel] * 2.f);
                             if (!std::isfinite(actual[channel]) ||
                                 std::abs(actual[channel] - expected) > 1e-6f)

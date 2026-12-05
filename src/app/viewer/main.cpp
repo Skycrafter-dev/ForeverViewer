@@ -882,11 +882,22 @@ int Run(int argc, char **argv) {
     options.backend = fv::SimulationBackend::Reference;
     options.gameDataDirectory = install->gameData.u8string();
     ReplayFile replayMetadata;
-    const ReplayFileReadError replayMetadataError = ReadReplayBytes(
+    ReplayFileReadError replayMetadataError = ReadReplayBytes(
                         reinterpret_cast<const std::uint8_t *>(
                                 replayBytes.data()),
                         replayBytes.size(),
                         &replayMetadata);
+    // A track without a replay: the car waits at the start.
+    bool trackOnly = false;
+    if (replayMetadataError != ReplayFileReadError::Success) {
+        ReplayFile track;
+        if (ReadChallengeBytes(reinterpret_cast<const std::uint8_t *>(replayBytes.data()),
+                               replayBytes.size(), &track) == ReplayFileReadError::Success) {
+            replayMetadata = std::move(track);
+            replayMetadataError = ReplayFileReadError::Success;
+            trackOnly = true;
+        }
+    }
     if (replayMetadataError != ReplayFileReadError::Success) {
         std::cerr << "replay metadata could not be decoded";
         if (arguments.diagnostics) {
@@ -1005,6 +1016,10 @@ int Run(int argc, char **argv) {
             break;
         }
     }
+    if (trackOnly) {
+        options.timelineMode = sandbox::PhysicsSandboxTimelineMode::Canonical;
+        options.simulationHorizonMs = 10000u;
+    }
     sandbox::PhysicsSandboxResult<sandbox::PhysicsSandbox> created =
             sandbox::CreatePhysicsSandbox(
                     std::move(assets).Value(), options);
@@ -1014,8 +1029,8 @@ int Run(int argc, char **argv) {
     }
     sandbox::PhysicsSandbox session = std::move(created).Value();
     sandbox::PhysicsSandboxResult<sandbox::PhysicsSandboxStateView> loaded =
-            session.LoadReplay(
-                    {replayBytes.data(), replayBytes.size()}, identity);
+            trackOnly ? session.LoadScenario({replayBytes.data(), replayBytes.size()}, identity)
+                      : session.LoadReplay({replayBytes.data(), replayBytes.size()}, identity);
     if (!loaded) {
         PrintError("replay preparation failed", loaded.Error());
         return 6;

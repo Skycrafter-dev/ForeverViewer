@@ -740,9 +740,10 @@ inline bool NativeWorldUsesAmbientOcclusion(
                          "TDiff_Spec_Nrm TOcc CSpecSoft PC3.Shader.Gbx";
 }
 
-constexpr float NativeGrassLightingScale(int materialMode, bool authoredLighting) {
-    // Grass TOcc NoLightV embeds 16 in c0.x; generated Grass PC3 embeds 8.
-    return materialMode == 1 && authoredLighting ? 16.0f : 8.0f;
+constexpr float NativeGrassLightingScale(int /*materialMode*/, bool /*authoredLighting*/) {
+    // Every grass pixel program (Grass TOcc NoLightGenP, generated Grass
+    // PC3) embeds 8 in its scale constant.
+    return 8.0f;
 }
 
 inline std::int32_t NativeWorldLightingInputIndex(

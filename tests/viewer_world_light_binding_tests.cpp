@@ -1320,7 +1320,7 @@ int main() {
     }
     constexpr std::int32_t Lighting = 17;
     using foreverviewer::NativeGrassLightingScale;
-    if (NativeGrassLightingScale(1, true) != 16.0f ||
+    if (NativeGrassLightingScale(1, true) != 8.0f ||
         NativeGrassLightingScale(1, false) != 8.0f ||
         NativeGrassLightingScale(2, false) != 8.0f ||
         NativeGrassLightingScale(3, false) != 8.0f ||

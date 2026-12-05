@@ -19,6 +19,8 @@ void main() {
     }
     // (A pre-pass draw only needs the material for its discards.)
     if (uDeferredPrepass == 0 || uNoDiscard == 0) materialMain();
+    // Instance ids are exact values: no fog.
+    if (uDebugInstance && uDeferredPrepass == 0) return;
     if (uDeferredPrepass != 0) {
         // D3D camera space: x right, y up, z forward.
         vec3 relative = vWorldPosition - uCameraPosition;
