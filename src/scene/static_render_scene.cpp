@@ -2118,11 +2118,9 @@ private:
             backgroundBranchVisible_ = inheritedVisibility;
         } else if (parentBackgroundBranch != 0u) {
             // The archive hides the Low tree node by node; showing it shows
-            // the whole branch but its light-generation helpers.
-            const char *nodeId = tree.PlugId().GetString();
-            const bool helper = nodeId != nullptr && std::strncmp(nodeId, "PreLightGen", 11) == 0;
+            // the whole branch, its grass ring around the field included.
             backgroundBranchVisible_ = parentBackgroundBranchVisible &&
-                    (parentBackgroundBranch == 2u ? !helper : tree.IsVisible());
+                    (parentBackgroundBranch == 2u || tree.IsVisible());
         }
         const CPlugMaterial *material =
                 tree.Material() != nullptr
