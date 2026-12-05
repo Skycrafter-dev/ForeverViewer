@@ -1,5 +1,5 @@
     // The vertex stage already converts authored UVs for the raw DDS rows.
-    vec2 materialUv = vUv;
+    vec2 materialUv = uProjectedSpecular ? vGrassBlend1Uv : vUv;
     vec3 normal = normalize(uWorldSpecularSamplerSkips.w
             ? vNativeLowNormal : vWorldNormal);
     if (uHasNormalTexture && !uWorldSpecularSamplerSkips.w) {
@@ -13,7 +13,7 @@
             vec3 tangentNormal =
                     vec3(encodedNormal.a, encodedNormal.g, encodedNormal.b) *
                             2.0 - vec3(0.996078432);
-            if (uMaterialMode == 53 || uMaterialMode == 62) {
+            if (uMaterialMode == 53 || uMaterialMode == 62 || uProjectedSpecular) {
                 // The PDiff vertex permutation authors a fixed world-space
                 // tangent frame (+X, -Z, transformed low normal).
                 normal = normalize(mat3(

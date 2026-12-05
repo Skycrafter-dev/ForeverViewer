@@ -28,7 +28,7 @@
         // COLOR0.zw. The pixel shader restores it with the .wz swizzle for
         // this sampler; OpenGL's DDS origin adjustment is already in vUv1.
         vec4 occlusion = uWorldSpecularSamplerSkips.y ? vec4(1.0)
-                : texture(uOcclusionTexture, vUv1);
+                : texture(uOcclusionTexture, uProjectedSpecular ? vUv : vUv1);
         // DTwkPSkipMap_Clouds compiles the Clouds * 2 modulation out of the
         // single-pass GenPlain permutation. A half sample is its algebraic
         // identity in the shared source-level expressions below.

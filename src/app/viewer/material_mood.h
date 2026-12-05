@@ -51,12 +51,20 @@ inline bool IsWorldSeparateSpecularRgbMaterialShader(std::string_view path) {
     return path == "Techno2\\Media\\Shader\\TDiff_Light TSpec_Nrm CSpecSoft PC3.Shader.Gbx";
 }
 
+// PDiff_Spec_Nrm TOcc and TLight run the TDiff programs on the
+// position-generated diffuse address, with Lighting and Occlusion on UV0.
+inline bool IsWorldProjectedSpecularMaterialShader(std::string_view path) {
+    return path == "Techno2\\Media\\Shader\\PDiff_Spec_Nrm TOcc CSpecSoft PC3.Shader.Gbx" ||
+           path == "Techno2\\Media\\Shader\\PDiff_Spec_Nrm TLight CSpecSoft PC3.Shader.Gbx";
+}
+
 inline bool IsWorldSpecularMaterialShader(std::string_view path) {
     // TOcc and TLight are the packed-AD and RGB-light permutations already
     // implemented by the world specular program, including NoLightV.
     return path == "Techno2\\Media\\Shader\\TDiff_Spec_Nrm TOcc CSpecSoft PC3.Shader.Gbx" ||
            path == "Techno2\\Media\\Shader\\TDiff_Spec_Nrm TLight CSpecSoft PC3.Shader.Gbx" ||
-           path == "Techno2\\Media\\Shader\\TDiff_Spec_Nrm TLight CSpecSoft NoLightV PC3.Shader.Gbx";
+           path == "Techno2\\Media\\Shader\\TDiff_Spec_Nrm TLight CSpecSoft NoLightV PC3.Shader.Gbx" ||
+           IsWorldProjectedSpecularMaterialShader(path);
 }
 
 inline bool IsVehicleDetailsMaterialShader(std::string_view path) {

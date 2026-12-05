@@ -425,6 +425,7 @@ bool Renderer::UploadScene(
     upload.loadMarks.Next("lightmap");
     ReportVertexSearch();
     ReportInstanceUpload();
+    ReportInstanceTable();
     ReportStartVisual();
 
     UploadVehicleBox();

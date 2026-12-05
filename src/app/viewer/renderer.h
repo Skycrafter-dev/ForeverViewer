@@ -876,6 +876,7 @@ private:
     void UploadVehicleBox();
     // The scene's diagnostics (scene/scene_diagnostics.cpp).
     void ReportInstanceSource();
+    void ReportInstanceTable();
     void ReportVehicleParticleModels();
     void ReportSky();
     void ReportShaderCoverage();
@@ -1681,6 +1682,7 @@ private:
         // Mode 13 drawn by TDiffG_SelfI CSpecL: SelfIllum added, no clouds or
         // shadow, the cube unscaled by the sun, alpha 0.
         std::vector<bool> selfIllumCSpecL;
+        std::vector<bool> projectedSpecular;
         // The material's pixel program reads the deferred occlusion
         // (GbxAmbientOccMidGray).
         std::vector<bool> ambientOcclusion;

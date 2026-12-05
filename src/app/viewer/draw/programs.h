@@ -153,6 +153,7 @@ struct WorldProgram {
     vk::Constant turboRouletteRgbSlot;
     vk::Constant trafficLightPhaseSlot;
     vk::Constant selfIllumCSpecLSlot;
+    vk::Constant projectedSpecularSlot;
     vk::Constant soilWithoutOcclusionSlot;
     vk::Constant alpineSignsPhaseSlot;
     vk::Constant materialAnimationSlot;

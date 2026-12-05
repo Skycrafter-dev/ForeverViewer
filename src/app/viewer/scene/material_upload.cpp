@@ -853,6 +853,8 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
     }
     if (IsWorldSpecularMaterialShader(material.shaderPath)) {
         materials_.modes[materialIndex] = 5;
+        materials_.projectedSpecular[materialIndex] =
+                IsWorldProjectedSpecularMaterialShader(material.shaderPath);
     }
     if (material.shaderPath ==
             "Techno2\\Media\\Shader\\TDiff_Spec_Nrm TOcc CSpecSoft TurboRoulette PC3.Shader.Gbx") {
@@ -1683,6 +1685,7 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
     materials_.doubleSided.assign(scene_->materials.size(), false);
     materials_.hasPreLightGen.assign(scene_->materials.size(), false);
     materials_.selfIllumCSpecL.assign(scene_->materials.size(), false);
+    materials_.projectedSpecular.assign(scene_->materials.size(), false);
     materials_.ambientOcclusion.assign(scene_->materials.size(), false);
     for (std::size_t index = 0; index < scene_->materials.size(); ++index) {
         for (const auto &pass : scene_->materials[index].shaderPasses) {

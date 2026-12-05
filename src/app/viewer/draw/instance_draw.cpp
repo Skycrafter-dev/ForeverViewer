@@ -1613,7 +1613,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                  materialMode == 49 || materialMode == 51) terrainLayerCount = 3;
         else if (materialMode == 10 || materialMode == 11 || materialMode == 24 ||
                  materialMode == 25 || materialMode == 29 || materialMode == 48 ||
-                 materialMode == 53 || materialMode == 62) terrainLayerCount = 1;
+                 materialMode == 53 || materialMode == 62 ||
+                 (materialMode == 5 && materials_.projectedSpecular[instance.materialIndex])) terrainLayerCount = 1;
         // These single-address programs load GbxVPositionToTexCoord0,
         // including PDisp's DispH01 address rather than its diffuse layer.
         if (terrainLayerCount == 1 && !projectionMaterial.bitmaps.empty())
@@ -1723,6 +1724,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
              !worldPacked_.instances[instanceIndex] || worldSpaceSpecular);
     setUniform1i(worldProgram_.nativeVertexSpecularSlot, nativeSpecular && materialMode != 14);
     setUniform1i(worldProgram_.selfIllumCSpecLSlot, materialMode == 13 && materials_.selfIllumCSpecL[instance.materialIndex]);
+    setUniform1i(worldProgram_.projectedSpecularSlot, materialMode == 5 && materials_.projectedSpecular[instance.materialIndex]);
     setUniform1i(worldProgram_.soilWithoutOcclusionSlot, materialMode == 49 && !HasTexture(
             materials_.occlusionTextureIndices[instance.materialIndex]));
     setUniform1i(worldProgram_.deferredOcclusionSlot, deferred_.maskReady && frame.pass.mainSceneColor && !headlightPassActive_ &&
