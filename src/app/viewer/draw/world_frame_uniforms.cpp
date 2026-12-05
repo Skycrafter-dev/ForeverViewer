@@ -125,9 +125,10 @@ void Renderer::SetWorldFrameUniforms(vk::DrawState &ds, const forevervalidator::
             ? glm::vec3(255.0f, 49.0f, 0.0f) / 255.0f
             : glm::vec3(255.0f, 230.0f, 88.0f) / 255.0f;
     ds.SetFloats(worldProgram_.turboRouletteRgbSlot, glm::value_ptr(turboRouletteRgb), 3u, 1);
-    // Start lights: red until a second before the start, amber for the last
-    // second, green from the start on.
-    ds.Set(worldProgram_.trafficLightPhaseSlot, state.racePresentationTimeMs < -1000 ? 0.0f
+    // Start lights: red through the first two thirds of the 2.6 s countdown,
+    // amber for its last third (from -866.7 ms, -860 on the 10 ms clock),
+    // green from the start on.
+    ds.Set(worldProgram_.trafficLightPhaseSlot, 3 * state.racePresentationTimeMs < -2600 ? 0.0f
             : state.racePresentationTimeMs < 0 ? 1.0f / 3.0f : 2.0f / 3.0f);
     ds.Set(worldProgram_.vehicleRgbLightFromMapSlot, mood_.vehicleRgbLightFromMap ? true : false);
     ds.SetFloats(worldProgram_.vehicleLightFromMapAdMappingSlot, mood_.vehicleLightFromMapAdMapping, 4u, 1);

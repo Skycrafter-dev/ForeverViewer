@@ -357,6 +357,13 @@ void main() {
     }
     vWorldAmbientPrelight = vec3(0.0);
     vWorldDirectionalPrelight = vec3(0.0);
+    if ((uMaterialMode == 10 || uMaterialMode == 11) && !uHasGeneratedPrelight) {
+        // PosPos[Tex]FresnelPC3 remaps the authored COLOR1 with
+        // GbxPrelight_ScaleTrans and saturates it before it scales both
+        // prelight colors: clamp(c14.x * COLOR1 + c14.y, 0, 1).
+        vColor.rgb = clamp(fma(vec3(uVertexPrelightScaleTrans.x), aColor.rgb,
+                vec3(uVertexPrelightScaleTrans.y)), 0.0, 1.0);
+    }
     if (uNativeBaseDiffusePrelight) {
         // Both TexPosPC3 prelight branches consume the native visual-space
         // light direction and raw normal. Generated COLOR0 and authored
