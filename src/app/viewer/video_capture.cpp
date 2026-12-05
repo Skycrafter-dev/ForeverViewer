@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <future>
 #include <iomanip>
 #include <iostream>
@@ -307,6 +308,40 @@ int RunVideoCapture(
                            : NativeVehicleFlareGhostPresentationTime(
                                      previousState.timeMs, state.timeMs,
                                      vehicleBlend));
+        // Diagnostic: FOREVERVIEWER_POSE_SWEEP=FILE (lines "ID FOV X Y Z
+        // BASIS9") with the snapshot time draws this state once per pose
+        // (FOREVERVIEWER_POSE_SWEEP_SETTLE frames, default 3) and writes
+        // FOREVERVIEWER_POSE_SWEEP_OUT/ID.final.ppm and ID-STAGE.rgba.
+        if (const char *sweepPath = std::getenv("FOREVERVIEWER_POSE_SWEEP"); sweepPath && snapshotMs) {
+            std::ifstream sweepFile(sweepPath);
+            const auto poses = ReadCaptureCameraHistory(sweepFile);
+            if (!poses) { std::cerr << "pose sweep: unreadable " << sweepPath << '\n'; return 12; }
+            const char *outText = std::getenv("FOREVERVIEWER_POSE_SWEEP_OUT");
+            const std::string outDir = outText ? outText : ".";
+            const char *settleText = std::getenv("FOREVERVIEWER_POSE_SWEEP_SETTLE");
+            const int settle = std::max(1, settleText ? std::atoi(settleText) : 3);
+            for (const auto &[id, pose] : *poses) {
+                RenderCameraOutput poseCamera = cameraOutput;
+                ApplyCaptureCamera(poseCamera, pose);
+                for (int k = 0; k < settle; ++k) {
+                    if (k == settle - 1) renderer.SetFrameStageRawDump(outDir + "/" + std::to_string(id));
+                    renderer.UpdateShaderFunctions(cameraTimeMs);
+                    renderer.SetPresentationAdapterTimeMs(cameraTimeMs);
+                    renderer.PublishFlarePresentation(poseCamera, presentation, presentation.racePresentationTimeMs);
+                    renderer.Draw(poseCamera, presentation, nullptr, &particleEmitterState, true, true,
+                                  timeUs < 0 ? nullptr : &vehicleEffectsState);
+                }
+                renderer.SetFrameStageRawDump({});
+                std::string poseError;
+                int poseWidth = 0, poseHeight = 0;
+                if (!renderer.ReadFramePixels(&pixels, &poseWidth, &poseHeight, &poseError) ||
+                    !WritePpmFile(outDir + "/" + std::to_string(id) + ".final.ppm", pixels, poseWidth, poseHeight)) {
+                    std::cerr << "pose sweep: frame " << id << " failed: " << poseError << '\n';
+                    return 12;
+                }
+            }
+            return 0;
+        }
         renderer.Draw(cameraOutput, presentation, nullptr,
                       &particleEmitterState, true, true,
                       timeUs < 0 ? nullptr : &vehicleEffectsState);

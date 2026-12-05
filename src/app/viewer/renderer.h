@@ -410,6 +410,9 @@ public:
     // CaptureFrame is implemented on top of this.
     bool ReadFramePixels(std::vector<unsigned char> *rgbTopDown, int *width,
                          int *height, std::string *error) const;
+    // Diagnostic: while set, every drawn frame writes its stages as raw RGBA
+    // (rows top-down) to PREFIX-STAGE.rgba; empty: off.
+    void SetFrameStageRawDump(std::string prefix) { stageRawDumpPrefix_ = std::move(prefix); }
 
     // A directional shadow caster as the cascades draw it
     // (shadows/shadow_caster_record.h).
@@ -912,6 +915,7 @@ private:
                               vk::TextureId foggedSceneTexture);
     void DrawFinalComposite(vk::DrawState &ds, const FrameContext &frame, const SceneFxOutput &sceneFx);
     void DumpFrameStage(const char *stage, vk::TextureId texture, std::uint64_t timeMs);
+    std::string stageRawDumpPrefix_;
     void MarkRejectedBranches(const std::vector<std::uint8_t> &branchRejected,
                               std::vector<std::uint8_t> &instanceRejected) const;
     void UseMeshInput(vk::DrawState &state, const Mesh &mesh, std::uint64_t spriteFrame) const;

@@ -30,6 +30,7 @@
 #include "engine/rendering/plug_vertex_stream.h"
 #include "engine/rendering/plug_visual.h"
 #include "format/archive/archive_class_ids.h"
+#include "engine/rendering/native_bitmap_clear.h"
 #include "format/materials/dds_image.h"
 #include "format/materials/encoded_texture.h"
 #include "format/materials/native_bitmap_opacity.h"
@@ -1417,11 +1418,38 @@ private:
                                           return path;
                                       }());
                 }
+                std::optional<std::uint32_t> looseClearColor;
+                if (bitmap.water && !bitmap.water->clearColor &&
+                    !bitmap.water->clearBitmapImagePlainPath.empty() && readGameData_) {
+                    // The clear image is a loose GameData file: sample it
+                    // here as the packed case does while decoding.
+                    std::vector<std::uint8_t> bytes;
+                    const std::string &imagePath = bitmap.water->clearBitmapImagePlainPath;
+                    if (readGameData_(imagePath, &bytes) && !bytes.empty()) {
+                        std::string lower = imagePath;
+                        std::transform(lower.begin(), lower.end(), lower.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        const bool dds = lower.size() >= 4u && lower.compare(lower.size() - 4u, 4u, ".dds") == 0;
+                        const auto image = dds ? DdsFormat::DecodeRgba(bytes.data(), bytes.size())
+                                               : TgaFormat::DecodeRgba(bytes.data(), bytes.size());
+                        if (image && image->width != 0u && image->height != 0u) {
+                            const auto x = NativeBitmapClear::PixelCoordinate(image->width, bitmap.water->clearBitmapUv[0]);
+                            const auto y = NativeBitmapClear::PixelCoordinate(image->height, bitmap.water->clearBitmapUv[1]);
+                            const std::size_t offset = (static_cast<std::size_t>(y) * image->width + x) * 4u;
+                            const auto &pixels = image->pixels;
+                            looseClearColor =
+                                    static_cast<std::uint32_t>(pixels[offset + 3u]) << 24u |
+                                    static_cast<std::uint32_t>(pixels[offset + 0u]) << 16u |
+                                    static_cast<std::uint32_t>(pixels[offset + 1u]) << 8u |
+                                    static_cast<std::uint32_t>(pixels[offset + 2u]);
+                        }
+                    }
+                }
                 if (bitmap.water) {
                     outputBitmap.waterFrustum = bitmap.water->frustum;
                     outputBitmap.waterCameraTransform =
                             bitmap.water->cameraTransform;
-                    outputBitmap.waterClearColor = bitmap.water->clearColor;
+                    outputBitmap.waterClearColor = looseClearColor ? looseClearColor : bitmap.water->clearColor;
                     outputBitmap.waterFogImageSourcePath =
                             bitmap.water->clearBitmapImagePlainPath;
                     outputBitmap.waterFogBitmapFlags4c =

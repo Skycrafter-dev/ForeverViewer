@@ -1919,7 +1919,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     setUniform1i(worldProgram_.receivesShadowsSlot,
                 !captureLighting.shadows ||
                 !options_.worldShadowMapsEnabled || !mood_.directionalLightCastsShadows || lowSunWithoutWorldShadows_ ||
-                        scene_->materials[instance.materialIndex].water ||
+                        // Water takes no shadow, but SeaTransMultiYPC3 (rivers) does.
+                        (scene_->materials[instance.materialIndex].water && materialMode != 30) ||
                         NativeWorldDirectionalShadowReceiverRejected(
                                 instance.shadowReceiverGroupMask,
                                 scene_->materials[instance.materialIndex]

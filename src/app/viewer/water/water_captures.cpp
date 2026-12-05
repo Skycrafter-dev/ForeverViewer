@@ -78,6 +78,13 @@ void Renderer::PublishWaterCapture(WaterCapture &capture, bool topOrigin) {
     }
     lists_.pendingWaterMips.push_back(target.color);
     lists_.pendingWaterMips.push_back(target.nativeColor);
+    // Diagnostic: with a raw stage dump active, the published capture too.
+    if (!stageRawDumpPrefix_.empty()) {
+        static int serial = 0;
+        const std::string name = std::string(capture.reflection ? "water-reflect" : "water-refract") +
+                std::to_string(serial++ % 8) + "-" + std::to_string(target.width) + "x" + std::to_string(target.height);
+        DumpFrameStage(name.c_str(), target.color, 0u);
+    }
 }
 
 // Background lists may draw after the opaque world where it left the target

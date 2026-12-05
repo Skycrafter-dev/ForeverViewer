@@ -20,11 +20,11 @@
         return;
     }
     if (uMaterialMode == 23) {
-        // ShadowSkirtPC1 is a fixed-function, white-emissive texture stage.
-        // Its archived apply field uses the 127 alpha reference together with
-        // SRCALPHA/INVSRCALPHA framebuffer blending.
+        // ShadowSkirtPC1 is a fixed-function, white-emissive texture stage
+        // blended SRCALPHA/INVSRCALPHA. The game draws it with the alpha test
+        // NOTEQUAL 0, so every texel with some coverage darkens what is under it.
         vec4 skirt = texture(uTexture, vUv);
-        if ((skirt.a < (127.0 / 255.0)) && uNoDiscard == 0) discard;
+        if ((skirt.a <= 0.0) && uNoDiscard == 0) discard;
         fragColor = skirt;
         return;
     }

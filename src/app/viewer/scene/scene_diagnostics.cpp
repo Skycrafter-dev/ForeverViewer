@@ -4,6 +4,8 @@
 #include "app/viewer/renderer_internals.h"
 #include "app/viewer/renderer_shared.h"
 
+#include <glm/glm.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -21,6 +23,49 @@ namespace sandbox = forevervalidator::experimental;
 
 // FOREVERVIEWER_INSTANCE_INFO=N: the scene instance N as the scene gives it.
 void Renderer::ReportInstanceSource() {
+    // FOREVERVIEWER_INSTANCE_TABLE=PATH: every scene instance, one line each:
+    // index, mesh, material, layer, lod, vehicle, world box (min, max),
+    // block, object, material source, shader, visible, background branch
+    // (1 High, 2 Low) and its visibility, vertices, triangles.
+    if (const char *tablePath = std::getenv("FOREVERVIEWER_INSTANCE_TABLE")) {
+        if (std::FILE *table = std::fopen(tablePath, "w")) {
+            for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
+                const auto &instance = scene_->instances[index];
+                const auto *material = instance.materialIndex < scene_->materials.size()
+                        ? &scene_->materials[instance.materialIndex] : nullptr;
+                glm::vec3 lo(0.0f), hi(0.0f);
+                if (instance.meshIndex < scene_->meshes.size()) {
+                    const auto &mesh = scene_->meshes[instance.meshIndex];
+                    const auto &t = instance.worldTransform;
+                    lo = glm::vec3(std::numeric_limits<float>::max());
+                    hi = -lo;
+                    for (int corner = 0; corner < 8; ++corner) {
+                        const float x = corner & 1 ? mesh.boundsMax.x : mesh.boundsMin.x;
+                        const float y = corner & 2 ? mesh.boundsMax.y : mesh.boundsMin.y;
+                        const float z = corner & 4 ? mesh.boundsMax.z : mesh.boundsMin.z;
+                        const glm::vec3 p(t.translation.x + x * t.basisX.x + y * t.basisY.x + z * t.basisZ.x,
+                                          t.translation.y + x * t.basisX.y + y * t.basisY.y + z * t.basisZ.y,
+                                          t.translation.z + x * t.basisX.z + y * t.basisY.z + z * t.basisZ.z);
+                        lo = glm::min(lo, p);
+                        hi = glm::max(hi, p);
+                    }
+                }
+                std::size_t vertexCount = 0u, triangleCount = 0u;
+                if (instance.meshIndex < scene_->meshes.size()) {
+                    vertexCount = scene_->meshes[instance.meshIndex].vertices.size();
+                    triangleCount = scene_->meshes[instance.meshIndex].indices.size() / 3u;
+                }
+                std::fprintf(table, "%zu\t%u\t%u\t%u\t%u\t%d\t%g %g %g %g %g %g\t%s\t%s\t%s\t%s\t%d\t%u\t%d\t%zu\t%zu\n", index,
+                             instance.meshIndex, instance.materialIndex, static_cast<unsigned>(instance.renderLayer),
+                             instance.lodLevel, instance.dynamicVehicle ? 1 : 0, lo.x, lo.y, lo.z, hi.x, hi.y, hi.z,
+                             instance.provenance.blockName.c_str(), instance.provenance.sceneObjectId.c_str(),
+                             material ? material->sourcePath.c_str() : "", material ? material->shaderPath.c_str() : "",
+                             instance.visible ? 1 : 0, static_cast<unsigned>(instance.backgroundBranch),
+                             instance.backgroundBranchVisible ? 1 : 0, vertexCount, triangleCount);
+            }
+            std::fclose(table);
+        }
+    }
     if (const char *value = RenderDiagnostics::Get().instanceInfo) {
         const std::size_t index = static_cast<std::size_t>(
                 std::strtoull(value, nullptr, 10));

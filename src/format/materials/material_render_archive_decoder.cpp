@@ -1223,6 +1223,11 @@ bool ResolveWaterClearBitmapColor(
     if (!pack.SelectedPathForPlainRef(
                 imagePlainPath.c_str(), imageSelectedPath,
                 sizeof(imageSelectedPath))) {
+        // The image may be a loose GameData file (Speed's and Rally's
+        // WaterFog.tga are): the scene resolves the clear color from it.
+        water->clearBitmapImagePlainPath = imagePlainPath;
+        water->clearBitmapFlags4c = bitmap.archivedFlags4c;
+        water->clearBitmapFlags50 = bitmap.archivedFlags50;
         return false;
     }
     const CPlugFileFidContainer_SFileDesc *descriptor =

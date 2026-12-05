@@ -204,6 +204,21 @@ SceneFxOutput Renderer::DrawSceneFx(vk::DrawState &ds, const FrameContext &frame
 // FOREVERVIEWER_FRAME_STAGE_DUMP=PREFIX with FOREVERVIEWER_FRAME_STAGE_DUMP_MS
 // (a race time, or *) writes `texture` as PREFIX-STAGE.ppm.
 void Renderer::DumpFrameStage(const char *stage, vk::TextureId texture, std::uint64_t timeMs) {
+    if (!stageRawDumpPrefix_.empty()) {
+        // FOREVERVIEWER_POSE_SWEEP_STAGES: comma list of the stages written (all when unset).
+        if (const char *only = std::getenv("FOREVERVIEWER_POSE_SWEEP_STAGES")) {
+            const std::string list = std::string(",") + only + ",";
+            if (list.find(std::string(",") + stage + ",") == std::string::npos) return;
+        }
+        vk::Image &image = gpu_->ImageOf(texture);
+        const auto w = static_cast<std::int32_t>(image.Width());
+        const auto h = static_cast<std::int32_t>(image.Height());
+        const auto texels = gpu_->Read(image, 0u, 0u, 0, 0, image.Width(), image.Height());
+        const auto *rgba = reinterpret_cast<const char *>(texels.data());
+        std::ofstream out(stageRawDumpPrefix_ + "-" + stage + ".rgba", std::ios::binary);
+        for (std::int32_t y = h - 1; y >= 0; --y) out.write(rgba + static_cast<std::size_t>(y) * w * 4u, w * 4);
+        return;
+    }
     const char *prefix = CACHED_GETENV("FOREVERVIEWER_FRAME_STAGE_DUMP");
     const char *time = CACHED_GETENV("FOREVERVIEWER_FRAME_STAGE_DUMP_MS");
     // "*" dumps every frame (the last one drawn stays).

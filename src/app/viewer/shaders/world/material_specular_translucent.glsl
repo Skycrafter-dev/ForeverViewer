@@ -299,6 +299,15 @@
                 vec2(dot(positionToEye, normal))).r;
         // SeaTransPC3 has no directional-shadow sampler. Its four texture
         // stages are normal, reflection, Fresnel, and refraction.
+        if (uMaterialMode == 30) {
+            // SeaTransMultiYPC3 receives the shadow: lerp(Refrac *
+            // ShadowDiffus, Reflect, Fresnel) * Color0 * VDepAmbOcc.
+            float shadowDiffuse = shadowDiffuseFor(normalize(vWorldNormal));
+            fragColor = mix(refraction * shadowDiffuse, reflection, fresnel) * vColor *
+                    vec4(deferredAmbientOcclusion(), 1.0);
+            fragColor.a = 0.0;
+            return;
+        }
         fragColor = mix(refraction, reflection, fresnel) * vColor;
         fragColor.a = 0.0;
         return;
