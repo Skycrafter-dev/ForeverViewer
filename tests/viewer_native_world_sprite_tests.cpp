@@ -683,6 +683,7 @@ int main(int argc, char **argv) {
         static_assert(NativeOrdinaryWorldSpriteParameters(0x01u, 0, 0));
         static_assert(NativeOrdinaryWorldSpriteParameters(0x41u, 0, 0));
         static_assert(NativeOrdinaryWorldSpriteParameters(0xc1u, 0, 0));
+        static_assert(NativeOrdinaryWorldSpriteParameters(0x141u, 0, 0));
         static_assert(!NativeOrdinaryWorldSpriteParameters(0x00u, 0, 0));
         static_assert(!NativeOrdinaryWorldSpriteParameters(0x49u, 0, 0));
         static_assert(!NativeOrdinaryWorldSpriteParameters(0x51u, 0, 0));

@@ -26,8 +26,9 @@ inline constexpr bool NativeOrdinaryWorldSpriteParameters(
         std::uint32_t flags, float pivotX, float pivotY) {
     // CLoadGeomDynaSprite::LoadSprite (00978d80): ordinary render mode 1,
     // without screen-radius, sorting, global-direction or pivot branches.
-    // Atlas (0x40) and the retained, unconsumed 0x80 bit do not change axes.
-    return (flags & ~0xc0u) == 1u && pivotX == 0.0f && pivotY == 0.0f;
+    // Atlas (0x40) and the retained, unconsumed 0x80 and 0x100 bits do not
+    // change axes.
+    return (flags & ~0x1c0u) == 1u && pivotX == 0.0f && pivotY == 0.0f;
 }
 
 } // namespace foreverviewer

@@ -1549,6 +1549,8 @@ private:
         std::uint32_t textureMipSkipCount = 0u;
         std::uint32_t anisotropicSampleCount = 1u;
         float treeMipScaleZ = 1.0f;
+        // The local car's headlight projector (TmCarProjector not None).
+        bool carProjector = true;
         bool postEffectsEnabled = false;
         bool colorsEffectsEnabled = false;
         bool bloomEnabled = false;

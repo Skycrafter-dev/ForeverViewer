@@ -42,9 +42,10 @@ bool NativeHeadlightReceiverMode(int mode) {
 
 // The vehicle tree shows its headlight projector with the night lights:
 // Sunset and Night moods (no projector permutation draws in Day or
-// Sunrise races).
+// Sunrise races), unless the display's car projectors are None.
 std::optional<HeadlightPass> Renderer::FindHeadlightPass(const VehicleFrame &vehicle, std::uint32_t activeVehicleLod) const {
 if (sceneTextures_.headlightTexture != 0u && vehicle_.localVehicleVisible && mood_.vehicleRearRunningLightEnabled &&
+    options_.carProjector &&
     CACHED_GETENV("FOREVERVIEWER_NO_HEADLIGHTS") == nullptr) {
     for (const auto &light : scene_->lights) {
         if (!light.dynamicVehicle || !light.visible || light.lodLevel != activeVehicleLod ||

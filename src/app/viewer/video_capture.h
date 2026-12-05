@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/viewer/capture_camera_argument.h"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -58,6 +60,9 @@ struct VideoCaptureSettings {
     int fps = 60;
     bool webm = false;          // false = mp4
     std::string encoder;        // empty = auto GPU/CPU selection
+    // Diagnostics: race-time camera poses replacing the race camera's
+    // (--capture-camera-history), e.g. a recording of the original game's.
+    const CaptureCameraHistory *cameraHistory = nullptr;
 };
 
 namespace camera = forevervalidator::camera;

@@ -334,6 +334,7 @@ void Renderer::ConfigureScenePostEffectsAndLightMap(SceneUpload &upload) {
                                                 "cloud light occlusion");
     options_.anisotropicSampleCount = upload.systemDisplay.AnisotropicSampleCount();
     options_.treeMipScaleZ = upload.systemDisplay.geometryDetailScale;
+    options_.carProjector = upload.systemDisplay.carProjector != 0u;
     ReportMipSelectors();
     vehicleParticle_.quality = upload.systemDisplay.vehicleParticleQuality;
     vehicle_.activeVehicleVisualIndex = 0u;

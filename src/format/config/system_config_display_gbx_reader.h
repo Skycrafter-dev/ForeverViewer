@@ -28,6 +28,8 @@ struct SystemConfigDisplay {
     std::uint32_t vehicleParticleQuality = 0u;
     // TmBackgroundQuality (CSystemConfig +0x170): 0 Low, 1 Medium, 2 High.
     std::uint32_t backgroundQuality = 2u;
+    // TmCarProjector (CSystemConfig +0x160): 0 None, 1 My Car, 2 All Cars.
+    std::uint32_t carProjector = 1u;
     std::uint32_t postProcessQuality = 0u;
     std::uint32_t zClipMode = 0u;
     std::uint32_t zClipAutoMode = 1u;

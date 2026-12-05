@@ -409,7 +409,7 @@ std::optional<Arguments> ParseArguments(int argc, char **argv) {
         (result.capturePath.empty() || result.captureTimeMs < 0 ||
          result.particlePresentationHistory->back().publishTimeMs >
                 static_cast<std::uint64_t>(result.captureTimeMs))) return std::nullopt;
-    if (result.captureCameraHistory && result.capturePath.empty()) return std::nullopt;
+    if (result.captureCameraHistory && result.capturePath.empty() && result.videoPath.empty()) return std::nullopt;
     if (!result.videoPath.empty() && !result.capturePath.empty()) {
         return std::nullopt;
     }
@@ -1585,6 +1585,7 @@ int Run(int argc, char **argv) {
         settings.fps = arguments.videoFps;
         settings.webm = arguments.videoWebm;
         settings.encoder = videoEncoderChoice;
+        if (arguments.captureCameraHistory) settings.cameraHistory = &*arguments.captureCameraHistory;
         return foreverviewer::RunVideoCapture(
                 settings, session, state, countdownState,
                 countdownCameraTargetState,

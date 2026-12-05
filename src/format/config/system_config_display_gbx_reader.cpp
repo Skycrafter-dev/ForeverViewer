@@ -402,6 +402,7 @@ bool DecodeSystemConfigDisplayGbx(
             if (foundVehicleQuality || payload.size != 28u ||
                 !payload.ReadU32(0u, &decoded.vehicleQuality) ||
                 !payload.ReadU32(4u, &decoded.vehicleParticleQuality) ||
+                !payload.ReadU32(8u, &decoded.carProjector) ||
                 !payload.ReadU32(24u, &decoded.backgroundQuality)) {
                 SetError(error, "system config GBX has invalid vehicle quality settings");
                 return false;

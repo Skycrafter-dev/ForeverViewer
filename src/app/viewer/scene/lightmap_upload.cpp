@@ -229,7 +229,21 @@ bool Renderer::UploadSceneLightMap(SceneUpload &upload) {
                 ? std::strcmp(background, "0") != 0 : lightMap_.bakeInBackground;
         std::string bakeDiagnostic;
         std::vector<std::vector<std::uint8_t>> compressedLightMapLevels;
-        if (bakeInBackground) {
+        std::array<int, 3u> constantTexel{};
+        const char *constant = CACHED_GETENV("FOREVERVIEWER_LIGHTMAP_CONSTANT");
+        if (constant != nullptr && std::strcmp(constant, "neutral") == 0) {
+            // The background bake's placeholder: full ambient and sun (packed masks), mid grey (RGB).
+            constantTexel = packedLightMap ? std::array<int, 3u>{255, 255, 0} : std::array<int, 3u>{128, 128, 128};
+        }
+        if (constant != nullptr && (std::strcmp(constant, "neutral") == 0 ||
+                                    std::sscanf(constant, "%d,%d,%d", &constantTexel[0], &constantTexel[1],
+                                                &constantTexel[2]) == 3)) {
+            // Diagnostics: one texel value everywhere ("R,G,B" or "neutral": no baked lighting), nothing baked.
+            std::array<std::uint8_t, 3u> texel{};
+            for (std::size_t i = 0u; i < 3u; ++i) texel[i] = static_cast<std::uint8_t>(std::clamp(constantTexel[i], 0, 255));
+            compressedLightMapLevels = ConstantLightMapLevels(upload.lightMapAtlasSize, texel);
+            bakeDiagnostic = "constant light map";
+        } else if (bakeInBackground) {
             // Neutral until the bake arrives: full ambient and sun for the
             // packed masks, mid grey for RGB.
             compressedLightMapLevels = ConstantLightMapLevels(upload.lightMapAtlasSize,

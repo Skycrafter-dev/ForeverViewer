@@ -5,6 +5,7 @@
 #include "app/viewer/native_dxt_texture.h"
 #include "app/viewer/native_height_effects_texture.h"
 #include "app/viewer/native_height_normal_texture.h"
+#include "app/viewer/native_image_load_failure.h"
 #include "app/viewer/native_jpeg_texture.h"
 #include "app/viewer/native_scene_texture.h"
 #include "app/viewer/native_specular_lut_texture.h"
@@ -317,6 +318,16 @@ int Renderer::UploadBitmapResource(MaterialUpload &materials, const sandbox::Phy
                 uploaded = UploadTgaBytes(*gpu_, 
                         bytes, srgb, &texture.name, installedMipSkip,
                         &texture.nativeBlendFromOpacityEligible, nativeTgaPolicy, mipmapped);
+            }
+            if (read && !uploaded && !derivedFromHeight) {
+                // A skin image that exists but does not decode (a failed
+                // download keeps the server's error page) shows the game's
+                // load-failure image, not the block's own.
+                const auto pixels = NativeImageLoadFailurePixels();
+                texture.name = UploadRgbaTexture(*gpu_, NativeImageLoadFailureSize,
+                        NativeImageLoadFailureSize, pixels.data(), mipmapped, "image load failure");
+                texture.nativeBlendFromOpacityEligible = false;
+                uploaded = true;
             }
         } else if (!normalFromHeight && jpegImage) {
             uploaded = ReadFileBytes(path, &bytes) && UploadNativeJpeg(*gpu_, 

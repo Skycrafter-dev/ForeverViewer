@@ -1,5 +1,6 @@
 #include "app/viewer/video_capture.h"
 
+#include <optional>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -161,6 +162,12 @@ int RunVideoCapture(
     std::vector<std::uint8_t> pixels;
     const auto progressStart = std::chrono::steady_clock::now();
     const bool traceCamera = std::getenv("FOREVERVIEWER_CAMERA_TRACE") != nullptr;
+    // Diagnostic: draw only the frame at this race time (ms), write it to the
+    // video path as a PPM and stop.
+    const char *snapshotText = std::getenv("FOREVERVIEWER_VIDEO_SNAPSHOT_MS");
+    const std::optional<std::int64_t> snapshotMs = snapshotText != nullptr
+            ? std::optional<std::int64_t>(std::atoll(snapshotText))
+            : std::nullopt;
 
     renderer.ObservePresentationState(state);
     renderer.ObserveState(state);
@@ -262,6 +269,9 @@ int RunVideoCapture(
         } else {
             cameraOutput = cameraPresentation.Evaluate(
                     cameraQuery, state.respawnCount);
+            if (settings.cameraHistory != nullptr) {
+                ApplyCaptureCameraHistory(cameraOutput, *settings.cameraHistory, timeUs / 1000);
+            }
             if (timeUs >= 0 && state.raceCompleted) {
                 finishCamera = cameraOutput;
                 finishUs = timeUs;
@@ -284,6 +294,7 @@ int RunVideoCapture(
                       << " fov=" << cameraOutput.lens.fieldOfViewDegrees
                       << " finish=" << finishCamera.has_value() << '\n';
         }
+        if (snapshotMs && raceMsRounded < *snapshotMs) continue;
         renderer.SetAnimationClock(
                 static_cast<double>(timeUs) / 1000000.0);
         // This output presentation is the offline viewer's explicit completed
@@ -309,6 +320,10 @@ int RunVideoCapture(
             finishPendingWrite();
             encoder.Close(nullptr);
             return 12;
+        }
+        if (snapshotMs) {
+            return WritePpmFile(settings.outputPath, pixels, readWidth,
+                                readHeight) ? 0 : 12;
         }
         if (encoder.width() == 0) {
             if (!encoder.Open(settings.outputPath, readWidth, readHeight,
