@@ -26,7 +26,7 @@ void Renderer::ReportInstanceSource() {
     // FOREVERVIEWER_INSTANCE_TABLE=PATH: every scene instance, one line each:
     // index, mesh, material, layer, lod, vehicle, world box (min, max),
     // block, object, material source, shader, visible, background branch
-    // (1 High, 2 Low) and its visibility, vertices, triangles.
+    // (1 High, 2 Low) and its visibility, vertices, triangles, casts shadows.
     if (const char *tablePath = std::getenv("FOREVERVIEWER_INSTANCE_TABLE")) {
         if (std::FILE *table = std::fopen(tablePath, "w")) {
             for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
@@ -55,13 +55,14 @@ void Renderer::ReportInstanceSource() {
                     vertexCount = scene_->meshes[instance.meshIndex].vertices.size();
                     triangleCount = scene_->meshes[instance.meshIndex].indices.size() / 3u;
                 }
-                std::fprintf(table, "%zu\t%u\t%u\t%u\t%u\t%d\t%g %g %g %g %g %g\t%s\t%s\t%s\t%s\t%d\t%u\t%d\t%zu\t%zu\n", index,
+                std::fprintf(table, "%zu\t%u\t%u\t%u\t%u\t%d\t%g %g %g %g %g %g\t%s\t%s\t%s\t%s\t%d\t%u\t%d\t%zu\t%zu\t%d\n", index,
                              instance.meshIndex, instance.materialIndex, static_cast<unsigned>(instance.renderLayer),
                              instance.lodLevel, instance.dynamicVehicle ? 1 : 0, lo.x, lo.y, lo.z, hi.x, hi.y, hi.z,
                              instance.provenance.blockName.c_str(), instance.provenance.sceneObjectId.c_str(),
                              material ? material->sourcePath.c_str() : "", material ? material->shaderPath.c_str() : "",
                              instance.visible ? 1 : 0, static_cast<unsigned>(instance.backgroundBranch),
-                             instance.backgroundBranchVisible ? 1 : 0, vertexCount, triangleCount);
+                             instance.backgroundBranchVisible ? 1 : 0, vertexCount, triangleCount,
+                             instance.castsShadows ? 1 : 0);
             }
             std::fclose(table);
         }

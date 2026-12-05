@@ -114,11 +114,18 @@ bool Renderer::ApplySceneSystemConfig(SceneUpload &upload) {
         return false;
     }
     if (systemConfigOverride == nullptr) ApplyParityDisplayTarget(upload.systemDisplay);
-    // The decoration shows its "Low" tree below the High background quality.
+    // The decoration shows its "Low" tree below the High background quality,
+    // and that tree casts the shadows: the hidden High tree casts none.
     if (upload.systemDisplay.backgroundQuality < 2u) {
         for (auto &instance : upload.configuredScene->instances) {
-            if (instance.backgroundBranch == 1u) instance.visible = false;
-            if (instance.backgroundBranch == 2u) instance.visible = instance.backgroundBranchVisible;
+            if (instance.backgroundBranch == 1u) {
+                instance.visible = false;
+                instance.castsShadows = false;
+            }
+            if (instance.backgroundBranch == 2u) {
+                instance.visible = instance.backgroundBranchVisible;
+                instance.castsShadows = instance.backgroundBranchVisible;
+            }
         }
     }
     scene_ = upload.configuredScene;
