@@ -572,6 +572,22 @@ void Renderer::SetInstanceSamplers(vk::DrawState &ds, const FrameContext &frame,
                     sampler->archivedBitmapMipMapLodBias);
         }
     }
+    if (materialMode == 11 || materialMode == 29) {
+        // Diff [Fresnel] DiffA X2's Borders map keeps its own bitmap
+        // addressing (Speed's parking marks mirror; their UVs leave 0..1).
+        constexpr std::array<VkSamplerAddressMode, 4u> addresses{
+                VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER};
+        const auto borders = std::find_if(instanceMaterial.bitmaps.begin(), instanceMaterial.bitmaps.end(),
+                [](const auto &bitmap) { return bitmap.samplerName == "Borders"; });
+        if (borders != instanceMaterial.bitmaps.end()) {
+            if (vk::SamplerDesc *sampling = textureSamplingAt(9u, textures.blend2)) {
+                const auto address = NativeWorldSamplerAddress(borders->archivedSamplerFlags, borders->archivedFlags4c);
+                sampling->addressU = addresses[address[0]];
+                sampling->addressV = addresses[address[1]];
+            }
+        }
+    }
     if (worldSamplerAnisotropy) {
         const float maximum = frame.maximumAnisotropy;
         for (const auto &binding : worldSamplerBindings) {

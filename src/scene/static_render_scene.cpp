@@ -626,6 +626,13 @@ public:
                                 sandbox::PhysicsSandboxRenderLayer::Background;
                         scene_->instances[index].castsShadows = false;
                     }
+                    // The world shadows draw an item's visuals only when the
+                    // item casts into a shadow texture of group 1: Speed's
+                    // decoration leaves that to its separate 45x45ShadowCaster.
+                    if (itemProperties.shadowTexCastedCount == 0u ||
+                        (itemProperties.shadowCasterGroupMask & 2u) == 0u) {
+                        scene_->instances[index].castsShadows = false;
+                    }
                     if (packingOnly) {
                         scene_->instances[index].visible = false;
                         scene_->instances[index].castsShadows = false;
