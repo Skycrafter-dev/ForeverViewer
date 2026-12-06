@@ -213,11 +213,16 @@ bool HighestDetailLight(
             [](const auto &binding) { return binding.level == 0u; });
 }
 
+bool StaticWorldGeometry(
+        const sandbox::PhysicsSandboxRenderInstance &instance) {
+    return !instance.dynamicVehicle && !instance.dynamicCloud &&
+            HighestDetailInstance(instance) &&
+            instance.renderLayer == sandbox::PhysicsSandboxRenderLayer::World;
+}
+
 bool StaticWorldInstance(
         const sandbox::PhysicsSandboxRenderInstance &instance) {
-    return instance.visible && !instance.dynamicVehicle &&
-            !instance.dynamicCloud && HighestDetailInstance(instance) &&
-            instance.renderLayer == sandbox::PhysicsSandboxRenderLayer::World;
+    return instance.visible && StaticWorldGeometry(instance);
 }
 
 bool ShadowWorldInstance(

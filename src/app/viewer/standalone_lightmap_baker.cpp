@@ -1601,14 +1601,19 @@ static bool RasterReceivers(BakeRun &bake) {
                                     std::vector<OverlapFragment> &overlaps) {
         if (bake.traceOnlyInstance && instanceIndex != *bake.traceOnlyInstance) return;
         const auto &instance = bake.scene.instances[instanceIndex];
-        if (!StaticWorldInstance(instance)) {
+        // AllTreesHq walks the VPacker's registered trees, not the displayed
+        // ones: the Warp's hidden High branch receives the light that its
+        // displayed Low branch samples through the same atlas mapping.
+        const bool nativeReceiver =
+                bake.nativeReceiverInstances.find(
+                        static_cast<std::uint32_t>(instanceIndex)) !=
+                bake.nativeReceiverInstances.end();
+        if (!StaticWorldInstance(instance) &&
+            !(nativeReceiver && StaticWorldGeometry(instance))) {
             ++counters.staticRejected;
             return;
         }
-        if (!bake.nativeReceiverInstances.empty() &&
-            bake.nativeReceiverInstances.find(
-                    static_cast<std::uint32_t>(instanceIndex)) ==
-            bake.nativeReceiverInstances.end()) {
+        if (!bake.nativeReceiverInstances.empty() && !nativeReceiver) {
             ++counters.staticRejected;
             return;
         }

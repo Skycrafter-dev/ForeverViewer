@@ -221,6 +221,9 @@ bool HighestDetailInstance(
 bool HighestDetailLight(
         const sandbox::PhysicsSandboxRenderLight &light);
 
+// Static world geometry at its highest detail, shown or not.
+bool StaticWorldGeometry(
+        const sandbox::PhysicsSandboxRenderInstance &instance);
 bool StaticWorldInstance(
         const sandbox::PhysicsSandboxRenderInstance &instance);
 
