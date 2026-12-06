@@ -128,23 +128,31 @@ constexpr std::uint32_t ListMagic = 0x4c505646u;  // "FVPL"
 constexpr std::uint32_t ListRecordBytes = sizeof(ProgramKey) + sizeof(PipelineDesc);
 // The most pipelines a list keeps (the newest).
 constexpr std::size_t ListLimit = 16384u;
+// The driver's cache keeps every pipeline ever merged into it: a larger
+// file is dropped, and the next save holds this run's pipelines alone
+// (the list's prewarm remakes those of the programs alive).
+constexpr std::uintmax_t CacheByteLimit = 256u << 20u;
 
 }  // namespace
 
 void Pipelines::LoadCache(const std::string &path) {
+    std::error_code sizeError;
+    const std::uintmax_t bytes = std::filesystem::file_size(path, sizeError);
     std::ifstream file(path, std::ios::binary);
     if (!file) return;
-    std::vector<char> data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    info.initialDataSize = data.size();
-    info.pInitialData = data.data();
-    VkPipelineCache loaded = VK_NULL_HANDLE;
-    if (vkCreatePipelineCache(device_.Handle(), &info, nullptr, &loaded) != VK_SUCCESS) return;
     std::unique_lock<std::shared_mutex> lock(mutex_);
-    vkMergePipelineCaches(device_.Handle(), cache_, 1u, &loaded);
-    vkDestroyPipelineCache(device_.Handle(), loaded, nullptr);
-    std::size_t size = 0u;
-    if (vkGetPipelineCacheData(device_.Handle(), cache_, &size, nullptr) == VK_SUCCESS) savedBytes_ = size;
+    if (!sizeError && bytes <= CacheByteLimit) {
+        std::vector<char> data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        info.initialDataSize = data.size();
+        info.pInitialData = data.data();
+        VkPipelineCache loaded = VK_NULL_HANDLE;
+        if (vkCreatePipelineCache(device_.Handle(), &info, nullptr, &loaded) != VK_SUCCESS) return;
+        vkMergePipelineCaches(device_.Handle(), cache_, 1u, &loaded);
+        vkDestroyPipelineCache(device_.Handle(), loaded, nullptr);
+        std::size_t size = 0u;
+        if (vkGetPipelineCacheData(device_.Handle(), cache_, &size, nullptr) == VK_SUCCESS) savedBytes_ = size;
+    }
 
     std::ifstream list(path + ".list", std::ios::binary);
     std::uint32_t header[2] = {};

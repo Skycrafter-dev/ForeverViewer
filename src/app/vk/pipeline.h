@@ -206,7 +206,8 @@ public:
 
     // The driver's pipeline cache, saved between runs, and next to it
     // (path + ".list") the descriptions of the pipelines made, by their
-    // programs' keys.
+    // programs' keys. LoadCache leaves out a driver cache over 256 MiB (the
+    // driver keeps every pipeline merged in), reading its list alone.
     // SaveCache writes only when the cache grew since it was read or
     // written; the device's other files (other builds' and drivers') go,
     // but for the newest few.
