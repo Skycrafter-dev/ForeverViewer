@@ -2236,7 +2236,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     }
     SortedSpriteIndices::Apply(&mesh, input, frame.spriteFrame);
     const bool hasGeneratedPrelight =
-            ((materialMode >= 13 && materialMode <= 19) ||
+            ((materialMode >= 13 && materialMode <= 19) || materialMode == 10 || materialMode == 11 ||
              materialMode == 24 || materialMode == 25 || materialMode == 29 ||
              materialMode == 31 || materialMode == 32 ||
              materialMode == 38 || materialMode == 41 || materialMode == 42 || materialMode == 46 || materialMode == 48) &&

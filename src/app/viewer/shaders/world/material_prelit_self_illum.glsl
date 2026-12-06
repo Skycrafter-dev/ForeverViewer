@@ -100,6 +100,10 @@
         vec3 ambientPrelight = vColor.rgb * uAmbientColor;
         vec3 directionalPrelight = vColor.rgb * clamp(
                 uAmbientColor + uSunColor * directional, 0.0, 1.0);
+        if (uHasGeneratedPrelight) {
+            ambientPrelight = vWorldAmbientPrelight;
+            directionalPrelight = vWorldDirectionalPrelight;
+        }
         vec3 light = mix(
                 ambientPrelight, directionalPrelight, shadowDiffuse);
         vec3 clouds = texture(uCloudTexture, vCloudUv).rgb;

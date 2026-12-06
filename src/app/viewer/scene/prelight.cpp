@@ -235,6 +235,8 @@ bool Renderer::BuildWorldVertexPrelight(
             instance.materialIndex >= materials_.modes.size() ||
             ((materials_.modes[instance.materialIndex] < 13 ||
               materials_.modes[instance.materialIndex] > 15) &&
+             materials_.modes[instance.materialIndex] != 10 &&
+             materials_.modes[instance.materialIndex] != 11 &&
              materials_.modes[instance.materialIndex] != 16 &&
              materials_.modes[instance.materialIndex] != 17 &&
              materials_.modes[instance.materialIndex] != 18 &&

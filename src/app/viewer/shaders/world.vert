@@ -408,7 +408,7 @@ void main() {
         vWorldDirectionalPrelight = clamp(directionalProduct, 0.0, 1.0);
         vColor.a = 1.0;
     } else if (!uNativeBaseDiffusePrelight && ((uMaterialMode >= 13 && uMaterialMode <= 19) ||
-        uMaterialMode == 24 || uMaterialMode == 25 || uMaterialMode == 29 ||
+        uMaterialMode == 10 || uMaterialMode == 11 || uMaterialMode == 24 || uMaterialMode == 25 || uMaterialMode == 29 ||
         uMaterialMode == 31 || uMaterialMode == 32 ||
         uMaterialMode == 38 || uMaterialMode == 41 || uMaterialMode == 42 || uMaterialMode == 46 ||
         uMaterialMode == 48)) {
@@ -434,7 +434,7 @@ void main() {
                         lightInVisual.z * lightInVisual.z;
                 if (squared > 9.99999944e-11) lightInVisual *= 1.0 / sqrt(squared);
             } else if ((uMaterialMode >= 13 && uMaterialMode <= 18) ||
-                       uMaterialMode == 24 || uMaterialMode == 25 || uMaterialMode == 29 ||
+                       uMaterialMode == 10 || uMaterialMode == 11 || uMaterialMode == 24 || uMaterialMode == 25 || uMaterialMode == 29 ||
                        uMaterialMode == 31 || uMaterialMode == 32 || uMaterialMode == 41 ||
                        uMaterialMode == 42 || uMaterialMode == 46 || uMaterialMode == 48) {
                 // LoadContext uses NUScaleSetInverse, then GPU_LoadCstFloats
