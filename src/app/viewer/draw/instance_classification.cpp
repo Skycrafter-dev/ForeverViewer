@@ -114,6 +114,12 @@ void Renderer::ClassifyFrameInstances(const FrameContext &frame) {
             // Its list was copied from the scene's.
         } else if (instance.renderLayer ==
             sandbox::PhysicsSandboxRenderLayer::Background) {
+            if (!options_.farClipBackground &&
+                (instance.materialIndex >= materials_.modes.size() ||
+                 (materials_.modes[instance.materialIndex] != 9 &&
+                  materials_.modes[instance.materialIndex] != 43))) {
+                continue;
+            }
             if (instance.materialIndex < scene_->materials.size() &&
                 scene_->materials[instance.materialIndex].transparent) {
                 classified.backgroundTransparent.push_back(&instance);

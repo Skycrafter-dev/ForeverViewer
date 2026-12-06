@@ -287,6 +287,9 @@ bool Renderer::ApplySceneSystemConfig(SceneUpload &upload) {
     }
     options_.worldShadowMapsEnabled =
             NativeWorldShadowMapsEnabled(upload.systemDisplay.shadowQuality);
+    // With Z-clip off the game draws no background item but the sky dome:
+    // Bay's and Coast's far sea quads, Alpine's 45x45FarClip snow plane.
+    options_.farClipBackground = upload.systemDisplay.zClipMode != 0u;
     options_.directionalVehicleShadowProjectorEnabled =
             UsesDirectionalVehicleShadowProjector(
                     upload.systemDisplay.shadowQuality);

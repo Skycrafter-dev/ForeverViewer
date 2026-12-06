@@ -1546,6 +1546,9 @@ private:
     struct DisplayOptions {
         bool directionalVehicleShadowProjectorEnabled = false;
         bool worldShadowMapsEnabled = false;
+        // The display's Z-clip mode is on: background items besides the sky
+        // dome (the decoration's far-clip ground and sea planes) are drawn.
+        bool farClipBackground = true;
         bool fullQuality = false;
         std::uint32_t directionalVehicleShadowLayerCount = 0u;
         bool positionalVehicleShadowProjectorsEnabled = false;
