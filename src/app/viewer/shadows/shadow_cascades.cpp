@@ -52,7 +52,7 @@ ShadowCascades Renderer::PlanShadowCascades(const FrameCamera &camera, const Ins
         }
         hasCasterBounds = casterBox[3] >= 0.0f;
     } else for (const sandbox::PhysicsSandboxRenderInstance &instance : scene_->instances) {
-        if (!CastsWhileShown(instance) || !instance.castsShadows ||
+        if (!CastsWhileShown(instance) || !CastsShadows(instance) ||
             instance.meshIndex >= scene_->meshes.size() ||
             instance.materialIndex >= scene_->materials.size() ||
             !CastsInShadowPass(scene_->materials[instance.materialIndex]) ||

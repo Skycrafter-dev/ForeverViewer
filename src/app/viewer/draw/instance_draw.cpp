@@ -1077,7 +1077,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
           !HasTexture(textures.stripe))) ||
         (materialMode == 41 &&
          (!HasTexture(textures.fresnel) ||
-          !HasTexture(textures.reflection) ||
+          (!HasTexture(textures.reflection) && sceneTextures_.environmentTexture == 0u) ||
           !HasTexture(textures.paraSphere))) ||
         (materialMode == 42 &&
          (!HasTexture(textures.fresnel) ||
@@ -1725,6 +1725,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     setUniform1i(worldProgram_.nativeVertexSpecularSlot, nativeSpecular && materialMode != 14);
     setUniform1i(worldProgram_.selfIllumCSpecLSlot, materialMode == 13 && materials_.selfIllumCSpecL[instance.materialIndex]);
     setUniform1i(worldProgram_.projectedSpecularSlot, materialMode == 5 && materials_.projectedSpecular[instance.materialIndex]);
+    setUniform1i(worldProgram_.sunSpaceParaSphereSlot, materialMode == 41 && materials_.sunSpaceParaSphere[instance.materialIndex]);
     setUniform1i(worldProgram_.soilWithoutOcclusionSlot, materialMode == 49 && !HasTexture(
             materials_.occlusionTextureIndices[instance.materialIndex]));
     setUniform1i(worldProgram_.deferredOcclusionSlot, deferred_.maskReady && frame.pass.mainSceneColor && !headlightPassActive_ &&
@@ -2129,9 +2130,9 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         const bool nativeBayCube = NativeBayProgramPairMatches(
                 scene_->materials[instance.materialIndex].shaderPasses,
                 materialMode);
-        const bool allLevels = vehicleMaterial || nativeBayCube || materialMode == 42;
+        const bool allLevels = vehicleMaterial || nativeBayCube || materialMode == 41 || materialMode == 42;
         units.Bind(true, allLevels ? sceneTextures_.environmentTexture : sceneTextures_.environmentTextureFromLevel3);
-        if (materialMode == 42) units.BindSampler(5u, materials_.environmentCubeSamplers[instance.materialIndex]);
+        if (materialMode == 41 || materialMode == 42) units.BindSampler(5u, materials_.environmentCubeSamplers[instance.materialIndex]);
         if (frame.diagnostics.traceNativeWorldState && nativeBayCube) {
             std::fprintf(stderr,
                     "native-bay-cube instance=%zu mode=%d base-level=%d\n",
@@ -2234,7 +2235,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             ((materialMode >= 13 && materialMode <= 19) ||
              materialMode == 24 || materialMode == 25 || materialMode == 29 ||
              materialMode == 31 || materialMode == 32 ||
-             materialMode == 38 || materialMode == 42 || materialMode == 46 || materialMode == 48) &&
+             materialMode == 38 || materialMode == 41 || materialMode == 42 || materialMode == 46 || materialMode == 48) &&
             instanceIndex < geometry_.worldVertexPrelightOffsets.size() &&
             geometry_.worldVertexPrelightOffsets[instanceIndex] !=
                     std::numeric_limits<std::size_t>::max();

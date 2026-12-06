@@ -98,6 +98,7 @@ void Renderer::SetWorldFrameUniforms(vk::DrawState &ds, const forevervalidator::
     ds.Set(worldProgram_.nativeVertexSpecularSlot, 0);
     ds.Set(worldProgram_.selfIllumCSpecLSlot, 0);
     ds.Set(worldProgram_.projectedSpecularSlot, 0);
+    ds.Set(worldProgram_.sunSpaceParaSphereSlot, 0);
     ds.Set(worldProgram_.soilWithoutOcclusionSlot, 0);
     ds.Set(worldProgram_.nativeTunnelReflectionSlot, 0);
     ds.Set(worldProgram_.nativeBayEyeSlot, 0);

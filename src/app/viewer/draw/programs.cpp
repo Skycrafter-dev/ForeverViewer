@@ -518,6 +518,7 @@ bool Renderer::BuildProgram(std::string *error) {
     worldProgram_.trafficLightPhaseSlot = worldProgram_.program->Uniform("uTrafficLightPhase");
     worldProgram_.selfIllumCSpecLSlot = worldProgram_.program->Uniform("uSelfIllumCSpecL");
     worldProgram_.projectedSpecularSlot = worldProgram_.program->Uniform("uProjectedSpecular");
+    worldProgram_.sunSpaceParaSphereSlot = worldProgram_.program->Uniform("uSunSpaceParaSphere");
     worldProgram_.soilWithoutOcclusionSlot = worldProgram_.program->Uniform("uSoilWithoutOcclusion");
     worldProgram_.alpineSignsPhaseSlot = worldProgram_.program->Uniform("uAlpineSignsPhase");
     worldProgram_.materialAnimationSlot = worldProgram_.program->Uniform("uMaterialAnimation");

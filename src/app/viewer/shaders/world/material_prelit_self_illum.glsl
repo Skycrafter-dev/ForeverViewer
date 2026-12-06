@@ -281,7 +281,8 @@
         return;
     }
     if (uMaterialMode == 41 || uMaterialMode == 42) {
-        // Coast yacht shaders, transcribed from their installed PC3 programs.
+        // DiffG X2 Spec FCOut Trans (Coast yachts, Bay windows) and CSpecL
+        // FCOut, transcribed from their installed PC3 programs.
         vec4 diffuse = texture(uTexture, vUv);
         float gloss = diffuse.a;
         // The native programs reflect about the interpolated normal without
@@ -320,9 +321,24 @@
         }
         vec3 clouds = texture(uCloudTexture, vCloudUv).rgb;
         if (uMaterialMode == 41) {
-            vec4 specular = texture(
-                    uParaSphereTexture,
-                    -reflect(eyeToPosition, normal));
+            vec4 specular;
+            if (uSunSpaceParaSphere) {
+                // A generated lobe cube, sampled in the sun's frame (its z
+                // axis toward the sun) at the vertex reflection vector.
+                vec3 lightZ = normalize(uSunDirection);
+                vec3 helper = abs(lightZ.y) < 0.999
+                        ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+                vec3 lightX = normalize(cross(helper, lightZ));
+                vec3 lightY = cross(lightZ, lightX);
+                vec3 lobeReflected = reflect(eyeToPosition, normal);
+                specular = texture(uParaSphereTexture, d3dCubeDirection(vec3(
+                        dot(lobeReflected, lightX), dot(lobeReflected, lightY),
+                        dot(lobeReflected, lightZ))));
+            } else {
+                specular = texture(
+                        uParaSphereTexture,
+                        -reflect(eyeToPosition, normal));
+            }
             float reflectedGloss =
                     (1.0 - gloss) * fresnel.r * environment.a;
             vec4 result = mix(

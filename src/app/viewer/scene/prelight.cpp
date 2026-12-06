@@ -245,6 +245,7 @@ bool Renderer::BuildWorldVertexPrelight(
              materials_.modes[instance.materialIndex] != 31 &&
              materials_.modes[instance.materialIndex] != 32 &&
              materials_.modes[instance.materialIndex] != 38 &&
+             materials_.modes[instance.materialIndex] != 41 &&
              materials_.modes[instance.materialIndex] != 42 &&
              materials_.modes[instance.materialIndex] != 46 &&
              materials_.modes[instance.materialIndex] != 48) ||

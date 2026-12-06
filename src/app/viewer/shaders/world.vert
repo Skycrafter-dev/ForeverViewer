@@ -410,7 +410,8 @@ void main() {
     } else if (!uNativeBaseDiffusePrelight && ((uMaterialMode >= 13 && uMaterialMode <= 19) ||
         uMaterialMode == 24 || uMaterialMode == 25 || uMaterialMode == 29 ||
         uMaterialMode == 31 || uMaterialMode == 32 ||
-        uMaterialMode == 38 || uMaterialMode == 42 || uMaterialMode == 46 || uMaterialMode == 48)) {
+        uMaterialMode == 38 || uMaterialMode == 41 || uMaterialMode == 42 || uMaterialMode == 46 ||
+        uMaterialMode == 48)) {
         // Native PC3 remaps authored COLOR1 before multiplying it
         // into the independently generated ambient/directional COLOR0.
         if (uMaterialMode == 38 && uUseTransTreeMip) vColor.a = uTransTreeMipAlpha;
@@ -434,7 +435,7 @@ void main() {
                 if (squared > 9.99999944e-11) lightInVisual *= 1.0 / sqrt(squared);
             } else if ((uMaterialMode >= 13 && uMaterialMode <= 18) ||
                        uMaterialMode == 24 || uMaterialMode == 25 || uMaterialMode == 29 ||
-                       uMaterialMode == 31 || uMaterialMode == 32 ||
+                       uMaterialMode == 31 || uMaterialMode == 32 || uMaterialMode == 41 ||
                        uMaterialMode == 42 || uMaterialMode == 46 || uMaterialMode == 48) {
                 // LoadContext uses NUScaleSetInverse, then GPU_LoadCstFloats
                 // normalizes the visual-space light (cases 45/51).

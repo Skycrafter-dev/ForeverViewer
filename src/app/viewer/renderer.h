@@ -1683,6 +1683,7 @@ private:
         // shadow, the cube unscaled by the sun, alpha 0.
         std::vector<bool> selfIllumCSpecL;
         std::vector<bool> projectedSpecular;
+        std::vector<bool> sunSpaceParaSphere;
         // The material's pixel program reads the deferred occlusion
         // (GbxAmbientOccMidGray).
         std::vector<bool> ambientOcclusion;
@@ -1826,6 +1827,14 @@ private:
         std::uint32_t texture = 0u;
     };
     LightMapState lightMap_;
+    // A world instance casts by its tree's caster bit, or as a member of a
+    // vpacker merge (the merged TreePacked node keeps the default caster
+    // flag).
+    bool CastsShadows(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const {
+        const std::size_t index = static_cast<std::size_t>(&instance - scene_->instances.data());
+        return instance.castsShadows ||
+                (index < worldPacked_.instances.size() && worldPacked_.instances[index]);
+    }
     forevervalidator::experimental::PhysicsSandboxRenderSceneHandle scene_;
     std::array<float, 6> worldShadowCasterCache_{{0.0f, 0.0f, 0.0f, -1.0f, -1.0f, -1.0f}};
     struct CachedLightCandidate {

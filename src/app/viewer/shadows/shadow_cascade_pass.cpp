@@ -1607,7 +1607,7 @@ void Renderer::RecordShadowCascades(vk::DrawState &ds, DrawProfile *const profil
         shadow_.casterCandidates.clear();
         for (const sandbox::PhysicsSandboxRenderInstance &instance :
              scene_->instances) {
-            if (!CastsWhileShown(instance) || !instance.castsShadows ||
+            if (!CastsWhileShown(instance) || !CastsShadows(instance) ||
                 instance.meshIndex >= geometry_.meshes.size() ||
                 instance.materialIndex >= scene_->materials.size() ||
                 !CastsInShadowPass(

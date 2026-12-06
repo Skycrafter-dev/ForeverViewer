@@ -52,6 +52,7 @@ uniform sampler2D uTexture;
 uniform bool uSkipFakeSpecTexture;
 uniform bvec4 uWorldSpecularSamplerSkips;
 uniform bool uProjectedSpecular;
+uniform bool uSunSpaceParaSphere;
 uniform bool uHasTexture;
 uniform bool uUseAlpha;
 uniform int uAlphaCompare;

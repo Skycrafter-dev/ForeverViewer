@@ -1125,8 +1125,13 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
     if (exactYachtAlphaProgram && color != nullptr &&
         reflection != nullptr && specular != nullptr &&
         fresnel != nullptr) {
-        materials_.paraSphereTextureIndices[materialIndex] = UploadMaterialBitmap(materials, 
-                *specular, false, options_.textureMipSkipCount);
+        // Bay's window permutation names a generated specular lobe cube
+        // Specular; the yachts bind an authored cube there.
+        const bool generatedLobe = specular->fileGenKind && *specular->fileGenKind == 0x11u;
+        materials_.paraSphereTextureIndices[materialIndex] = generatedLobe
+                ? UploadGeneratedSpecularCube(materials, *specular)
+                : UploadMaterialBitmap(materials, *specular, false, options_.textureMipSkipCount);
+        materials_.sunSpaceParaSphere[materialIndex] = generatedLobe;
         materials_.modes[materialIndex] = 41;
     }
     const bool exactYachtProgram = std::any_of(
@@ -1686,6 +1691,7 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
     materials_.hasPreLightGen.assign(scene_->materials.size(), false);
     materials_.selfIllumCSpecL.assign(scene_->materials.size(), false);
     materials_.projectedSpecular.assign(scene_->materials.size(), false);
+    materials_.sunSpaceParaSphere.assign(scene_->materials.size(), false);
     materials_.ambientOcclusion.assign(scene_->materials.size(), false);
     for (std::size_t index = 0; index < scene_->materials.size(); ++index) {
         for (const auto &pass : scene_->materials[index].shaderPasses) {

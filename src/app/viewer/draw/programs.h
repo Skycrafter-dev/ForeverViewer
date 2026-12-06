@@ -154,6 +154,7 @@ struct WorldProgram {
     vk::Constant trafficLightPhaseSlot;
     vk::Constant selfIllumCSpecLSlot;
     vk::Constant projectedSpecularSlot;
+    vk::Constant sunSpaceParaSphereSlot;
     vk::Constant soilWithoutOcclusionSlot;
     vk::Constant alpineSignsPhaseSlot;
     vk::Constant materialAnimationSlot;
