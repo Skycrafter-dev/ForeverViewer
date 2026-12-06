@@ -68,6 +68,11 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
     for (const auto *instance : lists_.drawFrameLists.worldOutputAlpha) {
         if (!MainWorldGeometryRejected(culling, frame, *instance) && prepassEligible(*instance)) nativeOpaque.push_back(instance);
     }
+    // The water visuals queue like any other: the image-space pass
+    // draws those its queue rule keeps.
+    for (const auto *instance : lists_.classifiedLists.water) {
+        if (!MainWorldGeometryRejected(culling, frame, *instance) && prepassEligible(*instance)) nativeOpaque.push_back(instance);
+    }
     std::vector<const sandbox::PhysicsSandboxRenderInstance *> vehiclePrepass;
     for (const auto *instance : lists_.drawFrameLists.vehicleOpaque) {
         if (frame.visibility.DrawEligible(*instance)) vehiclePrepass.push_back(instance);
