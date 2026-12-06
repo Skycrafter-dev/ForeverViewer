@@ -148,6 +148,7 @@ struct WorldProgram {
     vk::Constant specularVisualToLightSlot;
     vk::Constant useTransTreeMipSlot;
     vk::Constant transTreeMipAlphaSlot;
+    vk::Constant materialDiffuseAlphaSlot;
     vk::Constant materialAmbientColorSlot;
     vk::Constant materialEmissiveColorSlot;
     vk::Constant turboRouletteRgbSlot;

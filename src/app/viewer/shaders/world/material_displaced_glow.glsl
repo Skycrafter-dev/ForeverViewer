@@ -360,18 +360,13 @@
         return;
     }
     if (uMaterialMode == 57) {
-        // AlpineTunnelGlowVolumePC2 fixed-function stages: ModulateRGB the
-        // radiosity map with the vertex shader's material emissive color,
-        // then Modulate2X with the generated camera-space reflection map.
-        vec4 radiosity = texture(uTexture, vUv);
-        vec3 reflected = normalize(reflect(
-                vWorldPosition - uCameraPosition,
-                normalize(vWorldNormal)));
-        vec2 environmentUv = vec2(
-                0.5 + 0.5 * dot(reflected, uCameraRight),
-                0.5 + 0.5 * dot(reflected, uCameraUp));
-        vec4 environment = texture(uBlend2Texture, environmentUv);
-        fragColor = clamp(radiosity * environment * 2.0, 0.0, 1.0);
+        // AlpineTunnelGlowVolumePC2 fixed-function stages: Modulate the
+        // radiosity map by COLOR0 (the material emissive), then Modulate2X
+        // by the reflection map; both alpha stages select COLOR0.a.
+        vec3 radiosity = texture(uTexture, vUv).rgb * clamp(uMaterialEmissiveColor, 0.0, 1.0);
+        vec3 environment = texture(uBlend2Texture, vUv1).rgb;
+        fragColor = vec4(clamp(radiosity * environment * 2.0, 0.0, 1.0),
+                clamp(vColor.a * uMaterialDiffuseAlpha, 0.0, 1.0));
         return;
     }
     if (uMaterialMode == 58) {

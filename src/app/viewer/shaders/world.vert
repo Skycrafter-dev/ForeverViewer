@@ -571,6 +571,17 @@ void main() {
     }
     vUv1 = vec2(aUv1.x, 1.0 - aUv1.y);
     vUv2 = vec2(aUv2.x, 1.0 - aUv2.y);
+    if (uMaterialMode == 57) {
+        // AlpineTunnelGlowVolumePC2: COLOR0.a is GbxTransTreeMip.x times
+        // the material's diffuse alpha (applied by the pixel stage);
+        // TEXCOORD1 is the visual-space reflection of the eye ray through
+        // GbxVReflectToTexCoord1 (scale and offset one half).
+        vec3 eyeInVisual = (inverse(uModel) * vec4(uCameraPosition, 1.0)).xyz;
+        vec3 reflected = normalize(reflect(localPosition - eyeInVisual, localNormal));
+        vec2 reflectUv = reflected.xy * 0.5 + 0.5;
+        vUv1 = vec2(reflectUv.x, 1.0 - reflectUv.y);
+        vColor.a = uUseTransTreeMip ? uTransTreeMipAlpha : 1.0;
+    }
     vec2 nativePreLightSource = uPreLightUvIndex == 1 ? aUv1 :
             (uPreLightUvIndex == 2 ? aUv2 : aUv);
     vec2 nativePreLightUv =

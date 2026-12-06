@@ -514,6 +514,7 @@ bool Renderer::BuildProgram(std::string *error) {
     worldProgram_.transTreeMipAlphaSlot = worldProgram_.program->Uniform("uTransTreeMipAlpha");
     worldProgram_.materialAmbientColorSlot = worldProgram_.program->Uniform("uMaterialAmbientColor");
     worldProgram_.materialEmissiveColorSlot = worldProgram_.program->Uniform("uMaterialEmissiveColor");
+    worldProgram_.materialDiffuseAlphaSlot = worldProgram_.program->Uniform("uMaterialDiffuseAlpha");
     worldProgram_.turboRouletteRgbSlot = worldProgram_.program->Uniform("uTurboRouletteRgb");
     worldProgram_.trafficLightPhaseSlot = worldProgram_.program->Uniform("uTrafficLightPhase");
     worldProgram_.selfIllumCSpecLSlot = worldProgram_.program->Uniform("uSelfIllumCSpecL");

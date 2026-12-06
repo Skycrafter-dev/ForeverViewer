@@ -1801,6 +1801,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             : glm::vec3(1.0f);
     ds.SetFloats(worldProgram_.materialAmbientColorSlot, glm::value_ptr(materialAmbient), 3u, 1);
     ds.SetFloats(worldProgram_.materialEmissiveColorSlot, glm::value_ptr(materialEmissive), 3u, 1);
+    ds.Set(worldProgram_.materialDiffuseAlphaSlot, genericMaterial.hasGenericMaterial
+            ? genericMaterial.genericMaterialValues[6] : 1.0f);
     const bool debugInstance = frame.diagnostics.instanceIds;
     const std::uint32_t debugId = static_cast<std::uint32_t>(
             &instance - scene_->instances.data()) + 1u;
@@ -2244,8 +2246,11 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             worldPacked_.instances[instanceIndex]);
     bool useTransTreeMip = false;
     float transTreeMipAlpha = 1.0f;
-    if (materialMode == 38 && (hasGeneratedPrelight || nativeNormYDiffusePrelight) &&
-        scene_->materials[instance.materialIndex].shaderTransTreeMipEnabled) {
+    // AlpineTunnelGlowVolumePC2 writes GbxTransTreeMip.x into its COLOR0
+    // alpha unconditionally.
+    if ((materialMode == 38 && (hasGeneratedPrelight || nativeNormYDiffusePrelight) &&
+         scene_->materials[instance.materialIndex].shaderTransTreeMipEnabled) ||
+        materialMode == 57) {
         const bool packed = instanceIndex < worldPacked_.instances.size() &&
                 worldPacked_.instances[instanceIndex];
         if (packed || instance.mipBindings.empty()) {

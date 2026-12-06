@@ -151,6 +151,7 @@ uniform vec3 uAmbientColor;
 uniform vec3 uSpriteSunDirection;
 uniform vec3 uMaterialAmbientColor;
 uniform vec3 uMaterialEmissiveColor;
+uniform float uMaterialDiffuseAlpha;
 uniform vec3 uTurboRouletteRgb;
 // The start lights' lit row: 0 red, 1/3 amber, 2/3 green (glow V offset).
 uniform float uTrafficLightPhase;
