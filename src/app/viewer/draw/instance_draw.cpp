@@ -1728,9 +1728,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     setUniform1i(worldProgram_.sunSpaceParaSphereSlot, materialMode == 41 && materials_.sunSpaceParaSphere[instance.materialIndex]);
     setUniform1i(worldProgram_.soilWithoutOcclusionSlot, materialMode == 49 && !HasTexture(
             materials_.occlusionTextureIndices[instance.materialIndex]));
-    setUniform1i(worldProgram_.deferredOcclusionSlot, deferred_.maskReady && frame.pass.mainSceneColor && !headlightPassActive_ &&
-            instance.materialIndex < materials_.ambientOcclusion.size() &&
-            materials_.ambientOcclusion[instance.materialIndex]);
     {
         // RenderVisual's pre-pass queues leave out a static visual whose
         // shader requires 0x100 (or a late phase), and the general queues
@@ -1742,6 +1739,11 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             baseOnly = !queue || (*queue != 0u && *queue != 3u && (instanceMaterial.shaderFlags & 0x200000u) != 0u);
         }
         setUniform1i(worldProgram_.shadowBaseOnlySlot, baseOnly);
+        // Such a visual's program reads the shadow map itself, with no
+        // image-space mask: it takes no VDepAmbOcc either.
+        setUniform1i(worldProgram_.deferredOcclusionSlot, !baseOnly && deferred_.maskReady && frame.pass.mainSceneColor &&
+                !headlightPassActive_ && instance.materialIndex < materials_.ambientOcclusion.size() &&
+                materials_.ambientOcclusion[instance.materialIndex]);
     }
     setUniform1i(worldProgram_.nativePixelSpecularSlot, nativeSpecular && materialMode == 14);
     const bool nativeNormYDiffusePrelight = materialMode == 38 &&
