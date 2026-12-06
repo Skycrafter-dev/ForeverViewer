@@ -309,7 +309,9 @@
             ambientPrelight = vWorldAmbientPrelight;
             directionalPrelight = vWorldDirectionalPrelight;
         }
-        vec3 light = ambientPrelight * deferredAmbientOcclusion() +
+        // Both FCOut programs lerp COLOR0 to COLOR1 by the shadow alone:
+        // they take no VDepAmbOcc.
+        vec3 light = ambientPrelight +
                 (directionalPrelight - ambientPrelight) * shadowDiffuse;
         for (int lightIndex = 0; lightIndex < 32; ++lightIndex) {
             if (uHasGeneratedPrelight || lightIndex >= uLocalLightCount) break;
@@ -350,8 +352,9 @@
             result.a = fresnel.r * environment.a + gloss;
             fragColor = result;
         } else {
+            // The lobe coordinate is the reflection toward the sun.
             float reflectedDotLight = dot(
-                    reflected, -normalize(uSunDirection));
+                    reflected, normalize(uSunDirection));
             vec4 specular = texture(
                     uSpecularTexture, vec2(reflectedDotLight));
             float reflectedGloss = gloss *
