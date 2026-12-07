@@ -3,6 +3,7 @@
 #include "app/viewer/draw/texture_upload.h"
 #include "app/viewer/installed_user_content.h"
 #include "app/viewer/material_mood.h"
+#include "app/viewer/mood_image_binding.h"
 #include "app/viewer/native_bay_interior.h"
 #include "app/viewer/native_directional_body.h"
 #include "app/viewer/native_directional_shadow.h"
@@ -1367,7 +1368,20 @@ bool Renderer::LoadSceneEnvironmentAndHud(SceneUpload &upload) {
         const auto sampleWeatherLight = [&](std::string *path, std::array<float, 3> *color) {
             if (path->empty()) return false;
             const auto replacement = ResolveGameSkinRemapPath(moodPack, *path, rules);
-            if (replacement) *path = *replacement;
+            if (replacement) {
+                *path = *replacement;
+            } else {
+                // A replacement stored under a hashed pack name (Stadium
+                // Sunrise's LightAmbient) is only found by its mood path.
+                const assets::GameFile installed = InstalledPath(upload.files, *path);
+                const assets::GameFile moodImage = ResolveMoodImagePath(
+                        *path, installed, upload.moodDirectory, upload.moodImageRemaps, false);
+                if (!(moodImage == installed) && LoadTgaWrappedSample(
+                            moodImage, upload.directionalState.imageSampleU, color)) {
+                    *path = moodImage.string();
+                    return true;
+                }
+            }
             ByteBuffer imageBytes;
             return LoadTgaWrappedSample(InstalledPath(upload.files, *path), upload.directionalState.imageSampleU, color) ||
                     (extractImageOrSkin(*path, &imageBytes) && DecodeTgaWrappedSample(
