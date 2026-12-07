@@ -1,3 +1,9 @@
+    if (uMaterialMode == 65) {
+        // Fixed-function material (no shader, no texture): the vertex
+        // stage's Gouraud COLOR0 (no specular, no local lights).
+        fragColor = vec4(vWorldDirectionalPrelight, 1.0);
+        return;
+    }
     if (uMaterialMode == 9) {
         // GradientV uses generated visual position. The native vertex
         // constants already contain the visual's model translation, so use

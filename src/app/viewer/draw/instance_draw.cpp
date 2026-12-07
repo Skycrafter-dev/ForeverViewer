@@ -975,7 +975,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     if ((materialMode != 9 && materialMode != 12 && materialMode != 20 &&
          materialMode != 30 && materialMode != 33 &&
          materialMode != 35 && materialMode != 55 &&
-         materialMode != 56 &&
+         materialMode != 56 && materialMode != 65 &&
          !HasTexture(textures.diffuse)) ||
         (materialMode == 9 &&
          (sceneTextures_.skyColorTexture == 0u ||

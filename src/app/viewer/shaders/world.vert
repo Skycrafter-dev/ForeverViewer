@@ -357,6 +357,12 @@ void main() {
     }
     vWorldAmbientPrelight = vec3(0.0);
     vWorldDirectionalPrelight = vec3(0.0);
+    if (uMaterialMode == 65) {
+        // The fixed-function emulation lights each vertex (white material):
+        // ambient + max(N.L, 0) * light, saturated into COLOR0.
+        vWorldDirectionalPrelight = clamp(uAmbientColor + max(dot(vWorldNormal,
+                normalize(uSunDirection)), 0.0) * uSunColor, 0.0, 1.0);
+    }
     if ((uMaterialMode == 10 || uMaterialMode == 11) && !uHasGeneratedPrelight) {
         // PosPos[Tex]FresnelPC3 remaps the authored COLOR1 with
         // GbxPrelight_ScaleTrans and saturates it before it scales both

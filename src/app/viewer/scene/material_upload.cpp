@@ -1513,6 +1513,13 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
             if (state.IsSupported()) materials_.nativeWorldStates[materialIndex] = state;
         }
     }
+    // A material with no shader and no texture is drawn by the fixed-function
+    // pipeline: the native emulation lights each vertex with the scene's
+    // ambient and directional light alone (RallyWarpShadowCaster).
+    if (materials_.modes[materialIndex] == 0 && material.shaderPasses.empty() &&
+        material.bitmaps.empty() && !material.water) {
+        materials_.modes[materialIndex] = 65;
+    }
     return true;
 }
 
