@@ -24,38 +24,8 @@ namespace sandbox = forevervalidator::experimental;
 // when that ray meets it ahead, drawn as two quads with projective
 // coordinates (u, v, 1) * depth on the viewport's default flare bitmap
 // (WhiteFlare1, built-in bitmap 0), colour base *
-// intensity * (1 - d^2 / D^2); additive by destination alpha, which only
-// the projector receivers' CSpecL programs write (LightReflect * gloss).
-void Renderer::ClearLampReflectionMask() {
-    if (!lampReflectionProgram_.program) return;
-    struct Vertex {
-        glm::vec3 position;
-        glm::vec4 color;
-        glm::vec3 texCoord;
-    };
-    const Vertex triangle[3] = {{{-1.0f, -1.0f, 0.5f}, {}, {0.5f, 0.5f, 1.0f}},
-                                {{3.0f, -1.0f, 0.5f}, {}, {0.5f, 0.5f, 1.0f}},
-                                {{-1.0f, 3.0f, 0.5f}, {}, {0.5f, 0.5f, 1.0f}}};
-    vk::DrawState &ds = MainState();
-    const auto saved = ds.Save();
-    const glm::mat4 identity(1.0f);
-    ds.UseProgram(lampReflectionProgram_.program.get());
-    ds.SetMatrix4(lampReflectionProgram_.viewProjectionSlot, glm::value_ptr(identity), 1, false);
-    ds.SetTexture(lampReflectionProgram_.textureSlot, sceneTextures_.defaultFlareTexture);
-    ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-    ds.ColorMask(false, false, false, true);
-    ds.BlendEnable(true);
-    ds.BlendFuncSeparate(VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO);
-    ds.DepthTest(false);
-    ds.DepthWrite(false);
-    ds.CullEnable(false);
-    const vk::RingSpan span = ds.Stream(triangle, sizeof triangle);
-    ds.Vertices() = geometry_.lampReflectionVertexInput;
-    ds.Vertices().Binding(0u, span.buffer, span.offset, sizeof(Vertex));
-    ds.Draw(3u);
-    ds.Restore(saved);
-}
-
+// intensity * (1 - d^2 / D^2); additive by destination alpha, which the
+// opaque programs leave (the DiffG CSpecL ones LightReflect * gloss).
 void Renderer::DrawLampReflections(const glm::mat4 &viewProjection, const glm::vec3 &eye, const glm::vec3 &right,
                                    const glm::vec3 &up, const glm::vec3 &forward) {
     if (!lampReflectionProgram_.program || scene_ == nullptr) return;

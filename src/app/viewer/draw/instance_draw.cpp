@@ -2392,6 +2392,16 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     }
     // Instance ids replace what lies behind: a blend would mix two ids.
     if (debugInstance) ds.BlendEnable(false);
+    // The IsNight moods' lamp reflections add by the scene's alpha, and the
+    // game draws its alpha-tested opaque surfaces after them: here, drawn
+    // before them, they leave no alpha (no reflection is added on them).
+    std::optional<vk::DrawState::Saved> alphaTestedMaskState;
+    if (mood_.isNight && frame.pass.mainSceneColor && !transparent && alphaTest.compare != 6 &&
+        !headlightPassActive_ && !debugInstance && !ds.BlendEnabled()) {
+        alphaTestedMaskState = ds.Save();
+        ds.BlendEnable(true);
+        ds.BlendFuncSeparate(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO);
+    }
     if (headlightPassActive_) {
         // The headlight pass adds its term to what the scene drew;
         // a translucent surface's, weighed by its output alpha.
@@ -2576,6 +2586,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     } else if (!authoredDrawn) {
         drawMesh(mesh, materialMode == 37);
     }
+    if (alphaTestedMaskState) ds.Restore(*alphaTestedMaskState);
     // Later draws of the program but this function's set these.
     ds.Set(worldProgram_.hasPackedWorldPositionSlot, false);
     ds.Set(worldProgram_.streamPullSlot, 0, 0, 0, 0);

@@ -526,10 +526,12 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
                                           fixedFunctionFogColor};
         // After the main queue's world draws (native-bound instances draw
         // there), before the transparent lists.
-        const bool lampReflections = headlightPass && CACHED_GETENV("FOREVERVIEWER_NO_LAMP_REFLECTIONS") == nullptr;
-        // Only the projector receivers' programs leave a reflection mask in
-        // the alpha: the rest of the scene's is 0 there.
-        if (lampReflections) ClearLampReflectionMask();
+        // The IsNight moods (Sunset, Night) add the lamp reflections every
+        // frame, with or without the car, where the scene's alpha holds a
+        // mask: each opaque program leaves its own output alpha there, the
+        // DiffG CSpecL ones LightReflect * gloss (LightReflect = 1), as do
+        // the headlight pass's receivers.
+        const bool lampReflections = mood_.isNight && CACHED_GETENV("FOREVERVIEWER_NO_LAMP_REFLECTIONS") == nullptr;
         drawHeadlightPass(lists_.classifiedLists.worldOpaque);
         if (lampReflections) DrawLampReflections(frame.camera.viewProjection, frame.camera.position, frame.camera.right, frame.camera.up, frame.camera.forward);
         if (lateVehicleShadows) {

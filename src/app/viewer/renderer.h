@@ -437,7 +437,6 @@ private:
     bool BuildHemiProgram(std::string *error);
     bool BuildLightFromMapProgram(std::string *error);
     bool BuildLampReflectionProgram(std::string *error);
-    void ClearLampReflectionMask();
     void DrawLampReflections(const glm::mat4 &viewProjection, const glm::vec3 &eye, const glm::vec3 &right,
                              const glm::vec3 &up, const glm::vec3 &forward);
     bool BuildCloudLightOccProgram(std::string *error);
