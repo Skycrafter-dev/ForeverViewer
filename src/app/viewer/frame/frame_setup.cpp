@@ -261,6 +261,11 @@ void Renderer::UpdateDrawFacts() {
                                 "Techno2\\Media\\Text\\PHLSL\\"
                                 "TDiff_Spec_Nrm TLight CSpecSoft TurboRoulette PC3.PHlsl.Txt";
                     });
+            // Diff Diff A Light X2 Grass (StadiumWarpGrass in the RGB
+            // light-map moods) lights the grass with its Lighting bitmap.
+            facts.grassLightMap = material.shaderPasses.size() == 1u &&
+                    material.shaderPasses.front().pixelProgram.sourcePath ==
+                            "Techno2\\Media\\Text\\PHLSL\\Diff Diff A Light X2 Grass PC3.PHlsl.Txt";
             facts.defaultEnvironmentCube = std::any_of(
                     material.bitmaps.begin(), material.bitmaps.end(),
                     [](const sandbox::PhysicsSandboxMaterialBitmap &bitmap) {

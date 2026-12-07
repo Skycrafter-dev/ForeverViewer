@@ -2084,7 +2084,9 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         // The day specular program samples MapOcclusion here, also for meshes
         // without generated light-map coordinates.
         const std::int32_t worldLightingInputIndex =
-                (materialMode == 5 || materialMode == 36) &&
+                materialMode == 1 && facts.grassLightMap
+                ? textures.lighting
+                : (materialMode == 5 || materialMode == 36) &&
                         (packedGeneratedPreLight || nativeAmbientOcclusion ||
                          nativeDaySpecular) &&
                         !nativeWarpLighting
@@ -2127,6 +2129,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                   hasGeneratedLighting || hasArchivedLighting ||
                           materialMode != 0
                   ? selectedCloudTexture : 0u);
+    setUniform1i(worldProgram_.grassLightMapSlot,
+                 materialMode == 1 && facts.grassLightMap ? 1 : 0);
     setUniform1i(worldProgram_.skipCloudTextureSlot, NativeWorldSkipsPlainSampler(
             scene_->materials[instance.materialIndex].shaderPasses.size(),
             cloudFileGenKind_) ? true : false);

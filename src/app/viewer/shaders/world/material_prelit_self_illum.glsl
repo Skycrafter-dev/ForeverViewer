@@ -10,7 +10,11 @@
                 dot(grassNormal, normalize(uSunDirection)), 0.0) *
                 shadowDiffuse;
         vec3 prelight;
-        if (uMaterialMode == 1) {
+        if (uMaterialMode == 1 && uGrassLightMap) {
+            // Diff Diff A Light X2 Grass: Blend * Lighting * 2 on TEXCOORD0
+            // (the occlusion slot holds the Lighting bitmap).
+            prelight = 2.0 * texture(uOcclusionTexture, vUv).rgb;
+        } else if (uMaterialMode == 1) {
             // Grass TOcc NoLightGenP: MapOcclusion (the material's Occlusion
             // bitmap) on TEXCOORD0, its red channel. The vertex program
             // passes the ambient (COLOR0) and the clamped ambient plus sun

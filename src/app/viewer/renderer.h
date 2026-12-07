@@ -612,6 +612,7 @@ private:
         bool daySpecular = false;
         std::array<bool, 4> daySpecularSamplerSkips{};
         bool turboRoulette = false;
+        bool grassLightMap = false;
         bool defaultEnvironmentCube = false;
         bool ambientOcclusion = false;
         bool authoredLighting = false;

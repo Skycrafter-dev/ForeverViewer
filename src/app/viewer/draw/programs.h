@@ -66,6 +66,7 @@ struct WorldProgram {
     vk::Constant hasLightFromMapSlot;
     vk::Constant cloudTextureSlot;
     vk::Constant skipCloudTextureSlot;
+    vk::Constant grassLightMapSlot;
     vk::Constant hasCloudTextureSlot;
     vk::Constant cloudBBoxScaleSlot;
     vk::Constant cloudBBoxOffsetSlot;
