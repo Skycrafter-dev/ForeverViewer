@@ -1396,11 +1396,23 @@ bool Renderer::LoadSceneEnvironmentAndHud(SceneUpload &upload) {
         mood_.ambientColor[channel] = ambient[channel];
         mood_.sunDirection[channel] = upload.directionalState.direction[channel];
     }
-    // A sun this low draws no world shadow maps: no world shader samples
-    // one in the game's Bay and Island Sunset frames (sun y 0.042, 0.047),
-    // while Alpine, Rally and Stadium Sunsets (y 0.077 to 0.084) have
-    // them. The car's own directional shadow stays.
-    lowSunWithoutWorldShadows_ = !moonDominant && upload.directionalState.direction[1] < 0.06f;
+    // The island weathers' low sun draws no world shadow maps and no
+    // occlusion pre-pass: the game's Bay, Island and Coast Sunset frames
+    // (sun y 0.042, 0.047, 0.077) have neither, while the Speed weathers
+    // (Alpine, Rally, Speed) and Stadium keep both at the same height (Rally
+    // Sunset, y 0.077). The car's own directional shadow stays.
+    const bool islandWeather = (*upload.moodEnvironment) == "Island" ||
+            (*upload.moodEnvironment) == "Bay" || (*upload.moodEnvironment) == "Coast";
+    lowSunWithoutWorldShadows_ = !moonDominant && islandWeather &&
+            upload.directionalState.direction[1] < 0.1f;
+    if (RenderDiagnostics::Get().diagnostics) {
+        std::fprintf(stderr, "viewer mood directional direction=%.7g,%.7g,%.7g moon=%d lowSun=%d "
+                     "sun=%g,%g,%g moonColor=%g,%g,%g ambient=%g,%g,%g\n",
+                     upload.directionalState.direction[0], upload.directionalState.direction[1],
+                     upload.directionalState.direction[2], moonDominant ? 1 : 0,
+                     lowSunWithoutWorldShadows_ ? 1 : 0, sun[0], sun[1], sun[2], moon[0], moon[1], moon[2],
+                     mood_.ambientColor[0], mood_.ambientColor[1], mood_.ambientColor[2]);
+    }
     if (moonDominant) {
         // CMotionManagerWeathers initializes the moon DOV from
         // normalize(0.8,-0.4,0.8); LensFlaresFindVisible places a

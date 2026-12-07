@@ -1139,9 +1139,12 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                          textures.fresnel, textures.reflection);
             for (const auto &bitmap :
                  scene_->materials[instance.materialIndex].bitmaps) {
+                const auto address = NativeWorldSamplerAddress(
+                        bitmap.archivedSamplerFlags, bitmap.archivedFlags4c);
                 std::fprintf(stderr,
                              "viewer draw instance[%zu] bitmap sampler=%s "
-                             "source=%s image=%s tc=%d gen=%d\n",
+                             "source=%s image=%s tc=%d gen=%d "
+                             "flags=%08x/%08x address=%u,%u\n",
                              instanceIndex, bitmap.samplerName.c_str(),
                              bitmap.sourcePath.c_str(),
                              bitmap.imageSourcePath.c_str(),
@@ -1151,7 +1154,9 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                                      : -1,
                              bitmap.fileGenKind
                                      ? static_cast<int>(*bitmap.fileGenKind)
-                                     : -1);
+                                     : -1,
+                             bitmap.archivedSamplerFlags,
+                             bitmap.archivedFlags4c, address[0], address[1]);
             }
             for (const auto &pass :
                  scene_->materials[instance.materialIndex].shaderPasses) {
