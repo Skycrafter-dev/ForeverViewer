@@ -75,6 +75,7 @@ uniform bool uGeneratedLighting;
 uniform sampler2D uCloudTexture;
 uniform bool uSkipCloudTexture;
 uniform bool uGrassLightMap;
+uniform bool uZeroOutputAlpha;
 uniform bool uHasCloudTexture;
 uniform int uMaterialMode;
 uniform bool uVertexColorIsPrelight;

@@ -34,6 +34,9 @@ void main() {
         fragDeferredNormal = vec4(clamp(fma(normal, vec3(0.501961), vec3(0.509804)), 0.0, 1.0), 1.0);
         return;
     }
+    // An alpha-tested opaque surface in an IsNight mood leaves no lamp
+    // reflection mask (the game draws it after the reflections).
+    if (uZeroOutputAlpha) fragColor.a = 0.0;
     if (uNativeFogEnabled &&
         (nativeWarpOverClearDepth() || uNativeWorldFogEnabled)) {
         // D3D9 consumes the interpolated oFog before UNORM conversion and

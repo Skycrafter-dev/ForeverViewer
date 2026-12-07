@@ -426,6 +426,7 @@ bool Renderer::BuildProgram(std::string *error) {
     worldProgram_.cloudTextureSlot = worldProgram_.program->Uniform("uCloudTexture");
     worldProgram_.skipCloudTextureSlot = worldProgram_.program->Uniform("uSkipCloudTexture");
     worldProgram_.grassLightMapSlot = worldProgram_.program->Uniform("uGrassLightMap");
+    worldProgram_.zeroOutputAlphaSlot = worldProgram_.program->Uniform("uZeroOutputAlpha");
     worldProgram_.hasCloudTextureSlot = worldProgram_.program->Uniform("uHasCloudTexture");
     worldProgram_.cloudBBoxScaleSlot = worldProgram_.program->Uniform("uCloudBBoxScale");
     worldProgram_.cloudBBoxOffsetSlot = worldProgram_.program->Uniform("uCloudBBoxOffset");
