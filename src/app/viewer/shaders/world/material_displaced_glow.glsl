@@ -322,10 +322,16 @@
         vec3 ambientPrelight = vColor.rgb * uAmbientColor;
         vec3 directionalPrelight = vColor.rgb * clamp(
                 uAmbientColor + uSunColor * directional, 0.0, 1.0);
+        // The DiffG X2 CSpecL_Pixel vertex program lights it like the road:
+        // the generated prelight stream holds the ambient and local lights.
+        if (uHasGeneratedPrelight) {
+            ambientPrelight = vWorldAmbientPrelight;
+            directionalPrelight = vWorldDirectionalPrelight;
+        }
         vec3 light = ambientPrelight * deferredAmbientOcclusion() +
                 (directionalPrelight - ambientPrelight) * shadowDiffuse;
         for (int lightIndex = 0; lightIndex < 32; ++lightIndex) {
-            if (lightIndex >= uLocalLightCount) break;
+            if (uHasGeneratedPrelight || lightIndex >= uLocalLightCount) break;
             vec3 toLight;
             float attenuation = localLightAttenuation(
                     lightIndex, vWorldPosition, toLight);
