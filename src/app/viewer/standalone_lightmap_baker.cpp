@@ -1141,8 +1141,15 @@ static bool BuildCasters(BakeRun &bake) {
         // its source leaves did not. Only actual packed membership gets this
         // exception; an ordinary non-caster remains absent from the forced
         // shadow pass.
+        // The load-time light map is computed from the VPacker trees that
+        // AddTree registered, among them the decoration's High tree. Hiding
+        // that tree for a lower background quality changes what the screen
+        // and its shadows show, not the light map's casters.
+        const bool highBackgroundCaster = instance.backgroundBranch == 1u &&
+                instance.backgroundBranchVisible &&
+                instance.vpackerRegisteredObject;
         if (!instance.castsShadows && !packedVpackerMember &&
-            !bake.diagnosticAllGeometry) {
+            !highBackgroundCaster && !bake.diagnosticAllGeometry) {
             ++bake.occluderStaticRejected;
             continue;
         }

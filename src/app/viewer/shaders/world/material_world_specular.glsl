@@ -24,6 +24,7 @@
                 ? texture(uPreLightTexture,
                           uHasPreLightMapping ? vPreLightUv : vUv1).rgb
                 : vec3(0.0);
+        vec3 rawLightGen = lightGen;
         // The captured VHigh vertex shader packs authored UV1 into
         // COLOR0.zw. The pixel shader restores it with the .wz swizzle for
         // this sampler; OpenGL's DDS origin adjustment is already in vUv1.
@@ -235,6 +236,10 @@
         }
         if (uMaterialDebugMode == 24) {
             fragColor = vec4(normalize(normalLow) * 0.5 + 0.5, 1.0);
+            return;
+        }
+        if (uMaterialDebugMode == 25) {
+            fragColor = vec4(rawLightGen, 1.0);
             return;
         }
         fragColor = vec4(color, diffuseTexel.a);

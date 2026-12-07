@@ -515,14 +515,18 @@ void Renderer::ReportInstanceUpload() {
                     std::fprintf(stderr,
                                  "viewer instance[%zu] vertex[%zu] "
                                  "p=%g,%g,%g n=%g,%g,%g uv0=%g,%g uv1=%g,%g "
-                                 "uv2=%g,%g\n",
+                                 "uv2=%g,%g t=%g,%g,%g,%g b=%g,%g,%g\n",
                                  instanceIndex, vertexIndex,
                                  vertex.position.x, vertex.position.y,
                                  vertex.position.z, vertex.normal.x,
                                  vertex.normal.y, vertex.normal.z,
                                  vertex.uv0.x, vertex.uv0.y,
                                  vertex.uv1.x, vertex.uv1.y,
-                                 vertex.uv2.x, vertex.uv2.y);
+                                 vertex.uv2.x, vertex.uv2.y,
+                                 vertex.tangent.x, vertex.tangent.y,
+                                 vertex.tangent.z, vertex.tangent.w,
+                                 vertex.binormal.x, vertex.binormal.y,
+                                 vertex.binormal.z);
                 }
                 for (std::size_t index = 0u; index < mesh.indices.size();
                      index += 3u) {

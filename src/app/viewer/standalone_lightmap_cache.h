@@ -25,7 +25,7 @@ struct StandaloneLightMapCacheEntry {
 };
 
 // Bump when the baker's output changes for identical inputs.
-inline constexpr std::uint32_t StandaloneLightMapCacheVersion = 7u;
+inline constexpr std::uint32_t StandaloneLightMapCacheVersion = 8u;
 
 bool ReadStandaloneLightMapCache(const std::filesystem::path &path,
                                  StandaloneLightMapCacheEntry *entry);
