@@ -2076,9 +2076,12 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         const bool packedGeneratedPreLight =
                 hasGeneratedLighting && lightMap_.texturePackedAd &&
                 !HasTexture(textures.preLight);
+        // The day specular program samples MapOcclusion here, also for meshes
+        // without generated light-map coordinates.
         const std::int32_t worldLightingInputIndex =
                 (materialMode == 5 || materialMode == 36) &&
-                        (packedGeneratedPreLight || nativeAmbientOcclusion) &&
+                        (packedGeneratedPreLight || nativeAmbientOcclusion ||
+                         nativeDaySpecular) &&
                         !nativeWarpLighting
                 ? textures.occlusion
                 : NativeWorldLightingInputIndex(
