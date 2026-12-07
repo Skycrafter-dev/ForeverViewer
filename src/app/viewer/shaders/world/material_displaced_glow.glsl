@@ -346,7 +346,9 @@
         vec4 animation = texture(
                 uBlend2Texture,
                 vec2(vUv1.x + uAlpineSignsPhase, vUv1.y));
-        fragColor = selfIllum * animation;
+        // Stage 0 modulates SelfIllum by the diffuse colour, which the
+        // vertex program copies from the mesh's COLOR stream.
+        fragColor = selfIllum * vColor * animation;
         return;
     }
     if (uMaterialMode == 56) {
