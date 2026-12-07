@@ -857,7 +857,9 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
                 IsWorldProjectedSpecularMaterialShader(material.shaderPath);
     }
     if (material.shaderPath ==
-            "Techno2\\Media\\Shader\\TDiff_Spec_Nrm TOcc CSpecSoft TurboRoulette PC3.Shader.Gbx") {
+            "Techno2\\Media\\Shader\\TDiff_Spec_Nrm TOcc CSpecSoft TurboRoulette PC3.Shader.Gbx" ||
+        material.shaderPath ==
+            "Techno2\\Media\\Shader\\TDiff_Spec_Nrm TLight CSpecSoft TurboRoulette PC3.Shader.Gbx") {
         materials_.modes[materialIndex] = 36;
     }
     if (material.shaderPath ==

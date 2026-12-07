@@ -253,9 +253,13 @@ void Renderer::UpdateDrawFacts() {
             facts.turboRoulette = std::any_of(
                     material.shaderPasses.begin(), material.shaderPasses.end(),
                     [](const sandbox::PhysicsSandboxShaderPass &pass) {
+                        // The TLight mood sibling runs the same program.
                         return pass.pixelProgram.sourcePath ==
                                 "Techno2\\Media\\Text\\PHLSL\\"
-                                "TDiff_Spec_Nrm TOcc CSpecSoft TurboRoulette PC3.PHlsl.Txt";
+                                "TDiff_Spec_Nrm TOcc CSpecSoft TurboRoulette PC3.PHlsl.Txt" ||
+                                pass.pixelProgram.sourcePath ==
+                                "Techno2\\Media\\Text\\PHLSL\\"
+                                "TDiff_Spec_Nrm TLight CSpecSoft TurboRoulette PC3.PHlsl.Txt";
                     });
             facts.defaultEnvironmentCube = std::any_of(
                     material.bitmaps.begin(), material.bitmaps.end(),

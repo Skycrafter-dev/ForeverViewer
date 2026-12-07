@@ -6,7 +6,10 @@
         // The native world shader uses implicit lookups with the keeper's
         // anisotropic state, not the vehicle's explicit multi-tap footprint.
         vec4 diffuseTexel = texture(uTexture, materialUv);
-        bool worldAlphaPasses = alphaComparePasses(diffuseTexel.a);
+        // The TurboRoulette program outputs alpha one, so the alpha test
+        // (the night TLight draw: NOTEQUAL 0) never rejects its pixels.
+        bool worldAlphaPasses = alphaComparePasses(
+                uMaterialMode == 36 ? 1.0 : diffuseTexel.a);
         if ((uMaterialMode == 36 && !worldAlphaPasses) && uNoDiscard == 0) discard;
         if (uMaterialMode == 36) {
             // The installed TurboRoulette sibling replaces the diffuse
