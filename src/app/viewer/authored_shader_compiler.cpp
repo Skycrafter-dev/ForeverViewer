@@ -547,6 +547,25 @@ public:
             statement("}");
         });
     }
+    // After the alpha test: D3D9 fog from the vertex program's FOG output
+    // (location, components), then the night output-alpha rule.
+    void PostShader(std::uint32_t color, std::optional<std::pair<unsigned, unsigned>> fog) {
+        add_header_line("uniform uint fv_zero_alpha;");
+        if (fog) {
+            add_header_line("uniform uint fv_fog_enabled;");
+            add_header_line("uniform vec3 fv_fog_color;");
+            add_header_line("layout(location = " + std::to_string(fog->first) + ") in " +
+                    (fog->second == 1u ? std::string("float") : "vec" + std::to_string(fog->second)) + " fv_fog;");
+        }
+        const bool scalar = fog && fog->second == 1u;
+        get<spirv_cross::SPIRFunction>(get_entry_point().self).fixup_hooks_out.push_back([this, color, fog, scalar] {
+            if (fog) {
+                statement("if (fv_fog_enabled != 0u) ", to_expression(color), ".xyz = mix(fv_fog_color, ",
+                          to_expression(color), ".xyz, clamp(fv_fog", scalar ? "" : ".x", ", 0.0, 1.0));");
+            }
+            statement("if (fv_zero_alpha != 0u) ", to_expression(color), ".w = 0.0;");
+        });
+    }
 private:
     void emit_instruction(const spirv_cross::Instruction &instruction) override {
         // Keep the compiled legacy instruction graph intact in the GL driver.
@@ -571,7 +590,7 @@ private:
 };
 
 void Translate(const StageCompilation &stage, CompiledAuthoredShader &output,
-        const std::map<unsigned, unsigned> &inputLocations) {
+        const std::map<unsigned, unsigned> &inputLocations, std::optional<std::pair<unsigned, unsigned>> fog = std::nullopt) {
     const bool vertex = output.stage == AuthoredShaderStage::Vertex;
     const auto &spirv = stage.spirv.value;
     Require(spirv.size != 0 && spirv.size % 4 == 0, "Invalid compiled SPIR-V length");
@@ -640,6 +659,7 @@ void Translate(const StageCompilation &stage, CompiledAuthoredShader &output,
         if (!vertex && location == 0 && type.basetype == spirv_cross::SPIRType::Float &&
                 type.width == 32 && type.vecsize == 4 && type.columns == 1 && type.array.empty()) {
             compiler.AlphaTest(resource.id);
+            compiler.PostShader(resource.id, fog);
             output.alphaTest = true;
         }
     }
@@ -665,9 +685,18 @@ CompiledAuthoredShaderPair LinkStages(const StageCompilation &vs, const StageCom
     std::map<unsigned, unsigned> reverse;
     for (const auto &location : locations)
         Require(reverse.emplace(location.second, location.first).second, "Aliased fragment input locations");
+    // D3D9 applies fog after the pixel program from the vertex FOG output;
+    // the pixel stage reads it at the vertex output's location.
+    std::optional<std::pair<unsigned, unsigned>> fog;
+    for (const auto &output : vs.output.outputs) {
+        if (output.systemValue || FoldCase(output.name) != FoldCase("FOG") || reverse.count(output.location)) continue;
+        unsigned components = 0;
+        for (unsigned bit = 0; bit < 4; ++bit) if (output.mask & (1u << bit)) components = bit + 1u;
+        if (components != 0u) fog = std::pair<unsigned, unsigned>{output.location, components};
+    }
     CompiledAuthoredShaderPair linked{vs.output, ps.output};
     Translate(vs, linked.vertex, {});
-    Translate(ps, linked.pixel, locations);
+    Translate(ps, linked.pixel, locations, fog);
     for (auto &input : linked.pixel.inputs)
         if (!input.systemValue) input.location = locations.at(input.location);
     return linked;

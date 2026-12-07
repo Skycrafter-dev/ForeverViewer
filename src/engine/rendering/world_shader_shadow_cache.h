@@ -7,6 +7,17 @@
 
 // Viewport-local shader contexts (009b81a0, 009b81f0, 009b6730). The FID
 // loader owns specialization; neither the shader graph nor its GPU is cloned.
+// CDx9ShaderKeeper::Undirty (00970a5e) keeper flag 0x400000: the shader may
+// take the shared deferred shadow mask. Read from the archived word at
+// +0x28 (the visible id) and the requirement words.
+inline u32 NativeKeeperSharedShadowFlag(const CPlugShader &shader) {
+    const u32 word = shader.VisibleId() & 0xffffu;
+    const u32 render0 = shader.Requirement().RenderStateWord(0u), render1 = shader.Requirement().RenderStateWord(1u);
+    const bool excluded = ((word & 4u) != 0u && (word & 0x20u) != 0u) || (word & 0x18u) != 0u ||
+            (word & 0xa00u) != 0u || (render0 & 0x40100u) != 0u || (render1 & 0x200000u) != 0u;
+    return excluded ? 0u : 0x400000u;
+}
+
 class CWorldShaderShadowCache {
 public:
     struct SVolume {

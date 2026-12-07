@@ -2777,6 +2777,34 @@ void Gpu::Blit(Image &source, std::int32_t x0, std::int32_t y0, std::int32_t x1,
     else Batch(record);
 }
 
+void Gpu::CopyReversedRows(Image &source, Image &destination) {
+    std::vector<VkImageCopy> regions;
+    const auto &desc = source.Desc();
+    for (std::uint32_t level = 0u; level < desc.mipLevels; ++level) {
+        const std::uint32_t width = std::max(desc.width >> level, 1u), height = std::max(desc.height >> level, 1u);
+        for (std::uint32_t layer = 0u; layer < desc.layers; ++layer)
+            for (std::uint32_t row = 0u; row < height; ++row) {
+                VkImageCopy region{};
+                region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1u};
+                region.dstSubresource = region.srcSubresource;
+                region.srcOffset = {0, static_cast<std::int32_t>(row), 0};
+                region.dstOffset = {0, static_cast<std::int32_t>(height - 1u - row), 0};
+                region.extent = {width, 1u, 1u};
+                regions.push_back(region);
+            }
+    }
+    const auto record = [&](VkCommandBuffer commands) {
+        source.Transition(commands, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        destination.Transition(commands, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdCopyImage(commands, source.Handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination.Handle(),
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(regions.size()), regions.data());
+        source.Transition(commands, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        destination.Transition(commands, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    };
+    if (context_.Current() != nullptr) record(Outside());
+    else Batch(record);
+}
+
 void Gpu::Resolve(Image &source, Image &destination) {
     const auto record = [&](VkCommandBuffer commands) {
         source.Transition(commands, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);

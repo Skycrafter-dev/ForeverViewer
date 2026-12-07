@@ -58,6 +58,7 @@ struct AuthoredShaderPipeline::State {
     std::array<std::vector<Block>, 2> blocks;
     std::array<std::vector<Sampler>, 2> samplers;
     std::array<vk::Constant, 3> alphaUniforms{};
+    vk::Constant fogEnabled{}, fogColor{}, zeroAlpha{};
     bool bound = false;
 };
 
@@ -154,6 +155,9 @@ std::unique_ptr<AuthoredShaderPipeline> AuthoredShaderPipeline::Create(vk::Gpu &
                 constexpr const char *names[]{"fv_alpha_compare", "fv_alpha_reference", "fv_alpha_precision"};
                 for (unsigned field = 0; field < state->alphaUniforms.size(); ++field)
                     state->alphaUniforms[field] = state->program->Uniform(names[field]);
+                state->fogEnabled = state->program->Uniform("fv_fog_enabled");
+                state->fogColor = state->program->Uniform("fv_fog_color");
+                state->zeroAlpha = state->program->Uniform("fv_zero_alpha");
             }
         }
         return std::unique_ptr<AuthoredShaderPipeline>(new AuthoredShaderPipeline(std::move(state)));
@@ -213,6 +217,9 @@ std::unique_ptr<AuthoredShaderDrawScope> AuthoredShaderPipeline::Bind(
                 pixel.alphaTest.compare, pixel.alphaTest.reference, pixel.alphaTest.precision};
         for (unsigned field = 0; field < alpha.size(); ++field)
             state.SetUnsigned(state_->alphaUniforms[field], alpha[field]);
+        if (state_->fogEnabled.Valid()) state.SetUnsigned(state_->fogEnabled, pixel.alphaTest.fog ? 1u : 0u);
+        if (state_->fogColor.Valid()) state.SetFloats(state_->fogColor, pixel.alphaTest.fogColor.data(), 3u, 1);
+        if (state_->zeroAlpha.Valid()) state.SetUnsigned(state_->zeroAlpha, pixel.alphaTest.zeroAlpha ? 1u : 0u);
         return std::unique_ptr<AuthoredShaderDrawScope>(new AuthoredShaderDrawScope(std::move(previous)));
     } catch (const std::exception &failure) {
         if (error) *error = failure.what();

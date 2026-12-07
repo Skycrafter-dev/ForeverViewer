@@ -1808,6 +1808,9 @@ void Renderer::DestroyGpuResources() {
     materials_.authoredWorld.clear();
     materials_.authoredFixed.clear();
     materials_.authoredFixedLayers.clear();
+    materials_.authoredWorldLayers.clear();
+    materials_.authoredWorldPrelit.clear();
+    materials_.authoredWorldShadow.clear();
     materials_.particleAuthoredPasses.clear();
     materials_.particleBitmapBindings.clear();
     materials_.nativeWaterTargets.clear();
@@ -1836,6 +1839,8 @@ void Renderer::DestroyGpuResources() {
     geometry_.worldIdentityPackedInstances.clear();
     gpu_->DestroyBuffer(worldPacked_.positionBuffer);
     worldPacked_.positionBuffer = 0u;
+    gpu_->DestroyBuffer(worldPacked_.normalBuffer);
+    worldPacked_.normalBuffer = 0u;
     worldPacked_.positionOffsets.clear();
     worldPacked_.spriteCenters.clear();
     worldPacked_.spriteOffsets.clear();

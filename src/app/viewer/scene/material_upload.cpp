@@ -43,6 +43,7 @@
 #include "app/viewer/authored_shader_compiler.h"
 #include "app/viewer/authored_shader_gpu.h"
 #include "app/viewer/authored_fixed_pass.h"
+#include "engine/rendering/plug_bitmap.h"
 #endif
 #include "engine/rendering/plug_shader_fixed_vertex.h"
 #include "engine/resources/system_fid_parameter_types.h"
@@ -196,6 +197,9 @@ void Renderer::PrepareFixedFunctionPass(MaterialUpload &materials, std::size_t m
                     material.sourcePath.c_str(), sampler.layer);
             return;
         }
+        auto remapped = *bitmap;
+        if (!ApplyMoodBitmapRemap(materials, remapped, nullptr)) return;
+        bitmap = &remapped;
         const bool cube = pass->Stages().stages[sampler.stage].textureDimension == 4u;
         if (pass->Stages().stages[sampler.stage].textureDimension == 3u) {
             std::fprintf(stderr, "Fixed-function fallback (%s): volume layer\n", material.sourcePath.c_str());
@@ -206,13 +210,16 @@ void Renderer::PrepareFixedFunctionPass(MaterialUpload &materials, std::size_t m
                     material.sourcePath.c_str(), sampler.stage, sampler.layer, bitmap->sourcePath.c_str(),
                     bitmap->imageSourcePath.c_str(), bitmap->samplerName.c_str());
         auto &layer = layers[sampler.layer];
-        layer.texture = cube ? UploadCubeBitmap(materials, *bitmap)
-                             : UploadMaterialBitmap(materials, *bitmap, true,
-                                   (bitmap->archivedFlags50 & 1u) != 0u ? options_.textureMipSkipCount : 0u);
-        if (layer.texture < 0) {
+        const int texture = cube ? UploadCubeBitmap(materials, *bitmap)
+                                 : UploadMaterialBitmap(materials, *bitmap, true,
+                                       (bitmap->archivedFlags50 & 1u) != 0u ? options_.textureMipSkipCount : 0u);
+        if (texture < 0) {
             std::fprintf(stderr, "Fixed-function fallback (%s): layer %u texture\n", material.sourcePath.c_str(), sampler.layer);
             return;
         }
+        layer.texture = textures_[static_cast<std::size_t>(texture)].name;
+        // DDS_InvertY: the game's DDS rows are reversed from the file's.
+        layer.flippedRows = !cube && NativeBitmapIsDds(*bitmap) && !textures_[static_cast<std::size_t>(texture)].nativeDxtRows;
         const auto state = NativeWorldSampler(bitmap->archivedSamplerFlags, bitmap->archivedFlags4c,
                 bitmap->archivedFlags50, *bitmap->archivedFlags54, bitmap->archivedMipMapLodBias,
                 bitmap->archivedBitmapMipMapLodBias, bitmap->archivedSamplerBorderColor,
@@ -224,13 +231,103 @@ void Renderer::PrepareFixedFunctionPass(MaterialUpload &materials, std::size_t m
     materials_.authoredFixedLayers[materialIndex] = std::move(layers);
 }
 
+void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t materialIndex) {
+    const auto &material = scene_->materials[materialIndex];
+    if (material.shaderPasses.size() != 1u || materials_.authoredWorld[materialIndex] ||
+            CACHED_GETENV("FOREVERVIEWER_AUTHORED_WORLD") == nullptr) return;
+    // FOREVERVIEWER_AUTHORED_WORLD_SKIP=A;B (diagnostic): shaders whose path
+    // contains one of these keep the hand-written modes.
+    if (const char *skip = CACHED_GETENV("FOREVERVIEWER_AUTHORED_WORLD_SKIP")) {
+        std::string list = skip;
+        for (std::size_t start = 0; start <= list.size();) {
+            const auto end = std::min(list.find(';', start), list.size());
+            const auto item = list.substr(start, end - start);
+            if (!item.empty() && material.shaderPath.find(item) != std::string::npos) return;
+            start = end + 1;
+        }
+    }
+    if (!materials.prelitMaterials)
+        materials.prelitMaterials = NativeWorldPrelitMaterials(*scene_, materials.upload.systemDisplay.shaderQuality,
+                materials.upload.decorationMood.remappedTime);
+    const bool prelit = materialIndex < materials.prelitMaterials->size() && (*materials.prelitMaterials)[materialIndex];
+    std::string diagnostic;
+    auto pass = RetainedBasePass(materials, material, &diagnostic, prelit);
+    if (!pass) return;
+    materials_.authoredWorldPrelit[materialIndex] = prelit;
+    float maximumAnisotropy = 1.0f;
+    const bool anisotropySupported = gpu_->GetDevice().Capabilities().samplerAnisotropy;
+    if (anisotropySupported) maximumAnisotropy = gpu_->GetDevice().Capabilities().maxAnisotropy;
+    std::vector<MaterialTables::FixedLayer> layers(pass->Shader().GetBitmapAdrToRenderCount());
+    for (const auto &sampler : pass->Inputs().samplers) {
+        // The scene's clouds and other produced images bind at draw time.
+        if (sampler.reflected.name == "Clouds" || sampler.bitmapIndex >= layers.size()) continue;
+        const sandbox::PhysicsSandboxMaterialBitmap *bitmap = nullptr;
+        for (const auto &candidate : material.bitmaps)
+            if (candidate.shaderTextureApplyIndex == sampler.bitmapIndex) bitmap = &candidate;
+        if (bitmap == nullptr) continue;
+        auto remapped = *bitmap;
+        if (!ApplyMoodBitmapRemap(materials, remapped, nullptr)) continue;
+        bitmap = &remapped;
+        if (!bitmap->archivedFlags54 || bitmap->renderClassId != 0u) continue;
+        auto &layer = layers[sampler.bitmapIndex];
+        if (sampler.reflected.name == "GradientV" && mood_.skyHasColorTexture) {
+            // The mood replaces the sky's GradientV image with its SkyColor
+            // image (already in the game's rows); the layer's sampler stays.
+            layer.texture = sceneTextures_.skyColorTexture;
+        } else {
+            const int texture = NativeRowsTexture(materials, *bitmap);
+            if (texture < 0) continue;
+            layer.texture = textures_[static_cast<std::size_t>(texture)].name;
+        }
+        const auto state = NativeWorldSampler(bitmap->archivedSamplerFlags, bitmap->archivedFlags4c,
+                bitmap->archivedFlags50, *bitmap->archivedFlags54, bitmap->archivedMipMapLodBias,
+                bitmap->archivedBitmapMipMapLodBias, bitmap->archivedSamplerBorderColor,
+                NativeWorldMaximumFiltering(materials.upload.systemDisplay.anisotropicFilterQuality));
+        layer.sampler = SharedWorldSampler(state, anisotropySupported,
+                static_cast<float>(options_.anisotropicSampleCount), maximumAnisotropy);
+        if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+            std::fprintf(stderr, "world-layer material=%s sampler=%s layer=%u image=%s texture=%d\n",
+                    material.sourcePath.c_str(), sampler.reflected.name.c_str(), sampler.bitmapIndex,
+                    bitmap->imageSourcePath.c_str(), static_cast<int>(layer.texture));
+    }
+    // The receiver variant: CWorldShaderShadowCache context 3 (shadow, one
+    // map) on the shared deferred mask (volume flag 0x4000).
+    {
+        auto scope = nativeWorldResources_->Enter();
+        CPlugShader &shader = pass->Shader();
+        nativeWorldResources_->ShadowCache().Keeper(shader).flags |= NativeKeeperSharedShadowFlag(shader);
+        CMwNodRef<CPlugBitmap> mask(new CPlugBitmap);
+        CWorldShaderShadowCache::SVolume volume{0u, 0x4000u, nullptr, nullptr};
+        CWorldShaderShadowCache::SViewport viewport;
+        viewport.shadowQuality = 1;
+        viewport.sharedRenderTarget = [&mask] { return mask.Get(); };
+        viewport.ensureImage = [](CPlugBitmap &) {};
+        try {
+            if (auto *variant = nativeWorldResources_->CreateShadowShader(shader, 3u, shader, volume, viewport)) {
+                std::string shadowDiagnostic;
+                materials_.authoredWorldShadow[materialIndex] = AuthoredWorldPass::Create(*gpu_,
+                        nativeWorldResources_->WrapShader(*variant), 0u, &shadowDiagnostic);
+                if (!materials_.authoredWorldShadow[materialIndex] &&
+                        CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+                    std::fprintf(stderr, "world-shadow material=%s unavailable: %s\n", material.sourcePath.c_str(),
+                            shadowDiagnostic.c_str());
+            }
+        } catch (const std::exception &failure) {
+            if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+                std::fprintf(stderr, "world-shadow material=%s failed: %s\n", material.sourcePath.c_str(), failure.what());
+        }
+    }
+    materials_.authoredWorld[materialIndex] = std::move(pass);
+    materials_.authoredWorldLayers[materialIndex] = std::move(layers);
+}
+
 std::shared_ptr<AuthoredWorldPass> Renderer::RetainedBasePass(MaterialUpload &materials, const sandbox::PhysicsSandboxRenderMaterial &material,
-                                                              std::string *diagnosticOut) {
+                                                              std::string *diagnosticOut, bool prelit) {
     if (material.shaderPasses.size() != 1u) {
         if (diagnosticOut) *diagnosticOut = material.shaderPasses.empty() ? "no programmable pass" : "several passes";
         return {};
     }
-    auto retained = RetainedMaterial(materials, material);
+    auto retained = RetainedMaterial(materials, material, false, false, prelit);
     if (!retained) {
         if (diagnosticOut) *diagnosticOut = "native material not retained";
         return {};
@@ -1191,6 +1288,7 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
     }
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
     PrepareFixedFunctionPass(materials, materialIndex);
+    PrepareAuthoredWorldPass(materials, materialIndex);
 #endif
     if (color != nullptr && material.shaderPath ==
                 "Clouds\\Media\\Shader\\CloudsPC2.Shader.Gbx") {
@@ -1728,6 +1826,9 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
     materials_.authoredWorld.assign(scene_->materials.size(), nullptr);
     materials_.authoredFixed.assign(scene_->materials.size(), nullptr);
     materials_.authoredFixedLayers.assign(scene_->materials.size(), {});
+    materials_.authoredWorldLayers.assign(scene_->materials.size(), {});
+    materials_.authoredWorldPrelit.assign(scene_->materials.size(), false);
+    materials_.authoredWorldShadow.assign(scene_->materials.size(), nullptr);
     materials_.particleAuthoredPasses.assign(scene_->materials.size(), {});
     materials_.particleBitmapBindings.assign(scene_->materials.size(), {});
     options_.particleViewportShadowQuality = upload.systemDisplay.shadowQuality;
@@ -2079,6 +2180,51 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
     return true;
 }
 
+// The mood's skin remaps a material bitmap to its own (the sky's, for one):
+// the remapped bitmap's archive replaces the scene's description.
+bool Renderer::ApplyMoodBitmapRemap(MaterialUpload &materials, sandbox::PhysicsSandboxMaterialBitmap &bitmap,
+                                    std::string *error) {
+    if (materials.moodBitmapPack && !bitmap.logicalSourcePath.empty()) {
+        const auto path = ResolveGameSkinRemapPath(*materials.moodBitmapPack,
+                bitmap.logicalSourcePath, materials.moodBitmapRemaps);
+        if (path) {
+            ByteBuffer bytes;
+            if (!materials.moodBitmapPack->ExtractPath(path->c_str(), &bytes)) {
+                if (error) *error = "could not read remapped bitmap: " + *path;
+                return false;
+            }
+            const auto replacement = DecodeBitmapRenderArchive(bytes.Data(), bytes.Size(), path->c_str());
+            if (!replacement) {
+                if (error) *error = "could not decode remapped bitmap: " + *path;
+                return false;
+            }
+            bitmap.sourcePath = *path;
+            bitmap.imageSourcePath = replacement->imagePlainPath;
+            bitmap.textureIndex.reset();
+            bitmap.replacementImage.reset();
+            bitmap.bitmapClassId = replacement->bitmapClassId;
+            bitmap.renderClassId = replacement->renderClassId;
+            bitmap.cameraRenderFlags = replacement->cameraRenderFlags;
+            bitmap.cameraRenderPostFlags = replacement->cameraRenderPostFlags;
+            bitmap.cameraRenderVisibleFilters = replacement->cameraRenderVisibleFilters;
+            bitmap.archivedFlags4c = replacement->archivedFlags4c;
+            bitmap.archivedFlags50 = replacement->archivedFlags50;
+            bitmap.archivedFlags54 = replacement->archivedFlags54;
+            bitmap.archivedBitmapMipMapLodBias = replacement->archivedBitmapMipMapLodBias;
+            bitmap.archivedBumpScale = replacement->archivedBumpScale;
+            bitmap.archivedBumpMipScale = replacement->archivedBumpMipScale;
+            bitmap.archivedBitmapBorderColor = replacement->archivedBitmapBorderColor;
+            bitmap.archivedMipMapLowerAlpha = replacement->archivedMipMapLowerAlpha;
+            bitmap.archivedMipAlphaFadeFactors = replacement->archivedMipAlphaFadeFactors;
+            bitmap.fileGenKind = replacement->fileGen ? std::optional<u32>(replacement->fileGen->kind) : std::nullopt;
+            bitmap.fileGenIntegerParameters = replacement->fileGen ? replacement->fileGen->integerParameters : std::vector<u32>{};
+            bitmap.fileGenVectorParameters = replacement->fileGen ? replacement->fileGen->vectorParameters : std::vector<std::array<float, 4>>{};
+            bitmap.fileGenFloatParameters = replacement->fileGen ? replacement->fileGen->floatParameters : std::vector<float>{};
+        }
+    }
+    return true;
+}
+
 // A material vehicle particles draw with: its bitmaps' particle bindings.
 bool Renderer::PrepareVehicleParticleMaterial(MaterialUpload &materials, std::size_t materialIndex, const sandbox::PhysicsSandboxRenderMaterial &material) {
     if (materials.vehicleParticleMaterials[materialIndex]) {
@@ -2089,44 +2235,7 @@ bool Renderer::PrepareVehicleParticleMaterial(MaterialUpload &materials, std::si
         if (anisotropy) maxAnisotropy = gpu_->GetDevice().Capabilities().maxAnisotropy;
         for (std::size_t i = 0; i < material.bitmaps.size(); ++i) {
             auto bitmap = material.bitmaps[i];
-            if (materials.moodBitmapPack && !bitmap.logicalSourcePath.empty()) {
-                const auto path = ResolveGameSkinRemapPath(*materials.moodBitmapPack,
-                        bitmap.logicalSourcePath, materials.moodBitmapRemaps);
-                if (path) {
-                    ByteBuffer bytes;
-                    if (!materials.moodBitmapPack->ExtractPath(path->c_str(), &bytes)) {
-                        if (materials.upload.error) *materials.upload.error = "could not read remapped particle bitmap: " + *path;
-                        return false;
-                    }
-                    const auto replacement = DecodeBitmapRenderArchive(bytes.Data(), bytes.Size(), path->c_str());
-                    if (!replacement) {
-                        if (materials.upload.error) *materials.upload.error = "could not decode remapped particle bitmap: " + *path;
-                        return false;
-                    }
-                    bitmap.sourcePath = *path;
-                    bitmap.imageSourcePath = replacement->imagePlainPath;
-                    bitmap.textureIndex.reset();
-                    bitmap.replacementImage.reset();
-                    bitmap.bitmapClassId = replacement->bitmapClassId;
-                    bitmap.renderClassId = replacement->renderClassId;
-                    bitmap.cameraRenderFlags = replacement->cameraRenderFlags;
-                    bitmap.cameraRenderPostFlags = replacement->cameraRenderPostFlags;
-                    bitmap.cameraRenderVisibleFilters = replacement->cameraRenderVisibleFilters;
-                    bitmap.archivedFlags4c = replacement->archivedFlags4c;
-                    bitmap.archivedFlags50 = replacement->archivedFlags50;
-                    bitmap.archivedFlags54 = replacement->archivedFlags54;
-                    bitmap.archivedBitmapMipMapLodBias = replacement->archivedBitmapMipMapLodBias;
-                    bitmap.archivedBumpScale = replacement->archivedBumpScale;
-                    bitmap.archivedBumpMipScale = replacement->archivedBumpMipScale;
-                    bitmap.archivedBitmapBorderColor = replacement->archivedBitmapBorderColor;
-                    bitmap.archivedMipMapLowerAlpha = replacement->archivedMipMapLowerAlpha;
-                    bitmap.archivedMipAlphaFadeFactors = replacement->archivedMipAlphaFadeFactors;
-                    bitmap.fileGenKind = replacement->fileGen ? std::optional<u32>(replacement->fileGen->kind) : std::nullopt;
-                    bitmap.fileGenIntegerParameters = replacement->fileGen ? replacement->fileGen->integerParameters : std::vector<u32>{};
-                    bitmap.fileGenVectorParameters = replacement->fileGen ? replacement->fileGen->vectorParameters : std::vector<std::array<float, 4>>{};
-                    bitmap.fileGenFloatParameters = replacement->fileGen ? replacement->fileGen->floatParameters : std::vector<float>{};
-                }
-            }
+            if (!ApplyMoodBitmapRemap(materials, bitmap, materials.upload.error)) return false;
             bindings[i].texture = UploadMaterialBitmap(materials, bitmap, false,
                     (bitmap.archivedFlags50 & 1u) ? options_.textureMipSkipCount : 0u, true);
             const auto sampler = NativeWorldSampler(bitmap.archivedSamplerFlags,

@@ -866,12 +866,15 @@ private:
     // (AuthoredFixedPass) and the layers' textures. FOREVERVIEWER_NO_FIXED_FUNCTION
     // keeps the hand-written material modes.
     void PrepareFixedFunctionPass(MaterialUpload &materials, std::size_t materialIndex);
+    // A single-pass programmable material drawn with its own programs and
+    // every layer bound (FOREVERVIEWER_AUTHORED_WORLD).
+    void PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t materialIndex);
     NativeWorldResources::Material RetainedMaterial(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxRenderMaterial &material, bool explain = false,
                                                     bool fixedFunction = false, bool prelit = false);
 #endif
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
     std::shared_ptr<AuthoredWorldPass> RetainedBasePass(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxRenderMaterial &material,
-                                                        std::string *diagnosticOut = nullptr);
+                                                        std::string *diagnosticOut = nullptr, bool prelit = false);
     void WriteAuthoredInventory(MaterialUpload &materials, std::size_t materialIndex);
 #endif
     void UploadSceneTexture(std::uint32_t index);
@@ -879,6 +882,20 @@ private:
     bool ExtractMaterialTexture(MaterialUpload &materials, const std::string &logicalPath, std::vector<unsigned char> *bytes);
     int UploadBitmapResource(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap, bool srgb, std::uint32_t mipSkip, bool nativeDxtRows = false);
     int UploadMaterialBitmap(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap, bool srgb, std::uint32_t mipSkip, bool nativeDxtRows = false);
+    // The bitmap's texture with the game's row order (its programs sample
+    // native V): DDS_InvertY reverses a DDS image's rows on import, so a
+    // block-compressed DDS is uploaded flipped and another DDS copied with
+    // reversed rows; other images keep their upload. -1 for cubes, videos
+    // and failures.
+    int NativeRowsTexture(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap);
+    // Whether the bitmap's image is a DDS (DDS_InvertY applies).
+    static bool NativeBitmapIsDds(const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap);
+    // A row-reversed copy of an uncompressed 2D texture (index into textures_).
+    int NativeRowsCopy(vk::TextureId texture);
+    // Replaces a bitmap's description by the mood skin's remap of it (false,
+    // with the reason, when the remap cannot be read).
+    bool ApplyMoodBitmapRemap(MaterialUpload &materials, forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap,
+                              std::string *error);
     int UploadCubeBitmap(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap);
     int UploadGeneratedNormalizationCube(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap);
     int UploadGeneratedCubeInvHemi(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap);
@@ -1532,6 +1549,9 @@ private:
     struct WorldPackedPositions {
         std::vector<bool> instances;
         std::uint32_t positionBuffer = 0u;
+        // The packed positions' normals (same offsets), when every packed
+        // position has one.
+        std::uint32_t normalBuffer = 0u;
         std::vector<std::size_t> positionOffsets;
         // Per instance, the box of its packed positions (center, half extent;
         // half[3] 1 when it has them), for GPU culling.
@@ -1643,11 +1663,23 @@ private:
         // Fixed-function materials drawn with their generated programs: the
         // pass, and per layer its texture and sampler.
         struct FixedLayer {
-            std::int32_t texture = -1;
+            // The bound texture (none: 0) and whether its rows are flipped
+            // from the game's (a DDS uploaded in file row order).
+            vk::TextureId texture = 0u;
+            bool flippedRows = false;
             vk::SamplerDesc sampler{};
         };
         std::vector<std::shared_ptr<AuthoredFixedPass>> authoredFixed;
         std::vector<std::vector<FixedLayer>> authoredFixedLayers;
+        // Programmable materials drawn with their own programs: per layer,
+        // the native-row texture and sampler (empty: the PreLight/TSelfI
+        // bindings).
+        std::vector<std::vector<FixedLayer>> authoredWorldLayers;
+        // Whether the material's programs were loaded with PreLightV=1 (their
+        // COLOR0 is the generated vertex prelight, COLOR1 the mesh colour).
+        std::vector<bool> authoredWorldPrelit;
+        // The shadow receiver variant (deferred shadow mask, one map).
+        std::vector<std::shared_ptr<AuthoredWorldPass>> authoredWorldShadow;
         std::vector<std::vector<std::shared_ptr<AuthoredWorldPass>>> particleAuthoredPasses;
         std::vector<std::vector<ParticleBitmapBinding>> particleBitmapBindings;
         std::vector<CPlugShader *> nativeShaders;

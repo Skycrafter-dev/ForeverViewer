@@ -174,8 +174,12 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
         gpu_->SetTarget(TextureTarget(*gpu_, deferred_.shadowTextures[0]));
         ds.ClearColor(1.0f, 1.0f, 1.0f, 1.0f);
         // The world programs shade their own shadow lookups (the same
-        // values): the resolve only runs for a dump of the mask.
-        const bool resolveShadows = CACHED_GETENV("FOREVERVIEWER_DEFERRED_DUMP") != nullptr;
+        // values): the resolve runs for a dump of the mask and for the
+        // game's own receiver programs.
+        // The game's own receiver programs (FOREVERVIEWER_AUTHORED_WORLD) read
+        // the resolved mask, as the game's do.
+        const bool resolveShadows = CACHED_GETENV("FOREVERVIEWER_DEFERRED_DUMP") != nullptr ||
+                CACHED_GETENV("FOREVERVIEWER_AUTHORED_WORLD") != nullptr;
         if (const auto constants = resolveShadows
                 ? BuildNativeDeferredShadowConstants(frustum, cameraToShadow, splitWeights)
                 : std::nullopt) {

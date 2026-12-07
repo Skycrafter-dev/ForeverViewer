@@ -4,6 +4,7 @@
 #include "app/viewer/native_world_shader_constants.h"
 #include "engine/resources/plug_file_gpu.h"
 
+#include <cstring>
 #include <stdexcept>
 #include <cstdio>
 #include <cstdlib>
@@ -137,17 +138,15 @@ bool AuthoredWorldPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *err
     }
 }
 
-bool AuthoredWorldPass::LoadUvConstants(const NativeAuthoredValueRequest &request,
-        NativeAuthoredWords *destination, std::size_t count) const {
-    if (!HasCurrentPass() || request.parameter || (request.definition != 149u && request.definition != 150u &&
-            request.definition != 154u && request.definition != 155u)) return false;
-    const auto offset = NativeShaderPassSamplerOffset(*shader_, pass_);
+namespace {
+// The pass's layers as the constant producer reads them.
+bool AddLayers(CPlugShader &shader, const CPlugShaderPass *pass, NativeWorldShaderInputs &inputs) {
+    const auto offset = NativeShaderPassSamplerOffset(shader, pass);
     if (!offset) return false;
-    NativeWorldShaderInputs inputs;
-    inputs.world = inputs.modelView = {1,0,0,0,1,0,0,0,1,0,0,0};
     inputs.precedingSamplers = *offset;
-    for (u32 index = 0; index < shader_->GetBitmapAdrToRenderCount(); ++index) {
-        const auto *address = shader_->GetBitmapAdrToRenderFromId(index);
+    inputs.samplers.clear();
+    for (u32 index = 0; index < shader.GetBitmapAdrToRenderCount(); ++index) {
+        const auto *address = shader.GetBitmapAdrToRenderFromId(index);
         if (!address) return false;
         NativeWorldShaderSampler sampler;
         sampler.uvState = address->UvState(); sampler.flags = address->SamplerFlags();
@@ -162,7 +161,59 @@ bool AuthoredWorldPass::LoadUvConstants(const NativeAuthoredValueRequest &reques
         }
         inputs.samplers.push_back(std::move(sampler));
     }
+    return true;
+}
+} // namespace
+
+bool AuthoredWorldPass::LoadUvConstants(const NativeAuthoredValueRequest &request,
+        NativeAuthoredWords *destination, std::size_t count) const {
+    if (!HasCurrentPass() || request.parameter || (request.definition != 149u && request.definition != 150u &&
+            request.definition != 154u && request.definition != 155u)) return false;
+    NativeWorldShaderInputs inputs;
+    inputs.world = inputs.modelView = {1,0,0,0,1,0,0,0,1,0,0,0};
+    if (!AddLayers(*shader_, pass_, inputs)) return false;
     return NativeWorldShaderConstants(inputs)(request, destination, count);
+}
+
+bool AuthoredWorldPass::ProjectsClouds(std::uint32_t usage) const {
+    if (!HasCurrentPass()) return false;
+    const auto offset = NativeShaderPassSamplerOffset(*shader_, pass_);
+    if (!offset) return false;
+    const auto layer = static_cast<u32>(usage + *offset);
+    if (layer >= shader_->GetBitmapAdrToRenderCount()) return false;
+    const auto *address = shader_->GetBitmapAdrToRenderFromId(layer);
+    return address && (address->UvState() & 0xffu) == 12u;
+}
+
+bool AuthoredWorldPass::LoadConstants(const NativeAuthoredValueRequest &request, const NativeWorldShaderInputs &draw,
+        NativeAuthoredWords *destination, std::size_t count) const {
+    if (!HasCurrentPass() || request.parameter) return false;
+    NativeWorldShaderInputs inputs = draw;
+    if (!AddLayers(*shader_, pass_, inputs)) return false;
+    if (const auto *generic = dynamic_cast<const CPlugShaderGeneric *>(shader_.Get())) {
+        const auto &material = generic->Material();
+        NativeWorldShaderInputs::Material colours;
+        colours.flags = generic->MaterialFlags();
+        colours.diffuse = {material.diffuseColor.x, material.diffuseColor.y, material.diffuseColor.z,
+                           material.diffuseColor.w};
+        colours.emissive = {material.emissiveColor.x, material.emissiveColor.y, material.emissiveColor.z};
+        colours.ambient = {material.classicLighting.x, material.classicLighting.y, material.classicLighting.z};
+        inputs.material = colours;
+    }
+    const bool loaded = NativeWorldShaderConstants(inputs)(request, destination, count);
+    // FOREVERVIEWER_TRACE_FIXED_CONSTANTS (diagnostic): the loaded values.
+    if (loaded && std::getenv("FOREVERVIEWER_TRACE_FIXED_CONSTANTS") != nullptr) {
+        std::fprintf(stderr, "world-constant shader=%p name=%.*s usage=%u", static_cast<void *>(shader_.Get()),
+                static_cast<int>(request.name.size()), request.name.data(), request.usage);
+        for (std::size_t i = 0; i < count; ++i)
+            for (std::size_t c = 0; c < 4; ++c) {
+                float value;
+                std::memcpy(&value, &destination[i][c], sizeof value);
+                std::fprintf(stderr, " %g", value);
+            }
+        std::fputc('\n', stderr);
+    }
+    return loaded;
 }
 
 bool AuthoredWorldPass::DrawElements(const Draw &draw, std::string *error) {

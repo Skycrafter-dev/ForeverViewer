@@ -219,6 +219,14 @@ std::unique_ptr<AuthoredShaderGpu> NativeWorldResources::CreateGeneratedGpu(
     gpu->SetSourceText(std::move(text));
     return gpu;
 }
+NativeWorldResources::Material NativeWorldResources::WrapShader(CPlugShader &shader) const {
+    auto scope = Enter();
+    CMwNodRef<CPlugMaterial> material(new CPlugMaterial(&shader));
+    material->GetSupportedShader();
+    state_->materials.emplace(material.Get(), material);
+    return Material(state_, material.Get());
+}
+
 NativeWorldResources::Material NativeWorldResources::LoadShaderMaterial(
         std::string_view path, std::string *error) const {
     if (error) error->clear();

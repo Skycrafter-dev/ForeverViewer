@@ -499,6 +499,55 @@ int Renderer::UploadMaterialBitmap(MaterialUpload &materials, const sandbox::Phy
     return index;
 }
 
+bool Renderer::NativeBitmapIsDds(const sandbox::PhysicsSandboxMaterialBitmap &bitmap) {
+    const std::string &name = bitmap.replacementImage && !bitmap.replacementImage->archiveEntry.empty()
+            ? bitmap.replacementImage->archiveEntry
+            : bitmap.replacementImage ? bitmap.replacementImage->path : bitmap.imageSourcePath;
+    if (name.size() < 4u) return false;
+    std::string extension = name.substr(name.size() - 4u);
+    for (char &c : extension) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return extension == ".dds";
+}
+
+int Renderer::NativeRowsTexture(MaterialUpload &materials, const sandbox::PhysicsSandboxMaterialBitmap &bitmap) {
+    const std::uint32_t mipSkip = (bitmap.archivedFlags50 & 1u) != 0u ? options_.textureMipSkipCount : 0u;
+    const int legacy = UploadMaterialBitmap(materials, bitmap, true, mipSkip);
+    if (legacy < 0) return -1;
+    {
+        const auto &texture = textures_[static_cast<std::size_t>(legacy)];
+        if (texture.cube || texture.video) return -1;
+        if (texture.nativeDxtRows || !NativeBitmapIsDds(bitmap)) return legacy;
+    }
+    const auto format = gpu_->ImageOf(textures_[static_cast<std::size_t>(legacy)].name).Desc().format;
+    if (format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && format <= VK_FORMAT_BC7_SRGB_BLOCK) {
+        const int flipped = UploadMaterialBitmap(materials, bitmap, true, mipSkip, true);
+        return flipped >= 0 && textures_[static_cast<std::size_t>(flipped)].nativeDxtRows ? flipped : -1;
+    }
+    if (const auto found = materials.nativeRowsTextures.find(legacy); found != materials.nativeRowsTextures.end())
+        return found->second;
+    const int index = NativeRowsCopy(textures_[static_cast<std::size_t>(legacy)].name);
+    if (index >= 0) materials.nativeRowsTextures.emplace(legacy, index);
+    return index;
+}
+
+int Renderer::NativeRowsCopy(vk::TextureId texture) {
+    if (texture == 0u) return -1;
+    auto &source = gpu_->ImageOf(texture);
+    const auto format = source.Desc().format;
+    if (source.Desc().kind != vk::ImageKind::Tex2D ||
+            (format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && format <= VK_FORMAT_BC7_SRGB_BLOCK)) return -1;
+    Texture copy;
+    copy.name = gpu_->CreateTexture(source.Desc(), "native rows");
+    gpu_->Tex(copy.name).sampling = gpu_->Tex(texture).sampling;
+    gpu_->Tex(copy.name).baseLevel = gpu_->Tex(texture).baseLevel;
+    gpu_->Tex(copy.name).maxLevel = gpu_->Tex(texture).maxLevel;
+    gpu_->CopyReversedRows(source, gpu_->ImageOf(copy.name));
+    copy.nativeDxtRows = true;
+    const auto index = static_cast<int>(textures_.size());
+    textures_.push_back(std::move(copy));
+    return index;
+}
+
 int Renderer::UploadCubeBitmap(MaterialUpload &materials, const sandbox::PhysicsSandboxMaterialBitmap &bitmap) {
     if (bitmap.imageSourcePath.empty()) {
         return std::int32_t{-1};

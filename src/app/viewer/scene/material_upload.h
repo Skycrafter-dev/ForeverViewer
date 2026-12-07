@@ -44,6 +44,8 @@ struct MaterialUpload {
     std::shared_ptr<const CPlugFilePack> moodBitmapPack{};
     // The textures uploaded so far, by path and flags.
     std::unordered_map<std::string, std::int32_t> installedTextures{};
+    // Row-reversed copies of uploaded textures, by the original's index.
+    std::unordered_map<std::int32_t, std::int32_t> nativeRowsTextures{};
     // The material being uploaded: its output-alpha and shadow bitmaps.
     const forevervalidator::experimental::PhysicsSandboxMaterialBitmap *outputAlphaBitmap = nullptr;
     const forevervalidator::experimental::PhysicsSandboxMaterialBitmap *shadowBitmap = nullptr;

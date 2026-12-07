@@ -83,6 +83,12 @@ bool Renderer::BuildWorldVertexPrelight(
     }
     gpu_->DestroyBuffer(worldPacked_.positionBuffer);
     worldPacked_.positionBuffer = 0u;
+    gpu_->DestroyBuffer(worldPacked_.normalBuffer);
+    worldPacked_.normalBuffer = 0u;
+    if (!packedPositions.positions.empty() && packedPositions.normals.size() == packedPositions.positions.size())
+        worldPacked_.normalBuffer = gpu_->CreateBuffer(
+                packedPositions.normals.size() * sizeof(packedPositions.normals[0]),
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vk::MemoryUse::Device, packedPositions.normals.data());
     if (!packedPositions.positions.empty()) {
         worldPacked_.positionBuffer = gpu_->CreateBuffer(
                 packedPositions.positions.size() * sizeof(packedPositions.positions[0]),

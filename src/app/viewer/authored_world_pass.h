@@ -4,6 +4,7 @@
 #include "app/viewer/authored_shader_pipeline.h"
 #include "app/viewer/authored_shader_gpu.h"
 #include "app/viewer/native_world_resources.h"
+#include "app/viewer/native_world_shader_constants.h"
 #include "engine/core/func_shader.h"
 
 class CPlugBitmapAddress;
@@ -55,6 +56,13 @@ public:
     bool UpdateUvFunctions(std::uint32_t selectedAdapterTimeMs, std::string *error);
     bool LoadUvConstants(const NativeAuthoredValueRequest &request,
                          NativeAuthoredWords *destination, std::size_t count) const;
+    // Whether the layer a texture-coordinate builtin's usage names generates
+    // projected-cloud coordinates (generation 12).
+    bool ProjectsClouds(std::uint32_t usage) const;
+    // Any builtin from the draw's retained state, with this pass's layers
+    // (and, for a CPlugShaderGeneric, its material colours) added.
+    bool LoadConstants(const NativeAuthoredValueRequest &request, const NativeWorldShaderInputs &draw,
+                       NativeAuthoredWords *destination, std::size_t count) const;
     CPlugShader &Shader() const { return *shader_; }
     const CompiledAuthoredShaderPair &Shaders() const { return pipeline_->Shaders(); }
     // Snapshot of the actual selected/compiled pass, not a material-mode preset.

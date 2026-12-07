@@ -69,6 +69,8 @@ public:
     // Resolve the selected shader before the caller's parameter scope expires.
     Material LoadMaterial(std::string_view path, std::string *error = nullptr) const;
     Material LoadShaderMaterial(std::string_view path, std::string *error = nullptr) const;
+    // A material around a shader these resources made (a shadow variant).
+    Material WrapShader(CPlugShader &shader) const;
     // A program from generated source (the engine's fixed-function vertex
     // text, or the fixed-function pixel stages), compiled as the installed
     // programs are: same capabilities, native policy and system includes.

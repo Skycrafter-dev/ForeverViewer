@@ -942,6 +942,9 @@ public:
               Image &destination, std::int32_t dx0, std::int32_t dy0, std::int32_t dx1, std::int32_t dy1,
               VkFilter filter, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT);
     void Resolve(Image &source, Image &destination);
+    // Copies every level and layer of an uncompressed image into one of the
+    // same shape with the rows of each level reversed.
+    void CopyReversedRows(Image &source, Image &destination);
     // Reads texels back now (waits for the GPU): rows bottom-up, as GL.
     std::vector<std::byte> Read(Image &image, std::uint32_t level, std::uint32_t layer, std::int32_t x,
                                 std::int32_t y, std::uint32_t width, std::uint32_t height,

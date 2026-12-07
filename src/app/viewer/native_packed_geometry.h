@@ -13,6 +13,9 @@ namespace foreverviewer {
 struct NativePackedVisualPositions {
     static constexpr std::size_t Missing = std::numeric_limits<std::size_t>::max();
     std::vector<std::array<float, 3u>> positions;
+    // Each packed position's normal, rotated as the position (the packed
+    // visual and position paths only; the sprite centers have none).
+    std::vector<std::array<float, 3u>> normals;
     std::vector<std::size_t> instanceOffsets;
     std::vector<std::optional<NativeVisualTransform::Pose>> instanceFrames;
 };
@@ -78,6 +81,14 @@ inline NativePackedVisualPositions BuildNativePackedSpriteCenters(
     return result;
 }
 
+// A direction through a pose's basis (no translation).
+inline std::array<float, 3u> NativePackedRotate(const std::array<float, 3u> &direction,
+                                                const std::array<float, 12u> &matrix) {
+    std::array<float, 12u> rotation = matrix;
+    rotation[9] = rotation[10] = rotation[11] = 0.0f;
+    return NativeRenderTransformPoint(direction, rotation);
+}
+
 // Mode zero creates an identity TreePacked after SetMultAt has transformed
 // each source's positions on the CPU. Do not repeat that transform in the VS.
 inline NativePackedWorldPositions BuildNativePackedWorldPositions(
@@ -113,6 +124,8 @@ inline NativePackedWorldPositions BuildNativePackedWorldPositions(
             for (const auto &vertex : mesh.vertices) {
                 result.positions.push_back(NativeRenderTransformPoint(
                         {{vertex.position.x, vertex.position.y, vertex.position.z}}, matrix));
+                result.normals.push_back(NativePackedRotate(
+                        {{vertex.normal.x, vertex.normal.y, vertex.normal.z}}, matrix));
             }
         }
     }
@@ -148,6 +161,9 @@ inline NativePackedVisualPositions BuildNativePackedVisualPositions(
             for (const auto &vertex : scene.meshes[scene.instances[index].meshIndex].vertices) {
                 result.positions.push_back(NativeRenderTransformPoint(
                         {{vertex.position.x, vertex.position.y, vertex.position.z}},
+                        group.frame->sourceTransforms[member]));
+                result.normals.push_back(NativePackedRotate(
+                        {{vertex.normal.x, vertex.normal.y, vertex.normal.z}},
                         group.frame->sourceTransforms[member]));
             }
         }

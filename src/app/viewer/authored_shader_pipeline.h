@@ -31,6 +31,13 @@ struct AuthoredShaderAlphaTest {
     std::uint32_t compare = 8;
     std::uint32_t reference = 0;
     std::uint32_t precision = 0;
+    // D3D9's fixed-function fog after the pixel program: the colour blended
+    // toward fogColor by the vertex program's FOG output (0: all fog).
+    bool fog = false;
+    std::array<float, 3> fogColor{};
+    // The output alpha written as zero (an IsNight alpha-tested opaque draw
+    // leaves no lamp reflection mask).
+    bool zeroAlpha = false;
 };
 
 struct AuthoredShaderStageBindings {

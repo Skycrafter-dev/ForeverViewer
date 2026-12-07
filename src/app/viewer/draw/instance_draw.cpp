@@ -59,6 +59,7 @@
 #include "app/viewer/authored_tselfi.h"
 #include "app/viewer/authored_world_pass.h"
 #include "app/viewer/authored_fixed_pass.h"
+#include "app/viewer/scene_adapter_time.h"
 #endif
 
 #include <glm/gtc/type_ptr.hpp>
@@ -1946,7 +1947,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     const char *materialDebug = frame.diagnostics.materialDebug;
     setUniform1i(worldProgram_.materialDebugModeSlot, materialDebug != nullptr
             ? std::atoi(materialDebug) : 0);
-    setUniform1i(worldProgram_.receivesShadowsSlot,
+    const bool instanceReceivesShadows =
                 !captureLighting.shadows ||
                 !options_.worldShadowMapsEnabled || !mood_.directionalLightCastsShadows || lowSunWithoutWorldShadows_ ||
                         // Water takes no shadow, but SeaTransMultiYPC3 (rivers) does.
@@ -1955,7 +1956,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                                 instance.shadowReceiverGroupMask,
                                 scene_->materials[instance.materialIndex]
                                         .shaderShadowReceiverGroupMask)
-                        ? false : true);
+                        ? false : true;
+    setUniform1i(worldProgram_.receivesShadowsSlot, instanceReceivesShadows);
     units.Activate(0u);
     if (materialMode == 9) {
         units.Bind(false, sceneTextures_.skyColorTexture);
@@ -2396,10 +2398,12 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     // The IsNight moods' lamp reflections add by the scene's alpha, and the
     // game draws its alpha-tested opaque surfaces after them: here, drawn
     // before them, they leave no alpha (no reflection is added on them).
-    setUniform1i(worldProgram_.zeroOutputAlphaSlot,
-                 mood_.isNight && frame.pass.mainSceneColor && !transparent && alphaTest.compare != 6 &&
-                         !headlightPassActive_ && !debugInstance && !ds.BlendEnabled()
-                 ? 1 : 0);
+    const bool zeroOutputAlpha = mood_.isNight && frame.pass.mainSceneColor && !transparent && alphaTest.compare != 6 &&
+            !headlightPassActive_ && !debugInstance && !ds.BlendEnabled();
+    setUniform1i(worldProgram_.zeroOutputAlphaSlot, zeroOutputAlpha ? 1 : 0);
+    // D3D9 fog after the pixel stage, as world.frag applies it.
+    const bool nativeDrawFog = frame.fog.enabled && !frame.pass.vdepCapture && frame.fog.worldEnabled &&
+            NativeWorldShaderFogEnabled(projectionRequirements) && !instance.dynamicCloud;
     if (headlightPassActive_) {
         // The headlight pass adds its term to what the scene drew;
         // a translucent surface's, weighed by its output alpha.
@@ -2425,6 +2429,50 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             frame.pass.water.topOrigin);
     bool authoredDrawn = false;
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    // The retained state the game's programs read for this draw: poses,
+    // projection, eye, mood light, adapter time, fog and clouds.
+    const auto nativeDrawInputs = [&] {
+        NativeWorldShaderInputs inputs;
+        inputs.world = cloudWorld;
+        inputs.modelView = visualModelView;
+        std::copy(instanceNativeProjection.begin(), instanceNativeProjection.end(), inputs.projection.begin());
+        const glm::vec3 eye = frame.pass.water.cameraPosition != nullptr ? *frame.pass.water.cameraPosition
+                                                                        : frame.camera.position;
+        inputs.eye = {eye.x, eye.y, eye.z};
+        inputs.ambient = {mood_.ambientColor[0], mood_.ambientColor[1], mood_.ambientColor[2], 1.0f};
+        // The mood's directional light: its pose's Z axis is the direction
+        // the light travels (the opposite of the direction to the sun), X the
+        // horizontal (Z.z, 0, -Z.x) normalized, Y = Z x X (as the game's
+        // GbxVisualToLightDir0 rows).
+        NativeWorldShaderLight sun;
+        {
+            const glm::vec3 z = -glm::vec3(mood_.sunDirection[0], mood_.sunDirection[1], mood_.sunDirection[2]);
+            const float horizontal = std::sqrt(z.z * z.z + z.x * z.x);
+            const glm::vec3 x = horizontal > 0.0f ? glm::vec3(z.z, 0.0f, -z.x) / horizontal : glm::vec3(1, 0, 0);
+            const glm::vec3 y = glm::cross(z, x);
+            sun.world = {x.x, y.x, z.x, x.y, y.y, z.y, x.z, y.z, z.z, 0, 0, 0};
+        }
+        sun.rgb = {mood_.sunColor[0], mood_.sunColor[1], mood_.sunColor[2]};
+        sun.doubleSidedRgb = {mood_.doubleSidedLightColor[0], mood_.doubleSidedLightColor[1],
+                              mood_.doubleSidedLightColor[2]};
+        inputs.lights.push_back(sun);
+        // GPU_LoadCstFloats case 112: the viewport adapter time.
+        inputs.time = {NativeGpuTimeSeconds(frame.times.presentationAdapterTimeMs), 0.0f, 0.0f};
+        // Linear fog (D3DFOG_LINEAR) for a material that enables fog.
+        if (frame.fog.enabled && frame.fog.end > frame.fog.start &&
+                NativeWorldShaderFogEnabled(projectionRequirements)) {
+            inputs.fog.enabled = true;
+            inputs.fog.mode = 3u;
+            inputs.fog.end = frame.fog.end;
+            inputs.fog.inverseSpan = 1.0f / (frame.fog.end - frame.fog.start);
+        }
+        // GbxPrelight_ScaleTrans: the collection's prelight range.
+        const auto prelightScaleTrans = NativeVertexPrelightScaleTrans(scene_->collectionPrelightRange);
+        inputs.prelightScaleTranslation = {prelightScaleTrans[0], prelightScaleTrans[1]};
+        inputs.cloudsMin = {mood_.skyCloudsMin[0], mood_.skyCloudsMin[1], mood_.skyCloudsMin[2], 1.0f};
+        inputs.cloudsMax = {mood_.skyCloudsMax[0], mood_.skyCloudsMax[1], mood_.skyCloudsMax[2], 1.0f};
+        return inputs;
+    };
     // A fixed-function material with its generated programs and recorded
     // pixel stages.
     const auto &fixedPass = materials_.authoredFixed[instance.materialIndex];
@@ -2441,32 +2489,22 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             {EPlugVDcl_TexCoord1, EPlugVDclType_Float2, vertices, sizeof(GpuVertex), offsetof(GpuVertex, uv1)},
             {EPlugVDcl_TexCoord2, EPlugVDclType_Float2, vertices, sizeof(GpuVertex), offsetof(GpuVertex, uv2)}}};
         if (visualCoordinates == 2 || visualCoordinates == 3) {
+            // Packed visuals: positions and normals in the packed frame.
             streams[0].buffer = gpu_->Handle(worldPacked_.positionBuffer);
             streams[0].stride = 3 * sizeof(float);
             streams[0].offset = worldPacked_.positionOffsets[instanceIndex] * 3 * sizeof(float);
-        }
-        if (nativeUnitVectorCompression) {
+            if (worldPacked_.normalBuffer != 0u) {
+                streams[1].buffer = gpu_->Handle(worldPacked_.normalBuffer);
+                streams[1].stride = 3 * sizeof(float);
+                streams[1].offset = worldPacked_.positionOffsets[instanceIndex] * 3 * sizeof(float);
+            }
+        } else if (nativeUnitVectorCompression) {
             streams[1].type = EPlugVDclType_Dec3N;
             streams[1].buffer = gpu_->Handle(mesh.nativeUnitVectorBuffer);
             streams[1].stride = sizeof(GpuNativeUnitVectors);
             streams[1].offset = offsetof(GpuNativeUnitVectors, packed);
         }
-        NativeWorldShaderInputs inputs;
-        inputs.world = cloudWorld;
-        inputs.modelView = visualModelView;
-        std::copy(instanceNativeProjection.begin(), instanceNativeProjection.end(), inputs.projection.begin());
-        const glm::vec3 eye = frame.pass.water.cameraPosition != nullptr ? *frame.pass.water.cameraPosition
-                                                                        : frame.camera.position;
-        inputs.eye = {eye.x, eye.y, eye.z};
-        inputs.ambient = {mood_.ambientColor[0], mood_.ambientColor[1], mood_.ambientColor[2], 1.0f};
-        // The mood's directional light: its pose's Z axis is the direction
-        // the light travels (the opposite of the direction to the sun).
-        NativeWorldShaderLight sun;
-        sun.world = {1, 0, -mood_.sunDirection[0], 0, 1, -mood_.sunDirection[1], 0, 0, -mood_.sunDirection[2], 0, 0, 0};
-        sun.rgb = {mood_.sunColor[0], mood_.sunColor[1], mood_.sunColor[2]};
-        sun.doubleSidedRgb = {mood_.doubleSidedLightColor[0], mood_.doubleSidedLightColor[1],
-                              mood_.doubleSidedLightColor[2]};
-        inputs.lights.push_back(sun);
+        const NativeWorldShaderInputs inputs = nativeDrawInputs();
         AuthoredFixedPass::Draw draw;
         draw.inputs = &inputs;
         if (cloudUv) draw.cloudXy = *cloudUv;
@@ -2474,6 +2512,9 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         draw.indices = gpu_->Handle(mesh.indexBuffer); draw.count = mesh.indexCount;
         draw.alphaTest = {static_cast<std::uint32_t>(alphaTest.compare + 2),
                 static_cast<std::uint32_t>(std::lround(alphaTest.reference * 255.0f)), 0u};
+        draw.alphaTest.fog = nativeDrawFog;
+        draw.alphaTest.fogColor = frame.fog.packedColor;
+        draw.alphaTest.zeroAlpha = zeroOutputAlpha;
         draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
             if (request.definition != 0u || request.usage != 0u || count != 4u) return false;
             std::array<std::array<float, 4>, 4> rows;
@@ -2486,13 +2527,11 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         const auto &layers = materials_.authoredFixedLayers[instance.materialIndex];
         draw.texture = [&](const NativeAuthoredSampler &, std::uint32_t layer, CPlugBitmapAddress &)
                 -> std::optional<AuthoredShaderTextureBinding> {
-            if (layer >= layers.size() || layers[layer].texture < 0) return {};
-            return AuthoredShaderTextureBinding{0u, textures_[static_cast<std::size_t>(layers[layer].texture)].name,
-                    layers[layer].sampler};
+            if (layer >= layers.size() || layers[layer].texture == 0u) return {};
+            return AuthoredShaderTextureBinding{0u, layers[layer].texture, layers[layer].sampler};
         };
         draw.flippedRows = [&](std::uint32_t layer) {
-            return layer < layers.size() && layers[layer].texture >= 0 &&
-                    !textures_[static_cast<std::size_t>(layers[layer].texture)].nativeDxtRows;
+            return layer < layers.size() && layers[layer].flippedRows;
         };
         std::string diagnostic;
         units.Apply(ds, worldSamplerUnits_);
@@ -2503,31 +2542,74 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                     instanceIndex, instance.materialIndex, authoredDrawn, diagnostic.c_str());
     }
     const auto &retained = materials_.authoredWorld[instance.materialIndex];
-    if (!authoredDrawn && retained && frame.pass.mainSceneColor && nativeRaster && nativeDiffuseIndex >= 0 && !debugInstance && !frame.pass.water.fogPass && !headlightPassActive_ && !deferred_.prepassActive &&
+    const auto &retainedLayers = materials_.authoredWorldLayers[instance.materialIndex];
+    // Prelit programs read the generated vertex prelight as COLOR0.
+    const bool retainedPrelit = materials_.authoredWorldPrelit[instance.materialIndex];
+    const bool retainedPrelightReady = !retainedPrelit ||
+            (instanceIndex < geometry_.worldVertexPrelightOffsets.size() &&
+             geometry_.worldVertexPrelightOffsets[instanceIndex] != std::numeric_limits<std::size_t>::max());
+    if (!authoredDrawn && retained && frame.pass.mainSceneColor && nativeRaster && retainedPrelightReady &&
+            (nativeDiffuseIndex >= 0 || !retainedLayers.empty()) && !debugInstance && !frame.pass.water.fogPass && !headlightPassActive_ && !deferred_.prepassActive &&
             !sourceMesh.sprite && !instance.dynamicVehicle && !instance.dynamicCloud) {
         const VkBuffer vertices = gpu_->Handle(mesh.vertexBuffer);
-        std::array<AuthoredVertexStream, 4> streams{{
+        std::array<AuthoredVertexStream, 6> streams{{
             {EPlugVDcl_Position, EPlugVDclType_Float3, vertices, sizeof(GpuVertex), offsetof(GpuVertex, position)},
             {EPlugVDcl_Normal, EPlugVDclType_Float3, vertices, sizeof(GpuVertex), offsetof(GpuVertex, normal)},
             {EPlugVDcl_Color0, mesh.packedColor ? EPlugVDclType_ColorD3D : EPlugVDclType_Float4,
                     vertices, sizeof(GpuVertex), offsetof(GpuVertex, color)},
-            {EPlugVDcl_TexCoord0, EPlugVDclType_Float2, vertices, sizeof(GpuVertex), offsetof(GpuVertex, uv)}}};
+            {EPlugVDcl_TexCoord0, EPlugVDclType_Float2, vertices, sizeof(GpuVertex), offsetof(GpuVertex, uv)},
+            {EPlugVDcl_TexCoord1, EPlugVDclType_Float2, vertices, sizeof(GpuVertex), offsetof(GpuVertex, uv1)},
+            {EPlugVDcl_TexCoord2, EPlugVDclType_Float2, vertices, sizeof(GpuVertex), offsetof(GpuVertex, uv2)}}};
         if (visualCoordinates == 2 || visualCoordinates == 3) {
+            // Packed visuals: positions and normals in the packed frame.
             streams[0].buffer = gpu_->Handle(worldPacked_.positionBuffer);
             streams[0].stride = 3 * sizeof(float);
             streams[0].offset = worldPacked_.positionOffsets[instanceIndex] * 3 * sizeof(float);
-        }
-        if (nativeUnitVectorCompression) {
+            if (worldPacked_.normalBuffer != 0u) {
+                streams[1].buffer = gpu_->Handle(worldPacked_.normalBuffer);
+                streams[1].stride = 3 * sizeof(float);
+                streams[1].offset = worldPacked_.positionOffsets[instanceIndex] * 3 * sizeof(float);
+            }
+        } else if (nativeUnitVectorCompression) {
             streams[1].type = EPlugVDclType_Dec3N;
             streams[1].buffer = gpu_->Handle(mesh.nativeUnitVectorBuffer);
             streams[1].stride = sizeof(GpuNativeUnitVectors);
             streams[1].offset = offsetof(GpuNativeUnitVectors, packed);
         }
+        std::array<AuthoredVertexStream, 7> allStreams{};
+        std::copy(streams.begin(), streams.end(), allStreams.begin());
+        std::size_t streamCount = streams.size();
+        if (retainedPrelit) {
+            allStreams[2] = {EPlugVDcl_Color0, EPlugVDclType_ColorD3D, gpu_->Handle(geometry_.worldVertexPrelightBuffer),
+                             4u, geometry_.worldVertexPrelightOffsets[instanceIndex]};
+            allStreams[streamCount++] = {EPlugVDcl_Color1, mesh.packedColor ? EPlugVDclType_ColorD3D : EPlugVDclType_Float4,
+                                         vertices, sizeof(GpuVertex), offsetof(GpuVertex, color)};
+        }
+        // Materials with bound layers take every builtin from the draw's state.
+        const bool genericBindings = !retainedLayers.empty();
+        // A shadow receiver draws the shader's receiver variant, which reads
+        // the deferred shadow mask (CWorldShaderShadowCache context 3).
+        const auto &shadowVariant = materials_.authoredWorldShadow[instance.materialIndex];
+        const bool receiverVariant = genericBindings && shadowVariant && instanceReceivesShadows && deferred_.maskReady &&
+                deferred_.shadowTextures[0] != 0u;
+        const std::shared_ptr<AuthoredWorldPass> &activePass = receiverVariant ? shadowVariant : retained;
+        NativeWorldShaderInputs inputs = genericBindings ? nativeDrawInputs() : NativeWorldShaderInputs{};
+        if (receiverVariant) {
+            const auto &mask = gpu_->ImageOf(deferred_.shadowTextures[0]);
+            inputs.shadows[0] = NativeWorldShaderInputs::Shadow{0x8000u, {}};
+            inputs.keeperFlags |= 0x400000u;
+            inputs.renderTargetSize = std::array<std::uint32_t, 2>{mask.Width(), mask.Height()};
+        }
         AuthoredWorldPass::Draw draw;
-        draw.streams = streams.data(); draw.streamCount = streams.size();
+        draw.streams = allStreams.data(); draw.streamCount = streamCount;
         draw.indices = gpu_->Handle(mesh.indexBuffer); draw.count = mesh.indexCount;
         draw.alphaTest = {static_cast<std::uint32_t>(alphaTest.compare + 2),
                 static_cast<std::uint32_t>(std::lround(alphaTest.reference * 255.0f)), 0u};
+        if (genericBindings) {
+            draw.alphaTest.fog = nativeDrawFog;
+            draw.alphaTest.fogColor = frame.fog.packedColor;
+            draw.alphaTest.zeroAlpha = zeroOutputAlpha;
+        }
         draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
             if (request.definition == 0u && request.usage == 0u && count == 4u) {
                 std::array<std::array<float, 4>, 4> rows;
@@ -2537,16 +2619,36 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 std::memcpy(words, rows.data(), sizeof rows);
                 return true;
             }
-            if (request.definition == 152u && request.usage == 1u && count == 2u && cloudUv) {
+            if (request.definition == 152u && count == 2u && cloudUv &&
+                    (genericBindings ? activePass->ProjectsClouds(request.usage) : request.usage == 1u)) {
                 const auto rows = NativeProjectedCloudUvRows(cloudWorld, *cloudUv);
                 std::memcpy(words, rows.data(), sizeof rows);
                 return true;
             }
-            return retained->LoadUvConstants(request, words, count);
+            return genericBindings ? activePass->LoadConstants(request, inputs, words, count)
+                                   : activePass->LoadUvConstants(request, words, count);
         };
         const std::optional<vk::SamplerDesc> diffuseSampler = units.Sampler(0);
-        draw.texture = [&](const NativeAuthoredSampler &sampler, CPlugBitmapAddress &)
+        draw.texture = [&](const NativeAuthoredSampler &sampler, CPlugBitmapAddress &address)
                 -> std::optional<AuthoredShaderTextureBinding> {
+            if (genericBindings) {
+                if (sampler.name == "GbxShadow0")
+                    return receiverVariant ? std::optional<AuthoredShaderTextureBinding>(AuthoredShaderTextureBinding{
+                                    0u, deferred_.shadowTextures[0], gpu_->Sampling(deferred_.shadowTextures[0])})
+                            : std::nullopt;
+                if (sampler.name == "Clouds")
+                    return cloudUv && sceneTextures_.nativeCloudTexture != 0u
+                            ? std::optional<AuthoredShaderTextureBinding>(AuthoredShaderTextureBinding{
+                                      0u, sceneTextures_.nativeCloudTexture, std::nullopt})
+                            : std::nullopt;
+                auto &shader = activePass->Shader();
+                for (u32 layer = 0; layer < retainedLayers.size(); ++layer) {
+                    if (shader.GetBitmapAdrToRenderFromId(layer) != &address) continue;
+                    if (retainedLayers[layer].texture == 0u) return {};
+                    return AuthoredShaderTextureBinding{0u, retainedLayers[layer].texture, retainedLayers[layer].sampler};
+                }
+                return {};
+            }
             if (sampler.dimension != 1u) return {};
             if (sampler.name == "Diffuse") return AuthoredShaderTextureBinding{0u,
                     textures_[static_cast<std::size_t>(nativeDiffuseIndex)].name,
@@ -2559,8 +2661,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         };
         std::string diagnostic;
         units.Apply(ds, worldSamplerUnits_);
-        authoredDrawn = retained->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, &diagnostic) &&
-                retained->DrawElements(draw, &diagnostic);
+        authoredDrawn = activePass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, &diagnostic) &&
+                activePass->DrawElements(draw, &diagnostic);
         if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
             std::fprintf(stderr, "authored-world-draw instance=%zu material=%u drawn=%d diagnostic=%s\n",
                     instanceIndex, instance.materialIndex, authoredDrawn, diagnostic.c_str());
