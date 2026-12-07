@@ -1,0 +1,18 @@
+<!doctype html><meta charset="utf-8"><title>pack kept caches</title>
+<script type="module">
+// PUTs the GPU caches this profile kept (OPFS viewer-cache/<?build>) to ?put
+// as caches.bin: run after visits that opened the maps to seed.
+import { packCaches } from "./viewer.js";
+const params = new URLSearchParams(location.search);
+const root = await navigator.storage.getDirectory();
+const folder = await (await root.getDirectoryHandle("viewer-cache")).getDirectoryHandle(params.get("build") || "local");
+const files = [];
+for await (const [name, handle] of folder.entries()) {
+  // Shaders only: light maps are the game's lighting of a map, never shipped.
+  if (handle.kind !== "file" || name.endsWith(".fvlm")) continue;
+  files.push([name.replaceAll("~", "/"), new Uint8Array(await (await handle.getFile()).arrayBuffer())]);
+}
+const packed = packCaches(files);
+const response = await fetch(params.get("put") || "/caches.bin", { method: "PUT", body: packed });
+console.log("SEED RESULT " + response.status + " " + packed.length + " " + files.map(([n, d]) => n + "=" + d.length).join(" "));
+</script>

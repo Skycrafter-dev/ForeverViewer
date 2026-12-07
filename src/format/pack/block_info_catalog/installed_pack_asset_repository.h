@@ -31,6 +31,12 @@ public:
                    std::size_t pakByteCount,
                    const InstalledPackKeyCatalog &keyCatalog,
                    const char *packName);
+    // Reads the pack bytes in place; `owner` keeps them alive.
+    bool Configure(std::shared_ptr<const void> owner,
+                   const std::byte *pakBytes,
+                   std::size_t pakByteCount,
+                   const InstalledPackKeyCatalog &keyCatalog,
+                   const char *packName);
     void Clear();
     bool IsConfigured() const;
 

@@ -1,0 +1,43 @@
+<!doctype html><meta charset="utf-8"><title>viewer test</title>
+<style>body{margin:0;background:#111;color:#ddd;font:14px sans-serif} canvas{width:1280px;height:720px;display:block}</style>
+<canvas id="view"></canvas><div id="status">starting</div>
+<script type="module">
+globalThis.fvwDebugCaches = true;
+import { startViewer } from "./viewer.js";
+import { HttpStore } from "./store.js";
+const status = document.getElementById("status");
+const params = new URLSearchParams(location.search);
+const store = await HttpStore.open("", params.get("files") || "files.json");
+let last = null;
+const viewer = await startViewer({
+  canvas: document.getElementById("view"), store,
+  env: params.get("env") ? Object.fromEntries(params.get("env").split(",").map((kv) => [kv.split("=")[0], kv.split("=")[1] || "1"])) : {},
+  onEvent: (e) => {
+    if (e.type !== "frame") console.log("EVENT " + JSON.stringify(e));
+    if (e.type === "frame") last = e;
+    if (e.type === "skipped") console.log("SKIPPED " + e.count);
+    if (e.type === "error") console.log("RESULT fail " + e.message + " " + (e.detail || ""));
+    if (e.type === "loaded") { viewer.camera(Number(params.get("camera") || 1)); viewer.play(true); }
+  },
+});
+const replay = new Uint8Array(await (await fetch(params.get("replay") || "replay.Replay.Gbx")).arrayBuffer());
+const others = [];
+for (const name of (params.get("others") || "").split(",").filter(Boolean)) {
+  others.push(new Uint8Array(await (await fetch(name)).arrayBuffer()));
+}
+viewer.open(replay, { others });
+setInterval(() => console.log("HEAP " + (viewer.heapBytes() / 1048576).toFixed(0) + " MB used " + viewer.heapInUse().toFixed(0) + " MB host " + viewer.hostMemory().map((v) => v.toFixed(0)).join("/") + " MB" + (performance.memory ? " js " + (performance.memory.usedJSHeapSize / 1048576).toFixed(0) + " MB" : "")), 2000);
+const until = Number(params.get("ms") || 4000);
+const check = setInterval(() => {
+  if (last && last.ms >= until) {
+    clearInterval(check);
+    viewer.play(false);
+    // The same moment every run (for image comparisons).
+    viewer.seek(until);
+    setTimeout(async () => {
+      for (const [name, size] of await viewer.kept()) console.log("KEPT " + name + " " + size);
+      console.log("RESULT ok " + JSON.stringify(last));
+    }, 1500);
+  }
+}, 50);
+</script>

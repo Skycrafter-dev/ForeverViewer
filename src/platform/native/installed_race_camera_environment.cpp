@@ -38,9 +38,11 @@ ValidationError CameraEnvironmentError(
 }
 
 Result<AssetBytes> ReadPackAsset(const AssetProvider &packs,
-                                 const std::string &identifier) {
+                                 const std::string &identifier,
+                                 SharedAssetBytes *shared = nullptr) {
     AssetRequest request;
     request.logicalIdentifier = identifier;
+    request.shared = shared;
     if (!packs) {
         return Result<AssetBytes>::Failure(CameraEnvironmentError(
                 ValidationErrorCode::InvalidArgument,
@@ -170,20 +172,24 @@ Result<camera::RaceCameraEnvironment> LoadRaceCameraEnvironment(
                     std::move(packlist).Error());
         }
         const std::string packIdentifier = packName + ".pak";
-        Result<AssetBytes> pak = ReadPackAsset(packs, packIdentifier);
+        SharedAssetBytes shared;
+        Result<AssetBytes> pak = ReadPackAsset(packs, packIdentifier, &shared);
         if (!pak) {
             return Result<camera::RaceCameraEnvironment>::Failure(
                     std::move(pak).Error());
         }
 
         AssetBytes packlistBytes = std::move(packlist).Value();
-        AssetBytes pakBytes = std::move(pak).Value();
+        if (shared.owner == nullptr) {
+            auto own = std::make_shared<AssetBytes>(std::move(pak).Value());
+            shared = {own, own->data(), own->size()};
+        }
         InstalledPackKeyCatalog keys;
         CPlugFilePack pack;
         if (!keys.LoadFromMemory(
                     packlistBytes.data(), packlistBytes.size(), "") ||
-            !pack.OpenFromMemory(
-                    pakBytes.data(), pakBytes.size(), keys,
+            !pack.OpenShared(
+                    shared.owner, shared.data, shared.size, keys,
                     packName.c_str())) {
             return Result<camera::RaceCameraEnvironment>::Failure(
                     CameraEnvironmentError(

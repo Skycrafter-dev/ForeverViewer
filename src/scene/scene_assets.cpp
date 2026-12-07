@@ -47,8 +47,9 @@ Result<AssetBytes> LoadRequiredAsset(
         ValidationState &context,
         const char *identifier,
         ValidationFailureReason missingReason,
-        const ReplayIdentity &identity) {
-    const AssetRequest request{identifier};
+        const ReplayIdentity &identity,
+        SharedAssetBytes *shared = nullptr) {
+    const AssetRequest request{identifier, shared};
     Result<AssetBytes> loaded = [&]() -> Result<AssetBytes> {
         try {
             return context.provider(request);
@@ -88,6 +89,10 @@ Result<AssetBytes> LoadRequiredAsset(
         return Result<AssetBytes>::Failure(std::move(error));
     }
     AssetBytes bytes = std::move(loaded).Value();
+    if (shared != nullptr && shared->owner != nullptr && shared->size != 0u) {
+        return Result<AssetBytes>::Success(std::move(bytes));
+    }
+    if (shared != nullptr) *shared = {};
     if (bytes.empty()) {
         ValidationError error = MakeError(
                 ValidationErrorCategory::Asset,
@@ -183,22 +188,30 @@ Result<CachedInstalledPack *> PrepareInstalledPack(
     try {
         const std::string packNameText(packName);
         const std::string identifier = packNameText + ".pak";
+        SharedAssetBytes shared;
         Result<AssetBytes> loaded = LoadRequiredAsset(
                 context,
                 identifier.c_str(),
                 MissingPackReason(packName),
-                identity);
+                identity,
+                &shared);
         if (!loaded) {
             return Result<CachedInstalledPack *>::Failure(
                     std::move(loaded).Error());
         }
         auto cached = std::make_unique<CachedInstalledPack>();
         cached->packName = packNameText;
-        cached->bytes = std::move(loaded).Value();
+        if (shared.owner != nullptr) {
+            cached->bytes = std::move(shared);
+        } else {
+            auto own = std::make_shared<AssetBytes>(std::move(loaded).Value());
+            cached->bytes = {own, own->data(), own->size()};
+        }
         CPlugFilePack probe;
-        if (!probe.OpenFromMemory(
-                    cached->bytes.data(),
-                    cached->bytes.size(),
+        if (!probe.OpenShared(
+                    cached->bytes.owner,
+                    cached->bytes.data,
+                    cached->bytes.size,
                     *keyResult.Value(),
                     cached->packName.c_str())) {
             ValidationError error = MakeError(
@@ -244,8 +257,9 @@ Result<CachedPackAssets *> PreparePackAssets(
         auto cached = std::make_unique<CachedPackAssets>();
         cached->packName = pack.packName;
         cached->repository = OpenReplayAssetRepository(
-                pack.bytes.data(),
-                pack.bytes.size(),
+                pack.bytes.owner,
+                pack.bytes.data,
+                pack.bytes.size,
                 *context.packKeys,
                 pack.packName.c_str());
         if (!cached->repository) {
@@ -294,9 +308,10 @@ Result<CachedVehicleAssets *> PrepareVehicleAssets(
     try {
         CachedInstalledPack &installed = *packResult.Value();
         CPlugFilePack pack;
-        if (!pack.OpenFromMemory(
-                    installed.bytes.data(),
-                    installed.bytes.size(),
+        if (!pack.OpenShared(
+                    installed.bytes.owner,
+                    installed.bytes.data,
+                    installed.bytes.size,
                     *context.packKeys,
                     installed.packName.c_str())) {
             ValidationError error = MakeError(

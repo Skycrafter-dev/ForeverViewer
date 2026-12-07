@@ -16,8 +16,15 @@ namespace foreverviewer::vk {
 namespace {
 
 // A frame's data ring grows by blocks of this size (more for larger
-// allocations).
-constexpr VkDeviceSize RingBlockBytes = 64ull << 20u;
+// allocations); FOREVERVIEWER_RING_MB=N: N MB.
+VkDeviceSize RingBlockBytes() {
+    static const VkDeviceSize bytes = [] {
+        const char *value = std::getenv("FOREVERVIEWER_RING_MB");
+        const long megabytes = value != nullptr ? std::atol(value) : 0;
+        return static_cast<VkDeviceSize>(megabytes > 0 ? megabytes : 64) << 20u;
+    }();
+    return bytes;
+}
 // A recorder's chunks of the ring start small (a frame has many short
 // segments) and double as it keeps drawing.
 constexpr VkDeviceSize FirstRingChunk = 16u << 10u;
@@ -92,8 +99,8 @@ std::unique_ptr<Ring::Block> Ring::MakeBlock(VkDeviceSize capacity) {
     return block;
 }
 
-Arena::Arena(Context &context, VkDeviceSize capacity, bool device)
-    : context_(context), capacity_(capacity), device_(device) {
+Arena::Arena(Context &context, VkDeviceSize capacity, bool device, bool recordOnly)
+    : context_(context), capacity_(capacity), device_(device), recordOnly_(recordOnly && !device) {
     Device &owner = context.GetDevice();
     buffer_ = std::make_unique<Buffer>(
             context.Memory(), capacity + context.MaxConstantBytes(),
@@ -101,7 +108,7 @@ Arena::Arena(Context &context, VkDeviceSize capacity, bool device)
                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                     VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | (device ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0u) |
                     (owner.Capabilities().bufferDeviceAddress ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u),
-            device ? MemoryUse::Device : MemoryUse::Upload);
+            device || recordOnly_ ? MemoryUse::Device : MemoryUse::Upload);
     if (device) {
         const std::size_t bytes = static_cast<std::size_t>(capacity + context.MaxConstantBytes());
         copy_ = std::make_unique<std::byte[]>(bytes);
@@ -154,6 +161,11 @@ void Arena::FinishStaging(Arena *copy) {
         return;
     }
     if (!staged_) return;
+    if (recordOnly_) {
+        // (Its bytes stay in the staging memory, which is its data.)
+        if (copy != nullptr) copy->CopyFrom(*this);
+        return;
+    }
     std::memcpy(Data(), staging_.data(), static_cast<std::size_t>(used_));
     if (copy != nullptr) {
         if (used_ > copy->capacity_) throw std::logic_error("Arena::FinishStaging into a smaller arena");
@@ -164,6 +176,15 @@ void Arena::FinishStaging(Arena *copy) {
     staging_.clear();
     staging_.shrink_to_fit();
     staged_ = false;
+}
+
+void Arena::CopyFrom(const Arena &from) {
+    if (from.used_ > capacity_) throw std::logic_error("Arena::CopyFrom into a smaller arena");
+    const std::byte *source = from.staged_ ? from.staging_.data() : from.Data();
+    std::memcpy(Data(), source, static_cast<std::size_t>(from.used_));
+    used_ = from.used_;
+    full_ = from.full_;
+    Touch(0u, used_);
 }
 
 void Arena::TakeWritten(std::vector<std::pair<VkDeviceSize, VkDeviceSize>> &out) {
@@ -355,7 +376,9 @@ void Recorder::Replay(const CommandLog &log, std::size_t first, std::size_t last
 }
 
 void Recorder::Replay(const CommandLog &log, std::size_t first, std::size_t last, const std::uint32_t *counts,
-                      VkBuffer countBuffer, const VkDeviceSize *countOffsets) {
+                      VkBuffer countBuffer, const VkDeviceSize *countOffsets, const ArenaRemap *remap) {
+    const ArenaRemap none;
+    const ArenaRemap &map = remap != nullptr ? *remap : none;
     const CommandLog::State *applied = nullptr;
     for (std::size_t index = first; index < last; ++index) {
         const std::uint32_t count = counts[index - first];
@@ -366,8 +389,9 @@ void Recorder::Replay(const CommandLog &log, std::size_t first, std::size_t last
             applied = &state;
             if (state.pipeline != VK_NULL_HANDLE) BindPipeline(state.pipeline);
             if (state.constantsSet != VK_NULL_HANDLE) {
-                BindConstants({VK_NULL_HANDLE, state.constantsOffset, nullptr, state.constantsSet},
-                              {VK_NULL_HANDLE, state.largeOffset, nullptr, state.constantsSet});
+                const VkDescriptorSet set = map.Set(state.constantsSet);
+                BindConstants({VK_NULL_HANDLE, state.constantsOffset, nullptr, set},
+                              {VK_NULL_HANDLE, state.largeOffset, nullptr, set});
             }
             for (std::uint64_t words = state.pushedWords; words != 0u;) {
                 const auto start = static_cast<std::uint32_t>(__builtin_ctzll(words));
@@ -383,7 +407,8 @@ void Recorder::Replay(const CommandLog &log, std::size_t first, std::size_t last
                 std::uint32_t count = 0u;
                 for (std::uint32_t binding = 0u; binding < StorageBufferBindings; ++binding) {
                     if ((state.storageBindings >> binding & 1u) == 0u) continue;
-                    const VkDescriptorBufferInfo &info = state.storage[binding];
+                    VkDescriptorBufferInfo info = state.storage[binding];
+                    info.buffer = map.Buffer(info.buffer);
                     const VkDescriptorBufferInfo &pushed = pushedStorage_[binding];
                     if ((pushedStorageBindings_ >> binding & 1u) != 0u && pushed.buffer == info.buffer &&
                         pushed.offset == info.offset && pushed.range == info.range) {
@@ -394,8 +419,14 @@ void Recorder::Replay(const CommandLog &log, std::size_t first, std::size_t last
                 }
                 StorageBuffers(count, bindings.data(), infos.data());
             }
-            VertexBuffers(MaxVertexBindings, state.vertexBuffers.data(), state.vertexOffsets.data());
-            if (state.indexBuffer != VK_NULL_HANDLE) IndexBuffer(state.indexBuffer, state.indexOffset, state.indexType);
+            if (remap != nullptr) {
+                std::array<VkBuffer, MaxVertexBindings> buffers = state.vertexBuffers;
+                for (VkBuffer &buffer : buffers) buffer = map.Buffer(buffer);
+                VertexBuffers(MaxVertexBindings, buffers.data(), state.vertexOffsets.data());
+            } else {
+                VertexBuffers(MaxVertexBindings, state.vertexBuffers.data(), state.vertexOffsets.data());
+            }
+            if (state.indexBuffer != VK_NULL_HANDLE) IndexBuffer(map.Buffer(state.indexBuffer), state.indexOffset, state.indexType);
             if (state.viewport.width != 0.0f) {
                 Viewport(state.viewport.x, state.viewport.y, state.viewport.width, state.viewport.height,
                          state.viewport.minDepth, state.viewport.maxDepth);
@@ -421,17 +452,18 @@ void Recorder::Replay(const CommandLog &log, std::size_t first, std::size_t last
         case CommandLog::Kind::DrawIndexed: DrawIndexed(draw.a, draw.b, draw.c, draw.d, draw.e); break;
         case CommandLog::Kind::Indirect:
             if (countBuffer != VK_NULL_HANDLE) {
-                DrawIndirectCount(draw.buffer, draw.offset, countBuffer, countOffsets[index - first], count, draw.b);
+                DrawIndirectCount(map.Buffer(draw.buffer), draw.offset, countBuffer, countOffsets[index - first], count,
+                                  draw.b);
             } else {
-                DrawIndirect(draw.buffer, draw.offset, count, draw.b);
+                DrawIndirect(map.Buffer(draw.buffer), draw.offset, count, draw.b);
             }
             break;
         case CommandLog::Kind::IndexedIndirect:
             if (countBuffer != VK_NULL_HANDLE) {
-                DrawIndexedIndirectCount(draw.buffer, draw.offset, countBuffer, countOffsets[index - first], count,
-                                         draw.b);
+                DrawIndexedIndirectCount(map.Buffer(draw.buffer), draw.offset, countBuffer, countOffsets[index - first],
+                                         count, draw.b);
             } else {
-                DrawIndexedIndirect(draw.buffer, draw.offset, count, draw.b);
+                DrawIndexedIndirect(map.Buffer(draw.buffer), draw.offset, count, draw.b);
             }
             break;
         }
@@ -922,7 +954,7 @@ Frame::Frame(Context &context, std::uint32_t threads) : context_(context) {
     for (auto &threadPool : pools_) {
         Check(vkCreateCommandPool(device.Handle(), &pool, nullptr, &threadPool.pool), "Create recording pool");
     }
-    ring_ = std::make_unique<Ring>(context, RingBlockBytes);
+    ring_ = std::make_unique<Ring>(context, RingBlockBytes());
 
     VkQueryPoolCreateInfo queries{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     queries.queryType = VK_QUERY_TYPE_OCCLUSION;
@@ -1885,6 +1917,24 @@ void Context::KickIfDue() {
 }
 
 std::optional<std::uint64_t> Context::OcclusionResult(std::uint64_t number, std::uint32_t query, bool wait) {
+    return ReadOcclusion(number, query, wait, true);
+}
+
+std::vector<std::optional<std::uint64_t>> Context::OcclusionResults(std::uint64_t number,
+                                                                    const std::vector<std::uint32_t> &queries,
+                                                                    bool wait) {
+    std::vector<std::optional<std::uint64_t>> out;
+    out.reserve(queries.size());
+    // The first read flushes the recording frame; the part that holds the
+    // others ran with it.
+    for (std::size_t index = 0u; index < queries.size(); ++index) {
+        out.push_back(ReadOcclusion(number, queries[index], wait, index == 0u));
+    }
+    return out;
+}
+
+std::optional<std::uint64_t> Context::ReadOcclusion(std::uint64_t number, std::uint32_t query, bool wait,
+                                                    bool flush) {
     for (const auto &[retired, results] : occlusionHistory_) {
         if (retired == number) return query < results.size() ? results[query] : 0u;
     }
@@ -1892,7 +1942,7 @@ std::optional<std::uint64_t> Context::OcclusionResult(std::uint64_t number, std:
         if (!frame || frame->number_ != number) continue;
         if (frame.get() == current_) {
             if (!wait) return std::nullopt;
-            Flush();
+            if (flush) Flush();
         } else if (!frame->submitted_) {
             break;
         }

@@ -92,6 +92,18 @@ public:
             bool failed = false;
         } sink{bytes};
         const std::string name(path);
+        // The file's size first: its bytes then go in one allocation, even
+        // when the host hands them over in pieces.
+        if (provider_.stat != nullptr) {
+            fvr_file_info info{};
+            info.size = sizeof info;
+            if (provider_.stat(provider_.user, static_cast<std::uint32_t>(area), name.c_str(), &info) != 0) {
+                try {
+                    bytes->reserve(static_cast<std::size_t>(info.byte_count));
+                } catch (...) {
+                }
+            }
+        }
         const bool found = provider_.read(provider_.user, static_cast<std::uint32_t>(area), name.c_str(), &sink,
                                           [](void *user, const void *data, std::size_t count) {
                                               auto &out = *static_cast<Sink *>(user);
@@ -506,6 +518,14 @@ FVR_API fvr_result fvr_context_wait_idle(fvr_context context) {
     if (context == nullptr) return Fail(FVR_ERROR_INVALID_ARGUMENT, "wait_idle: null context");
     return Guard([&]() -> fvr_result {
         context->vulkan->Drain();
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_context_save_caches(fvr_context context) {
+    if (context == nullptr) return Fail(FVR_ERROR_INVALID_ARGUMENT, "save_caches: null context");
+    return Guard([&]() -> fvr_result {
+        context->vulkan->SaveCaches();
         return Ok();
     });
 }

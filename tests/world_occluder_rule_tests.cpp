@@ -33,17 +33,18 @@ int main() {
     }
     // Each with the condition the rule relies on, and gated by uNoDiscard.
     const std::vector<std::string> expected = {
-            "if (uNoDiscard == 0) discard;",                                              // uDebugInstance
-            "if ((result.a <= 0.0) && uNoDiscard == 0) discard;",                         // mode 22
-            "if ((skirt.a < (127.0 / 255.0)) && uNoDiscard == 0) discard;",               // mode 23
-            "if ((!alphaComparePasses(diffuse.a)) && uNoDiscard == 0) discard;",          // alpha test
-            "if ((!alphaComparePasses(diffuse.a)) && uNoDiscard == 0) discard;",          // alpha test
-            "if ((!alphaComparePasses(outputAlpha)) && uNoDiscard == 0) discard;",        // alpha test
-            "if ((uMaterialMode == 36 && !worldAlphaPasses) && uNoDiscard == 0) discard;", // alpha test
-            "if ((uMaterialMode == 5 && !worldAlphaPasses) && uNoDiscard == 0) discard;",  // alpha test
-            "if ((!alphaComparePasses(diffuse.a)) && uNoDiscard == 0) discard;",          // alpha test
-            "if (uNoDiscard == 0) discard;",                                              // alpha test or uSprite
-            "texture(uTexture, vWaterFogAlphaUv).a < 0.5) && uNoDiscard == 0) discard;",  // uWaterFogPass
+            "if (uNoDiscard == 0) discard;",                                                         // uDebugInstance
+            "if ((result.a <= 0.0) && uNoDiscard == 0) discard;",                                    // mode 22
+            "if ((skirt.a <= 0.0) && uNoDiscard == 0) discard;",                                     // mode 23
+            "if (uMaterialMode == 15 && !alphaComparePasses(diffuse.a) && uNoDiscard == 0) discard;", // alpha test
+            "if ((!alphaComparePasses(diffuse.a)) && uNoDiscard == 0) discard;",                     // alpha test
+            "if ((!alphaComparePasses(diffuse.a)) && uNoDiscard == 0) discard;",                     // alpha test
+            "if ((!alphaComparePasses(outputAlpha)) && uNoDiscard == 0) discard;",                   // alpha test
+            "if ((uMaterialMode == 36 && !worldAlphaPasses) && uNoDiscard == 0) discard;",           // alpha test
+            "if ((uMaterialMode == 5 && !worldAlphaPasses) && uNoDiscard == 0) discard;",            // alpha test
+            "if ((!alphaComparePasses(diffuse.a)) && uNoDiscard == 0) discard;",                     // alpha test
+            "if (uNoDiscard == 0) discard;",                                                         // alpha test or uSprite
+            "texture(uTexture, vWaterFogAlphaUv).a < 0.5) && uNoDiscard == 0) discard;",             // uWaterFogPass
     };
     int failures = 0;
     if (discards != expected) {

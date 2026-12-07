@@ -6,6 +6,12 @@
 // table and clears it. Without the variable every call is one test of a
 // cached flag.
 
+#if defined(__EMSCRIPTEN__) || defined(__linux__)
+#include <malloc.h>
+#endif
+#include <cstdio>
+#include <cstdlib>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -88,10 +94,24 @@ private:
 
 // Consecutive phases of one function: Next(name) ends the phase that began
 // at the previous mark (or construction) under `prefix/name`.
+// The last load mark passed (memory diagnostics).
+inline std::atomic<const char *> &LastLoadMark() {
+    static std::atomic<const char *> mark{""};
+    return mark;
+}
+
 class LoadMarks {
 public:
     explicit LoadMarks(const char *prefix) : prefix_(prefix), start_(LoadProfile::Clock::now()) {}
     void Next(const char *name) {
+        static const bool memory = std::getenv("FVW_MEMORY_LOG") != nullptr;
+#if defined(__EMSCRIPTEN__) || defined(__linux__)
+        if (memory) {
+            std::fprintf(stderr, "MARK %s/%s in use %.0f MB\n", prefix_, name,
+                         static_cast<double>(mallinfo().uordblks) / 1048576.0);
+            LastLoadMark().store(name);
+        }
+#endif
         if (!LoadProfile::Enabled()) return;
         const auto now = LoadProfile::Clock::now();
         LoadProfile::Add(std::string(prefix_) + "/" + name,

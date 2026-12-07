@@ -848,6 +848,9 @@ private:
     bool LoadSceneEnvironmentAndHud(SceneUpload &upload);
     bool UploadSceneMeshes(SceneUpload &upload);
     void PrepareSceneTextures();
+    // Once the scene is uploaded and its light map made: the scene's image
+    // files and decoded texels, which only uploads and bakes read.
+    void ReleaseSceneTextureFiles();
     bool UploadSceneMaterials(SceneUpload &upload);
     bool UploadSceneLightMap(SceneUpload &upload);
     // The materials' upload steps (scene/material_upload.cpp).
@@ -1503,7 +1506,10 @@ private:
         // request's capture in the previous frame, two milliseconds old at five
         // hundred frames a second (waiting for this frame's only when there is
         // none). The atlas's live levels are saved and restored by GPU copies.
-        std::vector<std::array<LightFromMapRead, 2>> reads;
+        // (Three slots: FOREVERVIEWER_LIGHT_FROM_MAP_LAG=2 reads the capture
+        // of two frames before, done by then where a submission's round trip
+        // is longer than a frame: browsers.)
+        std::vector<std::array<LightFromMapRead, 3>> reads;
         std::uint64_t readFrame = 0u;
         std::uint32_t readRequest = 0u;
         std::uint32_t backupTexture = 0u;

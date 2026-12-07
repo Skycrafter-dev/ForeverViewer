@@ -48,8 +48,9 @@ std::optional<PhysicsSandboxError> PrepareSandboxSceneOptions(
         constexpr char path[] = "Interface\\Advertising\\United.GameAdvertisement.Gbx";
         char selected[1024]{};
         std::optional<FixedAdvertisingDefinition> advertising;
-        if (pack.OpenFromMemory(installed.Value()->bytes.data(),
-                                installed.Value()->bytes.size(),
+        if (pack.OpenShared(installed.Value()->bytes.owner,
+                            installed.Value()->bytes.data,
+                            installed.Value()->bytes.size,
                                 *validationState.packKeys, "Game") &&
             pack.SelectedPathForPlainRef(path, selected, sizeof selected) &&
             pack.ExtractPath(selected, &archive)) {

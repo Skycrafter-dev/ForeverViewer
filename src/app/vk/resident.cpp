@@ -24,6 +24,7 @@ void ResidentWindow::Clear() {
     for (SlotData &slot : slots_) {
         if (slot.arena) arenas.push_back(std::move(slot.arena));
         slot.logs.clear();
+        slot.sharedLogs = false;
         slot.partRuns.clear();
         slot.recording = ResidentRecording{};
         slot.spanStale.clear();
@@ -36,9 +37,10 @@ void ResidentWindow::Clear() {
     gpu_.Vulkan().Retire([held]() { held->clear(); });
 }
 
-DrawState &ResidentWindow::Begin(std::uint32_t index, const DrawState &start, VkDeviceSize arenaBytes) {
+DrawState &ResidentWindow::Begin(std::uint32_t index, const DrawState &start, VkDeviceSize arenaBytes, bool fit) {
     SlotData &slot = slots_[index];
-    slot.arena = std::make_unique<Arena>(gpu_.Vulkan(), arenaBytes, deviceArenas_);
+    slot.arena = std::make_unique<Arena>(gpu_.Vulkan(), arenaBytes, deviceArenas_, fit);
+    slot.sharedLogs = false;
     slot.arena->BeginStaging();
     slot.recording = ResidentRecording{};
     slot.spanStale.clear();
@@ -72,7 +74,7 @@ void ResidentWindow::Split(std::uint32_t index) {
     BeginPart(slot);
 }
 
-bool ResidentWindow::End() {
+bool ResidentWindow::End(bool fit) {
     valid_ = false;
     bool ok = true;
     if (!slots_[0].state) return false;
@@ -105,17 +107,72 @@ bool ResidentWindow::End() {
                     slot.logs[part].draws.size() == slot.partRuns[part + 1u] - slot.partRuns[part];
         }
     }
+    // Fitted: every slot's arena holds slot 0's recording and the runs'
+    // counts, no more (the logs name their new arena).
+    const auto rehome = [](SlotData &slot, const Arena &from, Arena &to) {
+        const VkBuffer fromBuffer = from.Handle(), toBuffer = to.Handle();
+        const VkDescriptorSet fromSet = from.Constants(), toSet = to.Constants();
+        const auto swap = [&](VkBuffer &buffer) {
+            if (buffer == fromBuffer) buffer = toBuffer;
+        };
+        for (CommandLog &log : slot.logs) {
+            for (CommandLog::Draw &draw : log.draws) swap(draw.buffer);
+            for (CommandLog::State &state : log.states) {
+                if (state.constantsSet == fromSet) state.constantsSet = toSet;
+                for (VkBuffer &buffer : state.vertexBuffers) swap(buffer);
+                swap(state.indexBuffer);
+                for (VkDescriptorBufferInfo &info : state.storage) swap(info.buffer);
+            }
+        }
+        for (ResidentRecording::Frame &frame : slot.recording.frames) swap(frame.buffer);
+    };
+    const auto alignUp = [](VkDeviceSize value, VkDeviceSize alignment) {
+        return (value + alignment - 1u) / alignment * alignment;
+    };
+    const VkDeviceSize fitBytes = ok && fit
+            ? alignUp(alignUp(slots_[0].arena->Used(), 16u) + 4u * std::max<std::size_t>(slots_[0].recording.runs.size(), 1u),
+                      4096u)
+            : 0u;
+    // (A recording in host memory alone always moves.)
+    const bool fitted = fitBytes != 0u && (fitBytes < slots_[0].arena->Capacity() || slots_[0].arena->RecordOnly());
+    if (fitted) {
+        std::unique_ptr<Arena> recorded = std::move(slots_[0].arena);
+        for (std::uint32_t index = 0u; index < FramesInFlight; ++index) {
+            SlotData &slot = slots_[index];
+            slot.arena = std::make_unique<Arena>(gpu_.Vulkan(), fitBytes, deviceArenas_);
+            slot.arena->CopyFrom(*recorded);
+            if (index != 0u) {
+                slot.recording = slots_[0].recording;
+                slot.partRuns = slots_[0].partRuns;
+                // (Slot 0's logs, drawn with this arena's buffer: see
+                // DrawRuns.)
+                slot.logs.clear();
+                slot.sharedLogs = true;
+                for (ResidentRecording::Frame &frame : slot.recording.frames) {
+                    if (frame.buffer == recorded->Handle()) frame.buffer = slot.arena->Handle();
+                }
+            }
+            slot.arena->Flush();
+        }
+        rehome(slots_[0], *recorded, *slots_[0].arena);
+        // (The logs replay later; its recorders are done.)
+        slots_[0].recorders.clear();
+        if (recorded->RecordOnly()) recorded->ReleaseStaging();
+        std::shared_ptr<Arena> held(std::move(recorded));
+        gpu_.Vulkan().Retire([held]() {});
+    }
     // Slots not recorded: slot 0's recording in an arena of their own (the
     // same bytes at the same offsets; its logs name their arena).
     for (std::uint32_t index = 1u; ok && index < FramesInFlight; ++index) {
         SlotData &slot = slots_[index];
-        if (slot.state) continue;
+        if (slot.state || fitted) continue;
         SlotData &from = slots_[0];
         slot.arena = std::make_unique<Arena>(gpu_.Vulkan(), from.arena->Capacity(), deviceArenas_);
         from.arena->FinishStaging(slot.arena.get());
         slot.recording = from.recording;
         slot.partRuns = from.partRuns;
         slot.logs = from.logs;
+        slot.sharedLogs = false;
         const VkBuffer fromBuffer = from.arena->Handle(), toBuffer = slot.arena->Handle();
         const VkDescriptorSet fromSet = from.arena->Constants(), toSet = slot.arena->Constants();
         const auto swap = [&](VkBuffer &buffer) {
@@ -188,6 +245,13 @@ bool ResidentWindow::End() {
     }
     programs_.clear();
     for (const auto &entry : startSeen_[0]) programs_.push_back(entry.first);
+    static const bool log = std::getenv("FVW_MEMORY_LOG") != nullptr;
+    if (log) {
+        for (const SlotData &slot : slots_) {
+            std::printf("ARENALOG capacity %.2f MB used %.3f MB runs %zu draws %zu\n", slot.arena->Capacity() / 1048576.0,
+                        slot.arena->Used() / 1048576.0, slot.recording.runs.size(), slot.recording.draws.size());
+        }
+    }
     start_ = nullptr;
     valid_ = true;
     return true;
@@ -301,11 +365,20 @@ void ResidentWindow::DrawRuns(Recorder &recorder, std::uint32_t slotIndex, std::
         counts[run - first] = included[run - first] != 0u ? slot.recording.runs[run].draws : 0u;
         countOffsets[run - first] = slot.counts + 4u * run;
     }
-    if (counted) {
-        recorder.Replay(slot.logs[part], 0u, last - first, counts.data(), slot.arena->Handle(), countOffsets.data());
-    } else {
-        recorder.Replay(slot.logs[part], 0u, last - first, counts.data());
-    }
+    const Recorder::ArenaRemap remap = RemapOf(slot);
+    recorder.Replay((slot.sharedLogs ? slots_[0] : slot).logs[part], 0u, last - first, counts.data(),
+                    counted ? slot.arena->Handle() : VK_NULL_HANDLE, counted ? countOffsets.data() : nullptr,
+                    slot.sharedLogs ? &remap : nullptr);
+}
+
+Recorder::ArenaRemap ResidentWindow::RemapOf(const SlotData &slot) const {
+    Recorder::ArenaRemap remap;
+    if (!slot.sharedLogs) return remap;
+    remap.fromBuffer = slots_[0].arena->Handle();
+    remap.toBuffer = slot.arena->Handle();
+    remap.fromSet = slots_[0].arena->Constants();
+    remap.toSet = slot.arena->Constants();
+    return remap;
 }
 
 void ResidentWindow::DrawRun(Recorder &recorder, std::uint32_t slotIndex, std::uint32_t run, bool counted) const {
@@ -315,11 +388,10 @@ void ResidentWindow::DrawRun(Recorder &recorder, std::uint32_t slotIndex, std::u
     const std::uint32_t at = run - slot.partRuns[part];
     const std::uint32_t count = slot.recording.runs[run].draws;
     const VkDeviceSize countOffset = slot.counts + 4u * run;
-    if (counted) {
-        recorder.Replay(slot.logs[part], at, at + 1u, &count, slot.arena->Handle(), &countOffset);
-    } else {
-        recorder.Replay(slot.logs[part], at, at + 1u, &count);
-    }
+    const Recorder::ArenaRemap remap = RemapOf(slot);
+    recorder.Replay((slot.sharedLogs ? slots_[0] : slot).logs[part], at, at + 1u, &count,
+                    counted ? slot.arena->Handle() : VK_NULL_HANDLE, counted ? &countOffset : nullptr,
+                    slot.sharedLogs ? &remap : nullptr);
 }
 
 void ResidentWindow::RefreshConstants(const DrawState &start, const ResidentStartValues &values, bool blocksByGpu) {
@@ -500,6 +572,16 @@ Recorder &CaptureScratch::Begin() {
     thread.recorder = Recorder{};
     thread.recorder.BeginLog(gpu_.Vulkan(), thread.log, *thread.arena);
     return thread.recorder;
+}
+
+void CaptureScratch::Trim() {
+    for (Thread &thread : threads_) {
+        if (thread.arena) thread.arena->Reset();
+        thread.log = CommandLog{};
+        thread.recorder = Recorder{};
+        thread.frame = ~std::uint64_t(0);
+        thread.pass = nullptr;
+    }
 }
 
 // ---------------------------------------------------------- ResidentBundle

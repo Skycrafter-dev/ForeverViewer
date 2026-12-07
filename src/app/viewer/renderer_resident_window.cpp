@@ -698,10 +698,18 @@ bool Renderer::RecordResidentRange(ResidentWindowRun &win, std::size_t range) {
             entry.boundaryMaster.push_back(static_cast<std::uint32_t>(index));
         }
     }
+    // Without GPU-written commands nothing reads the table below: the
+    // arenas shrink to the recording (FOREVERVIEWER_RESIDENT_FIT=0 keeps
+    // them whole).
+    static const bool fitArenas = [] {
+        const char *value = std::getenv("FOREVERVIEWER_RESIDENT_FIT");
+        return value == nullptr || std::string(value) != "0";
+    }();
+    const bool fit = fitArenas && !win.commands;
     // Slot 0 records; the others take a copy (ResidentWindow::End).
     for (std::uint32_t slot = 0u; slot < 1u; ++slot) {
         if (entry.arenaBytes == 0u) entry.arenaBytes = ResidentArenaBytes;
-        vk::DrawState &state = entry.window->Begin(slot, win.main, entry.arenaBytes);
+        vk::DrawState &state = entry.window->Begin(slot, win.main, entry.arenaBytes, fit);
         BindStreams(state, true);
         std::uint32_t draws = 0u;
         for (std::size_t index = first; index < last; ++index) {
@@ -719,7 +727,7 @@ bool Renderer::RecordResidentRange(ResidentWindowRun &win, std::size_t range) {
                 // (Captured again, then the range records again.)
                 MarkResidentUnfit(win, index);
                 BindStreams(state, false);
-                entry.window->End();
+                entry.window->End(fit);
                 return false;
             }
             std::uint32_t real = 0u;
@@ -740,7 +748,7 @@ bool Renderer::RecordResidentRange(ResidentWindowRun &win, std::size_t range) {
         }
         BindStreams(state, false);
     }
-    const bool recorded = entry.window->End();
+    const bool recorded = entry.window->End(fit);
     entry.linked = win.linked;
     if (!recorded) {
         for (std::size_t index = first; index < last; ++index) win.resident.firstDraw[index] = ~0u;
@@ -803,7 +811,11 @@ bool Renderer::RecordResidentRange(ResidentWindowRun &win, std::size_t range) {
             }
         }
         const std::size_t drawBytes = std::max<std::size_t>(recording.draws.size(), 1u) * DrawWords * 4u;
-        const vk::RingSpan table = entry.window->Table(drawBytes + (chainWords + eyeWords + writtenWords) * 4u);
+        const VkDeviceSize tableBytes = drawBytes + (chainWords + eyeWords + writtenWords) * 4u;
+        std::vector<std::uint32_t> scratch;
+        if (fit) scratch.resize(static_cast<std::size_t>(tableBytes / 4u) + 1u);
+        const vk::RingSpan table = fit ? vk::RingSpan{VK_NULL_HANDLE, 0u, reinterpret_cast<std::byte *>(scratch.data())}
+                                       : entry.window->Table(tableBytes);
         if (table.data == nullptr) {
             // No room: recorded again with a larger arena.
             for (std::size_t index = first; index < last; ++index) win.resident.firstDraw[index] = ~0u;
@@ -1467,6 +1479,7 @@ void Renderer::RecordResidentRanges(ResidentWindowRun &win) {
                 BindStreams(ds, false);
                 ds.RecordInto(nullptr);
             });
+            win.resident.scratch->Trim();
         }
         if (!win.resident.toRecord.empty()) {
             BeginResidentWork(win);

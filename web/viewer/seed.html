@@ -1,0 +1,43 @@
+<!doctype html><meta charset="utf-8"><title>viewer cache seed</title>
+<style>body{margin:0;background:#111;color:#ddd;font:14px sans-serif} canvas{width:960px;height:540px;display:block}</style>
+<canvas id="view"></canvas><div id="status">starting</div>
+<script type="module">
+// Builds caches.bin for a viewer build: opens each replay of ?replays=a,b,c
+// in turn (frames for ?ms each), then PUTs the GPU caches to ?put.
+import { startViewer } from "./viewer.js";
+import { HttpStore } from "./store.js";
+const params = new URLSearchParams(location.search);
+const store = await HttpStore.open("", params.get("files") || "files.json");
+let frames = 0, loaded = null, failed = null;
+const viewer = await startViewer({
+  canvas: document.getElementById("view"), store,
+  onEvent: (e) => {
+    if (e.type === "frame") frames++;
+    if (e.type === "loaded") loaded = e;
+    if (e.type === "error") failed = e;
+  },
+});
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+for (const name of (params.get("replays") || "").split(",").filter(Boolean)) {
+  const bytes = new Uint8Array(await (await fetch(name)).arrayBuffer());
+  loaded = null; failed = null;
+  viewer.open(bytes, {});
+  const started = performance.now();
+  while (!loaded && !failed && performance.now() - started < 120000) await wait(100);
+  if (failed) { console.log("SEED failed " + name + " " + failed.message); continue; }
+  viewer.play(true);
+  frames = 0;
+  // Frames, and the cameras that draw other things (the game's three).
+  for (const camera of [1, 2, 3]) {
+    viewer.camera(camera);
+    const at = frames;
+    while (frames < at + 25 && performance.now() - started < 180000) await wait(50);
+  }
+  viewer.play(false);
+  console.log("SEED opened " + name + " " + Math.round(performance.now() - started) + " ms");
+}
+await wait(1500);
+const caches = viewer.caches();
+const response = await fetch(params.get("put") || "/caches.bin", { method: "PUT", body: caches });
+console.log("SEED RESULT " + response.status + " " + caches.length);
+</script>

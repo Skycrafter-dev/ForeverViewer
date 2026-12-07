@@ -6,6 +6,7 @@
 #include "app/viewer/standalone_lightmap_baker.h"
 
 #include <algorithm>
+#include <functional>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -205,7 +206,14 @@ public:
     void SetCancel(const std::atomic<bool> *cancel) { cancel_ = cancel; }
     void SetProgress(std::function<void(float)> progress) { progress_ = std::move(progress); }
     void SetChunkMs(float milliseconds) {
-        chunkMs_ = milliseconds > 0.0f ? std::min<double>(milliseconds, MaximumChunkMs) : MaximumChunkMs;
+        // FOREVERVIEWER_LIGHTMAP_GPU_MAX_CHUNK_MS raises the chunk cap where a
+        // submission's round trip, not its GPU time, sets the chunk time
+        // (devices without queue timestamps, measured by the wall clock).
+        static const double maximum = [] {
+            const char *value = std::getenv("FOREVERVIEWER_LIGHTMAP_GPU_MAX_CHUNK_MS");
+            return value != nullptr && std::atof(value) > 0.0 ? std::atof(value) : MaximumChunkMs;
+        }();
+        chunkMs_ = milliseconds > 0.0f ? std::min<double>(milliseconds, maximum) : maximum;
     }
     void AddExpectedPasses(std::uint64_t passes) override { expectedPasses_ += passes; }
     void KeepAtlasOnGpu(bool keep) { keepAtlas_ = keep; }
@@ -226,6 +234,8 @@ private:
     Slice UploadToArena(const void *data, VkDeviceSize bytes);
     // A device-local buffer filled from `data` by a recorded copy.
     VkBuffer DeviceBuffer(const void *data, VkDeviceSize bytes, VkBufferUsageFlags usage);
+    // A device buffer whose staging `fill` writes in place (no CPU copy).
+    VkBuffer DeviceBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage, const std::function<void(std::byte *)> &fill);
     void Barrier();
     void Bind(Binding binding, VkBuffer buffer, VkDeviceSize offset = 0u, VkDeviceSize range = VK_WHOLE_SIZE);
     void Push(VkPipelineBindPoint point);
@@ -258,7 +268,7 @@ private:
     std::uint32_t shadow_ = 0u;
     const std::atomic<bool> *cancel_ = nullptr;
     bool keepAtlas_ = false;
-    bool multiDrawIndirect_ = false;
+    bool separateDraws_ = false;
     bool earlyDepth_ = false;
     std::string arithmeticDefines_;
 
@@ -355,6 +365,9 @@ private:
     // texels, casters shade only there (early tests) and test depth in
     // their fragment shader in primitive order.
     bool interlock_ = false;
+    // No geometry shaders: spot passes clip in the vertex shader
+    // (ShadowExpandedMain), 21 vertices per caster triangle.
+    bool expandedSpot_ = false;
     std::unique_ptr<vk::Image> shadowStencil_;
     VkPipeline maskPointPipeline_ = VK_NULL_HANDLE;
     bool MaskPointPipeline(std::string *error);
@@ -363,6 +376,7 @@ private:
     // Spot bounds: per queried sample, the texel rectangle its receivers
     // read, in chunks of SpotBoundsChunk slots (minima, then maxima).
     bool spotBounds_ = std::getenv("FOREVERVIEWER_LIGHTMAP_GPU_NO_SPOT_BOUNDS") == nullptr;
+    bool subgroupBounds_ = false;
     static constexpr std::uint32_t SpotBoundsChunk = 8192u;
     std::vector<VkBuffer> spotBoundsChunks_;
     std::uint32_t spotBoundsCount_ = 0u;
@@ -466,20 +480,24 @@ bool VkLightMapBaker::Initialize(std::string *error) {
         Error(error, "GPU light-map bake needs push descriptors and dynamic rendering");
         return false;
     }
-    // The device enables both when supported.
     VkPhysicalDeviceFeatures supported{};
     vkGetPhysicalDeviceFeatures(device_.Physical(), &supported);
-    multiDrawIndirect_ = supported.multiDrawIndirect && supported.drawIndirectFirstInstance &&
-            std::getenv("FOREVERVIEWER_LIGHTMAP_GPU_NO_MULTI_DRAW") == nullptr;
+    // FOREVERVIEWER_LIGHTMAP_GPU_SEPARATE_DRAWS=1: one draw per caster (comparisons).
+    separateDraws_ = std::getenv("FOREVERVIEWER_LIGHTMAP_GPU_SEPARATE_DRAWS") != nullptr;
     // Spot bounds reduce per subgroup.
     VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
     VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     properties.pNext = &subgroup;
     vkGetPhysicalDeviceProperties2(device_.Physical(), &properties);
     constexpr VkSubgroupFeatureFlags wanted = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-    spotBounds_ = spotBounds_ && (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u &&
-            (subgroup.supportedOperations & wanted) == wanted;
+    // Without them each invocation takes its own atomics (same bounds).
+    // FOREVERVIEWER_LIGHTMAP_GPU_NO_SUBGROUPS=1 takes that path (tests).
+    subgroupBounds_ = (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u &&
+            (subgroup.supportedOperations & wanted) == wanted &&
+            std::getenv("FOREVERVIEWER_LIGHTMAP_GPU_NO_SUBGROUPS") == nullptr;
     earlyDepth_ = supported.depthClamp && std::getenv("FOREVERVIEWER_LIGHTMAP_GPU_NO_EARLY_DEPTH") == nullptr;
+    // FOREVERVIEWER_LIGHTMAP_GPU_EXPANDED_SPOT=1 takes it with geometry shaders (tests).
+    expandedSpot_ = !supported.geometryShader || std::getenv("FOREVERVIEWER_LIGHTMAP_GPU_EXPANDED_SPOT") != nullptr;
     VkFormatProperties stencilFormat{};
     vkGetPhysicalDeviceFormatProperties(device_.Physical(), VK_FORMAT_S8_UINT, &stencilFormat);
     interlock_ = device_.Capabilities().fragmentShaderPixelInterlock && supported.fragmentStoresAndAtomics &&
@@ -749,12 +767,18 @@ Slice VkLightMapBaker::UploadToArena(const void *data, VkDeviceSize bytes) {
 }
 
 VkBuffer VkLightMapBaker::DeviceBuffer(const void *data, VkDeviceSize bytes, VkBufferUsageFlags usage) {
+    if (data == nullptr) return DeviceBuffer(bytes, usage, {});
+    return DeviceBuffer(bytes, usage, [&](std::byte *mapped) { std::memcpy(mapped, data, bytes); });
+}
+
+VkBuffer VkLightMapBaker::DeviceBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage,
+                                       const std::function<void(std::byte *)> &fill) {
     bytes = std::max<VkDeviceSize>(bytes, 4u);
     vk::Buffer buffer(allocator_, bytes, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, vk::MemoryUse::Device);
-    if (data != nullptr) {
+    if (fill) {
         // Large data gets its own staging buffer rather than an arena chunk.
         vk::Buffer staging(allocator_, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, vk::MemoryUse::Upload);
-        std::memcpy(staging.Mapped(), data, bytes);
+        fill(reinterpret_cast<std::byte *>(staging.Mapped()));
         staging.Flush();
         VkBufferCopy region{0u, 0u, bytes};
         vkCmdCopyBuffer(Commands(), staging.Handle(), buffer.Handle(), 1u, &region);
@@ -834,18 +858,21 @@ bool VkLightMapBaker::ShadowPipeline(bool orthographic, bool opaque, unsigned cu
     // Orthographic casters pull their triangles in the vertex shader; the
     // geometry shader (clipping) remains for perspective spot shadows.
     const bool pulled = orthographic;
+    const bool expanded = !pulled && expandedSpot_;
+    const std::string vertexSource = expanded
+            ? common + "#define EXPANDED_SHADOW\n" + lightmap_gpu::ShadowVertex + lightmap_gpu::ShadowGeometry +
+                    lightmap_gpu::ShadowExpandedMain
+            : common + (pulled ? lightmap_gpu::GlobalShadowVertex : lightmap_gpu::ShadowVertex);
     VkShaderModule vertex = VK_NULL_HANDLE, geometry = VK_NULL_HANDLE, fragment = VK_NULL_HANDLE;
-    if (!ShaderModule(VK_SHADER_STAGE_VERTEX_BIT,
-                      common + (pulled ? lightmap_gpu::GlobalShadowVertex : lightmap_gpu::ShadowVertex), &vertex,
-                      error) ||
-        (!pulled &&
+    if (!ShaderModule(VK_SHADER_STAGE_VERTEX_BIT, vertexSource, &vertex, error) ||
+        (!pulled && !expanded &&
          !ShaderModule(VK_SHADER_STAGE_GEOMETRY_BIT, common + lightmap_gpu::ShadowGeometry, &geometry, error)) ||
         !ShaderModule(VK_SHADER_STAGE_FRAGMENT_BIT, common + lightmap_gpu::ShadowFragment, &fragment, error)) {
         return false;
     }
     std::array<VkPipelineShaderStageCreateInfo, 3u> stages{};
     std::vector<std::pair<VkShaderStageFlagBits, VkShaderModule>> modules{{VK_SHADER_STAGE_VERTEX_BIT, vertex}};
-    if (!pulled) modules.push_back({VK_SHADER_STAGE_GEOMETRY_BIT, geometry});
+    if (!pulled && !expanded) modules.push_back({VK_SHADER_STAGE_GEOMETRY_BIT, geometry});
     modules.push_back({VK_SHADER_STAGE_FRAGMENT_BIT, fragment});
     for (std::size_t index = 0u; index < modules.size(); ++index) {
         stages[index].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -985,8 +1012,10 @@ bool VkLightMapBaker::ComputePipeline(ComputeMode mode, VkPipeline *pipeline, st
     const auto start = std::chrono::steady_clock::now();
     VkShaderModule module = VK_NULL_HANDLE;
     const std::string source = std::string("#version 450\n") +
-            (mode == ModeSpotBounds ? "#extension GL_KHR_shader_subgroup_arithmetic : require\n"
-                                      "#extension GL_KHR_shader_subgroup_ballot : require\n" : "") +
+            (mode != ModeSpotBounds ? ""
+             : subgroupBounds_ ? "#extension GL_KHR_shader_subgroup_arithmetic : require\n"
+                                 "#extension GL_KHR_shader_subgroup_ballot : require\n"
+                               : "#define NO_SUBGROUPS\n") +
             arithmeticDefines_ + "#define MODE " + std::to_string(mode) + "\n" +
             lightmap_gpu::Arithmetic + lightmap_gpu::Common +
             lightmap_gpu::ReceiverCompute;
@@ -1216,21 +1245,27 @@ bool VkLightMapBaker::SetGeometry(const std::vector<Vertex> &vertices, const std
         Error(error, "GPU light-map geometry size is invalid");
         return false;
     }
-    std::vector<std::array<float, 4u>> data(std::max<std::size_t>(receivers.size(), 1u) * 4u);
-    for (std::size_t i = 0u; i < receivers.size(); ++i) {
-        const auto &r = receivers[i];
+    for (const auto &r : receivers) {
         if (r.pixel >= std::uint64_t(atlas_) * atlas_) {
             Error(error, "GPU light-map receiver is outside the atlas");
             return false;
         }
-        data[i * 4u] = {r.position[0u], r.position[1u], r.position[2u], 0.0f};
-        std::memcpy(&data[i * 4u][3u], &r.pixel, sizeof(r.pixel));
-        data[i * 4u + 1u] = {r.normal[0u], r.normal[1u], r.normal[2u], r.primary ? 1.0f : 0.0f};
-        data[i * 4u + 2u] = {r.directPosition[0u], r.directPosition[1u], r.directPosition[2u], 0.0f};
-        data[i * 4u + 3u] = {r.directNormal[0u], r.directNormal[1u], r.directNormal[2u],
-                             r.ambientEligible ? 1.0f : 0.0f};
     }
-    receivers_ = DeviceBuffer(data.data(), data.size() * sizeof(data[0u]), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    using Row = std::array<float, 4u>;
+    receivers_ = DeviceBuffer(std::max<std::size_t>(receivers.size(), 1u) * 4u * sizeof(Row),
+                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, [&](std::byte *mapped) {
+        auto *data = reinterpret_cast<Row *>(mapped);
+        if (receivers.empty()) data[0] = data[1] = data[2] = data[3] = Row{};
+        for (std::size_t i = 0u; i < receivers.size(); ++i) {
+            const auto &r = receivers[i];
+            data[i * 4u] = {r.position[0u], r.position[1u], r.position[2u], 0.0f};
+            std::memcpy(&data[i * 4u][3u], &r.pixel, sizeof(r.pixel));
+            data[i * 4u + 1u] = {r.normal[0u], r.normal[1u], r.normal[2u], r.primary ? 1.0f : 0.0f};
+            data[i * 4u + 2u] = {r.directPosition[0u], r.directPosition[1u], r.directPosition[2u], 0.0f};
+            data[i * 4u + 3u] = {r.directNormal[0u], r.directNormal[1u], r.directNormal[2u],
+                                 r.ambientEligible ? 1.0f : 0.0f};
+        }
+    });
     receiverCount_ = receivers.size();
     if (!vertices.empty()) {
         localVertices_ = DeviceBuffer(vertices.data(), vertices.size() * sizeof(Vertex),
@@ -1383,18 +1418,16 @@ bool VkLightMapBaker::RenderShadowPass(const std::vector<ShadowDraw> &draws,
     Bind(BindAlphaBytes, alphaBytesBuffer_);
     Bind(BindAlphaTextures, alphaTexturesBuffer_);
     Bind(BindAlphaLevels, alphaLevelsBuffer_);
-    // Consecutive draws of one pipeline go out as one multi-draw: draw
-    // order (which decides equal-depth ties) is the command order.
-    const bool multiDraw = multiDrawIndirect_;
-    const Slice indirect = multiDraw ? Arena(std::max<std::size_t>(draws.size(), 1u) * sizeof(VkDrawIndirectCommand))
-                                     : Slice{};
-    auto *commandsOut = reinterpret_cast<VkDrawIndirectCommand *>(indirect.mapped);
-    std::uint32_t runStart = 0u, runCount = 0u, written = 0u;
+    // Consecutive draws of one pipeline go out as one draw: the vertex
+    // shader finds each vertex's draw record (shadowRunDraw), so the
+    // triangles keep their order, which decides equal-depth ties.
+    std::uint32_t runStart = 0u, runEnd = 0u, runVertices = 0u;
     const auto flushRun = [&]() {
-        if (runCount == 0u) return;
-        vkCmdDrawIndirect(commands, indirect.buffer, indirect.offset + VkDeviceSize(runStart) * sizeof(VkDrawIndirectCommand),
-                          runCount, sizeof(VkDrawIndirectCommand));
-        runCount = 0u;
+        if (runEnd == runStart) return;
+        records[runStart].ref[2] = runEnd;
+        if (runVertices != 0u) vkCmdDraw(commands, runVertices, 1u, 0u, runStart);
+        runStart = runEnd;
+        runVertices = 0u;
     };
     VkPipeline bound = VK_NULL_HANDLE;
     bool pushed = false;
@@ -1413,9 +1446,17 @@ bool VkLightMapBaker::RenderShadowPass(const std::vector<ShadowDraw> &draws,
         vkCmdDrawIndirect(commands, queryMask_, (words + 8u) * 4u, 1u, sizeof(VkDrawIndirectCommand));
         vkCmdSetViewport(commands, 0u, 1u, &viewport);
     }
+    const std::uint32_t verticesPerTriangle = projection == nullptr && expandedSpot_ ? 21u : 3u;
     for (std::size_t index = 0u; index < draws.size(); ++index) {
         const ShadowDraw &draw = draws[index];
-        if (draw.count == 0u) continue;
+        if (draw.count == 0u) {
+            // Inside a run it takes no vertices; outside one, nothing reads it.
+            if (runEnd != runStart) {
+                records[index].ref[1] = runVertices;
+                runEnd = static_cast<std::uint32_t>(index) + 1u;
+            }
+            continue;
+        }
         const bool opaque = draw.alphaCompare == 6u;
         const unsigned cull = projection != nullptr || draw.doubleSided ? 0u : (draw.clockwise ? 1u : 2u);
         VkPipeline pipeline = VK_NULL_HANDLE;
@@ -1432,13 +1473,13 @@ bool VkLightMapBaker::RenderShadowPass(const std::vector<ShadowDraw> &draws,
                 pushed = true;
             }
         }
-        if (multiDraw) {
-            if (runCount == 0u) runStart = written;
-            commandsOut[written++] = {triangleCounts[index] * 3u, 1u, 0u, static_cast<std::uint32_t>(index)};
-            ++runCount;
-        } else {
-            vkCmdDraw(commands, triangleCounts[index] * 3u, 1u, 0u, static_cast<std::uint32_t>(index));
+        if (runEnd == runStart || separateDraws_) {
+            flushRun();
+            runStart = static_cast<std::uint32_t>(index);
         }
+        records[index].ref[1] = runVertices;
+        runVertices += triangleCounts[index] * verticesPerTriangle;
+        runEnd = static_cast<std::uint32_t>(index) + 1u;
     }
     flushRun();
     device_.cmdEndRendering(commands);

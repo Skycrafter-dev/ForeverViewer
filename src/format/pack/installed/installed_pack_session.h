@@ -30,6 +30,16 @@ private:
     std::map<std::string, std::shared_ptr<const CPlugFilePack>> packs_;
 };
 
+// An installed pack file's bytes (tens of MB, read by the physics loader,
+// the scene upload and mood lookups): while anyone holds them, every reader
+// of the same provider's file gets the same bytes. Null when unreadable.
+// The pack files read and still held (diagnostics).
+std::string LiveInstalledPackFiles();
+
+std::shared_ptr<const std::vector<unsigned char>> SharedInstalledPackFile(
+        const foreverviewer::assets::Provider &packs,
+        const std::string &fileName);
+
 // Opens the packs' <fileStem>.pak with packlist.dat's key for packName.
 // Returns nullptr when the pack cannot be read or opened.
 std::shared_ptr<const CPlugFilePack> OpenInstalledPack(

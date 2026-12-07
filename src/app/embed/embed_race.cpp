@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <limits>
@@ -16,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "format/pack/installed/installed_pack_session.h"
 #include "app/embed/embed_internal.h"
 #include "app/viewer/presentation_state.h"
 #include "app/viewer/replay_ghost_wheel_pose.h"
@@ -518,28 +521,59 @@ Race::Race(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 Race::~Race() = default;
 
-bool ReadReplay(const Options &options, const std::vector<std::uint8_t> &replay,
-                ReplayRun *run, std::string *error) {
+namespace {
+
+// A recorded input time on the race's timeline: from when the race runs,
+// moved to the next tick (recorded times fall between ticks).
+std::int32_t RaceTimeOfInput(std::int64_t sinceStart) {
+    return sinceStart <= 0
+            ? static_cast<std::int32_t>(sinceStart)
+            : static_cast<std::int32_t>((sinceStart + static_cast<std::int64_t>(TickMs) - 1) /
+                                        static_cast<std::int64_t>(TickMs) * static_cast<std::int64_t>(TickMs));
+}
+
+// The replay's inputs on the race's timeline, read from the file.
+void ControlsOfFile(const ReplayFile &file, std::vector<ControlEvent> *controls) {
+    const std::vector<ReplayInputEvent> &events = file.InputTimeline().Events();
+    // Without a "race running" input the timeline starts at the sandbox's base.
+    std::int64_t startMs = 100000;
+    for (const ReplayInputEvent &input : events) {
+        if (input.action == ReplayInputActionKind::RaceRunning) {
+            startMs = input.timeMs;
+            break;
+        }
+    }
+    for (const ReplayInputEvent &input : events) {
+        ControlEvent event;
+        event.timeMs = RaceTimeOfInput(static_cast<std::int64_t>(input.timeMs) - startMs);
+        switch (input.action) {
+        case ReplayInputActionKind::Accelerate: event.control = Control::Accelerate; break;
+        case ReplayInputActionKind::Brake: event.control = Control::Brake; break;
+        case ReplayInputActionKind::SteerLeft: event.control = Control::SteerLeft; break;
+        case ReplayInputActionKind::SteerRight: event.control = Control::SteerRight; break;
+        case ReplayInputActionKind::Steer: event.control = Control::Steer; break;
+        case ReplayInputActionKind::Gas: event.control = Control::Gas; break;
+        case ReplayInputActionKind::Respawn: event.control = Control::Respawn; break;
+        case ReplayInputActionKind::Unmapped:
+        case ReplayInputActionKind::RaceRunning:
+        case ReplayInputActionKind::FinishLine: continue;
+        }
+        if (event.timeMs < 0) continue;
+        event.value = input.value.Kind() == ReplayInputActionValueKind::Analog
+                ? static_cast<std::int32_t>(input.value.AnalogValue())
+                : (input.value.IsActive() ? 1 : 0);
+        controls->push_back(event);
+    }
+}
+
+// The same through a physics sandbox that loads the replay's map
+// (FOREVERVIEWER_REPLAY_READ_CHECK compares the two).
+bool ControlsOfSandbox(const Options &options, const std::vector<std::uint8_t> &replay, const std::string &trackUid,
+                       std::vector<ControlEvent> *controls, std::string *error) {
     const auto fail = [error](std::string message) {
         if (error != nullptr) *error = std::move(message);
         return false;
     };
-    if (run == nullptr) return false;
-    ReplayFile file;
-    const ReplayFileReadError result = replay.empty()
-            ? ReplayFileReadError::InvalidRequest
-            : ReadReplayBytes(replay.data(), replay.size(), &file);
-    if (result != ReplayFileReadError::Success) {
-        return fail(std::string("not a readable Replay.Gbx (") +
-                    ReplayFileReadErrorName(result) + ")");
-    }
-    ReplayRun read;
-    read.trackUid = file.ChallengeMetadata().mapIdentifier.id;
-    read.trackName = file.ChallengeMetadata().mapName;
-    read.player = file.GhostArchiveMetadata().playerNickname;
-    const std::vector<std::uint32_t> &crossings =
-            file.GhostArchiveMetadata().checkpointTimesMs;
-    if (!crossings.empty()) read.finishMs = crossings.back();
     // The replay's inputs on its recorded timeline, then moved to the
     // race's: from when the race runs.
     Installation installation;
@@ -561,7 +595,7 @@ bool ReadReplay(const Options &options, const std::vector<std::uint8_t> &replay,
     auto loaded = reader.LoadReplay(
             {reinterpret_cast<const std::byte *>(replay.data()),
              replay.size()},
-            fv::ReplayIdentity{read.trackUid + ".Replay.Gbx"});
+            fv::ReplayIdentity{trackUid + ".Replay.Gbx"});
     if (!loaded) {
         return fail("the replay could not be loaded: " +
                     SandboxErrorText(loaded.Error()));
@@ -610,7 +644,51 @@ bool ReadReplay(const Options &options, const std::vector<std::uint8_t> &replay,
                     ? 0
                     : 1;
         }
-        read.controls.push_back(event);
+        controls->push_back(event);
+    }
+    return true;
+}
+
+}  // namespace
+
+bool ReadReplay(const Options &options, const std::vector<std::uint8_t> &replay,
+                ReplayRun *run, std::string *error) {
+    const auto fail = [error](std::string message) {
+        if (error != nullptr) *error = std::move(message);
+        return false;
+    };
+    if (run == nullptr) return false;
+    ReplayFile file;
+    const ReplayFileReadError result = replay.empty()
+            ? ReplayFileReadError::InvalidRequest
+            : ReadReplayBytes(replay.data(), replay.size(), &file);
+    if (result != ReplayFileReadError::Success) {
+        return fail(std::string("not a readable Replay.Gbx (") +
+                    ReplayFileReadErrorName(result) + ")");
+    }
+    ReplayRun read;
+    read.trackUid = file.ChallengeMetadata().mapIdentifier.id;
+    read.trackName = file.ChallengeMetadata().mapName;
+    read.player = file.GhostArchiveMetadata().playerNickname;
+    const std::vector<std::uint32_t> &crossings =
+            file.GhostArchiveMetadata().checkpointTimesMs;
+    if (!crossings.empty()) read.finishMs = crossings.back();
+    if (!file.HasValidationInput()) return fail("the replay has no playable input");
+    ControlsOfFile(file, &read.controls);
+    if (std::getenv("FOREVERVIEWER_REPLAY_READ_CHECK") != nullptr) {
+        std::vector<ControlEvent> checked;
+        std::string checkError;
+        if (!ControlsOfSandbox(options, replay, read.trackUid, &checked, &checkError)) {
+            std::fprintf(stderr, "replay read check: the sandbox failed: %s\n", checkError.c_str());
+        } else {
+            bool same = checked.size() == read.controls.size();
+            for (std::size_t index = 0u; same && index < checked.size(); ++index) {
+                same = checked[index].timeMs == read.controls[index].timeMs &&
+                       checked[index].control == read.controls[index].control &&
+                       checked[index].value == read.controls[index].value;
+            }
+            std::fprintf(stderr, "replay read check: %s (%zu inputs)\n", same ? "same" : "DIFFERENT", checked.size());
+        }
     }
     *run = std::move(read);
     return true;
@@ -1571,6 +1649,13 @@ bool Renderer::LoadRace(Race &race, const std::string &vehicleSkin, std::string 
         return false;
     }
     marks.Next("cameras (wait)");
+    // The sandbox's load caches (the packs, which the scene's upload and the
+    // cameras shared): a loaded race needs none of them
+    // (FOREVERVIEWER_KEEP_LOAD_CACHES=1 keeps them).
+    if (std::getenv("FOREVERVIEWER_KEEP_LOAD_CACHES") == nullptr) raceImpl.sandbox.ReleaseLoadCaches();
+    if (std::getenv("FVW_MEMORY_LOG") != nullptr) {
+        std::fprintf(stderr, "packs held after the race load: %s\n", LiveInstalledPackFiles().c_str());
+    }
     RacePresentation presentation;
     presentation.race = &race;
     presentation.cameraEnvironment.emplace(std::move(cameras).Value());

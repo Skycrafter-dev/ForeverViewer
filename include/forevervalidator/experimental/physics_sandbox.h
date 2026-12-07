@@ -286,6 +286,10 @@ public:
     // copying it. ReadRenderScene fails until the next load.
     PhysicsSandboxResult<PhysicsSandboxRenderSceneHandle> TakeRenderScene()
             noexcept;
+    // Drops what loads keep for the next one (the installed packs, their
+    // asset indexes and decoded materials, the vehicles' sources): a loaded
+    // race needs none of it. The next load reads them again.
+    void ReleaseLoadCaches() noexcept;
     PhysicsSandboxResult<PhysicsSandboxSceneView> ReadScene() const noexcept;
     // Read-only native static-group segment query, including primitive
     // collision surfaces and one-sided meshes. No hit without a loaded race.

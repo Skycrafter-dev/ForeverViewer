@@ -80,3 +80,11 @@ std::unique_ptr<ReplayAssetRepository> OpenReplayAssetRepository(
         std::size_t pakByteCount,
         const InstalledPackKeyCatalog &keyCatalog,
         const char *packName);
+
+// Reads the pack bytes in place; `owner` keeps them alive.
+std::unique_ptr<ReplayAssetRepository> OpenReplayAssetRepository(
+        std::shared_ptr<const void> owner,
+        const std::byte *pakBytes,
+        std::size_t pakByteCount,
+        const InstalledPackKeyCatalog &keyCatalog,
+        const char *packName);

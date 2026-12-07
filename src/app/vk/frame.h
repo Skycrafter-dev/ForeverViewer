@@ -95,7 +95,10 @@ public:
     // host-visible device heap): the CPU writes a copy of it (Data), marks
     // what it wrote after allocating it (Touch), and the ranges written are
     // uploaded (TakeWritten, see ResidentCommands::Upload).
-    Arena(Context &context, VkDeviceSize capacity, bool device = false);
+    // `recordOnly`: allocations live in host memory alone (staged, never
+    // uploaded; the buffer is the GPU's): for recordings copied elsewhere
+    // (CopyFrom) before anything draws with them.
+    Arena(Context &context, VkDeviceSize capacity, bool device = false, bool recordOnly = false);
     ~Arena();
     Arena(const Arena &) = delete;
     Arena &operator=(const Arena &) = delete;
@@ -110,14 +113,17 @@ public:
     VkDeviceSize Used() const { return used_; }
     VkDeviceSize Capacity() const { return capacity_; }
     VkBuffer Handle() const { return buffer_->Handle(); }
-    std::byte *Data() const { return device_ ? copy_.get() : buffer_->Mapped(); }
+    std::byte *Data() const {
+        return device_ ? copy_.get() : recordOnly_ ? const_cast<std::byte *>(staging_.data()) : buffer_->Mapped();
+    }
     void Flush() const {
-        if (!device_) buffer_->Flush();
+        if (!device_ && !recordOnly_) buffer_->Flush();
     }
     void Invalidate() const {
-        if (!device_) buffer_->Invalidate();
+        if (!device_ && !recordOnly_) buffer_->Invalidate();
     }
     bool DeviceOnly() const { return device_; }
+    bool RecordOnly() const { return recordOnly_; }
     void Touch(VkDeviceSize offset, VkDeviceSize size) {
         if (device_ && size != 0u) written_.emplace_back(offset, size);
     }
@@ -130,6 +136,14 @@ public:
     // allocations): no reads of the mapped memory, which may be slow to read.
     void BeginStaging();
     void FinishStaging(Arena *copy = nullptr);
+    // Takes `from`'s allocations (staged or not), at the same offsets.
+    void CopyFrom(const Arena &from);
+    // Frees the staging memory (a record-only arena copied elsewhere: the
+    // GPU never reads it).
+    void ReleaseStaging() {
+        std::vector<std::byte>().swap(staging_);
+        overflow_.clear();
+    }
 
 private:
     Context &context_;
@@ -138,6 +152,7 @@ private:
     VkDescriptorSet constants_ = VK_NULL_HANDLE;
     VkDeviceSize capacity_ = 0u, used_ = 0u;
     bool full_ = false;
+    bool recordOnly_ = false;
     std::deque<std::vector<std::byte>> overflow_;
     std::vector<std::byte> staging_;
     bool staged_ = false;
@@ -298,8 +313,16 @@ public:
     void Replay(const CommandLog &log, std::size_t first, std::size_t last, const std::uint32_t *counts);
     // The same with counted indirect draws: indirect draw first + i reads
     // its count at countOffsets[i] in `countBuffer` (counts[i] at most).
+    // `remap`: the log names `from`'s buffer and constants set where it
+    // draws with `to`'s (a log shared by arenas holding the same bytes).
+    struct ArenaRemap {
+        VkBuffer fromBuffer = VK_NULL_HANDLE, toBuffer = VK_NULL_HANDLE;
+        VkDescriptorSet fromSet = VK_NULL_HANDLE, toSet = VK_NULL_HANDLE;
+        VkBuffer Buffer(VkBuffer buffer) const { return buffer == fromBuffer ? toBuffer : buffer; }
+        VkDescriptorSet Set(VkDescriptorSet set) const { return set == fromSet ? toSet : set; }
+    };
     void Replay(const CommandLog &log, std::size_t first, std::size_t last, const std::uint32_t *counts,
-                VkBuffer countBuffer, const VkDeviceSize *countOffsets);
+                VkBuffer countBuffer, const VkDeviceSize *countOffsets, const ArenaRemap *remap = nullptr);
     // Records into `commands`, a secondary command buffer the caller began
     // for a pass with the current pass's formats (Pass::Inheritance), to
     // execute in later frames (Pass::Execute). Only for Replay: it takes no
@@ -655,6 +678,9 @@ public:
     // frame when it is the one recording). Queries of frames retired long
     // ago read 0.
     std::optional<std::uint64_t> OcclusionResult(std::uint64_t number, std::uint32_t query, bool wait);
+    // The same for several queries of one frame, flushing it once.
+    std::vector<std::optional<std::uint64_t>> OcclusionResults(std::uint64_t number,
+                                                               const std::vector<std::uint32_t> &queries, bool wait);
     // A timestamp of a frame retired lately (Frame::WriteTimestamp), in
     // device ticks (DeviceCapabilities::timestampPeriodNs), or nothing.
     std::optional<std::uint64_t> TimestampResult(std::uint64_t number, std::uint32_t query) const;
@@ -675,6 +701,7 @@ public:
     std::uint32_t UnboundIndex(std::uint8_t kind) const;
 
 private:
+    std::optional<std::uint64_t> ReadOcclusion(std::uint64_t number, std::uint32_t query, bool wait, bool flush);
     friend class Frame;
     // Ends the frame's current primary command buffer and submits it with
     // the pending waits (and signals when `withSignals`).

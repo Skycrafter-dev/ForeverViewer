@@ -367,6 +367,16 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
                 consumeFlareQuery(flare, true);
             }
         };
+        // The first flare frame's queries (synchronizeInitialFlareQuery) are
+        // waited for together, after all are issued (one flush, not one per
+        // flare): each flare's visibility, then what follows from it, in the
+        // order issued.
+        struct InitialRead {
+            VehicleFlareState *flare = nullptr;
+            std::pair<std::uint64_t, std::uint32_t> query;
+            std::function<void()> finish;
+        };
+        std::vector<InitialRead> initialReads;
         for (std::size_t lightIndex = 0u;
              lightIndex < scene_->lights.size(); ++lightIndex) {
             const sandbox::PhysicsSandboxRenderLight &light =
@@ -486,10 +496,12 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
                     if (NativeVehicleFlareSynchronizeInitialQuery(
                                 firstFlareFrame,
                                 frame.synchronizeInitialFlareQuery)) {
-                        flare.visible = flareQuerySamples(flare.queries[issue], true).value_or(0u) != 0u;
-                        NativeVehicleFlareQueryMarkConsumed(&queryWheel);
+                        initialReads.push_back({&flare, flare.queries[issue], {}});
                     }
                 }
+                const bool awaitsRead = !initialReads.empty() && initialReads.back().flare == &flare &&
+                        !initialReads.back().finish;
+                const auto finish = [=, this, &flare, &light, &context, &queryWheel] {
 
                 if (CACHED_GETENV("FOREVERVIEWER_FLARE_DIAGNOSTICS") != nullptr) {
                     std::fprintf(stderr,
@@ -530,6 +542,12 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
                     flare.visibleIntensity = std::max(
                             flare.visibleIntensity - flareDelta * 3.0f, 0.0f);
                 }
+                };
+                if (awaitsRead) {
+                    initialReads.back().finish = finish;
+                } else {
+                    finish();
+                }
             }
         }
         if (directionalFlare_.enabled) {
@@ -561,12 +579,14 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
                 if (NativeVehicleFlareSynchronizeInitialQuery(
                             firstFlareFrame,
                             frame.synchronizeInitialFlareQuery)) {
-                    flare.visible = flareQuerySamples(flare.queries[issue], true).value_or(0u) != 0u;
-                    NativeVehicleFlareQueryMarkConsumed(&queryWheel);
+                    initialReads.push_back({&flare, flare.queries[issue], {}});
                 }
             } else {
                 flare.visible = false;
             }
+            const bool awaitsRead = !initialReads.empty() && initialReads.back().flare == &flare &&
+                    !initialReads.back().finish;
+            const auto finish = [=, this, &flare] {
             const float directionalFlareDelta = NativeVehicleFlareFrameDelta(
                     clock_.presentationFrameDeltaSeconds,
                     NativeDirectionalFlarePresentationDelta(
@@ -582,6 +602,25 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
                 flare.visibleIntensity = NativeVehicleFlareAdvanceIntensity(
                         flare.visibleIntensity, 1.0f,
                         directionalFlareDelta, false);
+            }
+            };
+            if (awaitsRead) {
+                initialReads.back().finish = finish;
+            } else {
+                finish();
+            }
+        }
+        if (!initialReads.empty()) {
+            const std::uint64_t number = initialReads.front().query.first;
+            std::vector<std::uint32_t> queries;
+            for (const InitialRead &read : initialReads) queries.push_back(read.query.second);
+            if (gpu_->CurrentFrame() != nullptr && gpu_->CurrentFrame()->Number() == number) gpu_->EndPass();
+            const auto samples = gpu_->Vulkan().OcclusionResults(number, queries, true);
+            for (std::size_t index = 0u; index < initialReads.size(); ++index) {
+                InitialRead &read = initialReads[index];
+                read.flare->visible = samples[index].value_or(0u) != 0u;
+                NativeVehicleFlareQueryMarkConsumed(&read.flare->queryWheel);
+                read.finish();
             }
         }
         ds.ColorMask(true, true, true, true);

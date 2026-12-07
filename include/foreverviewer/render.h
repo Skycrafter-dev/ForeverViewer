@@ -326,6 +326,11 @@ FVR_API fvr_result fvr_context_get_vulkan(fvr_context context,
 /* Waits until the device finished every frame submitted so far. */
 FVR_API fvr_result fvr_context_wait_idle(fvr_context context);
 
+/* Writes what the GPU caches gained (compiled programs, the pipelines made)
+ * to the cache directory now; loads write them too. Hosts that never destroy
+ * the context call it after the first frames of a map. */
+FVR_API fvr_result fvr_context_save_caches(fvr_context context);
+
 /* Adds a file the host holds in memory, in front of every other source,
  * for the loads that follow (not while a load runs). Replaces a file of
  * the same path. The bytes are copied. */

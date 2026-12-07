@@ -2,6 +2,8 @@
 
 #include <cstring>
 
+#include "format/pack/installed/installed_pack_session.h"
+
 namespace foreverviewer::assets {
 
 forevervalidator::AssetProvider PackReader(
@@ -9,6 +11,17 @@ forevervalidator::AssetProvider PackReader(
     namespace fv = forevervalidator;
     return [files = std::move(files)](const fv::AssetRequest &request)
                    -> fv::Result<fv::AssetBytes> {
+        const std::string &name = request.logicalIdentifier;
+        // Packs are shared with the renderer's readers rather than copied.
+        if (request.shared != nullptr && name.size() > 4u &&
+            name.compare(name.size() - 4u, 4u, ".pak") == 0) {
+            if (auto shared = SharedInstalledPackFile(*files, name)) {
+                const auto *data = reinterpret_cast<const std::byte *>(shared->data());
+                const std::size_t size = shared->size();
+                *request.shared = {std::move(shared), data, size};
+                return fv::Result<fv::AssetBytes>::Success(fv::AssetBytes{});
+            }
+        }
         std::vector<std::uint8_t> bytes;
         if (!files->Read(Area::Packs, request.logicalIdentifier, &bytes)) {
             fv::ValidationError error;

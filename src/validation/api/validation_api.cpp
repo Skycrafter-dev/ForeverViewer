@@ -2799,6 +2799,17 @@ PhysicsSandbox::TakeRenderScene() noexcept {
     return read;
 }
 
+void PhysicsSandbox::ReleaseLoadCaches() noexcept {
+    if (impl_ == nullptr) return;
+    ValidationState &state = impl_->validationState;
+    // (Vehicle assets point into the repositories: they go first.)
+    state.vehicleAssets.clear();
+    state.assetRepositories.clear();
+    state.installedPacks.clear();
+    state.packKeys.reset();
+    AssetBytes().swap(state.packlistBytes);
+}
+
 PhysicsSandboxResult<PhysicsSandbox> CreatePhysicsSandbox(
         AssetSource source,
         const PhysicsSandboxOptions &options) noexcept {

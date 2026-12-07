@@ -1,3 +1,6 @@
+#if defined(__EMSCRIPTEN__) || defined(__linux__)
+#include <malloc.h>
+#endif
 #include "app/viewer/standalone_lightmap_baker.h"
 
 #include "app/viewer/lightmap/bake_internal.h"
@@ -154,7 +157,14 @@ struct BakeRun {
     void Stage(const char *name) {
         if (!profileStages) return;
         const auto now = std::chrono::steady_clock::now();
+#if defined(__EMSCRIPTEN__) || defined(__linux__)
+        const struct mallinfo heap = mallinfo();
+        std::fprintf(stderr, "bake-stage %s %.3fs heap %.0f MB\n", name,
+                     std::chrono::duration<double>(now - stageClock).count(),
+                     static_cast<double>(static_cast<unsigned>(heap.uordblks)) / 1048576.0);
+#else
         std::fprintf(stderr, "bake-stage %s %.3fs\n", name, std::chrono::duration<double>(now - stageClock).count());
+#endif
         stageClock = now;
     }
     // A cancelled bake (options.cancel) stops its workers between chunks.
@@ -2007,11 +2017,14 @@ static bool RasterReceivers(BakeRun &bake) {
             receiver.ambientEligible = NativeRgbAmbientMaterial(bake.scene.materials[instance.materialIndex]);
             receiverInstanceList.push_back(receiver);
         }
+        bake.Stage("receiver-select");
         if (!bake.options.passes->RasterReceivers(receiverInstanceList, !bake.options.ambientDirectionalAsRedGreen,
                                              &gpuCoverage, bake.diagnostic)) return false;
+        bake.Stage("receiver-raster");
         if (!bake.options.ambientDirectionalAsRedGreen && !receiverCheck &&
             !ReadGpuReceiverRecords(*bake.options.passes, bake.texelCount, &bake.records, &bake.overlappingRgbReceivers,
                                     &bake.overlappingRgbReceiverHeads, bake.diagnostic)) return false;
+        bake.Stage("receiver-records");
     } else if (serialRaster) {
         std::vector<OverlapFragment> unused;
         for (std::size_t instanceIndex = 0u; instanceIndex < bake.scene.instances.size(); ++instanceIndex) {
@@ -5607,6 +5620,7 @@ static bool TraceTexels(BakeRun &bake) {
         const auto &vertices = geometry.vertices;
         const auto &groups = geometry.groups;
         const auto receiverPlanStart = std::chrono::steady_clock::now();
+        bake.Stage("local-casters");
         std::vector<Passes::Receiver> receivers;
         const bool generateReferences = passes.CanGenerateReceiverReferences();
         std::vector<std::uint32_t> receiverCharts;
@@ -5628,7 +5642,8 @@ static bool TraceTexels(BakeRun &bake) {
         struct ReceiverChunk {
             std::vector<Passes::Receiver> receivers;
             std::vector<std::uint32_t> charts;
-            std::vector<std::pair<std::uint32_t, Passes::ReceiverRef>> references;
+            // Per light, its references (receiver indices within the chunk).
+            std::vector<std::vector<Passes::ReceiverRef>> references;
         };
         const std::size_t chunkPixels = 4096u;
         std::vector<ReceiverChunk> receiverChunks((bake.covered.size() + chunkPixels - 1u) / chunkPixels);
@@ -5636,9 +5651,18 @@ static bool TraceTexels(BakeRun &bake) {
         executor.Run([&]() {
         std::vector<const TexelRecord *> fragments;
         std::vector<std::uint32_t> selectedLights;
+        // Neighbouring texels mostly share a cell and a chart: the last
+        // lookups are kept (cell -> lights, and per light chart -> first
+        // spot sample, InvalidIndex when the chart has none).
+        bool haveCell = false;
+        LocalLightCell lastCell{};
+        const std::vector<std::uint32_t> *lastCellLights = nullptr;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> lastFirstSample(
+                bake.localLights.size(), {InvalidIndex, InvalidIndex});
         for (std::size_t chunkIndex = nextChunk.fetch_add(1u); chunkIndex < receiverChunks.size();
              chunkIndex = nextChunk.fetch_add(1u)) {
         ReceiverChunk &chunk = receiverChunks[chunkIndex];
+        chunk.references.resize(bake.localLights.size());
         auto &receivers = chunk.receivers;
         auto &receiverCharts = chunk.charts;
         const std::size_t chunkEnd = std::min(bake.covered.size(), (chunkIndex + 1u) * chunkPixels);
@@ -5659,9 +5683,14 @@ static bool TraceTexels(BakeRun &bake) {
                         static_cast<int>(std::floor(fragment->position.x / LocalLightCellSize)),
                         static_cast<int>(std::floor(fragment->position.y / LocalLightCellSize)),
                         static_cast<int>(std::floor(fragment->position.z / LocalLightCellSize))};
-                const auto found = bake.localLightCells.find(cell);
-                if (found == bake.localLightCells.end()) continue;
-                for (const auto index : found->second) {
+                if (!haveCell || !(cell == lastCell)) {
+                    const auto found = bake.localLightCells.find(cell);
+                    lastCellLights = found == bake.localLightCells.end() ? nullptr : &found->second;
+                    lastCell = cell;
+                    haveCell = true;
+                }
+                if (lastCellLights == nullptr) continue;
+                for (const auto index : *lastCellLights) {
                     if (std::find(selectedLights.begin(), selectedLights.end(), index) == selectedLights.end())
                         selectedLights.push_back(index);
                 }
@@ -5681,18 +5710,25 @@ static bool TraceTexels(BakeRun &bake) {
                     std::uint32_t first = 0u;
                     if (local.source->type == sandbox::PhysicsSandboxRenderLightType::Spot &&
                         r.chart < bake.scene.instances.size()) {
-                        const auto found = local.spotReceiverFirstSample.find(r.chart);
-                        if (found == local.spotReceiverFirstSample.end()) continue;
-                        first = found->second;
+                        auto &cached = lastFirstSample[index];
+                        if (cached.first != r.chart) {
+                            const auto found = local.spotReceiverFirstSample.find(r.chart);
+                            cached = {r.chart, found == local.spotReceiverFirstSample.end() ? InvalidIndex
+                                                                                          : found->second};
+                        }
+                        if (cached.second == InvalidIndex) continue;
+                        first = cached.second;
                     }
-                    chunk.references.push_back({index, {receiverIndex, first}});
+                    chunk.references[index].push_back({receiverIndex, first});
                 }
             }
         }
         }
         });
-        // Joined on the workers: receivers by chunk offset; each light's
-        // references by one worker, which walks the chunks in order.
+        bake.Stage("receiver-chunks");
+        // Joined on the workers: receivers by chunk offset; then each light's
+        // references, in chunk order, into a list of its exact size (each
+        // chunk's part freed once copied).
         std::vector<std::uint32_t> chunkOffsets(receiverChunks.size() + 1u, 0u);
         for (std::size_t index = 0u; index < receiverChunks.size(); ++index) {
             chunkOffsets[index + 1u] = chunkOffsets[index] +
@@ -5702,34 +5738,54 @@ static bool TraceTexels(BakeRun &bake) {
         if (generateReferences) receiverCharts.resize(chunkOffsets.back());
         {
             std::atomic<std::size_t> nextJoin{0u};
-            std::atomic<std::uint32_t> nextWorker{0u};
-            const std::uint32_t workers = executor.ThreadCount();
+            std::atomic<std::size_t> nextLight{0u};
             executor.Run([&]() {
                 for (std::size_t index = nextJoin.fetch_add(1u); index < receiverChunks.size();
                      index = nextJoin.fetch_add(1u)) {
-                    const auto &chunk = receiverChunks[index];
+                    auto &chunk = receiverChunks[index];
                     std::copy(chunk.receivers.begin(), chunk.receivers.end(),
                               receivers.begin() + chunkOffsets[index]);
                     if (generateReferences) {
                         std::copy(chunk.charts.begin(), chunk.charts.end(),
                                   receiverCharts.begin() + chunkOffsets[index]);
                     }
+                    // Only the references are read after this.
+                    std::vector<Passes::Receiver>().swap(chunk.receivers);
+                    std::vector<std::uint32_t>().swap(chunk.charts);
                 }
-                const std::uint32_t worker = nextWorker.fetch_add(1u);
-                for (std::size_t index = 0u; index < receiverChunks.size(); ++index) {
-                    for (const auto &entry : receiverChunks[index].references) {
-                        if (entry.first % workers != worker) continue;
-                        lightReceivers[entry.first].push_back(
-                                {entry.second.index + chunkOffsets[index], entry.second.firstSample});
+            });
+            executor.Run([&]() {
+                for (std::size_t light = nextLight.fetch_add(1u); light < lightReceivers.size();
+                     light = nextLight.fetch_add(1u)) {
+                    std::size_t count = 0u;
+                    for (const auto &chunk : receiverChunks) count += chunk.references[light].size();
+                    auto &list = lightReceivers[light];
+                    list.reserve(count);
+                    for (std::size_t index = 0u; index < receiverChunks.size(); ++index) {
+                        auto &part = receiverChunks[index].references[light];
+                        for (const auto &reference : part)
+                            list.push_back({reference.index + chunkOffsets[index], reference.firstSample});
+                        std::vector<Passes::ReceiverRef>().swap(part);
                     }
                 }
             });
         }
         receiverChunks.clear();
+        bake.Stage("receiver-plan");
         if (generateReferences) {
             if (!passes.SetGeometryWithReceiverCharts(vertices, receivers, receiverCharts,
                     {}, bake.diagnostic)) return false;
         } else if (!passes.SetGeometry(vertices, receivers, {}, bake.diagnostic)) return false;
+        // The device holds the receivers now; the CPU copies are only read
+        // again by the worker-texel trace.
+        if (!traceWorkerTexel) {
+            std::vector<Passes::Receiver>().swap(receivers);
+            std::vector<std::uint32_t>().swap(receiverCharts);
+            std::vector<TexelRecord>().swap(bake.records);
+            std::vector<OverlappingRgbReceiver>().swap(bake.overlappingRgbReceivers);
+            std::vector<std::uint32_t>().swap(bake.overlappingRgbReceiverHeads);
+        }
+        bake.Stage("receiver-upload");
         const auto submitStart = std::chrono::steady_clock::now();
         const auto rowValues = [](const NativeShaderRow &r) {
             return std::array<float, 4u>{r.x, r.y, r.z, r.w};

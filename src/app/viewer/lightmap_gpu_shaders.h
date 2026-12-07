@@ -213,6 +213,21 @@ vec2 meshUv(uint vertex) {
     uint base = vertex * 5u;
     return vec2(vertexData[base + 3u], vertexData[base + 4u]);
 }
+// Caster draws go out in runs, one draw per run whose first instance is the
+// run's first draw record: a record's ref.y is its first vertex in the run,
+// the first record's ref.z the run's end. The record a vertex belongs to is
+// the last one starting at or before it (empty records start where the next
+// one does).
+uint shadowRunDraw(uint first, uint vertex) {
+    uint low = first;
+    uint high = draws[first].ref.z;
+    while (high - low > 1u) {
+        uint middle = (low + high) >> 1u;
+        if (draws[middle].ref.y <= vertex) low = middle;
+        else high = middle;
+    }
+    return low;
+}
 vec3 transformPoint(uint drawIndex, vec3 p) {
     precise vec3 result = casterRecords[draws[drawIndex].ref.x].translation.xyz + casterRecords[draws[drawIndex].ref.x].basisX.xyz * p.x;
     result = result + casterRecords[draws[drawIndex].ref.x].basisY.xyz * p.y;
@@ -257,11 +272,32 @@ CasterTriangle casterTriangle(uint drawIndex, uint triangle) {
 )glsl";
 
 inline constexpr const char *ShadowVertex = R"glsl(
+#ifndef EXPANDED_SHADOW
 layout(location = 0) out vec2 vertexUv;
 layout(location = 1) out float vertexDepth;
 layout(location = 2) out vec2 colorWindow;
 layout(location = 3) flat out uint vertexDraw;
 invariant gl_Position;
+#define SHADOW_VERTEX_MAIN main
+#define SHADOW_POSITION gl_Position
+#else
+// Without geometry shaders (ShadowExpandedMain): this part computes one
+// corner of the caster triangle for the geometry part below.
+#define vertexUv shadowCornerUv
+#define vertexDepth shadowCornerDepth
+#define colorWindow shadowCornerWindow
+#define vertexDraw shadowCornerDraw
+vec2 vertexUv;
+float vertexDepth;
+vec2 colorWindow;
+uint vertexDraw;
+vec4 shadowCornerPosition;
+uint shadowCornerRecord;
+uint shadowCornerIndex;
+invariant gl_Position;
+#define SHADOW_VERTEX_MAIN shadowVertexMain
+#define SHADOW_POSITION shadowCornerPosition
+#endif
 vec3 position;
 float dp4(vec4 row) {
     precise vec4 product = vec4(position, 1.0) * row;
@@ -270,11 +306,17 @@ float dp4(vec4 row) {
     precise float result = product.x + yzw;
     return result;
 }
-void main() {
-    vertexDraw = uint(gl_InstanceIndex);
-    uint drawIndex = uint(gl_InstanceIndex);
-    uint triangle = uint(gl_VertexIndex) / 3u;
-    uint corner = uint(gl_VertexIndex) - triangle * 3u;
+void SHADOW_VERTEX_MAIN() {
+#ifndef EXPANDED_SHADOW
+    uint drawIndex = shadowRunDraw(uint(gl_InstanceIndex), uint(gl_VertexIndex));
+    uint vertexIndex = uint(gl_VertexIndex) - draws[drawIndex].ref.y;
+#else
+    uint drawIndex = shadowCornerRecord;
+    uint vertexIndex = shadowCornerIndex;
+#endif
+    vertexDraw = drawIndex;
+    uint triangle = vertexIndex / 3u;
+    uint corner = vertexIndex - triangle * 3u;
     // Pulled from the mesh; the geometry shader drops invalid triangles.
     vec2 uv = vec2(0.0);
     position = vec3(0.0);
@@ -295,19 +337,19 @@ void main() {
             position = corner == 0u ? a : a + edge;
         }
     }
-    precise float x = dp4(draws[gl_InstanceIndex].rows[0]);
-    precise float y = dp4(draws[gl_InstanceIndex].rows[1]);
-    precise float z = dp4(draws[gl_InstanceIndex].rows[2]);
-    precise float w = dp4(draws[gl_InstanceIndex].rows[3]);
+    precise float x = dp4(draws[drawIndex].rows[0]);
+    precise float y = dp4(draws[drawIndex].rows[1]);
+    precise float z = dp4(draws[drawIndex].rows[2]);
+    precise float w = dp4(draws[drawIndex].rows[3]);
     precise float fixup = w * nativeDivide(1.0, shadowSize - 2.0);
     precise float clipX = x + fixup;
     precise float clipY = -y + fixup;
     precise float clipZ = 2.0 * z - w;
-    gl_Position = vec4(clipX, clipY, clipZ, w);
-    vertexDepth = dp4(draws[gl_InstanceIndex].rows[4]);
+    SHADOW_POSITION = vec4(clipX, clipY, clipZ, w);
+    vertexDepth = dp4(draws[drawIndex].rows[4]);
     vertexUv = uv;
 #ifdef ORTHOGRAPHIC_SHADOW
-    precise vec4 product = vec4(position, 1.0) * draws[gl_InstanceIndex].colorYRow;
+    precise vec4 product = vec4(position, 1.0) * draws[drawIndex].colorYRow;
     precise float zw = product.z + product.w;
     precise float yzw = product.y + zw;
     precise float colorY = product.x + yzw;
@@ -407,10 +449,11 @@ float globalAlphaLevel(vec3 a, vec3 b, vec4 uvEdges, vec2 alphaSourceSize) {
 }
 #endif
 void main() {
-    uint drawIndex = uint(gl_InstanceIndex);
+    uint drawIndex = shadowRunDraw(uint(gl_InstanceIndex), uint(gl_VertexIndex));
+    uint vertexIndex = uint(gl_VertexIndex) - draws[drawIndex].ref.y;
     fragmentDraw = drawIndex;
-    uint triangle = uint(gl_VertexIndex) / 3u;
-    uint corner = uint(gl_VertexIndex) - triangle * 3u;
+    uint triangle = vertexIndex / 3u;
+    uint corner = vertexIndex - triangle * 3u;
     CasterTriangle caster = casterTriangle(drawIndex, triangle);
     if (!caster.valid) {
         gl_Position = vec4(0.0, 0.0, 0.0, 1.0);  // all three corners agree: no area
@@ -499,12 +542,41 @@ void main() {
 // bias, 5 position + inverse determinant, 6 edge1 + depth offset, 7 edge2 +
 // alpha level, 8 depth gradient + uv, 9 uv edges. 10 draw index.
 inline constexpr const char *ShadowGeometry = R"glsl(
+#ifndef EXPANDED_SHADOW
 layout(triangles) in;
 layout(triangle_strip, max_vertices = 21) out;
 layout(location = 0) in vec2 vertexUv[];
 layout(location = 1) in float vertexDepth[];
 layout(location = 2) in vec2 colorWindow[];
 layout(location = 3) flat in uint vertexDraw[];
+#define SHADOW_IN_POSITION(i) gl_in[i].gl_Position
+// Primitive ids count from the run's start; the caster's from its own.
+#define SHADOW_PRIMITIVE_IN (gl_PrimitiveIDIn - int(draws[drawIndex].ref.y / 3u))
+#define SHADOW_GEOMETRY_MAIN main
+#define SHADOW_FIRST_FAN 1
+#define SHADOW_FAN_END count
+#else
+// The triangle's three corners (ShadowExpandedMain fills them); one fan
+// triangle (shadowFan) and one of its corners (shadowCorner) is emitted.
+#undef vertexUv
+#undef vertexDepth
+#undef colorWindow
+#undef vertexDraw
+vec2 vertexUv[3];
+float vertexDepth[3];
+vec2 colorWindow[3];
+uint vertexDraw[3];
+vec4 shadowInPosition[3];
+int shadowPrimitive;
+int shadowFan;
+int shadowCorner;
+int shadowEmitted = 0;
+#define SHADOW_IN_POSITION(i) shadowInPosition[i]
+#define SHADOW_PRIMITIVE_IN shadowPrimitive
+#define SHADOW_GEOMETRY_MAIN shadowGeometryMain
+#define SHADOW_FIRST_FAN shadowFan
+#define SHADOW_FAN_END min(count, shadowFan + 2)
+#endif
 #ifndef ORTHOGRAPHIC_SHADOW
 layout(location = 0) flat out vec4 inversePlaneBias;
 layout(location = 1) flat out vec4 colorPlaneOut;
@@ -639,10 +711,14 @@ float globalAlphaLevel(vec3 a, vec3 b, vec4 uvEdges, vec2 alphaSourceSize) {
 void emitVertex(vec4 p) {
     // The clip polygon is already inside GL's -w..w depth range; Vulkan
     // clips depth to 0..w, and the fragment shader writes its own depth.
+#ifndef EXPANDED_SHADOW
     gl_Position = vec4(p.xy, (p.z + p.w) * 0.5, p.w);
     EmitVertex();
+#else
+    if (shadowEmitted++ == shadowCorner) gl_Position = vec4(p.xy, (p.z + p.w) * 0.5, p.w);
+#endif
 }
-void main() {
+void SHADOW_GEOMETRY_MAIN() {
     uint drawIndex = vertexDraw[0];
     polygonBias = casterRecords[draws[drawIndex].ref.x].bias.xy;
     Point polygon[9];
@@ -650,9 +726,9 @@ void main() {
     int count = 3;
     for (int i = 0; i < 3; ++i) {
 #if defined(OPAQUE_SHADOW) || defined(ORTHOGRAPHIC_SHADOW)
-        polygon[i] = Point(gl_in[i].gl_Position, vec3(0.0, 0.0, vertexDepth[i]));
+        polygon[i] = Point(SHADOW_IN_POSITION(i), vec3(0.0, 0.0, vertexDepth[i]));
 #else
-        polygon[i] = Point(gl_in[i].gl_Position, vec3(vertexUv[i], vertexDepth[i]));
+        polygon[i] = Point(SHADOW_IN_POSITION(i), vec3(vertexUv[i], vertexDepth[i]));
 #endif
     }
     bool requiresClipping = false;
@@ -667,7 +743,7 @@ void main() {
     }
     // After the cheap frustum test, which rejects most triangles: whether
     // the reference builds this triangle at all.
-    if (!casterTriangle(drawIndex, uint(gl_PrimitiveIDIn)).valid) return;
+    if (!casterTriangle(drawIndex, uint(SHADOW_PRIMITIVE_IN)).valid) return;
     for (int plane = 0; requiresClipping && plane < 6; ++plane) {
         if (count < 3) return;
         int nextCount = 0;
@@ -696,7 +772,7 @@ void main() {
     }
     if (count < 3) return;
 #ifdef ORTHOGRAPHIC_SHADOW
-    int base = int((casterRecords[draws[drawIndex].ref.x].info.x + uint(gl_PrimitiveIDIn)) * 4u);
+    int base = int((casterRecords[draws[drawIndex].ref.x].info.x + uint(SHADOW_PRIMITIVE_IN)) * 4u);
     vec4 a = casterData[base];
     vec4 e1 = casterData[base + 1];
     vec4 e2 = casterData[base + 2];
@@ -718,11 +794,11 @@ void main() {
     float alphaLevel = 0.0;
 #endif
 #else
-    float bias = depthOffset(windowFor(gl_in[0].gl_Position), windowFor(gl_in[1].gl_Position),
-            windowFor(gl_in[2].gl_Position), vec3(depthFor(gl_in[0].gl_Position),
-            depthFor(gl_in[1].gl_Position), depthFor(gl_in[2].gl_Position)));
+    float bias = depthOffset(windowFor(SHADOW_IN_POSITION(0)), windowFor(SHADOW_IN_POSITION(1)),
+            windowFor(SHADOW_IN_POSITION(2)), vec3(depthFor(SHADOW_IN_POSITION(0)),
+            depthFor(SHADOW_IN_POSITION(1)), depthFor(SHADOW_IN_POSITION(2))));
 #endif
-    for (int fan = 1; fan + 1 < count; ++fan) {
+    for (int fan = SHADOW_FIRST_FAN; fan + 1 < SHADOW_FAN_END; ++fan) {
         Point points[3] = Point[3](polygon[0], polygon[fan], polygon[fan + 1]);
 #ifdef ORTHOGRAPHIC_SHADOW
         vec3 cp = globalColorPlane;
@@ -781,8 +857,39 @@ void main() {
             }
             emitVertex(points[i].p);
         }
+#ifndef EXPANDED_SHADOW
         EndPrimitive();
+#endif
     }
+}
+)glsl";
+
+// The spot shadow passes without geometry shaders: ShadowVertex and
+// ShadowGeometry (built with EXPANDED_SHADOW) in one vertex shader. A caster
+// triangle draws 21 vertices, its seven possible fan triangles: each vertex
+// clips the whole triangle again and keeps its own fan corner; the fan
+// triangles the clip did not make collapse outside the view.
+inline constexpr const char *ShadowExpandedMain = R"glsl(
+void main() {
+    uint drawIndex = shadowRunDraw(uint(gl_InstanceIndex), uint(gl_VertexIndex));
+    uint vertexIndex = uint(gl_VertexIndex) - draws[drawIndex].ref.y;
+    uint triangle = vertexIndex / 21u;
+    uint slot = vertexIndex - triangle * 21u;
+    shadowFan = int(slot / 3u) + 1;
+    shadowCorner = int(slot - (slot / 3u) * 3u);
+    for (int i = 0; i < 3; ++i) {
+        shadowCornerRecord = drawIndex;
+        shadowCornerIndex = triangle * 3u + uint(i);
+        shadowVertexMain();
+        shadowInPosition[i] = shadowCornerPosition;
+        vertexUv[i] = shadowCornerUv;
+        vertexDepth[i] = shadowCornerDepth;
+        colorWindow[i] = shadowCornerWindow;
+        vertexDraw[i] = shadowCornerDraw;
+    }
+    shadowPrimitive = int(triangle);
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    shadowGeometryMain();
 }
 )glsl";
 
@@ -1378,7 +1485,8 @@ void main() {
     }
 #elif MODE == 8
     // Spot bounds: the rectangle of the texels MODE 7 would mark (centre
-    // texel and guard ring), reduced per subgroup, into slot flags.w, and
+    // texel and guard ring), reduced per subgroup (where the device has
+    // subgroup arithmetic), into slot flags.w, and
     // the tiles (64 x 64 over the map) holding them.
     bool lit = unshadowedContribution(worldPosition, worldNormal).z > 0.0;
     uvec2 low = uvec2(0xffffffffu), high = uvec2(0u);
@@ -1399,9 +1507,13 @@ void main() {
             }
         }
     }
+#ifndef NO_SUBGROUPS
     low = uvec2(subgroupMin(low.x), subgroupMin(low.y));
     high = uvec2(subgroupMax(high.x), subgroupMax(high.y));
     if (subgroupElect() && low.x <= high.x) {
+#else
+    if (low.x <= high.x) {
+#endif
         uint slot = P.flags.w * 2u, maxima = P.sizes.z * 2u;
         if (low.x < counterData[slot]) atomicMin(counterData[slot], low.x);
         if (low.y < counterData[slot + 1u]) atomicMin(counterData[slot + 1u], low.y);

@@ -38,15 +38,17 @@ public:
     // same order.
     // (Windows record on any thread, one window per thread; Clear only on
     // the frame thread.)
-    DrawState &Begin(std::uint32_t slot, const DrawState &start, VkDeviceSize arenaBytes);
+    // (`fit`: as End's, recording into host memory alone.)
+    DrawState &Begin(std::uint32_t slot, const DrawState &start, VkDeviceSize arenaBytes, bool fit = false);
     void Split(std::uint32_t slot);
     // Recordings from Begin on: each draw a run of its own, so that runs
     // may draw in any order (DrawRun).
     void RunPerDraw(bool on) { runPerDraw_ = on; }
     std::uint32_t Parts() const { return static_cast<std::uint32_t>(slots_[0].logs.size()); }
     // False when the recording failed (arena full, a draw not batchable)
-    // or the slots differ; the window must then be cleared.
-    bool End();
+    // or the slots differ; the window must then be cleared. `fit`: the
+    // slots' arenas shrink to what the recording holds (no Table after).
+    bool End(bool fit = false);
     bool Valid() const { return valid_; }
     // The recording ran out of room (End failed: record again with more).
     bool Full() const { return slots_[0].arena && slots_[0].arena->Full(); }
@@ -139,6 +141,8 @@ private:
         // Per part: its log, with its recorder; the parts' first runs (and
         // the runs' end, once recorded).
         std::deque<CommandLog> logs;
+        // Its logs are slot 0's, which name slot 0's arena (fitted slots).
+        bool sharedLogs = false;
         std::deque<Recorder> recorders;
         std::vector<std::uint32_t> partRuns;
         ResidentRecording recording;
@@ -152,6 +156,7 @@ private:
     };
     void BeginPart(SlotData &slot);
     Gpu &gpu_;
+    Recorder::ArenaRemap RemapOf(const SlotData &slot) const;
     std::array<SlotData, FramesInFlight> slots_;
     bool valid_ = false;
     bool runPerDraw_ = false;
@@ -385,6 +390,9 @@ public:
     // The calling thread's recorder for the current pass (begun anew on
     // its first call in the pass).
     Recorder &Begin();
+    // Once the captures are done: what they recorded goes (the arenas'
+    // overflow, the logs); the next Begin starts anew.
+    void Trim();
 
 private:
     struct Thread {

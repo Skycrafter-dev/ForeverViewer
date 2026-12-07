@@ -499,7 +499,10 @@ Device::Device(const DeviceOptions &options) : host_(options.host) {
     capabilities_.residentCountedDraws = capabilities_.drawIndirectCount &&
             properties_.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU;
     capabilities_.pipelineExecutableInfo = required->executableProperties.pipelineExecutableInfo == VK_TRUE;
-    capabilities_.bufferDeviceAddress = required->features12.bufferDeviceAddress == VK_TRUE;
+    // (FOREVERVIEWER_NO_DEVICE_ADDRESS=1: as a device without them, e.g. the
+    // web's, for comparisons.)
+    capabilities_.bufferDeviceAddress = required->features12.bufferDeviceAddress == VK_TRUE &&
+            std::getenv("FOREVERVIEWER_NO_DEVICE_ADDRESS") == nullptr;
     capabilities_.textureCompressionBC = features.textureCompressionBC == VK_TRUE;
     capabilities_.shaderFloat64 = features.shaderFloat64 == VK_TRUE;
     capabilities_.externalMemoryFd = required->HasExtension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);

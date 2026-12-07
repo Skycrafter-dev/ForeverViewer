@@ -464,7 +464,46 @@ int CPlugFilePack::OpenFromMemory(
     return OpenFromMemory(pakBytes, pakByteCount, keyCatalog, packName);
 }
 
+bool PackBytes::Copy(const void *bytes, std::size_t byteCount) {
+    try {
+        auto copy = std::make_shared<std::vector<unsigned char>>(
+                static_cast<const unsigned char *>(bytes),
+                static_cast<const unsigned char *>(bytes) + byteCount);
+        const unsigned char *data = copy->data();
+        Share(std::move(copy), data, byteCount);
+        return true;
+    } catch (const std::bad_alloc &) {
+        Clear();
+        return false;
+    }
+}
+
+bool PackBytes::Append(const void *bytes, std::size_t byteCount) {
+    try {
+        auto copy = std::make_shared<std::vector<unsigned char>>();
+        copy->reserve(size_ + byteCount);
+        copy->insert(copy->end(), data_, data_ + size_);
+        copy->insert(copy->end(), static_cast<const unsigned char *>(bytes),
+                     static_cast<const unsigned char *>(bytes) + byteCount);
+        const unsigned char *data = copy->data();
+        const std::size_t size = copy->size();
+        Share(std::move(copy), data, size);
+        return true;
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+}
+
 int CPlugFilePack::OpenFromMemory(
+        const void *pakBytes,
+        size_t pakByteCount,
+        const InstalledPackKeyCatalog &keyCatalog,
+        const char *packName) {
+    return OpenShared(nullptr, pakBytes, pakByteCount, keyCatalog, packName);
+}
+
+int CPlugFilePack::OpenShared(
+        std::shared_ptr<const void> owner,
         const void *pakBytes,
         size_t pakByteCount,
         const InstalledPackKeyCatalog &keyCatalog,
@@ -479,7 +518,8 @@ int CPlugFilePack::OpenFromMemory(
     const InstalledPackKeyEntry *entry = keyCatalog.Find(packName);
     if (entry == nullptr ||
         !ComputeKey(entry->keyString.c_str(), key) ||
-        !bytes.Append(pakBytes, pakByteCount) ||
+        !(owner != nullptr ? (bytes.Share(std::move(owner), pakBytes, pakByteCount), true)
+                           : bytes.Copy(pakBytes, pakByteCount)) ||
         !LoadHeadersFromMemory()) {
         FreeLoadedPack();
         return 0;

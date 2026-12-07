@@ -217,8 +217,19 @@ struct ValidationError {
 template<typename T>
 using Result = DiscriminatedResult<T, ValidationError>;
 
+// Bytes a provider shares rather than copies; `owner` keeps `data` alive.
+struct SharedAssetBytes {
+    std::shared_ptr<const void> owner;
+    const std::byte *data = nullptr;
+    std::size_t size = 0u;
+};
+
 struct AssetRequest {
     std::string logicalIdentifier;
+    // Set for large files that are read in place (installed packs): a
+    // provider may fill it instead of returning a copy, and then returns
+    // empty bytes. Providers that ignore it return the bytes as usual.
+    SharedAssetBytes *shared = nullptr;
 };
 
 using AssetProvider =

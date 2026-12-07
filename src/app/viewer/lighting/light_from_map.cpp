@@ -13,6 +13,7 @@
 #include "light_from_map_vert.h"
 #include "post_vert.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -118,7 +119,7 @@ std::array<std::uint8_t, 64u> Renderer::FinishLightFromMapRead(const LightFromMa
 void Renderer::RequestLightFromMapColors(std::uint32_t request, bool rgb,
                                            const std::array<float, 4> &scaleTrans) {
     if (lightFromMap_.reads.size() <= request) lightFromMap_.reads.resize(request + 1u);
-    LightFromMapRead &read = lightFromMap_.reads[request][lightFromMap_.readFrame % 2u];
+    LightFromMapRead &read = lightFromMap_.reads[request][lightFromMap_.readFrame % 3u];
     RecordLightFromMapRead(read);
     read.rgb = rgb;
     read.scaleTrans = scaleTrans;
@@ -127,10 +128,19 @@ void Renderer::RequestLightFromMapColors(std::uint32_t request, bool rgb,
 std::optional<VehicleParticleLightFromMapColors> Renderer::ReadLightFromMapColors(std::uint32_t request) {
     if (request >= lightFromMap_.reads.size()) return std::nullopt;
     auto &ring = lightFromMap_.reads[request];
-    // The previous frame's read of the request, else this frame's.
-    LightFromMapRead *read = &ring[(lightFromMap_.readFrame + 1u) % 2u];
-    if (read->frame == 0u || read->request + 1u != lightFromMap_.readFrame) {
-        read = &ring[lightFromMap_.readFrame % 2u];
+    static const std::uint32_t lag = [] {
+        const char *value = std::getenv("FOREVERVIEWER_LIGHT_FROM_MAP_LAG");
+        return value != nullptr && std::atoi(value) == 2 ? 2u : 1u;
+    }();
+    // The read of the request `lag` frames before (the previous frame's by
+    // default), else a newer one, else this frame's.
+    LightFromMapRead *read = nullptr;
+    for (std::uint32_t back = lag; back >= 1u && read == nullptr; --back) {
+        LightFromMapRead *candidate = &ring[(lightFromMap_.readFrame + 3u - back) % 3u];
+        if (candidate->frame != 0u && candidate->request + back == lightFromMap_.readFrame) read = candidate;
+    }
+    if (read == nullptr) {
+        read = &ring[lightFromMap_.readFrame % 3u];
         if (read->frame == 0u || read->request != lightFromMap_.readFrame) return std::nullopt;
     }
     return NativeVehicleParticleLightFromMapColorsFromMip5(FinishLightFromMapRead(*read), read->rgb,

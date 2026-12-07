@@ -2,6 +2,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <cstdlib>
 #include <vector>
 
 #include "format/vehicle_tuning/archive_ids.h"

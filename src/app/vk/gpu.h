@@ -947,6 +947,12 @@ public:
                                 std::int32_t y, std::uint32_t width, std::uint32_t height,
                                 VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT);
 
+    // Lets go of the staging and scratch buffers kept for later uploads (a
+    // load is done; the next upload makes new ones).
+    void ReleaseStaging() {
+        staging_ = {};
+        scratch_ = {};
+    }
     // --- buffers
     BufferId CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, MemoryUse use = MemoryUse::Device,
                           const void *initial = nullptr);

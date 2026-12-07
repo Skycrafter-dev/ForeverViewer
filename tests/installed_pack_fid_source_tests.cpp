@@ -100,8 +100,9 @@ void Pack(CPlugFilePack &pack, u32 flags, bool second, u32 seed) {
         file.classId = second && i < 3u ? 0x09025000u : classes[i];
         pack.files.push_back(std::move(file));
     }
-    Check(pack.bytes.Resize(128u), "Pack byte allocation");
-    for (u32 i = 0; i < 128u; ++i) pack.bytes.Data()[i] = static_cast<unsigned char>(i * 17u + seed * 3u + (second ? 29u : 0u));
+    unsigned char payload[128];
+    for (u32 i = 0; i < 128u; ++i) payload[i] = static_cast<unsigned char>(i * 17u + seed * 3u + (second ? 29u : 0u));
+    Check(pack.bytes.Copy(payload, sizeof payload), "Pack byte allocation");
 }
 
 struct RoutingCase {

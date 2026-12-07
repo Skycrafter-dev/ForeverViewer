@@ -30,8 +30,8 @@
 
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
 #include "app/viewer/authored_world_pass.h"
-#include "app/viewer/vehicle/particle_helpers.h"
 #endif
+#include "app/viewer/vehicle/particle_helpers.h"
 
 #include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/type_ptr.hpp>

@@ -65,9 +65,35 @@ bool Renderer::UploadSceneMeshes(SceneUpload &upload) {
     // Every static non-sprite mesh's vertices and indices, which world
     // draws read through two vertex arrays (float and packed colors) so
     // that draws of different meshes join one multi-draw.
-    std::vector<GpuVertex> sharedVertices;
-    std::vector<GpuNativeUnitVectors> sharedUnitVectors;
-    std::vector<std::uint32_t> sharedIndices;
+    // They go to the GPU mesh by mesh, into buffers sized for every mesh
+    // (a copy of all of them would be the load's largest allocation); what
+    // no mesh writes is zeros, as a whole copy would hold.
+    std::size_t sharedVertexBound = 0u, sharedIndexBound = 0u;
+    for (const auto &source : scene_->meshes) {
+        sharedVertexBound += source.vertices.size() + 3u;
+        sharedIndexBound += source.indices.size();
+    }
+    std::size_t sharedVertexCount = 0u, sharedIndexCount = 0u, sharedUnitVectorCount = 0u;
+    const auto zeros = [&](std::uint32_t buffer, VkDeviceSize offset, VkDeviceSize size) {
+        static const std::vector<std::byte> none(1u << 20u);
+        for (VkDeviceSize at = 0u; at < size; at += none.size()) {
+            gpu_->UpdateBuffer(buffer, offset + at, none.data(), std::min<VkDeviceSize>(none.size(), size - at));
+        }
+    };
+    const auto appendSharedVertices = [&](const std::vector<GpuVertex> &vertices, std::size_t padTo) {
+        if (geometry_.sharedVertexBuffer == 0u) {
+            geometry_.sharedVertexBuffer = gpu_->CreateBuffer(sharedVertexBound * sizeof(GpuVertex),
+                                                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vk::MemoryUse::Device);
+            geometry_.sharedIndexBuffer = gpu_->CreateBuffer(std::max<std::size_t>(sharedIndexBound, 1u) * sizeof(std::uint32_t),
+                                                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT, vk::MemoryUse::Device);
+        }
+        const std::size_t padded = (sharedVertexCount + padTo - 1u) / padTo * padTo;
+        zeros(geometry_.sharedVertexBuffer, sharedVertexCount * sizeof(GpuVertex), (padded - sharedVertexCount) * sizeof(GpuVertex));
+        sharedVertexCount = padded;
+        gpu_->UpdateBuffer(geometry_.sharedVertexBuffer, sharedVertexCount * sizeof(GpuVertex), vertices.data(),
+                           vertices.size() * sizeof(GpuVertex));
+        sharedVertexCount += vertices.size();
+    };
     for (std::size_t index = 0u; index < scene_->meshes.size(); ++index) {
         const sandbox::PhysicsSandboxRenderMesh &source = scene_->meshes[index];
         std::vector<GpuVertex> vertices;
@@ -197,7 +223,7 @@ bool Renderer::UploadSceneMeshes(SceneUpload &upload) {
         // (center, size and ratio) also goes in the shared vertices, at a
         // multiple of four (see uSpriteExpand).
         if (mesh.spritePositionStream && !vertices.empty() && source.indices.size() % 6u == 0u &&
-            sharedVertices.size() + vertices.size() + 3u <= std::numeric_limits<std::int32_t>::max()) {
+            sharedVertexCount + vertices.size() + 3u <= std::numeric_limits<std::int32_t>::max()) {
             bool points = true;
             for (std::size_t first = 0u; points && first + 3u < source.vertices.size(); first += 4u) {
                 const auto &point = source.vertices[first];
@@ -209,10 +235,9 @@ bool Renderer::UploadSceneMeshes(SceneUpload &upload) {
                 }
             }
             if (points) {
-                sharedVertices.resize((sharedVertices.size() + 3u) / 4u * 4u);
                 mesh.spriteShared = true;
-                mesh.spriteFirstVertex = static_cast<std::uint32_t>(sharedVertices.size());
-                sharedVertices.insert(sharedVertices.end(), vertices.begin(), vertices.end());
+                mesh.spriteFirstVertex = static_cast<std::uint32_t>((sharedVertexCount + 3u) / 4u * 4u);
+                appendSharedVertices(vertices, 4u);
             }
         }
         if (mesh.spritePositionStream && !mesh.spriteShared && source.spriteRecordStride == 28u) {
@@ -234,12 +259,14 @@ bool Renderer::UploadSceneMeshes(SceneUpload &upload) {
         }
         if (!source.sprite && !mesh.classicDynamic && !mesh.spritePositionStream &&
             spriteIndices.empty() && !vertices.empty() &&
-            sharedVertices.size() + vertices.size() <= std::numeric_limits<std::int32_t>::max()) {
+            sharedVertexCount + vertices.size() <= std::numeric_limits<std::int32_t>::max()) {
             mesh.shared = true;
-            mesh.sharedFirstVertex = static_cast<std::uint32_t>(sharedVertices.size());
-            mesh.sharedFirstIndex = static_cast<std::uint32_t>(sharedIndices.size());
-            sharedVertices.insert(sharedVertices.end(), vertices.begin(), vertices.end());
-            sharedIndices.insert(sharedIndices.end(), source.indices.begin(), source.indices.end());
+            mesh.sharedFirstVertex = static_cast<std::uint32_t>(sharedVertexCount);
+            mesh.sharedFirstIndex = static_cast<std::uint32_t>(sharedIndexCount);
+            appendSharedVertices(vertices, 1u);
+            gpu_->UpdateBuffer(geometry_.sharedIndexBuffer, sharedIndexCount * sizeof(std::uint32_t), source.indices.data(),
+                               source.indices.size() * sizeof(std::uint32_t));
+            sharedIndexCount += source.indices.size();
         }
         mesh.subVisualVertexCount = source.subVisualVertexCount;
         mesh.subVisualCount = source.subVisualCount;
@@ -261,8 +288,16 @@ bool Renderer::UploadSceneMeshes(SceneUpload &upload) {
             if (!vectors.empty()) {
                 if (mesh.shared && CACHED_GETENV("FOREVERVIEWER_NO_NATIVE_VECTOR_VAO") == nullptr &&
                         CACHED_GETENV("FOREVERVIEWER_NO_SHARED_NATIVE_VECTORS") == nullptr) {
-                    sharedUnitVectors.resize(sharedVertices.size());
-                    std::copy(vectors.begin(), vectors.end(), sharedUnitVectors.begin() + mesh.sharedFirstVertex);
+                    constexpr std::size_t Stride = sizeof(GpuNativeUnitVectors);
+                    if (geometry_.sharedNativeUnitVectorBuffer == 0u) {
+                        geometry_.sharedNativeUnitVectorBuffer = gpu_->CreateBuffer(
+                                sharedVertexBound * Stride, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vk::MemoryUse::Device);
+                    }
+                    zeros(geometry_.sharedNativeUnitVectorBuffer, sharedUnitVectorCount * Stride,
+                          (mesh.sharedFirstVertex - sharedUnitVectorCount) * Stride);
+                    gpu_->UpdateBuffer(geometry_.sharedNativeUnitVectorBuffer, mesh.sharedFirstVertex * Stride,
+                                       vectors.data(), vectors.size() * Stride);
+                    sharedUnitVectorCount = mesh.sharedFirstVertex + vectors.size();
                     mesh.sharedNativeVectors = true;
                 }
                 mesh.nativeUnitVectorBuffer = gpu_->CreateBuffer(vectors.size() * sizeof(vectors[0]),
@@ -279,13 +314,7 @@ bool Renderer::UploadSceneMeshes(SceneUpload &upload) {
         }
     }
 
-    if (!sharedVertices.empty()) {
-        geometry_.sharedVertexBuffer = gpu_->CreateBuffer(sharedVertices.size() * sizeof(GpuVertex),
-                                                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vk::MemoryUse::Device,
-                                                 sharedVertices.data());
-        geometry_.sharedIndexBuffer = gpu_->CreateBuffer(sharedIndices.size() * sizeof(std::uint32_t),
-                                                VK_BUFFER_USAGE_INDEX_BUFFER_BIT, vk::MemoryUse::Device,
-                                                sharedIndices.data());
+    if (sharedVertexCount != 0u) {
         for (const bool packedColor : {false, true}) {
             vk::VertexInputState &input = geometry_.sharedVertexInputs[packedColor];
             input.Clear();
@@ -294,13 +323,11 @@ bool Renderer::UploadSceneMeshes(SceneUpload &upload) {
             input.indexBuffer = gpu_->Handle(geometry_.sharedIndexBuffer);
             input.indexType = VK_INDEX_TYPE_UINT32;
         }
-        if (!sharedUnitVectors.empty()) {
+        if (geometry_.sharedNativeUnitVectorBuffer != 0u) {
             // The same packed words and declarations, at each mesh's shared
             // base vertex, let compressed-normal draws use the shared geometry.
-            sharedUnitVectors.resize(sharedVertices.size());
-            geometry_.sharedNativeUnitVectorBuffer = gpu_->CreateBuffer(
-                    sharedUnitVectors.size() * sizeof(sharedUnitVectors[0]), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                    vk::MemoryUse::Device, sharedUnitVectors.data());
+            zeros(geometry_.sharedNativeUnitVectorBuffer, sharedUnitVectorCount * sizeof(GpuNativeUnitVectors),
+                  (sharedVertexCount - sharedUnitVectorCount) * sizeof(GpuNativeUnitVectors));
             for (const bool packedColor : {false, true}) {
                 geometry_.sharedNativeUnitVectorInputs[packedColor] = geometry_.sharedVertexInputs[packedColor];
                 SetUnitVectorAttributes(geometry_.sharedNativeUnitVectorInputs[packedColor],
@@ -441,8 +468,41 @@ bool Renderer::UploadScene(
     upload.loadMarks.Next("vertex prelight");
     FinishPipelinePrewarm(earlyPipelines);
     upload.loadMarks.Next("pipelines");
+    // (The upload's own references go first: `scene` is this call's.)
+    upload.configuredScene.reset();
+    upload.scene.reset();
+    ReleaseSceneTextureFiles();
+    gpu_->ReleaseStaging();
     clock_.frameClock.Reset();
     return true;
+}
+
+void Renderer::ReleaseSceneTextureFiles() {
+    // FOREVERVIEWER_KEEP_SCENE_TEXTURES=1 keeps them. A scene shared with
+    // anything (a bake to come, its loader) keeps them too.
+    if (CACHED_GETENV("FOREVERVIEWER_KEEP_SCENE_TEXTURES") != nullptr) return;
+    if (!scene_ || scene_.use_count() != 1 || pendingLightMapBake_) {
+        if (std::getenv("FVW_MEMORY_LOG") != nullptr) {
+            std::fprintf(stderr, "scene texture files kept: %ld users%s\n", scene_ ? scene_.use_count() : 0L,
+                         pendingLightMapBake_ ? ", a bake to come" : "");
+        }
+        return;
+    }
+    auto &textures = const_cast<sandbox::PhysicsSandboxRenderScene &>(*scene_).textures;
+    std::size_t released = 0u;
+    for (sandbox::PhysicsSandboxRenderTexture &texture : textures) {
+        if (texture.encoded) released += texture.encoded->size();
+        released += texture.rgbaPixels.capacity();
+        texture.encoded.reset();
+        std::vector<std::uint8_t>().swap(texture.rgbaPixels);
+        for (auto &level : texture.mipLevels) {
+            released += level.rgbaPixels.capacity();
+            std::vector<std::uint8_t>().swap(level.rgbaPixels);
+        }
+    }
+    if (RenderDiagnostics::Get().diagnostics || std::getenv("FVW_MEMORY_LOG") != nullptr) {
+        std::fprintf(stderr, "scene texture files released: %.1f MB\n", static_cast<double>(released) / 1048576.0);
+    }
 }
 
 

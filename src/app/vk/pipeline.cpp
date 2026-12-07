@@ -19,7 +19,7 @@
 namespace foreverviewer::vk {
 
 // Hashed and compared as bytes: every byte must be a member.
-static_assert(sizeof(PipelineDesc) == 280u, "PipelineDesc has padding");
+static_assert(sizeof(PipelineDesc) == 272u + sizeof(void *), "PipelineDesc has padding");
 
 // Whether the program has late-specialized bools (ProgramSources::lateSpecialized).
 static bool HasLate(const Program &program) {

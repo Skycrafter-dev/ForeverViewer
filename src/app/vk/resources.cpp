@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace foreverviewer::vk {
@@ -17,6 +18,12 @@ Allocator::Allocator(Device &device) : device_(device) {
     info.vulkanApiVersion = device.ApiVersion();
     if (device.Capabilities().memoryBudget) info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
     if (device.Capabilities().bufferDeviceAddress) info.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+#ifdef __EMSCRIPTEN__
+    // (The web driver keeps a copy of host-visible memory in the heap, which
+    // never shrinks: small blocks waste less of it; larger buffers get
+    // memory of their own.)
+    info.preferredLargeHeapBlockSize = 8ull << 20u;
+#endif
     Check(vmaCreateAllocator(&info, &allocator_), "Create Vulkan memory allocator");
 }
 
@@ -85,9 +92,21 @@ Buffer::Buffer(Allocator &allocator, VkDeviceSize size, VkBufferUsageFlags usage
     } else if (use == MemoryUse::Readback) {
         allocation.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
     }
+#ifdef __EMSCRIPTEN__
+    // FVW_DEDICATED_HOST=1: memory of its own for every host buffer
+    // (diagnostics).
+    static const bool dedicated = std::getenv("FVW_DEDICATED_HOST") != nullptr;
+    if (dedicated && use != MemoryUse::Device) allocation.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+#endif
     VmaAllocationInfo result{};
     Check(vmaCreateBuffer(allocator_, &info, &allocation, &buffer_, &allocation_, &result), "Create buffer");
     mapped_ = static_cast<std::byte *>(result.pMappedData);
+    static const bool log = std::getenv("FVW_MEMORY_LOG") != nullptr;
+    if (log && size >= (1u << 20)) {
+        std::printf("BUFLOG %.2f MB use %d usage 0x%x memory %p+%llu\n", static_cast<double>(size) / 1048576.0,
+                    static_cast<int>(use), static_cast<unsigned>(usage), static_cast<void *>(result.deviceMemory),
+                    static_cast<unsigned long long>(result.offset));
+    }
 }
 
 Buffer::~Buffer() { Release(); }

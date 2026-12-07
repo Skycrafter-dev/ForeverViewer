@@ -101,7 +101,10 @@ struct LoadedDecorationSize {
 }  // namespace
 
 struct InstalledPackAssetRepository::Impl {
-    std::vector<std::byte> pakBytes;
+    // The pack bytes, own (a copy) or shared with their owner.
+    std::shared_ptr<const void> pakOwner;
+    const std::byte *pakData = nullptr;
+    std::size_t pakSize = 0u;
     std::vector<std::byte> packlistBytes;
     InstalledPackKeyCatalog keyCatalog;
     bool hasKeyCatalog = false;
@@ -171,6 +174,24 @@ std::unique_ptr<ReplayAssetRepository> OpenReplayAssetRepository(
     }
 }
 
+std::unique_ptr<ReplayAssetRepository> OpenReplayAssetRepository(
+        std::shared_ptr<const void> owner,
+        const std::byte *pakBytes,
+        std::size_t pakByteCount,
+        const InstalledPackKeyCatalog &keyCatalog,
+        const char *packName) {
+    try {
+        auto repository = std::make_unique<InstalledPackAssetRepository>();
+        if (!repository->Configure(std::move(owner),
+                    pakBytes, pakByteCount, keyCatalog, packName)) {
+            return {};
+        }
+        return repository;
+    } catch (const std::bad_alloc &) {
+        return {};
+    }
+}
+
 bool InstalledPackAssetRepository::Configure(
         const std::byte *pakBytes,
         std::size_t pakByteCount,
@@ -196,7 +217,10 @@ bool InstalledPackAssetRepository::Configure(
     }
     try {
         auto next = std::make_unique<Impl>();
-        next->pakBytes.assign(pakBytes, pakBytes + pakByteCount);
+        auto copy = std::make_shared<std::vector<std::byte>>(pakBytes, pakBytes + pakByteCount);
+        next->pakData = copy->data();
+        next->pakSize = pakByteCount;
+        next->pakOwner = std::move(copy);
         next->packlistBytes.assign(
                 packlistBytes, packlistBytes + packlistByteCount);
         next->packName = packName;
@@ -213,6 +237,26 @@ bool InstalledPackAssetRepository::Configure(
         std::size_t pakByteCount,
         const InstalledPackKeyCatalog &keyCatalog,
         const char *packName) {
+    if (pakBytes == nullptr || pakByteCount == 0u) {
+        Clear();
+        return false;
+    }
+    try {
+        auto copy = std::make_shared<std::vector<std::byte>>(pakBytes, pakBytes + pakByteCount);
+        const std::byte *data = copy->data();
+        return Configure(std::move(copy), data, pakByteCount, keyCatalog, packName);
+    } catch (const std::bad_alloc &) {
+        Clear();
+        return false;
+    }
+}
+
+bool InstalledPackAssetRepository::Configure(
+        std::shared_ptr<const void> owner,
+        const std::byte *pakBytes,
+        std::size_t pakByteCount,
+        const InstalledPackKeyCatalog &keyCatalog,
+        const char *packName) {
     if (pakBytes == nullptr || pakByteCount == 0u ||
         packName == nullptr || *packName == '\0' ||
         keyCatalog.Find(packName) == nullptr) {
@@ -221,7 +265,9 @@ bool InstalledPackAssetRepository::Configure(
     }
     try {
         auto next = std::make_unique<Impl>();
-        next->pakBytes.assign(pakBytes, pakBytes + pakByteCount);
+        next->pakOwner = std::move(owner);
+        next->pakData = pakBytes;
+        next->pakSize = pakByteCount;
         next->keyCatalog = keyCatalog;
         next->hasKeyCatalog = true;
         next->packName = packName;
@@ -238,7 +284,7 @@ void InstalledPackAssetRepository::Clear() {
 }
 
 bool InstalledPackAssetRepository::IsConfigured() const {
-    return impl_ != nullptr && !impl_->pakBytes.empty() &&
+    return impl_ != nullptr && impl_->pakSize != 0u &&
            (impl_->hasKeyCatalog || !impl_->packlistBytes.empty()) &&
            !impl_->packName.empty();
 }
@@ -250,18 +296,22 @@ bool InstalledPackAssetRepository::EnsurePack() {
     if (impl_->packReady) {
         return true;
     }
-    const int opened = impl_->hasKeyCatalog
-            ? impl_->pack.OpenFromMemory(
-                    impl_->pakBytes.data(),
-                    impl_->pakBytes.size(),
-                    impl_->keyCatalog,
-                    impl_->packName.c_str())
-            : impl_->pack.OpenFromMemory(
-                    impl_->pakBytes.data(),
-                    impl_->pakBytes.size(),
-                    impl_->packlistBytes.data(),
-                    impl_->packlistBytes.size(),
-                    impl_->packName.c_str());
+    // A packlist without a key catalog yet: the catalog is read here, so
+    // both open the shared bytes.
+    if (!impl_->hasKeyCatalog) {
+        InstalledPackKeyCatalog keys;
+        if (!keys.LoadFromMemory(impl_->packlistBytes.data(), impl_->packlistBytes.size())) {
+            return false;
+        }
+        impl_->keyCatalog = std::move(keys);
+        impl_->hasKeyCatalog = true;
+    }
+    const int opened = impl_->pack.OpenShared(
+            impl_->pakOwner,
+            impl_->pakData,
+            impl_->pakSize,
+            impl_->keyCatalog,
+            impl_->packName.c_str());
     if (!opened) {
         return false;
     }

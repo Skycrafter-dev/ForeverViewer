@@ -1,0 +1,9 @@
+<!doctype html><meta charset="utf-8"><title>probe</title>
+<script type="module">
+import { HttpStore } from "./store.js";
+globalThis.fvwStore = await HttpStore.open("");
+globalThis.Module = { print: (t) => console.log(t), printErr: (t) => console.log(t) };
+const script = document.createElement("script");
+script.src = "fv-render-probe.js";
+document.head.appendChild(script);
+</script>

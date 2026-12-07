@@ -24,7 +24,8 @@ namespace forevervalidator {
 
 struct CachedInstalledPack {
     std::string packName;
-    AssetBytes bytes;
+    // The pack file, shared with the provider when it offers it.
+    SharedAssetBytes bytes;
 };
 
 struct CachedPackAssets {

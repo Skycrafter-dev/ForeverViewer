@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -47,9 +48,36 @@ struct CPlugFileFidContainer_SFileDesc {
     int ShouldTryStreamFeedbackExtraction(const char *selectedPath) const;
 };
 
-// Installed-pack reader with owned archive bytes and format-local path routing.
+// A pack's archive bytes: its own copy, or bytes shared with their owner
+// (a pack file is tens of MB; every reader of one file can share them).
+class PackBytes {
+public:
+    const unsigned char *Data() const { return data_; }
+    std::size_t Size() const { return size_; }
+    bool Empty() const { return size_ == 0u; }
+    void Clear() {
+        owner_.reset();
+        data_ = nullptr;
+        size_ = 0u;
+    }
+    bool Copy(const void *bytes, std::size_t byteCount);
+    // A new owned copy holding these bytes followed by `bytes`.
+    bool Append(const void *bytes, std::size_t byteCount);
+    void Share(std::shared_ptr<const void> owner, const void *bytes, std::size_t byteCount) {
+        owner_ = std::move(owner);
+        data_ = static_cast<const unsigned char *>(bytes);
+        size_ = byteCount;
+    }
+
+private:
+    std::shared_ptr<const void> owner_;
+    const unsigned char *data_ = nullptr;
+    std::size_t size_ = 0u;
+};
+
+// Installed-pack reader over its archive bytes, with format-local path routing.
 struct CPlugFilePack {
-    ByteBuffer bytes;
+    PackBytes bytes;
     SNat128 key;
     u32 dataStart = 0u;
     std::vector<CPlugFilePackFolderDesc> folders;
@@ -96,6 +124,13 @@ public:
             std::size_t packlistByteCount,
             const char *packName);
     int OpenFromMemory(
+            const void *pakBytes,
+            std::size_t pakByteCount,
+            const InstalledPackKeyCatalog &keyCatalog,
+            const char *packName);
+    // As OpenFromMemory, reading the bytes in place: `owner` keeps them alive.
+    int OpenShared(
+            std::shared_ptr<const void> owner,
             const void *pakBytes,
             std::size_t pakByteCount,
             const InstalledPackKeyCatalog &keyCatalog,

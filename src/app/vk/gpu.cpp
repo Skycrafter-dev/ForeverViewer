@@ -25,7 +25,16 @@ constexpr VkDeviceSize BoundsRecordBytes = 96u;
 // The shared staging buffer for uploads outside frames, and how many bytes
 // a load batch stages before it is submitted.
 constexpr VkDeviceSize StagingChunkBytes = 32u << 20u;
-constexpr VkDeviceSize BatchFlushBytes = 256u << 20u;
+// (FOREVERVIEWER_BATCH_FLUSH_MB=N: N MB; the web driver keeps staging in
+// its heap, which a load's peak sizes for good.)
+VkDeviceSize BatchFlushBytes() {
+    static const VkDeviceSize bytes = [] {
+        const char *value = std::getenv("FOREVERVIEWER_BATCH_FLUSH_MB");
+        const long megabytes = value != nullptr ? std::atol(value) : 0;
+        return static_cast<VkDeviceSize>(megabytes > 0 ? megabytes : 256) << 20u;
+    }();
+    return bytes;
+}
 
 // ----------------------------------------------------------- vertex input
 
@@ -2556,7 +2565,7 @@ void Gpu::CountBatchBytes(VkDeviceSize size) {
     Device &device = context_.GetDevice();
     if (context_.Current() != nullptr) return;
     if (!device.BatchOpen()) batchBytes_ = 0u;
-    if (batchBytes_ + size > BatchFlushBytes && batchBytes_ != 0u) {
+    if (batchBytes_ + size > BatchFlushBytes() && batchBytes_ != 0u) {
         device.FlushBatch();
         batchBytes_ = 0u;
     }
