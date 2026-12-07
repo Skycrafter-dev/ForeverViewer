@@ -253,7 +253,12 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
     std::string diagnostic;
     auto pass = RetainedBasePass(materials, material, &diagnostic, prelit);
     if (!pass) return;
-    materials_.authoredWorldPrelit[materialIndex] = prelit;
+    // Only a shader that takes PreLightV reads the generated prelight.
+    if (prelit) {
+        auto scope = nativeWorldResources_->Enter();
+        const auto *generic = dynamic_cast<const CPlugShaderGeneric *>(&pass->Shader());
+        materials_.authoredWorldPrelit[materialIndex] = generic != nullptr && generic->ParamId_CanPreLightV();
+    }
     float maximumAnisotropy = 1.0f;
     const bool anisotropySupported = gpu_->GetDevice().Capabilities().samplerAnisotropy;
     if (anisotropySupported) maximumAnisotropy = gpu_->GetDevice().Capabilities().maxAnisotropy;
@@ -274,6 +279,32 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
             // The mood replaces the sky's GradientV image with its SkyColor
             // image (already in the game's rows); the layer's sampler stays.
             layer.texture = sceneTextures_.skyColorTexture;
+        } else if (bitmap->fileGenKind && (*bitmap->fileGenKind == 0x0eu || *bitmap->fileGenKind == 0x11u ||
+                                            *bitmap->fileGenKind == 0x13u || sampler.reflected.name == "CubeSxSySz")) {
+            // Images the engine generates (no DDS import, no row reversal):
+            // the specular lookup and cubes, the inverse hemisphere and the
+            // normalization cube.
+            const u32 kind = *bitmap->fileGenKind;
+            const int texture = kind == 0x0eu ? UploadGeneratedSpecularLut(materials, *bitmap)
+                    : kind == 0x11u ? UploadGeneratedSpecularCube(materials, *bitmap)
+                    : kind == 0x13u ? UploadGeneratedCubeInvHemi(materials, *bitmap)
+                    : UploadGeneratedNormalizationCube(materials, *bitmap);
+            if (texture < 0) continue;
+            layer.texture = textures_[static_cast<std::size_t>(texture)].name;
+        } else if (sampler.reflected.dimension == 4u && bitmap->generatedUv && *bitmap->generatedUv == 0x000f8009u &&
+                   sceneTextures_.environmentTexture != 0u) {
+            // The default environment sampler's packed reflection UV: the
+            // viewport binds the mood's environment cube (its soft copy for
+            // the ReflectSoft samplers), not the placeholder image.
+            layer.texture = sampler.reflected.name.find("ReflectSoft") != std::string::npos &&
+                    sceneTextures_.softEnvironmentTexture != 0u
+                    ? sceneTextures_.softEnvironmentTexture : sceneTextures_.environmentTexture;
+        } else if (sampler.reflected.dimension == 4u) {
+            // A cube layer keeps its upload: the faces' orientation is the
+            // cube convention both APIs share.
+            const int texture = UploadCubeBitmap(materials, *bitmap);
+            if (texture < 0) continue;
+            layer.texture = textures_[static_cast<std::size_t>(texture)].name;
         } else {
             const int texture = NativeRowsTexture(materials, *bitmap);
             if (texture < 0) continue;
@@ -295,7 +326,9 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
     {
         auto scope = nativeWorldResources_->Enter();
         CPlugShader &shader = pass->Shader();
-        nativeWorldResources_->ShadowCache().Keeper(shader).flags |= NativeKeeperSharedShadowFlag(shader);
+        const u32 sharedShadow = NativeKeeperSharedShadowFlag(shader);
+        nativeWorldResources_->ShadowCache().Keeper(shader).flags |= sharedShadow;
+        materials_.authoredWorldOwnShadow[materialIndex] = sharedShadow == 0u && shader.ParamId_CanShadow();
         CMwNodRef<CPlugBitmap> mask(new CPlugBitmap);
         CWorldShaderShadowCache::SVolume volume{0u, 0x4000u, nullptr, nullptr};
         CWorldShaderShadowCache::SViewport viewport;
@@ -1829,6 +1862,7 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
     materials_.authoredWorldLayers.assign(scene_->materials.size(), {});
     materials_.authoredWorldPrelit.assign(scene_->materials.size(), false);
     materials_.authoredWorldShadow.assign(scene_->materials.size(), nullptr);
+    materials_.authoredWorldOwnShadow.assign(scene_->materials.size(), false);
     materials_.particleAuthoredPasses.assign(scene_->materials.size(), {});
     materials_.particleBitmapBindings.assign(scene_->materials.size(), {});
     options_.particleViewportShadowQuality = upload.systemDisplay.shadowQuality;

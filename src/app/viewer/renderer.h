@@ -1678,8 +1678,11 @@ private:
         // Whether the material's programs were loaded with PreLightV=1 (their
         // COLOR0 is the generated vertex prelight, COLOR1 the mesh colour).
         std::vector<bool> authoredWorldPrelit;
-        // The shadow receiver variant (deferred shadow mask, one map).
+        // The shadow receiver variant (deferred shadow mask, one map), and
+        // whether the shader receives through its own shadow map instead
+        // (not yet bound: such receivers keep the hand-written modes).
         std::vector<std::shared_ptr<AuthoredWorldPass>> authoredWorldShadow;
+        std::vector<bool> authoredWorldOwnShadow;
         std::vector<std::vector<std::shared_ptr<AuthoredWorldPass>>> particleAuthoredPasses;
         std::vector<std::vector<ParticleBitmapBinding>> particleBitmapBindings;
         std::vector<CPlugShader *> nativeShaders;

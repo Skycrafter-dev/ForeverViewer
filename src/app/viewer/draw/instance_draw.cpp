@@ -2466,6 +2466,9 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             inputs.fog.end = frame.fog.end;
             inputs.fog.inverseSpan = 1.0f / (frame.fog.end - frame.fog.start);
         }
+        // GbxAmbientOccMidGray: the mood's ambient-occlusion mid gray.
+        inputs.ambientOcclusionMidGray = std::array<float, 3>{mood_.ambientSettings.parameters.midGray[0],
+                mood_.ambientSettings.parameters.midGray[1], mood_.ambientSettings.parameters.midGray[2]};
         // GbxPrelight_ScaleTrans: the collection's prelight range.
         const auto prelightScaleTrans = NativeVertexPrelightScaleTrans(scene_->collectionPrelightRange);
         inputs.prelightScaleTranslation = {prelightScaleTrans[0], prelightScaleTrans[1]};
@@ -2548,7 +2551,20 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     const bool retainedPrelightReady = !retainedPrelit ||
             (instanceIndex < geometry_.worldVertexPrelightOffsets.size() &&
              geometry_.worldVertexPrelightOffsets[instanceIndex] != std::numeric_limits<std::size_t>::max());
-    if (!authoredDrawn && retained && frame.pass.mainSceneColor && nativeRaster && retainedPrelightReady &&
+    if (retained && frame.pass.mainSceneColor && CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_GATE") != nullptr)
+        std::fprintf(stderr, "authored-world-ready material=%u prelit=%d prelightReady=%d receives=%d ownShadow=%d\n",
+                instance.materialIndex, materials_.authoredWorldPrelit[instance.materialIndex] ? 1 : 0,
+                (instanceIndex < geometry_.worldVertexPrelightOffsets.size() &&
+                 geometry_.worldVertexPrelightOffsets[instanceIndex] != std::numeric_limits<std::size_t>::max()) ? 1 : 0,
+                instanceReceivesShadows ? 1 : 0, materials_.authoredWorldOwnShadow[instance.materialIndex] ? 1 : 0);
+    if (retained && CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_GATE") != nullptr)
+        std::fprintf(stderr, "authored-world-gate material=%u drawn=%d main=%d raster=%d diffuse=%d layers=%zu debug=%d fog=%d headlight=%d prepass=%d sprite=%d vehicle=%d cloud=%d\n",
+                instance.materialIndex, authoredDrawn, frame.pass.mainSceneColor, nativeRaster, nativeDiffuseIndex,
+                materials_.authoredWorldLayers[instance.materialIndex].size(), debugInstance, frame.pass.water.fogPass,
+                headlightPassActive_, deferred_.prepassActive, sourceMesh.sprite, instance.dynamicVehicle, instance.dynamicCloud);
+    // A receiver through its own shadow map keeps the hand-written mode.
+    const bool retainedShadowReady = !instanceReceivesShadows || !materials_.authoredWorldOwnShadow[instance.materialIndex];
+    if (!authoredDrawn && retained && frame.pass.mainSceneColor && nativeRaster && retainedPrelightReady && retainedShadowReady &&
             (nativeDiffuseIndex >= 0 || !retainedLayers.empty()) && !debugInstance && !frame.pass.water.fogPass && !headlightPassActive_ && !deferred_.prepassActive &&
             !sourceMesh.sprite && !instance.dynamicVehicle && !instance.dynamicCloud) {
         const VkBuffer vertices = gpu_->Handle(mesh.vertexBuffer);
@@ -2625,6 +2641,16 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 std::memcpy(words, rows.data(), sizeof rows);
                 return true;
             }
+            // The water captures' plane projections (the game's
+            // GbxWorldPz01PlaneReflec / Refrac rows).
+            if (genericBindings && instanceMaterial.water && count == 3u &&
+                    (request.name == "WorldPz01PlaneReflec" || request.name == "WorldPz01PlaneRefrac")) {
+                const auto &captures = frame.materialWaterCaptures[instance.materialIndex];
+                const auto *capture = captures[request.name == "WorldPz01PlaneReflec" ? 0u : 1u];
+                if (capture == nullptr) return false;
+                std::memcpy(words, capture->coordinates.data(), 12u * sizeof(float));
+                return true;
+            }
             return genericBindings ? activePass->LoadConstants(request, inputs, words, count)
                                    : activePass->LoadUvConstants(request, words, count);
         };
@@ -2632,6 +2658,13 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         draw.texture = [&](const NativeAuthoredSampler &sampler, CPlugBitmapAddress &address)
                 -> std::optional<AuthoredShaderTextureBinding> {
             if (genericBindings) {
+                if (instanceMaterial.water && (sampler.name == "Reflect" || sampler.name == "Refrac")) {
+                    const auto &captures = frame.materialWaterCaptures[instance.materialIndex];
+                    const auto *capture = captures[sampler.name == "Reflect" ? 0u : 1u];
+                    if (capture == nullptr) return {};
+                    return AuthoredShaderTextureBinding{0u, capture->standIn != 0u ? capture->standIn
+                            : capture->target->nativeColor, std::nullopt};
+                }
                 if (sampler.name == "GbxShadow0")
                     return receiverVariant ? std::optional<AuthoredShaderTextureBinding>(AuthoredShaderTextureBinding{
                                     0u, deferred_.shadowTextures[0], gpu_->Sampling(deferred_.shadowTextures[0])})

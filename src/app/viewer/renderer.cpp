@@ -1811,6 +1811,7 @@ void Renderer::DestroyGpuResources() {
     materials_.authoredWorldLayers.clear();
     materials_.authoredWorldPrelit.clear();
     materials_.authoredWorldShadow.clear();
+    materials_.authoredWorldOwnShadow.clear();
     materials_.particleAuthoredPasses.clear();
     materials_.particleBitmapBindings.clear();
     materials_.nativeWaterTargets.clear();
