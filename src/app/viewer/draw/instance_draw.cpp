@@ -1738,7 +1738,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                     instanceMaterial.shaderRequirementFlags));
             baseOnly = !queue || (*queue != 0u && *queue != 3u && (instanceMaterial.shaderFlags & 0x200000u) != 0u);
         }
-        setUniform1i(worldProgram_.shadowBaseOnlySlot, baseOnly);
+        // A water capture's programs sample the base shadow map alone.
+        setUniform1i(worldProgram_.shadowBaseOnlySlot, baseOnly || frame.pass.water.viewProjection != nullptr);
         // Such a visual's program reads the shadow map itself, with no
         // image-space mask: it takes no VDepAmbOcc either.
         setUniform1i(worldProgram_.deferredOcclusionSlot, !baseOnly && deferred_.maskReady && frame.pass.mainSceneColor &&
