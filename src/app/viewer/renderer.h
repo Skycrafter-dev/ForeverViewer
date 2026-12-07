@@ -85,6 +85,7 @@ namespace foreverviewer {
 class AuthoredPreLight;
 class AuthoredTSelfI;
 class AuthoredWorldPass;
+class AuthoredFixedPass;
 class TextureUnitBindings;
 class NativeTexturePost;
 class NativeWaterStencil;
@@ -861,10 +862,17 @@ private:
     void LoadAuthoredCommon(MaterialUpload &materials);
 #endif
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
-    NativeWorldResources::Material RetainedMaterial(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxRenderMaterial &material, bool explain = false);
+    // A material without programs, drawn with its generated programs
+    // (AuthoredFixedPass) and the layers' textures. FOREVERVIEWER_NO_FIXED_FUNCTION
+    // keeps the hand-written material modes.
+    void PrepareFixedFunctionPass(MaterialUpload &materials, std::size_t materialIndex);
+    NativeWorldResources::Material RetainedMaterial(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxRenderMaterial &material, bool explain = false,
+                                                    bool fixedFunction = false, bool prelit = false);
 #endif
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
-    std::shared_ptr<AuthoredWorldPass> RetainedBasePass(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxRenderMaterial &material);
+    std::shared_ptr<AuthoredWorldPass> RetainedBasePass(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxRenderMaterial &material,
+                                                        std::string *diagnosticOut = nullptr);
+    void WriteAuthoredInventory(MaterialUpload &materials, std::size_t materialIndex);
 #endif
     void UploadSceneTexture(std::uint32_t index);
     int UploadEmbeddedTexture(MaterialUpload &materials, std::uint32_t sourceIndex, bool srgb, std::uint32_t mipSkip, bool mipmapped);
@@ -1632,6 +1640,14 @@ private:
         std::vector<std::shared_ptr<AuthoredPreLight>> authoredPreLight;
         std::vector<std::shared_ptr<AuthoredTSelfI>> authoredTSelfI;
         std::vector<std::shared_ptr<AuthoredWorldPass>> authoredWorld;
+        // Fixed-function materials drawn with their generated programs: the
+        // pass, and per layer its texture and sampler.
+        struct FixedLayer {
+            std::int32_t texture = -1;
+            vk::SamplerDesc sampler{};
+        };
+        std::vector<std::shared_ptr<AuthoredFixedPass>> authoredFixed;
+        std::vector<std::vector<FixedLayer>> authoredFixedLayers;
         std::vector<std::vector<std::shared_ptr<AuthoredWorldPass>>> particleAuthoredPasses;
         std::vector<std::vector<ParticleBitmapBinding>> particleBitmapBindings;
         std::vector<CPlugShader *> nativeShaders;

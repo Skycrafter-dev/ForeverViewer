@@ -181,15 +181,36 @@ inline bool NativeWorldVertexPrelightUsesAmbient(
                     material, "DGbxVGenCodePC3_Prelight_NoAmbient");
 }
 
+// The zone's prelight flags (+0xf8 bits 2-3) are set: its static objects
+// get prelit geometry and shaders. SetCreateParams (00556390) clears mode
+// two's flags above 0.25 on PC3. The input is DecorationMood +0x28, not the
+// weather remap.
+inline bool NativeWorldPrelightActive(
+        const forevervalidator::experimental::PhysicsSandboxRenderScene &scene,
+        std::uint32_t shaderQuality, float moodTime) {
+    const auto mode = scene.collectionPrelightMode;
+    return (mode & 3u) != 0u && !(shaderQuality >= 3u && mode == 2u && moodTime > 0.25f);
+}
+
+// Per material, whether a static zone object draws with it under active
+// prelight. ShaderPreLit_GetCopy (0055dbf0) then loads the object's shader
+// again with PreLightV=1 (if the shader can take it, 008584b0).
+inline std::vector<bool> NativeWorldPrelitMaterials(
+        const forevervalidator::experimental::PhysicsSandboxRenderScene &scene,
+        std::uint32_t shaderQuality, float moodTime) {
+    std::vector<bool> result(scene.materials.size(), false);
+    if (!NativeWorldPrelightActive(scene, shaderQuality, moodTime)) return result;
+    for (const auto &instance : scene.instances)
+        if (!instance.dynamicVehicle && !instance.dynamicCloud && instance.materialIndex < result.size())
+            result[instance.materialIndex] = true;
+    return result;
+}
+
 inline std::vector<bool> NativeWorldPrelightWrappedMeshes(
         const forevervalidator::experimental::PhysicsSandboxRenderScene &scene,
         std::uint32_t shaderQuality, float moodTime) {
     std::vector<bool> result(scene.meshes.size(), false);
-    // SetCreateParams (00556390) clears mode two's wrap flags above 0.25
-    // on PC3. The input is DecorationMood +0x28, not the weather remap.
-    const auto mode = scene.collectionPrelightMode;
-    if ((mode & 3u) == 0u ||
-        (shaderQuality >= 3u && mode == 2u && moodTime > 0.25f)) return result;
+    if (!NativeWorldPrelightActive(scene, shaderQuality, moodTime)) return result;
     // VisualWrapPreLit_GetCopy (0055d890) moves even the shared original
     // geometry into CPlugVertexStream. Its keeper (00972fc0) does not set
     // the classic declaration's compression bit. Preserve float inputs

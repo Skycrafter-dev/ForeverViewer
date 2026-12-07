@@ -198,6 +198,8 @@ public:
         void SetRequiresSecondTangent(bool required);
         u32 GeometryDeclarations(void) const;
         void SetGeometryDeclarations(u32 declarations);
+        // The serialized render-state words (CPlugShader +0x1c, +0x20).
+        u32 RenderStateWord(u32 index) const { return renderStateWords_[index & 1u]; }
 
         bool operator==(const SRequirement &other) const;
         bool operator!=(const SRequirement &other) const;

@@ -27,6 +27,7 @@ namespace foreverviewer {
 class AuthoredPreLight;
 class AuthoredTSelfI;
 class AuthoredWorldPass;
+struct AuthoredFixedPassPrograms;
 
 struct MaterialUpload {
     SceneUpload &upload;
@@ -50,6 +51,9 @@ struct MaterialUpload {
     std::optional<bool> outputAlphaEligibility{};
     // Per material, whether a vehicle particle model draws with it.
     std::vector<bool> vehicleParticleMaterials{};
+    // Per material, whether a static zone object draws with it under active
+    // prelight (its shader then loads with PreLightV=1).
+    std::optional<std::vector<bool>> prelitMaterials{};
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
     // The authored shaders' common sources (vertex, pixel) and the authored
     // programs made so far, by source.
@@ -57,6 +61,8 @@ struct MaterialUpload {
     bool authoredCommonLoaded = false;
     std::unordered_map<std::string, std::shared_ptr<AuthoredPreLight>> authoredPreLightCache{};
     std::unordered_map<std::string, std::shared_ptr<AuthoredTSelfI>> authoredTSelfICache{};
+    // Fixed-function program pairs compiled so far, by their texts.
+    std::unordered_map<std::string, std::shared_ptr<AuthoredFixedPassPrograms>> fixedPrograms{};
 #endif
 };
 

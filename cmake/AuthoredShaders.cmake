@@ -186,6 +186,7 @@ add_library(foreverviewer_authored_shaders STATIC
     "${CMAKE_CURRENT_LIST_DIR}/../src/app/viewer/authored_shader_pipeline.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/app/viewer/authored_shader_geometry.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/app/viewer/authored_world_pass.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/app/viewer/authored_fixed_pass.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/app/viewer/authored_prelight.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/app/viewer/authored_tselfi.cpp")
 target_include_directories(foreverviewer_authored_shaders PUBLIC

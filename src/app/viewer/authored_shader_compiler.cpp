@@ -6,6 +6,8 @@
 #include <mojoshader_assembler.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -385,8 +387,28 @@ void AssembleStageBytecode(const AuthoredShaderSource &source, StageCompilation 
     compiled.output.stage = source.stage;
 }
 
+// FOREVERVIEWER_AUTHORED_SOURCE_DUMP=DIR (diagnostic): each compile's profile,
+// entry point, definitions and source as DIR/NNNN.txt, in the layout the game
+// probe writes for its own compiles, so the two sets compare line by line.
+void DumpAuthoredSource(const AuthoredShaderSource &source) {
+    static std::atomic<unsigned> counter{0};
+    const char *directory = std::getenv("FOREVERVIEWER_AUTHORED_SOURCE_DUMP");
+    if (directory == nullptr) return;
+    char name[32];
+    std::snprintf(name, sizeof name, "/%04u.txt", counter++);
+    if (FILE *out = std::fopen((std::string(directory) + name).c_str(), "wb")) {
+        std::fprintf(out, "// profile %s entry %s\n", source.profile.c_str(), source.entryPoint.c_str());
+        for (const auto &[macro, value] : source.definitions)
+            std::fprintf(out, "// define %s=%s\n", macro.c_str(), value.c_str());
+        std::fprintf(out, "// source\n");
+        std::fwrite(source.text.data(), 1, source.text.size(), out);
+        std::fclose(out);
+    }
+}
+
 void CompileStageBytecode(const AuthoredShaderSource &source, StageCompilation &compiled,
         PlugGpuCompileResponse *response = nullptr) {
+    DumpAuthoredSource(source);
     compiled.macros = source.definitions;
     if (source.language == AuthoredShaderLanguage::Assembly) {
         Require(response == nullptr, "HLSL compile policy cannot assemble a legacy program");

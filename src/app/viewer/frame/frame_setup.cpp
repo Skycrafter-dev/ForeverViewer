@@ -307,7 +307,8 @@ void Renderer::UpdateDrawFacts() {
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
             if ((index < materials_.authoredWorld.size() && materials_.authoredWorld[index]) ||
                 (index < materials_.authoredPreLight.size() && materials_.authoredPreLight[index]) ||
-                (index < materials_.authoredTSelfI.size() && materials_.authoredTSelfI[index])) {
+                (index < materials_.authoredTSelfI.size() && materials_.authoredTSelfI[index]) ||
+                (index < materials_.authoredFixed.size() && materials_.authoredFixed[index])) {
                 needsGl |= 2u;
             }
 #endif

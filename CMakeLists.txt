@@ -1703,6 +1703,12 @@ if(FOREVERVALIDATOR_BUILD_TESTS)
     add_test(NAME forevervalidator-gpu-source-import COMMAND forevervalidator-gpu-source-import-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/gpu_source_import_native.tsv")
 
+    add_executable(forevervalidator-plug-shader-fixed-vertex-tests tests/plug_shader_fixed_vertex_tests.cpp)
+    target_include_directories(forevervalidator-plug-shader-fixed-vertex-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(forevervalidator-plug-shader-fixed-vertex-tests PRIVATE forevervalidator_core)
+    forevervalidator_configure_target(forevervalidator-plug-shader-fixed-vertex-tests)
+    add_test(NAME forevervalidator-plug-shader-fixed-vertex COMMAND forevervalidator-plug-shader-fixed-vertex-tests)
+
     add_executable(forevervalidator-gpu-parameter-tests tests/gpu_parameter_tests.cpp)
     target_include_directories(forevervalidator-gpu-parameter-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(forevervalidator-gpu-parameter-tests PRIVATE forevervalidator_core)

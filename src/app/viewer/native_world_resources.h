@@ -16,6 +16,8 @@ namespace foreverviewer {
 
 // A scene owns its canonical FIDs, mounted packs, material/GPU graph and
 // viewport-local sampler cache together. No flattened shader reconstruction.
+class AuthoredShaderGpu;
+
 class NativeWorldResources {
     struct State;
 public:
@@ -67,6 +69,10 @@ public:
     // Resolve the selected shader before the caller's parameter scope expires.
     Material LoadMaterial(std::string_view path, std::string *error = nullptr) const;
     Material LoadShaderMaterial(std::string_view path, std::string *error = nullptr) const;
+    // A program from generated source (the engine's fixed-function vertex
+    // text, or the fixed-function pixel stages), compiled as the installed
+    // programs are: same capabilities, native policy and system includes.
+    std::unique_ptr<AuthoredShaderGpu> CreateGeneratedGpu(bool pixel, std::string text) const;
     // Source compatibility only: parameterized nodes retain distinct identities.
     bool IsSource(CSystemFid *fid, std::string_view path) const;
     // Flattened bitmap metadata carries a selected pack entry, not a logical FID.

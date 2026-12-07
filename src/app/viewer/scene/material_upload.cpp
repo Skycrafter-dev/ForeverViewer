@@ -38,6 +38,13 @@
 #include "app/viewer/authored_prelight.h"
 #include "app/viewer/authored_tselfi.h"
 #include "app/viewer/authored_world_pass.h"
+#include "engine/rendering/plug_shader_fixed_pixel.h"
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+#include "app/viewer/authored_shader_compiler.h"
+#include "app/viewer/authored_shader_gpu.h"
+#include "app/viewer/authored_fixed_pass.h"
+#endif
+#include "engine/rendering/plug_shader_fixed_vertex.h"
 #include "engine/resources/system_fid_parameter_types.h"
 #endif
 
@@ -83,7 +90,8 @@ void Renderer::LoadAuthoredCommon(MaterialUpload &materials) {
 #endif
 
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
-NativeWorldResources::Material Renderer::RetainedMaterial(MaterialUpload &materials, const sandbox::PhysicsSandboxRenderMaterial &material, bool explain) {
+NativeWorldResources::Material Renderer::RetainedMaterial(MaterialUpload &materials, const sandbox::PhysicsSandboxRenderMaterial &material, bool explain,
+                                                          bool fixedFunction, bool prelit) {
     std::string diagnostic;
     const auto unavailable = [&](const char *reason) -> NativeWorldResources::Material {
         if (explain) std::fprintf(stderr, "Particle material unavailable (%s): %s [%s]\n",
@@ -123,11 +131,15 @@ NativeWorldResources::Material Renderer::RetainedMaterial(MaterialUpload &materi
         if (!nativeWorldResources_)
             std::fprintf(stderr, "Retained world resources unavailable: %s\n", diagnostic.c_str());
     }
-    if (!nativeWorldResources_ || material.sourcePath.empty() || material.shaderPasses.empty())
+    // A fixed-function material (no programmable pass) only on request.
+    if (!nativeWorldResources_ || material.sourcePath.empty() || (material.shaderPasses.empty() && !fixedFunction))
         return unavailable("missing source or passes");
     CSystemFidParameters parameters;
     parameters.AddParam(CSystemFidParameters::SParam_Id(CMwId::CreateFromLocalName("IsNight"),
             materials.upload.moodName == "Sunset" || materials.upload.moodName == "Night", AnyAssetAudience(), 0));
+    if (prelit)
+        parameters.AddParam(CSystemFidParameters::SParam_Id(CMwId::CreateFromLocalName("PreLightV"), 1u,
+                AnyAssetAudience(), 0));
     CSystemFidParameters::Scope parameterScope(parameters, 0);
     auto retained = nativeWorldResources_->LoadMaterial(material.sourcePath, &diagnostic);
     if (!retained) return unavailable("load");
@@ -155,10 +167,74 @@ NativeWorldResources::Material Renderer::RetainedMaterial(MaterialUpload &materi
 #endif
 
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
-std::shared_ptr<AuthoredWorldPass> Renderer::RetainedBasePass(MaterialUpload &materials, const sandbox::PhysicsSandboxRenderMaterial &material) {
-    if (material.shaderPasses.size() != 1u) return {};
+void Renderer::PrepareFixedFunctionPass(MaterialUpload &materials, std::size_t materialIndex) {
+    const auto &material = scene_->materials[materialIndex];
+    if (!material.shaderPasses.empty() || CACHED_GETENV("FOREVERVIEWER_NO_FIXED_FUNCTION") != nullptr) return;
+    if (!materials.prelitMaterials)
+        materials.prelitMaterials = NativeWorldPrelitMaterials(*scene_, materials.upload.systemDisplay.shaderQuality,
+                materials.upload.decorationMood.remappedTime);
+    const bool prelit = materialIndex < materials.prelitMaterials->size() && (*materials.prelitMaterials)[materialIndex];
+    auto retained = RetainedMaterial(materials, material, true, true, prelit);
+    if (!retained || !nativeWorldResources_) return;
+    std::string diagnostic;
+    std::shared_ptr<AuthoredFixedPass> pass = AuthoredFixedPass::Create(*gpu_, *nativeWorldResources_, retained, &materials.fixedPrograms, &diagnostic);
+    if (!pass) {
+        std::fprintf(stderr, "Fixed-function fallback (%s): %s\n", material.sourcePath.c_str(), diagnostic.c_str());
+        return;
+    }
+    float maximumAnisotropy = 1.0f;
+    const bool anisotropySupported = gpu_->GetDevice().Capabilities().samplerAnisotropy;
+    if (anisotropySupported) maximumAnisotropy = gpu_->GetDevice().Capabilities().maxAnisotropy;
+    std::vector<MaterialTables::FixedLayer> layers;
+    for (const auto &sampler : pass->Samplers()) {
+        if (sampler.layer >= layers.size()) layers.resize(sampler.layer + 1u);
+        const sandbox::PhysicsSandboxMaterialBitmap *bitmap = nullptr;
+        for (const auto &candidate : material.bitmaps)
+            if (candidate.shaderTextureApplyIndex == sampler.layer) bitmap = &candidate;
+        if (bitmap == nullptr || !bitmap->archivedFlags54) {
+            std::fprintf(stderr, "Fixed-function fallback (%s): layer %u has no bitmap\n",
+                    material.sourcePath.c_str(), sampler.layer);
+            return;
+        }
+        const bool cube = pass->Stages().stages[sampler.stage].textureDimension == 4u;
+        if (pass->Stages().stages[sampler.stage].textureDimension == 3u) {
+            std::fprintf(stderr, "Fixed-function fallback (%s): volume layer\n", material.sourcePath.c_str());
+            return;
+        }
+        if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+            std::fprintf(stderr, "fixed-layer material=%s stage=%u layer=%u bitmap=%s image=%s sampler=%s\n",
+                    material.sourcePath.c_str(), sampler.stage, sampler.layer, bitmap->sourcePath.c_str(),
+                    bitmap->imageSourcePath.c_str(), bitmap->samplerName.c_str());
+        auto &layer = layers[sampler.layer];
+        layer.texture = cube ? UploadCubeBitmap(materials, *bitmap)
+                             : UploadMaterialBitmap(materials, *bitmap, true,
+                                   (bitmap->archivedFlags50 & 1u) != 0u ? options_.textureMipSkipCount : 0u);
+        if (layer.texture < 0) {
+            std::fprintf(stderr, "Fixed-function fallback (%s): layer %u texture\n", material.sourcePath.c_str(), sampler.layer);
+            return;
+        }
+        const auto state = NativeWorldSampler(bitmap->archivedSamplerFlags, bitmap->archivedFlags4c,
+                bitmap->archivedFlags50, *bitmap->archivedFlags54, bitmap->archivedMipMapLodBias,
+                bitmap->archivedBitmapMipMapLodBias, bitmap->archivedSamplerBorderColor,
+                NativeWorldMaximumFiltering(materials.upload.systemDisplay.anisotropicFilterQuality));
+        layer.sampler = SharedWorldSampler(state, anisotropySupported,
+                static_cast<float>(options_.anisotropicSampleCount), maximumAnisotropy);
+    }
+    materials_.authoredFixed[materialIndex] = std::move(pass);
+    materials_.authoredFixedLayers[materialIndex] = std::move(layers);
+}
+
+std::shared_ptr<AuthoredWorldPass> Renderer::RetainedBasePass(MaterialUpload &materials, const sandbox::PhysicsSandboxRenderMaterial &material,
+                                                              std::string *diagnosticOut) {
+    if (material.shaderPasses.size() != 1u) {
+        if (diagnosticOut) *diagnosticOut = material.shaderPasses.empty() ? "no programmable pass" : "several passes";
+        return {};
+    }
     auto retained = RetainedMaterial(materials, material);
-    if (!retained) return {};
+    if (!retained) {
+        if (diagnosticOut) *diagnosticOut = "native material not retained";
+        return {};
+    }
     auto owner = retained.Enter();
     auto *shader = retained.Shader();
     std::string diagnostic;
@@ -166,9 +242,123 @@ std::shared_ptr<AuthoredWorldPass> Renderer::RetainedBasePass(MaterialUpload &ma
     if (inserted) cached->second = AuthoredWorldPass::Create(*gpu_, std::move(retained), 0u, &diagnostic);
     if (!cached->second && !diagnostic.empty())
         std::fprintf(stderr, "Retained world pass unavailable: %s\n", diagnostic.c_str());
+    if (diagnosticOut) *diagnosticOut = cached->second ? "" : (inserted ? diagnostic : "failed earlier");
     return cached->second;
 }
 #endif
+
+// FOREVERVIEWER_AUTHORED_INVENTORY=FILE (diagnostic): one line per material
+// appended to FILE: environment, mood, material, shader, programs, this
+// renderer's material mode, and whether the game's own program builds here
+// (authored pass), with the reason when it does not.
+void Renderer::WriteAuthoredInventory(MaterialUpload &materials, std::size_t materialIndex) {
+    const char *path = CACHED_GETENV("FOREVERVIEWER_AUTHORED_INVENTORY");
+    if (path == nullptr) return;
+    const auto &material = scene_->materials[materialIndex];
+    std::string diagnostic = "authored shaders not built";
+    bool ready = false;
+    // The programs' samplers, builtin constants and custom parameters.
+    std::string samplers, builtins, parameters;
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    diagnostic.clear();
+    const auto pass = RetainedBasePass(materials, material, &diagnostic);
+    ready = pass != nullptr;
+    if (pass) {
+        const auto add = [](std::string *list, std::string_view name) {
+            if (list->find(std::string(name)) != std::string::npos) return;
+            if (!list->empty()) *list += ',';
+            *list += name;
+        };
+        for (const auto &sampler : pass->Inputs().samplers) add(&samplers, sampler.reflected.name);
+        const auto &registry = NativeAuthoredBuiltinRegistry();
+        for (const auto &stage : pass->Inputs().stages) {
+            for (const auto &bank : stage.bindings.loads)
+                for (const auto &load : bank)
+                    if (load.builtin && load.definition < registry.size()) add(&builtins, registry[load.definition].name);
+            for (const auto &parameter : stage.bindings.parameters) add(&parameters, parameter.name);
+        }
+    }
+#endif
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    // FOREVERVIEWER_FIXED_VHLSL_DUMP=DIR (diagnostic): the vertex program the
+    // engine generates for this fixed-function pass, as DIR/fixed-NNNN.txt in
+    // the game probe's source layout.
+    if (const char *directory = CACHED_GETENV("FOREVERVIEWER_FIXED_VHLSL_DUMP");
+            directory != nullptr && material.shaderPasses.empty()) {
+        if (!materials.prelitMaterials)
+            materials.prelitMaterials = NativeWorldPrelitMaterials(*scene_, materials.upload.systemDisplay.shaderQuality,
+                    materials.upload.decorationMood.remappedTime);
+        const bool prelit = materialIndex < materials.prelitMaterials->size() && (*materials.prelitMaterials)[materialIndex];
+        auto retained = RetainedMaterial(materials, material, true, true, prelit);
+        if (retained) {
+            auto owner = retained.Enter();
+            const auto *generic = dynamic_cast<const CPlugShaderGeneric *>(retained.Shader());
+            const auto input = generic != nullptr
+                    ? PlugShaderFixedVertexInput::FromShader(*generic, true) : std::nullopt;
+            if (input) {
+                static unsigned counter = 0u;
+                char name[40];
+                std::snprintf(name, sizeof name, "/fixed-%04u.txt", counter++);
+                if (FILE *out = std::fopen((std::string(directory) + name).c_str(), "wb")) {
+                    const std::string text = PlugShaderFixedVHlsl(*input);
+                    std::string pixelDiagnostic;
+                    const auto pixel = PlugShaderFixedPixel::Record(*generic, true, &pixelDiagnostic);
+                    // Compile and link the pair as a draw would.
+                    std::string compiled = "no pixel record";
+                    std::string pixelText;
+                    if (pixel) {
+                        pixelText = PlugShaderFixedPHlsl(*pixel, &compiled);
+                        if (!pixelText.empty()) {
+                            auto vertexGpu = nativeWorldResources_->CreateGeneratedGpu(false, text);
+                            auto pixelGpu = nativeWorldResources_->CreateGeneratedGpu(true, pixelText);
+                            std::string error;
+                            if (!vertexGpu || !vertexGpu->Compile(1, &error)) compiled = "vertex: " + error;
+                            else if (!pixelGpu || !pixelGpu->Compile(1, &error)) compiled = "pixel: " + error;
+                            else if (!LinkAuthoredShaderStages(vertexGpu->CompiledProgram()->stage,
+                                    pixelGpu->CompiledProgram()->stage, &error)) compiled = "link: " + error;
+                            else compiled = "ok";
+                        }
+                    }
+                    for (char &c : compiled) if (c == '\n' || c == '\r') c = ' ';
+                    const auto &m = generic->Material();
+                    std::fprintf(out, "// profile vs_2_0 entry vsMain prelit %d flags %x mode %u material %s\n"
+                            "// mat amb %g,%g,%g dif %g,%g,%g,%g amb2 %g,%g,%g pow %g emi %g,%g,%g extra %g,%g,%g final %g,%g,%g,%g\n"
+                            "// ff %s\n// compile %s\n// source\n",
+                            prelit ? 1 : 0, generic->MaterialFlags(), generic->Requirement().RenderStateWord(0u) & 3u,
+                            material.sourcePath.c_str(), m.classicLighting.x, m.classicLighting.y, m.classicLighting.z,
+                            m.diffuseColor.x, m.diffuseColor.y, m.diffuseColor.z, m.diffuseColor.w, m.ambientColor.x,
+                            m.ambientColor.y, m.ambientColor.z, m.lightPower, m.emissiveColor.x, m.emissiveColor.y,
+                            m.emissiveColor.z, m.extraColor.x, m.extraColor.y, m.extraColor.z, m.finalColor.x,
+                            m.finalColor.y, m.finalColor.z, m.finalColor.w,
+                            pixel ? pixel->Describe().c_str() : pixelDiagnostic.c_str(), compiled.c_str());
+                    std::fwrite(text.data(), 1, text.size(), out);
+                    std::fclose(out);
+                    std::snprintf(name, sizeof name, "/pixel-%04u.txt", counter - 1u);
+                    if (!pixelText.empty())
+                        if (FILE *ps = std::fopen((std::string(directory) + name).c_str(), "wb")) {
+                            std::fwrite(pixelText.data(), 1, pixelText.size(), ps);
+                            std::fclose(ps);
+                        }
+                }
+            }
+        }
+    }
+#endif
+    for (char &c : diagnostic) if (c == '\t' || c == '\n') c = ' ';
+    const auto program = [&](bool pixel) -> std::string {
+        if (material.shaderPasses.empty()) return "";
+        const auto &pass = material.shaderPasses.front();
+        return pixel ? pass.pixelProgram.sourcePath : pass.vertexProgram.sourcePath;
+    };
+    if (FILE *out = std::fopen(path, "a")) {
+        std::fprintf(out, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%zu\t%d\t%s\t%s\t%s\t%s\n",
+                materials.upload.environment.c_str(), materials.upload.moodName.c_str(),
+                material.sourcePath.c_str(), material.shaderPath.c_str(), program(false).c_str(), program(true).c_str(),
+                materials_.modes[materialIndex], material.shaderPasses.size(), ready ? 1 : 0, diagnostic.c_str(),
+                samplers.c_str(), builtins.c_str(), parameters.c_str());
+        std::fclose(out);
+    }
+}
 
 
 
@@ -999,6 +1189,9 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         }
 #endif
     }
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    PrepareFixedFunctionPass(materials, materialIndex);
+#endif
     if (color != nullptr && material.shaderPath ==
                 "Clouds\\Media\\Shader\\CloudsPC2.Shader.Gbx") {
         materials_.modes[materialIndex] = 60;
@@ -1522,6 +1715,7 @@ bool Renderer::UploadMaterial(MaterialUpload &materials, std::size_t materialInd
         material.bitmaps.empty() && !material.water) {
         materials_.modes[materialIndex] = 65;
     }
+    WriteAuthoredInventory(materials, materialIndex);
     return true;
 }
 
@@ -1532,6 +1726,8 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
     materials_.authoredPreLight.assign(scene_->materials.size(), nullptr);
     materials_.authoredTSelfI.assign(scene_->materials.size(), nullptr);
     materials_.authoredWorld.assign(scene_->materials.size(), nullptr);
+    materials_.authoredFixed.assign(scene_->materials.size(), nullptr);
+    materials_.authoredFixedLayers.assign(scene_->materials.size(), {});
     materials_.particleAuthoredPasses.assign(scene_->materials.size(), {});
     materials_.particleBitmapBindings.assign(scene_->materials.size(), {});
     options_.particleViewportShadowQuality = upload.systemDisplay.shadowQuality;

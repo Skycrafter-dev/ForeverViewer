@@ -58,6 +58,7 @@
 #include "app/viewer/authored_prelight.h"
 #include "app/viewer/authored_tselfi.h"
 #include "app/viewer/authored_world_pass.h"
+#include "app/viewer/authored_fixed_pass.h"
 #endif
 
 #include <glm/gtc/type_ptr.hpp>
@@ -2424,8 +2425,85 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             frame.pass.water.topOrigin);
     bool authoredDrawn = false;
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    // A fixed-function material with its generated programs and recorded
+    // pixel stages.
+    const auto &fixedPass = materials_.authoredFixed[instance.materialIndex];
+    if (fixedPass && frame.pass.mainSceneColor && nativeRaster && !debugInstance && !frame.pass.water.fogPass &&
+            !headlightPassActive_ && !deferred_.prepassActive && !sourceMesh.sprite && !instance.dynamicVehicle &&
+            !instance.dynamicCloud) {
+        const VkBuffer vertices = gpu_->Handle(mesh.vertexBuffer);
+        std::array<AuthoredVertexStream, 6> streams{{
+            {EPlugVDcl_Position, EPlugVDclType_Float3, vertices, sizeof(GpuVertex), offsetof(GpuVertex, position)},
+            {EPlugVDcl_Normal, EPlugVDclType_Float3, vertices, sizeof(GpuVertex), offsetof(GpuVertex, normal)},
+            {EPlugVDcl_Color0, mesh.packedColor ? EPlugVDclType_ColorD3D : EPlugVDclType_Float4,
+                    vertices, sizeof(GpuVertex), offsetof(GpuVertex, color)},
+            {EPlugVDcl_TexCoord0, EPlugVDclType_Float2, vertices, sizeof(GpuVertex), offsetof(GpuVertex, uv)},
+            {EPlugVDcl_TexCoord1, EPlugVDclType_Float2, vertices, sizeof(GpuVertex), offsetof(GpuVertex, uv1)},
+            {EPlugVDcl_TexCoord2, EPlugVDclType_Float2, vertices, sizeof(GpuVertex), offsetof(GpuVertex, uv2)}}};
+        if (visualCoordinates == 2 || visualCoordinates == 3) {
+            streams[0].buffer = gpu_->Handle(worldPacked_.positionBuffer);
+            streams[0].stride = 3 * sizeof(float);
+            streams[0].offset = worldPacked_.positionOffsets[instanceIndex] * 3 * sizeof(float);
+        }
+        if (nativeUnitVectorCompression) {
+            streams[1].type = EPlugVDclType_Dec3N;
+            streams[1].buffer = gpu_->Handle(mesh.nativeUnitVectorBuffer);
+            streams[1].stride = sizeof(GpuNativeUnitVectors);
+            streams[1].offset = offsetof(GpuNativeUnitVectors, packed);
+        }
+        NativeWorldShaderInputs inputs;
+        inputs.world = cloudWorld;
+        inputs.modelView = visualModelView;
+        std::copy(instanceNativeProjection.begin(), instanceNativeProjection.end(), inputs.projection.begin());
+        const glm::vec3 eye = frame.pass.water.cameraPosition != nullptr ? *frame.pass.water.cameraPosition
+                                                                        : frame.camera.position;
+        inputs.eye = {eye.x, eye.y, eye.z};
+        inputs.ambient = {mood_.ambientColor[0], mood_.ambientColor[1], mood_.ambientColor[2], 1.0f};
+        // The mood's directional light: its pose's Z axis is the direction
+        // the light travels (the opposite of the direction to the sun).
+        NativeWorldShaderLight sun;
+        sun.world = {1, 0, -mood_.sunDirection[0], 0, 1, -mood_.sunDirection[1], 0, 0, -mood_.sunDirection[2], 0, 0, 0};
+        sun.rgb = {mood_.sunColor[0], mood_.sunColor[1], mood_.sunColor[2]};
+        sun.doubleSidedRgb = {mood_.doubleSidedLightColor[0], mood_.doubleSidedLightColor[1],
+                              mood_.doubleSidedLightColor[2]};
+        inputs.lights.push_back(sun);
+        AuthoredFixedPass::Draw draw;
+        draw.inputs = &inputs;
+        if (cloudUv) draw.cloudXy = *cloudUv;
+        draw.streams = streams.data(); draw.streamCount = streams.size();
+        draw.indices = gpu_->Handle(mesh.indexBuffer); draw.count = mesh.indexCount;
+        draw.alphaTest = {static_cast<std::uint32_t>(alphaTest.compare + 2),
+                static_cast<std::uint32_t>(std::lround(alphaTest.reference * 255.0f)), 0u};
+        draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
+            if (request.definition != 0u || request.usage != 0u || count != 4u) return false;
+            std::array<std::array<float, 4>, 4> rows;
+            for (std::size_t row = 0; row < 4; ++row)
+                for (std::size_t column = 0; column < 4; ++column)
+                    rows[row][column] = modelViewProjection[column][row];
+            std::memcpy(words, rows.data(), sizeof rows);
+            return true;
+        };
+        const auto &layers = materials_.authoredFixedLayers[instance.materialIndex];
+        draw.texture = [&](const NativeAuthoredSampler &, std::uint32_t layer, CPlugBitmapAddress &)
+                -> std::optional<AuthoredShaderTextureBinding> {
+            if (layer >= layers.size() || layers[layer].texture < 0) return {};
+            return AuthoredShaderTextureBinding{0u, textures_[static_cast<std::size_t>(layers[layer].texture)].name,
+                    layers[layer].sampler};
+        };
+        draw.flippedRows = [&](std::uint32_t layer) {
+            return layer < layers.size() && layers[layer].texture >= 0 &&
+                    !textures_[static_cast<std::size_t>(layers[layer].texture)].nativeDxtRows;
+        };
+        std::string diagnostic;
+        units.Apply(ds, worldSamplerUnits_);
+        authoredDrawn = fixedPass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, &diagnostic) &&
+                fixedPass->DrawElements(draw, &diagnostic);
+        if (!authoredDrawn || CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+            std::fprintf(stderr, "authored-fixed-draw instance=%zu material=%u drawn=%d diagnostic=%s\n",
+                    instanceIndex, instance.materialIndex, authoredDrawn, diagnostic.c_str());
+    }
     const auto &retained = materials_.authoredWorld[instance.materialIndex];
-    if (retained && frame.pass.mainSceneColor && nativeRaster && nativeDiffuseIndex >= 0 && !debugInstance && !frame.pass.water.fogPass && !headlightPassActive_ && !deferred_.prepassActive &&
+    if (!authoredDrawn && retained && frame.pass.mainSceneColor && nativeRaster && nativeDiffuseIndex >= 0 && !debugInstance && !frame.pass.water.fogPass && !headlightPassActive_ && !deferred_.prepassActive &&
             !sourceMesh.sprite && !instance.dynamicVehicle && !instance.dynamicCloud) {
         const VkBuffer vertices = gpu_->Handle(mesh.vertexBuffer);
         std::array<AuthoredVertexStream, 4> streams{{

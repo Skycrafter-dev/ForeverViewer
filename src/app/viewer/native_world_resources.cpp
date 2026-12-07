@@ -209,6 +209,16 @@ NativeWorldResources::Material NativeWorldResources::LoadMaterial(std::string_vi
         return {};
     }
 }
+std::unique_ptr<AuthoredShaderGpu> NativeWorldResources::CreateGeneratedGpu(
+        bool pixel, std::string text) const {
+    auto scope = Enter();
+    auto file = state_->CreateGpu(pixel ? 0x09077000u : 0x09076000u, nullptr, state_->options.parameters);
+    std::unique_ptr<AuthoredShaderGpu> gpu(dynamic_cast<AuthoredShaderGpu *>(file.get()));
+    if (!gpu) return {};
+    file.release();
+    gpu->SetSourceText(std::move(text));
+    return gpu;
+}
 NativeWorldResources::Material NativeWorldResources::LoadShaderMaterial(
         std::string_view path, std::string *error) const {
     if (error) error->clear();
