@@ -17,8 +17,11 @@ inline constexpr bool NativeIndexedWorldOutputAlphaShader(std::string_view path)
 }
 
 inline constexpr bool NativeIndexedWorldOpacityShader(std::string_view path) {
+  // The RGB light-map moods' TLight sibling outputs the same diffuse alpha.
   return path ==
-      "Techno2\\Media\\Shader\\TDiff_Spec_Nrm TOcc CSpecSoft PC3.Shader.Gbx";
+      "Techno2\\Media\\Shader\\TDiff_Spec_Nrm TOcc CSpecSoft PC3.Shader.Gbx" ||
+         path ==
+      "Techno2\\Media\\Shader\\TDiff_Spec_Nrm TLight CSpecSoft PC3.Shader.Gbx";
 }
 
 inline constexpr bool NativeIndexedWorldSpecialShader(std::string_view path) {
