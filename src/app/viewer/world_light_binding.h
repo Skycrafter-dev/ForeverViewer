@@ -692,6 +692,9 @@ NativeWorldClassicSamplerBindings(int materialMode) {
     if ((materialMode >= 13 && materialMode <= 17) || materialMode == 38) {
         return {{{0u, "Diffuse"}, {8u, "Clouds"}}};
     }
+    // PreLight PC3 samples its Diffuse keeper with the bitmap's own
+    // addressing (IslandTunnelCircular's end caps mirror V below 0).
+    if (materialMode == 39) return {{{0u, "Diffuse"}}};
     return {};
 }
 
