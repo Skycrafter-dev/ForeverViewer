@@ -1,3 +1,6 @@
+#include <typeinfo>
+#include <cstdlib>
+#include <cstdio>
 #include "engine/rendering/plug_shader.h"
 #include <algorithm>
 #include <stdexcept>
@@ -193,6 +196,12 @@ CPlugFileGPU *CPlugShaderPass::LoadFileGpuWithParams(
     // 008c8790 consumes the output even when Import returns zero.
     CSystemArchiveNod::LoadFromFid(raw, source, CSystemArchiveNod::Archive_Default);
     auto *gpu = dynamic_cast<CPlugFileGPU *>(raw);
+    // FOREVERVIEWER_TRACE_ARCHIVE_LOAD (diagnostic): a pass program that loads nothing usable.
+    if ((raw == nullptr || gpu == nullptr) && std::getenv("FOREVERVIEWER_TRACE_ARCHIVE_LOAD") != nullptr) {
+        CFastString name;
+        if (auto *file = dynamic_cast<CSystemFidFile *>(source)) file->FileName().GetUtf8(name, 0);
+        std::fprintf(stderr, "pass-program %s loaded %s\n", name.String(), raw == nullptr ? "nothing" : typeid(*raw).name());
+    }
     if (raw != nullptr && gpu == nullptr) {
         CMwNodRef<CMwNod> abandoned(raw);
         throw std::runtime_error("Shader source did not load a GPU resource");

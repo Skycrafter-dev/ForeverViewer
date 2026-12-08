@@ -37,6 +37,8 @@ bool BitmapRenderArchiveCodec::IsChunk(const CPlugBitmapRender &render, u32 chun
              chunk >= TMNF_CLASS_CPlugBitmapRenderHemisphere && chunk <= TMNF_CLASS_CPlugBitmapRenderHemisphere + 1u) ||
             (dynamic_cast<const CPlugBitmapRenderLightOcc *>(&render) != nullptr &&
              chunk == TMNF_CLASS_CPlugBitmapRenderLightOcc) ||
+            (dynamic_cast<const CPlugBitmapRenderLightFromMap *>(&render) != nullptr &&
+             chunk >= TMNF_CLASS_CPlugBitmapRenderLightFromMap && chunk <= TMNF_CLASS_CPlugBitmapRenderLightFromMap + 1u) ||
             (dynamic_cast<const CPlugBitmapRenderSub *>(&render) != nullptr &&
              chunk == TMNF_CLASS_CPlugBitmapRenderSub);
 }
@@ -53,6 +55,8 @@ std::vector<u32> BitmapRenderArchiveCodec::CurrentChunks(const CPlugBitmapRender
         chunks.push_back(0x09058001u);
     } else if (dynamic_cast<const CPlugBitmapRenderLightOcc *>(&render)) {
         chunks.push_back(0x0909f000u);
+    } else if (dynamic_cast<const CPlugBitmapRenderLightFromMap *>(&render)) {
+        chunks.push_back(0x09021000u); chunks.push_back(0x09021001u);
     } else if (dynamic_cast<const CPlugBitmapRenderSub *>(&render)) {
         chunks.push_back(0x09091000u);
     }
@@ -179,6 +183,16 @@ bool BitmapRenderArchiveCodec::ArchiveChunk(CClassicArchive &archive, CPlugBitma
     case TMNF_CLASS_CPlugBitmapRenderCamera: return Camera(archive, static_cast<CPlugBitmapRenderCamera &>(render), chunk - TMNF_CLASS_CPlugBitmapRenderCamera);
     case TMNF_CLASS_CPlugBitmapRenderHemisphere: return Hemisphere(archive, static_cast<CPlugBitmapRenderHemisphere &>(render), chunk - TMNF_CLASS_CPlugBitmapRenderHemisphere);
     case TMNF_CLASS_CPlugBitmapRenderLightOcc: return LightOcc(archive, static_cast<CPlugBitmapRenderLightOcc &>(render));
+    case TMNF_CLASS_CPlugBitmapRenderLightFromMap: {
+        // Chunk 00 has no payload.
+        if (chunk == TMNF_CLASS_CPlugBitmapRenderLightFromMap) return archive.Good();
+        auto &light = static_cast<CPlugBitmapRenderLightFromMap &>(render);
+        light.minimumAtlasGrid_ = Natural(archive, light.minimumAtlasGrid_);
+        light.maximumAtlasGrid_ = Natural(archive, light.maximumAtlasGrid_);
+        for (auto *range : {&light.objectYRange_, &light.rgbRange_, &light.ambientDiffuseRange_, &light.dynamicRange_})
+            archive.DoData(range->data(), 8u);
+        return archive.Good();
+    }
     case TMNF_CLASS_CPlugBitmapRenderSub:
         Reference(archive, static_cast<CPlugBitmapRenderSub &>(render).source_);
         return archive.Good();

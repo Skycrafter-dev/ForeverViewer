@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "engine/resources/plug_file_img.h"
 
 #include "engine/core/classic_buffer.h"
@@ -10,7 +12,7 @@ namespace {
 bool SupportedGenerator(u32 kind, std::size_t count) {
     // Do not admit native generators whose runtime implementation is still missing.
     switch (kind) {
-    case 0u: case 11u: case 14u: case 17u: return count >= 1u;
+    case 0u: case 11u: case 14u: case 17u: case 19u: return count >= 1u;
     case 1u: case 6u: case 7u: case 10u: case 31u: return count >= 2u;
     case 2u: case 5u: case 9u: case 12u: return count >= 3u;
     case 23u: return count >= 4u;
@@ -45,6 +47,9 @@ bool CPlugFileGen::Archive(CClassicArchive &archive) {
             TmnfFormat::FileGenArchiveData data;
             if (!TmnfFormat::ReadFileGenArchiveParameters(reader, data) ||
                 !SupportedGenerator(data.kind, data.integerParameters.size())) {
+                if (std::getenv("FOREVERVIEWER_TRACE_ARCHIVE_LOAD") != nullptr)
+                    std::fprintf(stderr, "archive-filegen kind=%u integers=%zu vectors=%zu floats=%zu\n", data.kind,
+                            data.integerParameters.size(), data.vectorParameters.size(), data.floatParameters.size());
                 archive.Fail(); return false;
             }
             generatorKind_ = data.kind;

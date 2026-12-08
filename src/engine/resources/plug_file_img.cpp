@@ -1,6 +1,8 @@
 #include "engine/resources/plug_file_img.h"
 #include "engine/resources/native_generated_lookup.h"
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <array>
 #include <cstring>
 #include <stdexcept>
@@ -392,6 +394,7 @@ int CPlugFileGen::ReGenerate(void) {
     case 17:
         if (p.empty() || floatParameters_.empty()) return 0;
         GenSpecularCube(p[0], floatParameters_[0]); break;
+    case 19: if (p.empty()) return 0; GenCubeInvHemi(p[0]); break;
     case 23:
         if (p.size() < 4u) return 0;
         GenVolumeRotate(p[0], p[1], p[2], p[3]); break;
@@ -537,6 +540,33 @@ void CPlugFileGen::GenSpecularCube(u32 size, float exponent) {
     for (u32 face = 0u; face < 6u; ++face) for (u32 y = 0u; y < size; ++y) for (u32 x = 0u; x < size; ++x) {
         const auto normal = NativeGeneratedLookup::CubeDirection(face, x, y, size);
         *pixel++ = NativeGeneratedLookup::Specular(std::max(normal[2], 0.0f), exponent);
+    }
+}
+
+void CPlugFileGen::GenCubeInvHemi(u32 size) {
+    if (size < 2u) throw std::length_error("unsupported generated inverse hemisphere cube size");
+    generatorKind_ = 19u;
+    integerParameters_ = {size}; vectorParameters_.clear(); floatParameters_.clear();
+    DeletePixels();
+    auto layout = nativeLayout_;
+    layout.width = size; layout.height = size;
+    layout.flags = (layout.flags & 0xfff0fecau) | 0x80cau;
+    SetNativeLayout(layout);
+    auto *pixel = static_cast<std::uint16_t *>(AllocatePixels());
+    using NativeGeneratedLookup::Add;
+    using NativeGeneratedLookup::Multiply;
+    // 008774c0, PC24: the direction's x and y over sqrt((1 - z) / 2),
+    // mapped to [0, 1], clamped and truncated to 16 bits (G16R16).
+    for (u32 face = 0u; face < 6u; ++face) for (u32 y = 0u; y < size; ++y) for (u32 x = 0u; x < size; ++x) {
+        const auto normal = NativeGeneratedLookup::CubeDirection(face, x, y, size);
+        const float half = Multiply(Add(1.0f, -normal[2]), 0.5f);
+        volatile float root = std::sqrt(half);
+        volatile float inverse = 1.0f / root;
+        const float scale = Multiply(inverse, 0.5f);
+        for (unsigned channel = 0u; channel < 2u; ++channel) {
+            const float value = std::clamp(Multiply(Add(Multiply(scale, normal[channel]), 1.0f), 0.5f), 0.0f, 1.0f);
+            *pixel++ = static_cast<std::uint16_t>(static_cast<std::int32_t>(Multiply(value, 65535.0f)));
+        }
     }
 }
 

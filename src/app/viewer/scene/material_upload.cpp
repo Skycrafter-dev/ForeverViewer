@@ -127,8 +127,9 @@ NativeWorldResources::Material Renderer::RetainedMaterial(MaterialUpload &materi
         options.parameters.shadowQuality = options.shadowQuality = 1u;
         options.parameters.shadowDichotomyCount = 3u;
         options.parameters.prelightMode = scene_->collectionPrelightMode == 2u ? 1u : 0u;
+        // The vehicles' materials and shaders are Game's.
         nativeWorldResources_ = NativeWorldResources::OpenInstalled(materials.upload.files,
-                {materials.upload.environment, (*materials.upload.moodEnvironment)}, std::move(options), &diagnostic);
+                {materials.upload.environment, (*materials.upload.moodEnvironment), "Game"}, std::move(options), &diagnostic);
         if (!nativeWorldResources_)
             std::fprintf(stderr, "Retained world resources unavailable: %s\n", diagnostic.c_str());
     }
@@ -144,10 +145,19 @@ NativeWorldResources::Material Renderer::RetainedMaterial(MaterialUpload &materi
     CSystemFidParameters::Scope parameterScope(parameters, 0);
     auto retained = nativeWorldResources_->LoadMaterial(material.sourcePath, &diagnostic);
     if (!retained) return unavailable("load");
+    // A material whose device materials load no shader of their own (the
+    // cars' skins over their models): the shader the scene resolved for it.
+    if (!retained.Shader() && !material.shaderPath.empty()) {
+        auto shaderMaterial = nativeWorldResources_->LoadShaderMaterial(material.shaderPath, &diagnostic);
+        if (shaderMaterial && shaderMaterial.Shader()) retained = std::move(shaderMaterial);
+    }
     auto owner = retained.Enter();
     auto *shader = retained.Shader();
-    if (!shader || shader->GetPassToRenderCount() != material.shaderPasses.size())
+    if (!shader || shader->GetPassToRenderCount() != material.shaderPasses.size()) {
+        if (shader) diagnostic = "engine " + std::to_string(shader->GetPassToRenderCount()) + " scene " +
+                std::to_string(material.shaderPasses.size()) + " shader " + material.shaderPath;
         return unavailable("pass count");
+    }
     const auto matches = [&](CSystemFid *fid, const std::string &logical) {
         return nativeWorldResources_->IsSource(fid, logical);
     };
@@ -233,8 +243,13 @@ void Renderer::PrepareFixedFunctionPass(MaterialUpload &materials, std::size_t m
 
 void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t materialIndex) {
     const auto &material = scene_->materials[materialIndex];
-    if (material.shaderPasses.size() != 1u || materials_.authoredWorld[materialIndex] ||
-            CACHED_GETENV("FOREVERVIEWER_AUTHORED_WORLD") == nullptr) return;
+    if (CACHED_GETENV("FOREVERVIEWER_AUTHORED_WORLD") == nullptr) return;
+    if (material.shaderPasses.size() != 1u || materials_.authoredWorld[materialIndex]) {
+        if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+            std::fprintf(stderr, "world-pass-skipped material=%s passes=%zu retained=%d\n", material.sourcePath.c_str(),
+                    material.shaderPasses.size(), materials_.authoredWorld[materialIndex] != nullptr);
+        return;
+    }
     // FOREVERVIEWER_AUTHORED_WORLD_SKIP=A;B (diagnostic): shaders whose path
     // contains one of these keep the hand-written modes.
     if (const char *skip = CACHED_GETENV("FOREVERVIEWER_AUTHORED_WORLD_SKIP")) {
@@ -252,7 +267,11 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
     const bool prelit = materialIndex < materials.prelitMaterials->size() && (*materials.prelitMaterials)[materialIndex];
     std::string diagnostic;
     auto pass = RetainedBasePass(materials, material, &diagnostic, prelit);
-    if (!pass) return;
+    if (!pass) {
+        if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+            std::fprintf(stderr, "world-pass-unavailable material=%s: %s\n", material.sourcePath.c_str(), diagnostic.c_str());
+        return;
+    }
     // Only a shader that takes PreLightV reads the generated prelight.
     if (prelit) {
         auto scope = nativeWorldResources_->Enter();
@@ -375,7 +394,8 @@ std::shared_ptr<AuthoredWorldPass> Renderer::RetainedBasePass(MaterialUpload &ma
         if (diagnosticOut) *diagnosticOut = material.shaderPasses.empty() ? "no programmable pass" : "several passes";
         return {};
     }
-    auto retained = RetainedMaterial(materials, material, false, false, prelit);
+    auto retained = RetainedMaterial(materials, material,
+            CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr, false, prelit);
     if (!retained) {
         if (diagnosticOut) *diagnosticOut = "native material not retained";
         return {};

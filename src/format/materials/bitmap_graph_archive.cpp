@@ -42,6 +42,7 @@ u32 PlugGraphClass(const CMwNod &node) {
     if (typeid(node) == typeid(CPlugBitmapRenderCamera)) return TMNF_CLASS_CPlugBitmapRenderCamera;
     if (typeid(node) == typeid(CPlugBitmapRenderHemisphere)) return TMNF_CLASS_CPlugBitmapRenderHemisphere;
     if (typeid(node) == typeid(CPlugBitmapRenderLightOcc)) return TMNF_CLASS_CPlugBitmapRenderLightOcc;
+    if (typeid(node) == typeid(CPlugBitmapRenderLightFromMap)) return TMNF_CLASS_CPlugBitmapRenderLightFromMap;
     if (typeid(node) == typeid(CPlugBitmapRenderSub)) return TMNF_CLASS_CPlugBitmapRenderSub;
     return 0u;
 }

@@ -1,3 +1,8 @@
+#include <cstdio>
+#include <cstdlib>
+#if defined(__linux__)
+#include <execinfo.h>
+#endif
 #include "format/archive/classic_archive.h"
 #include <algorithm>
 #include <cinttypes>
@@ -414,6 +419,16 @@ bool CClassicArchive::Good(void) const {
 }
 
 void CClassicArchive::Fail(void) {
+#if defined(__linux__)
+    // FOREVERVIEWER_TRACE_ARCHIVE_LOAD (diagnostic): where the first failure is.
+    static const bool trace = std::getenv("FOREVERVIEWER_TRACE_ARCHIVE_LOAD") != nullptr;
+    if (trace && !archiveFailed) {
+        void *frames[8];
+        const int count = backtrace(frames, 8);
+        std::fprintf(stderr, "archive-fail\n");
+        backtrace_symbols_fd(frames + 1, count - 1, 2);
+    }
+#endif
     archiveFailed = true;
 }
 

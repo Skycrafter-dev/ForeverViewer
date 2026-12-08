@@ -59,6 +59,7 @@
 #include "app/viewer/authored_tselfi.h"
 #include "app/viewer/authored_world_pass.h"
 #include "app/viewer/authored_std_gpu_pass.h"
+#include "app/viewer/native_world_fixed_state.h"
 #include "app/viewer/authored_fixed_pass.h"
 #include "app/viewer/scene_adapter_time.h"
 #endif
@@ -2589,7 +2590,27 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             streams[1].stride = sizeof(GpuNativeUnitVectors);
             streams[1].offset = offsetof(GpuNativeUnitVectors, packed);
         }
-        const NativeWorldShaderInputs inputs = nativeDrawInputs();
+        NativeWorldShaderInputs inputs = nativeDrawInputs();
+        // The viewport's fixed registers the generated programs read
+        // (RenderCameraBegin, LightLoadAndEnable, BindedConstantSetFog).
+        NativeWorldFixedState fixedState;
+        {
+            const NativeWorldFixedState::AmbientLight ambient{1u,
+                    {mood_.ambientColor[0], mood_.ambientColor[1], mood_.ambientColor[2]}, 1.0f};
+            const NativeWorldFixedState::DirectionalLight direct{1u,
+                    {mood_.sunColor[0], mood_.sunColor[1], mood_.sunColor[2]},
+                    {mood_.doubleSidedLightColor[0], mood_.doubleSidedLightColor[1], mood_.doubleSidedLightColor[2]}};
+            fixedState.SetLighting(&ambient, true, &direct, 1u);
+            const NativeWorldFixedState::Capabilities capabilities{0u, 0x300u};
+            fixedState.BeginCamera(0u, NativeVisualViewPose(instanceView), capabilities);
+            NativeWorldShaderFog fog;
+            fog.enabled = frame.fog.enabled ? 1u : 0u;
+            fog.mode = 3u;
+            fog.start = frame.fog.start;
+            fog.end = frame.fog.end;
+            fixedState.SetFog(&fog, frame.fog.packedColor, capabilities);
+        }
+        inputs.fixedState = &fixedState;
         AuthoredFixedPass::Draw draw;
         draw.inputs = &inputs;
         if (cloudUv) draw.cloudXy = *cloudUv;

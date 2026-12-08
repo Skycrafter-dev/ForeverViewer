@@ -174,6 +174,7 @@ struct CPlugFileGen : CPlugFileImg {
                         std::array<float, 4> high = {1.0f, 1.0f, 1.0f, 1.0f});
     void GenSpecular(u32 size, float exponent);
     void GenSpecularCube(u32 size, float exponent);
+    void GenCubeInvHemi(u32 size);
     void GenVolumeRotate(u32 width, u32 height, u32 depth, u32 argument);
     void GenPixels(u32 width, u32 height, u32 components, u32 format, u32 mipLevels);
     void GenRender(u32 width, u32 height, u32 components);

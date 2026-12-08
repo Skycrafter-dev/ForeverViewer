@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "format/archive/system_archive_nod.h"
 #include "format/materials/shader_node_archive_codec.h"
 #include "engine/rendering/plug_bitmap.h"
@@ -383,13 +385,25 @@ int CSystemArchiveNod::DoFidLoadFile(CMwNod *&outNod) {
         return 1;
     }
     outNod = nullptr;
+    // FOREVERVIEWER_TRACE_ARCHIVE_LOAD (diagnostic): why a FID loads nothing.
+    static const bool traceLoad = std::getenv("FOREVERVIEWER_TRACE_ARCHIVE_LOAD") != nullptr;
     auto *loadable = dynamic_cast<CSystemFidFile *>(
             fid->ParametrizedGetLoadableFid());
-    if (loadable == nullptr) return 0;
+    if (loadable == nullptr) {
+        if (traceLoad) std::fprintf(stderr, "archive-load: no loadable FID for the current parameters\n");
+        return 0;
+    }
     if (!CSystemFileName::IsExtensionGbx(loadable->FileName())) {
         if (systemEngine == nullptr) return 0;
         auto file = CPlugFile::CreateFromFid(dynamic_cast<CSystemFidFile *>(fid));
-        if (file == nullptr) return 0;
+        if (file == nullptr) {
+            if (traceLoad) {
+                CFastString name;
+                loadable->FileName().GetUtf8(name, 0);
+                std::fprintf(stderr, "archive-load: no file class for %s\n", name.String());
+            }
+            return 0;
+        }
         loadable->SetAssetType(TmnfFormat::AssetTypeArchiveCodec::Decode(
                 CPlugFile::GetClassIdFromFileName(loadable->FileName())));
         // Native exposes the new pointer before admission/import (0041a639).
@@ -397,6 +411,11 @@ int CSystemArchiveNod::DoFidLoadFile(CMwNod *&outNod) {
         try {
             ParametrizedFindOrAddFid(fid, *file);
             const int result = file->Import(fid);
+            if (traceLoad && !result) {
+                CFastString name;
+                loadable->FileName().GetUtf8(name, 0);
+                std::fprintf(stderr, "archive-load: import of %s failed\n", name.String());
+            }
             ParametrizedFinalization(*file);
             // Registered files have no replacement-node fallback. Image
             // imports generate their checker in place; even a failed text
@@ -409,14 +428,19 @@ int CSystemArchiveNod::DoFidLoadFile(CMwNod *&outNod) {
         }
     }
     CClassicBuffer *buffer = fid->BufferOpen(CClassicBuffer::EMode::Read, false);
-    if (buffer == nullptr) return 0;
+    if (buffer == nullptr) {
+        if (traceLoad) std::fprintf(stderr, "archive-load: buffer did not open\n");
+        return 0;
+    }
     const auto close = [this](CClassicBuffer *opened) {
         fid->BufferClose(opened);
         ClearArchiveBuffer();
     };
     std::unique_ptr<CClassicBuffer, decltype(close)> opened(buffer, close);
     SetArchiveBuffer(buffer);
-    return DoLoadAll(outNod);
+    const int loaded = DoLoadAll(outNod);
+    if (traceLoad && !loaded) std::fprintf(stderr, "archive-load: archive did not load\n");
+    return loaded;
 }
 
 int CSystemArchiveNod::AddInternalRef(
@@ -476,7 +500,12 @@ void CSystemArchiveNod::DoNodPtr(CMwNod *&nod) {
         ReadNatural(&classId, 1u, 1);
         if (!Good()) return;
         auto created = TmnfFormat::SystemArchiveNodeCodec::Create(classId);
-        if (!created) { Fail(); return; }
+        if (!created) {
+            if (std::getenv("FOREVERVIEWER_TRACE_ARCHIVE_LOAD") != nullptr)
+                std::fprintf(stderr, "archive-load: no codec for class %08lx\n", static_cast<unsigned long>(classId));
+            Fail();
+            return;
+        }
         reference.node = created.get();
         reference.decoding = true;
         if (!TmnfFormat::SystemArchiveNodeCodec::ReadBody(

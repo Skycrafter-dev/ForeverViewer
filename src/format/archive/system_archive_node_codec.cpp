@@ -33,6 +33,7 @@ std::unique_ptr<CMwNod> SystemArchiveNodeCodec::Create(u32 classId) {
     case TMNF_CLASS_CPlugBitmapRenderCamera: return std::make_unique<CPlugBitmapRenderCamera>();
     case TMNF_CLASS_CPlugBitmapRenderHemisphere: return std::make_unique<CPlugBitmapRenderHemisphere>();
     case TMNF_CLASS_CPlugBitmapRenderLightOcc: return std::make_unique<CPlugBitmapRenderLightOcc>();
+    case TMNF_CLASS_CPlugBitmapRenderLightFromMap: return std::make_unique<CPlugBitmapRenderLightFromMap>();
     case TMNF_CLASS_CPlugBitmapRenderSub: return std::make_unique<CPlugBitmapRenderSub>();
     case TMNF_CLASS_CPlugFileGen: return std::make_unique<CPlugFileGen>();
     case TMNF_CLASS_CPlugBitmapSampler: return std::make_unique<CPlugBitmapSampler>();
@@ -96,7 +97,7 @@ bool SystemArchiveNodeCodec::ReadBody(
         (classId != TMNF_CLASS_CPlugBitmapRender && classId != TMNF_CLASS_CPlugBitmapRenderWater &&
          classId != TMNF_CLASS_CPlugBitmapRenderCubeMap && classId != TMNF_CLASS_CPlugBitmapRenderCamera &&
          classId != TMNF_CLASS_CPlugBitmapRenderHemisphere && classId != TMNF_CLASS_CPlugBitmapRenderLightOcc &&
-         classId != TMNF_CLASS_CPlugBitmapRenderSub))) return false;
+         classId != TMNF_CLASS_CPlugBitmapRenderLightFromMap && classId != TMNF_CLASS_CPlugBitmapRenderSub))) return false;
     if (classId == TMNF_CLASS_CPlugBitmapSampler) sampler = dynamic_cast<CPlugBitmapSampler *>(&node);
     if (classId == TMNF_CLASS_CPlugBitmapAddress) sampler = dynamic_cast<CPlugBitmapAddress *>(&node);
     if (classId == TMNF_CLASS_CPlugBitmapApply) sampler = dynamic_cast<CPlugBitmapApply *>(&node);

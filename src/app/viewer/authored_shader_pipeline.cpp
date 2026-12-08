@@ -15,8 +15,14 @@ void Require(bool condition, const char *message) {
 }
 
 std::shared_ptr<const AuthoredShaderGpu::Program> ProgramFromPass(const CPlugShaderPass &pass, unsigned stage) {
-    const auto *gpu = dynamic_cast<const AuthoredShaderGpu *>(pass.FileGpu(stage));
-    Require(gpu && gpu->IsReady() && gpu->CompiledProgram(), "Unsupported or unready authored GPU file");
+    const auto *file = pass.FileGpu(stage);
+    const auto *gpu = dynamic_cast<const AuthoredShaderGpu *>(file);
+    if (!gpu || !gpu->IsReady() || !gpu->CompiledProgram())
+        throw std::runtime_error(std::string("Unsupported or unready authored GPU file (") +
+                (stage ? "pixel" : "vertex") + ", " + (!file ? std::string("none, source ") +
+                        (pass.SourceFid(stage) ? "set" : "unset") + ", other stage " + (pass.FileGpu(1u - stage) ? "set" : "unset")
+                : !gpu ? "class " + std::to_string(file->ClassId())
+                : !gpu->IsReady() ? "not compiled" : "no program") + ")");
     return gpu->CompiledProgram();
 }
 

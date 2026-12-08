@@ -1,3 +1,6 @@
+#include <typeinfo>
+#include <cstdio>
+#include <cstdlib>
 #include "app/viewer/native_world_resources.h"
 #include "format/pack/installed/installed_pack_session.h"
 #include "app/viewer/authored_shader_gpu.h"
@@ -185,7 +188,17 @@ NativeWorldResources::Scope NativeWorldResources::Material::Enter() const { retu
 CPlugShader *NativeWorldResources::Material::Shader() const {
     if (!material_) return nullptr;
     auto scope = Enter();
-    return material_->GetSupportedShader();
+    if (auto *shader = material_->GetSupportedShader()) return shader;
+    // A material made from a model (a car skin over SportCarSkin) draws the
+    // model's shader; its custom material only supplies the bitmaps.
+    auto *model = material_->ModelMaterial();
+    auto *shader = model ? model->GetSupportedShader() : nullptr;
+    if (!shader && std::getenv("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+        std::fprintf(stderr, "material-without-shader model=%p custom=%p modelShader=%p index=%lu modelIndex=%lu modelFid=%p\n",
+                static_cast<void *>(model), static_cast<void *>(material_->CustomMaterial()), static_cast<void *>(shader),
+                material_->GetSupportedDeviceMatIndex(), model ? model->GetSupportedDeviceMatIndex() : 0ul,
+                model ? static_cast<void *>(model->fid) : nullptr);
+    return shader;
 }
 NativeWorldResources::Material NativeWorldResources::LoadMaterial(std::string_view path, std::string *error) const {
     if (error) error->clear();
@@ -237,9 +250,17 @@ NativeWorldResources::Material NativeWorldResources::LoadShaderMaterial(
         if (!fid) throw std::runtime_error("Missing particle shader: " + std::string(path));
         CMwNod *raw = nullptr;
         fid->LoadNode(raw);
+        if (!raw && std::getenv("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr) {
+            try {
+                CSystemArchiveNod::LoadFromFid(raw, fid, CSystemArchiveNod::Archive_Default);
+            } catch (const std::exception &failure) {
+                std::fprintf(stderr, "shader-load %s failed: %s\n", std::string(path).c_str(), failure.what());
+            }
+        }
         CMwNodRef<CMwNod> loaded(raw);
         auto *shader = dynamic_cast<CPlugShader *>(raw);
-        if (!shader) throw std::runtime_error("Particle resource is not a shader: " + std::string(path));
+        if (!shader) throw std::runtime_error("Particle resource is not a shader: " + std::string(path) + " (" +
+                (raw ? typeid(*raw).name() : "nothing loaded") + ")");
         CMwNodRef<CPlugMaterial> material(new CPlugMaterial(shader));
         material->GetSupportedShader();
         state_->materials.emplace(material.Get(), material);

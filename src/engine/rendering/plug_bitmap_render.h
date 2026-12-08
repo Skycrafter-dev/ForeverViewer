@@ -152,6 +152,13 @@ public:
     ~CPlugBitmapRenderLightFromMap(void) override;
     unsigned long GetMwClassId(void) const override;
     int MwIsKindOf(unsigned long classId) const override;
+
+private:
+    friend struct TmnfFormat::BitmapRenderArchiveCodec;
+    // Chunk 0x09021001: the atlas grid bounds and the object Y, RGB,
+    // ambient/diffuse and dynamic ranges.
+    u32 minimumAtlasGrid_ = 0u, maximumAtlasGrid_ = 0u;
+    std::array<float, 2> objectYRange_{}, rgbRange_{}, ambientDiffuseRange_{}, dynamicRange_{};
 };
 
 class CPlugBitmapRenderLightOcc : public CPlugBitmapRender {
