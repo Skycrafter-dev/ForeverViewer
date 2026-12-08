@@ -2480,10 +2480,10 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         inputs.cloudsMax = {mood_.skyCloudsMax[0], mood_.skyCloudsMax[1], mood_.skyCloudsMax[2], 1.0f};
         return inputs;
     };
-    // The scene pass draws through the game's programs.
-    // (Water captures follow once their fog pass draws through the game's
-    // programs too: its LEQUAL redraw needs the same position arithmetic.)
-    const bool colorPassCamera = frame.pass.mainSceneColor;
+    // The scene pass and the water captures draw through the game's programs.
+    // The water captures too (their fog pass draws through the game's
+    // standard shaders: its LEQUAL redraw has the same position arithmetic).
+    const bool colorPassCamera = frame.pass.mainSceneColor || frame.pass.water.capture != nullptr;
     // D3D9 user clip plane 0 under a vertex program: the capture's world
     // plane in the draw's visual space (the programs test their input
     // position against it).
@@ -2646,7 +2646,10 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 materials_.authoredWorldLayers[instance.materialIndex].size(), debugInstance, frame.pass.water.fogPass,
                 headlightPassActive_, deferred_.prepassActive, sourceMesh.sprite, instance.dynamicVehicle, instance.dynamicCloud);
     // A receiver through its own shadow map keeps the hand-written mode.
-    const bool retainedShadowReady = !instanceReceivesShadows || !materials_.authoredWorldOwnShadow[instance.materialIndex];
+    // (Captures draw the plain programs, as the game's do.)
+    const bool retainedShadowReady = !frame.pass.mainSceneColor || !instanceReceivesShadows ||
+            !materials_.authoredWorldOwnShadow[instance.materialIndex] ||
+            materials_.authoredWorldOwnShadowPass[instance.materialIndex] != nullptr;
     if (!authoredDrawn && retained && colorPassCamera && nativeRaster && retainedPrelightReady && retainedShadowReady &&
             (nativeDiffuseIndex >= 0 || !retainedLayers.empty()) && !debugInstance && !frame.pass.water.fogPass && !headlightPassActive_ && !deferred_.prepassActive &&
             !sourceMesh.sprite && !instance.dynamicVehicle && !instance.dynamicCloud) {
@@ -2689,9 +2692,17 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         // A shadow receiver draws the shader's receiver variant, which reads
         // the deferred shadow mask (CWorldShaderShadowCache context 3).
         const auto &shadowVariant = materials_.authoredWorldShadow[instance.materialIndex];
-        const bool receiverVariant = genericBindings && shadowVariant && instanceReceivesShadows && deferred_.maskReady &&
+        const auto &ownShadowVariant = materials_.authoredWorldOwnShadowPass[instance.materialIndex];
+        const bool ownShadowMaterial = materials_.authoredWorldOwnShadow[instance.materialIndex];
+        const bool receiverVariant = genericBindings && shadowVariant && frame.pass.mainSceneColor &&
+                !ownShadowMaterial && instanceReceivesShadows && deferred_.maskReady &&
                 deferred_.shadowTextures[0] != 0u;
-        const std::shared_ptr<AuthoredWorldPass> &activePass = receiverVariant ? shadowVariant : retained;
+        // The receivers on a map of their own (the shader's keeper keeps no
+        // shared mask, and every receiver in a capture): the base cascade.
+        const bool ownReceiver = genericBindings && ownShadowVariant && instanceReceivesShadows &&
+                (ownShadowMaterial || !frame.pass.mainSceneColor) && shadow_.depthTextures[0] != 0u;
+        const std::shared_ptr<AuthoredWorldPass> &activePass = receiverVariant ? shadowVariant
+                : ownReceiver ? ownShadowVariant : retained;
         NativeWorldShaderInputs inputs = genericBindings ? nativeDrawInputs() : NativeWorldShaderInputs{};
         if (receiverVariant) {
             const auto &mask = gpu_->ImageOf(deferred_.shadowTextures[0]);
@@ -2699,6 +2710,21 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             inputs.keeperFlags |= 0x400000u;
             inputs.renderTargetSize = std::array<std::uint32_t, 2>{mask.Width(), mask.Height()};
         }
+        if (ownReceiver) inputs.shadows[0] = NativeWorldShaderInputs::Shadow{0u, {}};
+        // GbxVisualPw01Shadow0 of an own-map receiver: visual to the base
+        // cascade's [0, 1] map coordinates (rows as the camera's).
+        const auto ownShadowRows = [&] {
+            glm::mat4 visualToWorld(1.0f);
+            for (int row = 0; row < 3; ++row) {
+                for (int column = 0; column < 3; ++column) visualToWorld[column][row] = cloudWorld[row * 3 + column];
+                visualToWorld[3][row] = cloudWorld[9 + row];
+            }
+            const glm::mat4 projection = shadow_.baseTextureProjection * visualToWorld;
+            std::array<std::array<float, 4>, 4> rows;
+            for (std::size_t row = 0; row < 4; ++row)
+                for (std::size_t column = 0; column < 4; ++column) rows[row][column] = projection[column][row];
+            return rows;
+        };
         AuthoredWorldPass::Draw draw;
         draw.streams = allStreams.data(); draw.streamCount = streamCount;
         draw.indices = gpu_->Handle(mesh.indexBuffer); draw.count = mesh.indexCount;
@@ -2735,8 +2761,23 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 std::memcpy(words, capture->coordinates.data(), 12u * sizeof(float));
                 return true;
             }
-            return genericBindings ? activePass->LoadConstants(request, inputs, words, count)
-                                   : activePass->LoadUvConstants(request, words, count);
+            if (ownReceiver && request.definition == 118u && request.usage == 0u && count == 4u) {
+                const auto rows = ownShadowRows();
+                std::memcpy(words, rows.data(), sizeof rows);
+                return true;
+            }
+            if (!genericBindings) return activePass->LoadUvConstants(request, words, count);
+            if (activePass->LoadConstants(request, inputs, words, count)) return true;
+            // The map's sampler constants (the cascade has no bitmap of the material's).
+            if (ownReceiver && request.definition >= 158u && request.definition <= 162u) {
+                NativeWorldShaderInputs sized = inputs;
+                sized.samplers.assign(request.usage + 1u, NativeWorldShaderSampler{});
+                sized.precedingSamplers = 0u;
+                const auto &map = gpu_->ImageOf(shadow_.depthTextures[0]);
+                sized.samplers[request.usage].deviceImageSize = std::array<std::uint32_t, 2>{map.Width(), map.Height()};
+                return NativeWorldShaderConstants(sized)(request, words, count);
+            }
+            return false;
         };
         const std::optional<vk::SamplerDesc> diffuseSampler = units.Sampler(0);
         draw.texture = [&](const NativeAuthoredSampler &sampler, CPlugBitmapAddress &address)
@@ -2757,10 +2798,19 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                     return AuthoredShaderTextureBinding{0u, capture->standIn != 0u ? capture->standIn
                             : capture->target->nativeColor, std::nullopt};
                 }
-                if (sampler.name == "GbxShadow0")
+                if (sampler.name == "GbxShadow0") {
+                    if (ownReceiver) {
+                        // Common.PHlsl's BilinearDepthCmp reads the map's depths (DShadow_NeedCmp).
+                        vk::SamplerDesc point;
+                        point.minFilter = point.magFilter = VK_FILTER_NEAREST;
+                        point.mipmaps = false;
+                        point.addressU = point.addressV = point.addressW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                        return AuthoredShaderTextureBinding{0u, shadow_.depthTextures[0], point};
+                    }
                     return receiverVariant ? std::optional<AuthoredShaderTextureBinding>(AuthoredShaderTextureBinding{
                                     0u, deferred_.shadowTextures[0], gpu_->Sampling(deferred_.shadowTextures[0])})
                             : std::nullopt;
+                }
                 if (sampler.name == "Clouds")
                     return cloudUv && sceneTextures_.nativeCloudTexture != 0u
                             ? std::optional<AuthoredShaderTextureBinding>(AuthoredShaderTextureBinding{
@@ -2861,6 +2911,70 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             std::fprintf(stderr, "authored-tselfi-draw instance=%zu material=%u drawn=%d coordinates=%d clock=%u\n",
                     instanceIndex, instance.materialIndex, authoredDrawn, visualCoordinates,
                     materials_.cloudUvCaches[instance.materialIndex].SelectedAdapterTimeMs().value_or(0u));
+    }
+#endif
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    // The refraction's water fog through FogRender's standard shaders.
+    if (frame.pass.water.fogPass && visualCoordinates != 0 && nativeWorldResources_ &&
+            CACHED_GETENV("FOREVERVIEWER_AUTHORED_WORLD") != nullptr && frame.pass.water.fogTexture != 0u) {
+        if (!water_.fogPassesTried) {
+            water_.fogPassesTried = true;
+            for (std::uint32_t index = 0; index < water_.fogPasses.size(); ++index) {
+                if (FindNativeStdShaderProgram(NativeStdShader::WaterFog + index, 0u, NativeStdGpuStage::Vertex) == nullptr)
+                    continue;
+                std::string error;
+                water_.fogPasses[index] = AuthoredStdGpuPass::CreateStandard(*gpu_, *nativeWorldResources_,
+                        NativeStdShader::WaterFog + index, 0u, &error);
+                if (!water_.fogPasses[index])
+                    std::fprintf(stderr, "Water fog shader %u unavailable: %s\n", NativeStdShader::WaterFog + index,
+                            error.c_str());
+            }
+        }
+        const auto alphaIndex = materials_.waterFogAlphaTextureIndices[instance.materialIndex];
+        const auto shader = NativeWaterFog::Shader(true,
+                NativeWaterFog::Tiled(scene_->water.has_value(), frame.waterZone.renderTileHeight),
+                materials_.preparedShaderRequirements[instance.materialIndex].value_or(
+                        instanceMaterial.shaderRequirementFlags), alphaIndex >= 0);
+        const bool alpha = (shader & 1u) != 0u;
+        const auto &fogPass = water_.fogPasses[shader - NativeStdShader::WaterFog];
+        if (fogPass) {
+            const VkBuffer vertices = gpu_->Handle(mesh.vertexBuffer);
+            std::array<AuthoredVertexStream, 2> streams{{
+                {EPlugVDcl_Position, EPlugVDclType_Float3, vertices, sizeof(GpuVertex), offsetof(GpuVertex, position)},
+                {EPlugVDcl_TexCoord0, EPlugVDclType_Float2, vertices, sizeof(GpuVertex), offsetof(GpuVertex, uv)}}};
+            if (visualCoordinates == 2 || visualCoordinates == 3) {
+                streams[0].buffer = gpu_->Handle(worldPacked_.positionBuffer);
+                streams[0].stride = 3 * sizeof(float);
+                streams[0].offset = worldPacked_.positionOffsets[instanceIndex] * 3 * sizeof(float);
+            }
+            AuthoredStdGpuPass::Draw draw;
+            draw.streams = streams.data();
+            draw.streamCount = streams.size();
+            draw.indices = gpu_->Handle(mesh.indexBuffer);
+            draw.count = mesh.indexCount;
+            draw.alphaTest.clipPlane = authoredClipPlane();
+            draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
+                if (request.definition >= 40u && request.definition <= 42u && count == 1u) {
+                    std::memcpy(words, frame.pass.water.fogConstants[request.definition - 40u].data(), 16u);
+                    return true;
+                }
+                NativeWorldShaderInputs inputs = nativeDrawInputs();
+                inputs.dayTime = {0.0f, frame.pass.water.fogDayTime, 0.0f, 0.0f};
+                return NativeWorldShaderConstants(inputs)(request, words, count);
+            };
+            draw.texture = [&](const NativeAuthoredSampler &sampler) -> std::optional<AuthoredShaderTextureBinding> {
+                if (sampler.name == "WaterFogDayTimed")
+                    return AuthoredShaderTextureBinding{0u, frame.pass.water.fogTexture, frame.pass.water.fogSampler};
+                if (sampler.name == "Alpha" && alpha && alphaIndex >= 0)
+                    return AuthoredShaderTextureBinding{0u, textures_[static_cast<std::size_t>(alphaIndex)].name,
+                            materials_.waterFogAlphaSamplers[instance.materialIndex]};
+                return {};
+            };
+            std::string diagnostic;
+            if (fogPass->DrawElements(draw, &diagnostic)) return;
+            if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+                std::fprintf(stderr, "authored-water-fog instance=%zu failed: %s\n", instanceIndex, diagnostic.c_str());
+        }
     }
 #endif
     if (frame.pass.water.fogPass) {

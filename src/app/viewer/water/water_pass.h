@@ -55,6 +55,13 @@ struct WaterPassState {
     bool fogPass = false;
     // The capture's world-space clip plane while its draws are clipped.
     std::optional<std::array<float, 4>> clipPlane;
+    // The fog pass's inputs: GbxWorldToWaterDepth, GbxWorldToWaterFrac,
+    // GbxWaterDepthMax_yInv_FracST (definitions 40-42), its day-timed fog
+    // image and the day time it is sampled at.
+    std::array<std::array<float, 4>, 3> fogConstants{};
+    vk::TextureId fogTexture = 0u;
+    vk::SamplerDesc fogSampler{};
+    float fogDayTime = 0.0f;
 };
 
 }  // namespace foreverviewer

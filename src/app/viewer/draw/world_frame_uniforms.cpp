@@ -177,6 +177,7 @@ SceneFrameValues Renderer::SetSceneFrameUniforms(vk::DrawState &ds, const FrameC
     ds.SetFloats(worldProgram_.cameraRightSlot, glm::value_ptr(frameCamera.right), 3u, 1);
     ds.SetFloats(worldProgram_.cameraUpSlot, glm::value_ptr(frameCamera.up), 3u, 1);
     ds.SetMatrix4(worldProgram_.lightViewProjectionsSlot, glm::value_ptr(shadowCascades.textureProjections[0]), static_cast<std::int32_t>(ShadowCascadeCount), false);
+    shadow_.baseTextureProjection = shadowCascades.textureProjections[0];
     ds.SetFloats(worldProgram_.shadowSplitWeightsSlot, glm::value_ptr(shadowCascades.splitWeights[0]), 2u, static_cast<std::int32_t>(shadowCascades.splitWeights.size()));
     ds.Set(worldProgram_.shadowFirstSplitSlot, shadowCascades.firstSplit);
     ds.SetFloats(worldProgram_.cameraForwardSlot, glm::value_ptr(frameCamera.forward), 3u, 1);

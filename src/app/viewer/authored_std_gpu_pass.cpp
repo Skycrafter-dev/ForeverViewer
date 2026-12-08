@@ -7,24 +7,43 @@ namespace foreverviewer {
 
 std::unique_ptr<AuthoredStdGpuPass> AuthoredStdGpuPass::Create(vk::Gpu &gpu, const NativeWorldResources &resources,
         std::uint32_t vertexIndex, std::uint32_t vertexFlags, std::uint32_t pixelIndex, std::string *error) {
+    const auto *vertex = FindNativeStdGpuProgram(NativeStdGpuStage::Vertex, vertexIndex, vertexFlags);
+    const auto *pixel = FindNativeStdGpuProgram(NativeStdGpuStage::Pixel, pixelIndex);
+    if (!vertex || !pixel) {
+        if (error) *error = "Unknown StdGpu program";
+        return {};
+    }
+    return CreateFromText(gpu, resources, vertex->text, pixel->text, error);
+}
+
+std::unique_ptr<AuthoredStdGpuPass> AuthoredStdGpuPass::CreateStandard(vk::Gpu &gpu,
+        const NativeWorldResources &resources, std::uint32_t shader, std::uint32_t pass, std::string *error) {
+    const auto *vertex = FindNativeStdShaderProgram(shader, pass, NativeStdGpuStage::Vertex);
+    const auto *pixel = FindNativeStdShaderProgram(shader, pass, NativeStdGpuStage::Pixel);
+    if (!vertex || !pixel) {
+        if (error) *error = "Standard shader " + std::to_string(shader) + " has no program pair";
+        return {};
+    }
+    return CreateFromText(gpu, resources, vertex->text, pixel->text, error);
+}
+
+std::unique_ptr<AuthoredStdGpuPass> AuthoredStdGpuPass::CreateFromText(vk::Gpu &gpu,
+        const NativeWorldResources &resources, const char *vertexText, const char *pixelText, std::string *error) {
     if (error) error->clear();
     try {
-        const auto *vertexProgram = FindNativeStdGpuProgram(NativeStdGpuStage::Vertex, vertexIndex, vertexFlags);
-        const auto *pixelProgram = FindNativeStdGpuProgram(NativeStdGpuStage::Pixel, pixelIndex);
-        if (!vertexProgram || !pixelProgram) throw std::runtime_error("Unknown StdGpu program");
         auto result = std::unique_ptr<AuthoredStdGpuPass>(new AuthoredStdGpuPass);
         result->gpu_ = &gpu;
         result->resources_ = &resources;
         {
             auto scope = resources.Enter();
-            result->vertex_ = resources.CreateGeneratedGpu(false, vertexProgram->text);
-            result->pixel_ = resources.CreateGeneratedGpu(true, pixelProgram->text);
-            if (!result->vertex_ || !result->pixel_) throw std::runtime_error("StdGpu program file unavailable");
+            result->vertex_ = resources.CreateGeneratedGpu(false, vertexText);
+            result->pixel_ = resources.CreateGeneratedGpu(true, pixelText);
+            if (!result->vertex_ || !result->pixel_) throw std::runtime_error("Generated program file unavailable");
             std::string diagnostic;
             if (!result->vertex_->Compile(1, &diagnostic) || !result->vertex_->CompiledProgram())
-                throw std::runtime_error("StdGpu vertex program " + std::to_string(vertexIndex) + ": " + diagnostic);
+                throw std::runtime_error("Generated vertex program: " + diagnostic);
             if (!result->pixel_->Compile(1, &diagnostic) || !result->pixel_->CompiledProgram())
-                throw std::runtime_error(std::string("StdGpu pixel program ") + pixelProgram->name + ": " + diagnostic);
+                throw std::runtime_error("Generated pixel program: " + diagnostic);
         }
         result->pipeline_ = AuthoredShaderPipeline::Create(gpu, result->vertex_->CompiledProgram()->stage,
                 result->pixel_->CompiledProgram()->stage, error);

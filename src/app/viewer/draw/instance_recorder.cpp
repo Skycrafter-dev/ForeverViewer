@@ -296,9 +296,15 @@ static const bool vehicleDrawsOnFrameThread =
     // Authored shaders draw in the scene's color pass (not in captures,
     // fog, headlight or deferred pre-passes): elsewhere their materials
     // take the world program, drawn anywhere.
-    // The pre-pass through the game's programs draws every instance on it.
+    // The pre-pass and the water fog pass through the game's programs draw
+    // every instance on it.
     if (deferred_.prepassActive && deferred_.stdGpuMode != 0u) return true;
-    if (!frame.pass.mainSceneColor || frame.pass.water.fogPass || headlightPassActive_ || deferred_.prepassActive)
+    static const bool authoredWorld = std::getenv("FOREVERVIEWER_AUTHORED_WORLD") != nullptr;
+    if (frame.pass.water.fogPass && authoredWorld)
+        return !water_.fogPassesTried || std::any_of(water_.fogPasses.begin(), water_.fogPasses.end(),
+                [](const auto &pass) { return pass != nullptr; });
+    if (!(frame.pass.mainSceneColor || frame.pass.water.capture != nullptr) || headlightPassActive_ ||
+            deferred_.prepassActive)
         return false;
     const std::uint8_t needs = instance.materialIndex < materials_.drawsOnFrameThread.size()
             ? materials_.drawsOnFrameThread[instance.materialIndex] : 0u;

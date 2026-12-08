@@ -21,6 +21,11 @@ class AuthoredStdGpuPass {
 public:
     static std::unique_ptr<AuthoredStdGpuPass> Create(vk::Gpu &gpu, const NativeWorldResources &resources,
             std::uint32_t vertexIndex, std::uint32_t vertexFlags, std::uint32_t pixelIndex, std::string *error);
+    // A standard shader's pass (both its programs generated).
+    static std::unique_ptr<AuthoredStdGpuPass> CreateStandard(vk::Gpu &gpu, const NativeWorldResources &resources,
+            std::uint32_t shader, std::uint32_t pass, std::string *error);
+    static std::unique_ptr<AuthoredStdGpuPass> CreateFromText(vk::Gpu &gpu, const NativeWorldResources &resources,
+            const char *vertexText, const char *pixelText, std::string *error);
     ~AuthoredStdGpuPass();
     AuthoredStdGpuPass(const AuthoredStdGpuPass &) = delete;
     AuthoredStdGpuPass &operator=(const AuthoredStdGpuPass &) = delete;

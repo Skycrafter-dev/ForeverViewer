@@ -767,6 +767,11 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
             ds.SetFloats(worldProgram_.waterFogFractionPlaneSlot, waterFogConstants.fractionPlane.data(), 4u, 1);
             ds.SetFloats(worldProgram_.waterFogDepthSlot, waterFogConstants.depth.data(), 4u, 1);
             ds.Set(worldProgram_.waterFogDayTimeSlot, water_.fogDayTime);
+            context.pass.water.fogConstants = {waterFogConstants.plane, waterFogConstants.fractionPlane,
+                                               waterFogConstants.depth};
+            context.pass.water.fogTexture = fog;
+            context.pass.water.fogSampler = fogSampling;
+            context.pass.water.fogDayTime = water_.fogDayTime;
         }
         // Consecutive fog passes take the same state: their lists draw in
         // one window, in order.

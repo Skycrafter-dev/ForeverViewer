@@ -339,6 +339,18 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
         viewport.sharedRenderTarget = [&mask] { return mask.Get(); };
         viewport.ensureImage = [](CPlugBitmap &) {};
         try {
+            // The variant on a map of its own first (the cache keeps one shader
+            // per context; the pass keeps its own reference).
+            const CWorldShaderShadowCache::SVolume ownVolume{0u, 0u, mask.Get(), nullptr};
+            if (auto *variant = nativeWorldResources_->CreateShadowShader(shader, 3u, shader, ownVolume, viewport)) {
+                std::string ownDiagnostic;
+                materials_.authoredWorldOwnShadowPass[materialIndex] = AuthoredWorldPass::Create(*gpu_,
+                        nativeWorldResources_->WrapShader(*variant), 0u, &ownDiagnostic);
+                if (!materials_.authoredWorldOwnShadowPass[materialIndex] &&
+                        CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+                    std::fprintf(stderr, "world-own-shadow material=%s unavailable: %s\n", material.sourcePath.c_str(),
+                            ownDiagnostic.c_str());
+            }
             if (auto *variant = nativeWorldResources_->CreateShadowShader(shader, 3u, shader, volume, viewport)) {
                 std::string shadowDiagnostic;
                 materials_.authoredWorldShadow[materialIndex] = AuthoredWorldPass::Create(*gpu_,
@@ -1865,6 +1877,7 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
     materials_.authoredWorldLayers.assign(scene_->materials.size(), {});
     materials_.authoredWorldPrelit.assign(scene_->materials.size(), false);
     materials_.authoredWorldShadow.assign(scene_->materials.size(), nullptr);
+    materials_.authoredWorldOwnShadowPass.assign(scene_->materials.size(), nullptr);
     materials_.authoredWorldOwnShadow.assign(scene_->materials.size(), false);
     materials_.particleAuthoredPasses.assign(scene_->materials.size(), {});
     materials_.particleBitmapBindings.assign(scene_->materials.size(), {});

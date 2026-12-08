@@ -1159,6 +1159,9 @@ private:
     // The directional shadows: cascade targets, the static map, caster records and the base selection's caches.
     struct ShadowState {
         std::array<std::uint32_t, ShadowCascadeCount> depthTextures{};
+        // The frame's base cascade: world to its map's [0, 1] coordinates
+        // (in-shader receivers sample it).
+        glm::mat4 baseTextureProjection{1.0f};
         // A map that holds its clear and nothing drew to since (an inactive
         // cascade's: see Draw).
         std::array<bool, ShadowCascadeCount> cascadeCleared{};
@@ -1414,6 +1417,10 @@ private:
         std::unique_ptr<NativeWaterStencil> stencil;
         bool geometry = false;
         float fogDayTime = 0.5f;
+        // FogRender's standard shaders through the game's programs (26..31,
+        // made on first use; those with a vertex program).
+        std::array<std::shared_ptr<AuthoredStdGpuPass>, 6> fogPasses;
+        bool fogPassesTried = false;
         int targetViewportWidth = 0;
         int targetViewportHeight = 0;
         int requestedWaterTargetWidth = 0;
@@ -1688,6 +1695,8 @@ private:
         // whether the shader receives through its own shadow map instead
         // (not yet bound: such receivers keep the hand-written modes).
         std::vector<std::shared_ptr<AuthoredWorldPass>> authoredWorldShadow;
+        // The receiver variant on a shadow map of its own (in-shader SoftShadow).
+        std::vector<std::shared_ptr<AuthoredWorldPass>> authoredWorldOwnShadowPass;
         std::vector<bool> authoredWorldOwnShadow;
         std::vector<std::vector<std::shared_ptr<AuthoredWorldPass>>> particleAuthoredPasses;
         std::vector<std::vector<ParticleBitmapBinding>> particleBitmapBindings;

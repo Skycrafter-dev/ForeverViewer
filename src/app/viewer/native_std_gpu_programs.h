@@ -41,4 +41,20 @@ inline constexpr std::uint32_t Alpha01Flags = 1u;
 const NativeStdGpuProgram *FindNativeStdGpuProgram(NativeStdGpuStage stage, std::uint32_t index,
                                                    std::uint32_t flags = 0u);
 
+// The viewport's standard shaders (table +0x1294, built by 00998f40): the
+// programs of each pass, by shader index (a pass without a vertex program
+// takes the fixed-function vertex stage).
+struct NativeStdShaderProgram {
+    std::uint32_t shader;
+    std::uint32_t pass;
+    NativeStdGpuStage stage;
+    const char *text;
+};
+namespace NativeStdShader {
+// FogRender's water fog shaders: 26 + 4 * tiled + 2 * fixed-function vertex + alpha (NativeWaterFog::Shader).
+inline constexpr std::uint32_t WaterFog = 26u;
+}
+const NativeStdShaderProgram *FindNativeStdShaderProgram(std::uint32_t shader, std::uint32_t pass,
+                                                         NativeStdGpuStage stage);
+
 } // namespace foreverviewer
