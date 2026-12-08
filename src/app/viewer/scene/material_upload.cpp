@@ -280,18 +280,20 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
             // image (already in the game's rows); the layer's sampler stays.
             layer.texture = sceneTextures_.skyColorTexture;
         } else if (bitmap->fileGenKind && (*bitmap->fileGenKind == 0x0eu || *bitmap->fileGenKind == 0x11u ||
-                                            *bitmap->fileGenKind == 0x13u || sampler.reflected.name == "CubeSxSySz")) {
+                                            *bitmap->fileGenKind == 0x13u || *bitmap->fileGenKind == 0x17u ||
+                                            sampler.reflected.name == "CubeSxSySz")) {
             // Images the engine generates (no DDS import, no row reversal):
-            // the specular lookup and cubes, the inverse hemisphere and the
-            // normalization cube.
+            // the specular lookup and cubes, the inverse hemisphere, the
+            // rotation volume and the normalization cube.
             const u32 kind = *bitmap->fileGenKind;
             const int texture = kind == 0x0eu ? UploadGeneratedSpecularLut(materials, *bitmap)
                     : kind == 0x11u ? UploadGeneratedSpecularCube(materials, *bitmap)
                     : kind == 0x13u ? UploadGeneratedCubeInvHemi(materials, *bitmap)
+                    : kind == 0x17u ? UploadGeneratedVolumeRotate(materials, *bitmap)
                     : UploadGeneratedNormalizationCube(materials, *bitmap);
             if (texture < 0) continue;
             layer.texture = textures_[static_cast<std::size_t>(texture)].name;
-        } else if (sampler.reflected.dimension == 4u && bitmap->generatedUv && *bitmap->generatedUv == 0x000f8009u &&
+        } else if (sampler.reflected.dimension == 3u && bitmap->generatedUv && *bitmap->generatedUv == 0x000f8009u &&
                    sceneTextures_.environmentTexture != 0u) {
             // The default environment sampler's packed reflection UV: the
             // viewport binds the mood's environment cube (its soft copy for
@@ -299,7 +301,7 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
             layer.texture = sampler.reflected.name.find("ReflectSoft") != std::string::npos &&
                     sceneTextures_.softEnvironmentTexture != 0u
                     ? sceneTextures_.softEnvironmentTexture : sceneTextures_.environmentTexture;
-        } else if (sampler.reflected.dimension == 4u) {
+        } else if (sampler.reflected.dimension == 3u) {
             // A cube layer keeps its upload: the faces' orientation is the
             // cube convention both APIs share.
             const int texture = UploadCubeBitmap(materials, *bitmap);
@@ -317,9 +319,10 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
         layer.sampler = SharedWorldSampler(state, anisotropySupported,
                 static_cast<float>(options_.anisotropicSampleCount), maximumAnisotropy);
         if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
-            std::fprintf(stderr, "world-layer material=%s sampler=%s layer=%u image=%s texture=%d\n",
+            std::fprintf(stderr, "world-layer material=%s sampler=%s layer=%u image=%s texture=%d format=%d\n",
                     material.sourcePath.c_str(), sampler.reflected.name.c_str(), sampler.bitmapIndex,
-                    bitmap->imageSourcePath.c_str(), static_cast<int>(layer.texture));
+                    bitmap->imageSourcePath.c_str(), static_cast<int>(layer.texture),
+                    layer.texture != 0u ? static_cast<int>(gpu_->ImageOf(layer.texture).Desc().format) : -1);
     }
     // The receiver variant: CWorldShaderShadowCache context 3 (shadow, one
     // map) on the shared deferred mask (volume flag 0x4000).

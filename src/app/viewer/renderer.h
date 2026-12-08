@@ -899,6 +899,8 @@ private:
     int UploadCubeBitmap(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap);
     int UploadGeneratedNormalizationCube(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap);
     int UploadGeneratedCubeInvHemi(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap);
+    // GenVolumeRotate (generator 23): the signed rotation volume.
+    int UploadGeneratedVolumeRotate(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap);
     int UploadGeneratedSpecularCube(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap);
     int UploadGeneratedSpecularLut(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap);
     void UploadVehicleBox();

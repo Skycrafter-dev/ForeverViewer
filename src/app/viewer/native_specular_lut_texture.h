@@ -55,7 +55,8 @@ inline bool UploadNativeSpecularLut(vk::Gpu &gpu,
     }
     vk::ImageDesc desc;
     desc.format = VK_FORMAT_R8_UNORM;
-    desc.swizzle = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
+    // D3DFMT_L8: luminance in every colour channel, opaque alpha.
+    desc.swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
                     VK_COMPONENT_SWIZZLE_ONE};
     desc.width = size;
     desc.height = 1u;

@@ -1,6 +1,8 @@
 #include "app/viewer/native_authored_bindings.h"
 #include "engine/rendering/plug_shader.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -350,12 +352,24 @@ static std::optional<NativeAuthoredRegisters> ResolveRegisters(
             if (pass && !load.builtin) {
                 if (count) std::memcpy(destination, pass->values.data() + request.parameter->valueStart,
                                        count * sizeof(*destination));
+                if (count && std::getenv("FOREVERVIEWER_TRACE_FIXED_CONSTANTS") != nullptr) {
+                    float value[4];
+                    std::memcpy(value, destination, sizeof value);
+                    std::fprintf(stderr, "parameter-constant name=%.*s pass %g %g %g %g\n", static_cast<int>(request.name.size()),
+                            request.name.data(), value[0], value[1], value[2], value[3]);
+                }
                 return;
             }
             if (provider && provider(request, destination, count)) return;
             if (load.builtin)
                 throw std::runtime_error("Unresolved native constant: " + std::string(request.name));
             std::copy_n(bindings.defaults.begin() + request.parameter->valueStart, count, destination);
+            if (count && std::getenv("FOREVERVIEWER_TRACE_FIXED_CONSTANTS") != nullptr) {
+                float value[4];
+                std::memcpy(value, destination, sizeof value);
+                std::fprintf(stderr, "parameter-constant name=%.*s default %g %g %g %g\n", static_cast<int>(request.name.size()),
+                        request.name.data(), value[0], value[1], value[2], value[3]);
+            }
         };
         for (unsigned bank = 0; bank < bindings.loads.size(); ++bank)
             for (auto &load : bindings.loads[bank]) loadValue(load, static_cast<AuthoredConstantBank>(bank));

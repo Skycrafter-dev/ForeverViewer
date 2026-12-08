@@ -655,6 +655,41 @@ int Renderer::UploadGeneratedCubeInvHemi(MaterialUpload &materials, const sandbo
     return index;
 }
 
+int Renderer::UploadGeneratedVolumeRotate(MaterialUpload &materials, const sandbox::PhysicsSandboxMaterialBitmap &bitmap) {
+    if (!bitmap.fileGenKind || *bitmap.fileGenKind != 0x17u || bitmap.fileGenIntegerParameters.size() < 3u)
+        return -1;
+    const std::uint32_t width = bitmap.fileGenIntegerParameters[0], height = bitmap.fileGenIntegerParameters[1],
+            depth = bitmap.fileGenIntegerParameters[2];
+    if (width == 0u || height == 0u || depth == 0u || width > 256u || height > 256u || depth > 256u) return -1;
+    const std::string cacheKey = "#filegen-volume-rotate:" + std::to_string(width) + "x" + std::to_string(height) +
+            "x" + std::to_string(depth);
+    if (const auto cached = materials.installedTextures.find(cacheKey); cached != materials.installedTextures.end())
+        return cached->second;
+    // GenVolumeRotate packs four rotations as 127 * component + 127, chosen
+    // by (x + y + z) & 3; the upload to the signed Q8W8V8U8 volume stores
+    // the components themselves (-1, 0, 1).
+    constexpr std::int8_t rotations[4][4]{{127, 0, 127, 0}, {-127, 0, -127, 0}, {0, 127, 0, -127}, {0, -127, 0, 127}};
+    vk::ImageDesc desc;
+    desc.kind = vk::ImageKind::Tex3D;
+    desc.format = VK_FORMAT_R8G8B8A8_SNORM;
+    desc.width = width;
+    desc.height = height;
+    desc.depth = depth;
+    Texture texture;
+    texture.name = gpu_->CreateTexture(desc, "rotation volume");
+    std::vector<std::int8_t> slice(static_cast<std::size_t>(width) * height * 4u);
+    for (std::uint32_t z = 0u; z < depth; ++z) {
+        for (std::uint32_t y = 0u; y < height; ++y)
+            for (std::uint32_t x = 0u; x < width; ++x)
+                std::memcpy(&slice[(static_cast<std::size_t>(y) * width + x) * 4u], rotations[(x + y + z) & 3u], 4u);
+        gpu_->Upload(texture.name, 0u, z, 0u, 0u, width, height, slice.data(), slice.size());
+    }
+    const auto index = static_cast<int>(textures_.size());
+    textures_.push_back(std::move(texture));
+    materials.installedTextures.emplace(cacheKey, index);
+    return index;
+}
+
 int Renderer::UploadGeneratedSpecularCube(MaterialUpload &materials, const sandbox::PhysicsSandboxMaterialBitmap &bitmap) {
     if (!bitmap.fileGenKind || *bitmap.fileGenKind != 0x11u ||
         bitmap.fileGenIntegerParameters.empty() ||
