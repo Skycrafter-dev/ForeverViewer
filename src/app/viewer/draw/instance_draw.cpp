@@ -2552,8 +2552,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             (instanceIndex < geometry_.worldVertexPrelightOffsets.size() &&
              geometry_.worldVertexPrelightOffsets[instanceIndex] != std::numeric_limits<std::size_t>::max());
     if (retained && frame.pass.mainSceneColor && CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_GATE") != nullptr)
-        std::fprintf(stderr, "authored-world-ready material=%u prelit=%d prelightReady=%d receives=%d ownShadow=%d\n",
-                instance.materialIndex, materials_.authoredWorldPrelit[instance.materialIndex] ? 1 : 0,
+        std::fprintf(stderr, "authored-world-ready instance=%zu coordinates=%d material=%u prelit=%d prelightReady=%d receives=%d ownShadow=%d\n",
+                instanceIndex, visualCoordinates, instance.materialIndex, materials_.authoredWorldPrelit[instance.materialIndex] ? 1 : 0,
                 (instanceIndex < geometry_.worldVertexPrelightOffsets.size() &&
                  geometry_.worldVertexPrelightOffsets[instanceIndex] != std::numeric_limits<std::size_t>::max()) ? 1 : 0,
                 instanceReceivesShadows ? 1 : 0, materials_.authoredWorldOwnShadow[instance.materialIndex] ? 1 : 0);
@@ -2627,7 +2627,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             draw.alphaTest.zeroAlpha = zeroOutputAlpha;
         }
         draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
-            if (request.definition == 0u && request.usage == 0u && count == 4u) {
+            if (!genericBindings && request.definition == 0u && request.usage == 0u && count == 4u) {
                 std::array<std::array<float, 4>, 4> rows;
                 for (std::size_t row = 0; row < 4; ++row)
                     for (std::size_t column = 0; column < 4; ++column)
@@ -2658,6 +2658,14 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         draw.texture = [&](const NativeAuthoredSampler &sampler, CPlugBitmapAddress &address)
                 -> std::optional<AuthoredShaderTextureBinding> {
             if (genericBindings) {
+                const auto overridden = [&](const char *list) {
+                    return list != nullptr && sampler.dimension == 1u &&
+                            (";" + std::string(list) + ";").find(";" + sampler.name + ";") != std::string::npos;
+                };
+                if (overridden(CACHED_GETENV("FOREVERVIEWER_AUTHORED_WHITE")))
+                    return AuthoredShaderTextureBinding{0u, WaterReflectionStandIn(0xffffffffu), std::nullopt};
+                if (overridden(CACHED_GETENV("FOREVERVIEWER_AUTHORED_BLACK")))
+                    return AuthoredShaderTextureBinding{0u, WaterReflectionStandIn(0xff000000u), std::nullopt};
                 if (instanceMaterial.water && (sampler.name == "Reflect" || sampler.name == "Refrac")) {
                     const auto &captures = frame.materialWaterCaptures[instance.materialIndex];
                     const auto *capture = captures[sampler.name == "Reflect" ? 0u : 1u];
@@ -2784,6 +2792,15 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         units.BindSampler(0u, materials_.waterFogAlphaSamplers[instance.materialIndex]);
     }
     if (frame.profile != nullptr && &ds == &MainState()) frame.profile->Count("draws");
+    // FOREVERVIEWER_TRACE_DRAW_PATH (diagnostic): every draw left to the
+    // hand-written modes, with what kept it from the game's programs.
+    if (!authoredDrawn && CACHED_GETENV("FOREVERVIEWER_TRACE_DRAW_PATH") != nullptr)
+        std::fprintf(stderr, "hand-draw instance=%zu material=%u mode=%d shader=%s main=%d prepass=%d headlight=%d waterfog=%d "
+                "fixed=%d retained=%d prelitReady=%d shadowReady=%d sprite=%d vehicle=%d cloud=%d debug=%d raster=%d\n",
+                instanceIndex, instance.materialIndex, materialMode, instanceMaterial.shaderPath.c_str(),
+                frame.pass.mainSceneColor, deferred_.prepassActive, headlightPassActive_, frame.pass.water.fogPass,
+                fixedPass != nullptr, retained != nullptr, retainedPrelightReady, retainedShadowReady,
+                sourceMesh.sprite, instance.dynamicVehicle, instance.dynamicCloud, debugInstance, nativeRaster);
     if (!authoredDrawn && materialMode == 8 && !frame.pass.water.fogPass) {
         ds.Set(worldProgram_.vehicleGlassPassSlot, 1);
         ds.BlendFunc(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO);
