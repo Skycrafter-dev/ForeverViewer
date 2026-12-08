@@ -283,8 +283,11 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
     if (anisotropySupported) maximumAnisotropy = gpu_->GetDevice().Capabilities().maxAnisotropy;
     std::vector<MaterialTables::FixedLayer> layers(pass->Shader().GetBitmapAdrToRenderCount());
     for (const auto &sampler : pass->Inputs().samplers) {
-        // The scene's clouds and other produced images bind at draw time.
-        if (sampler.reflected.name == "Clouds" || sampler.bitmapIndex >= layers.size()) continue;
+        // The scene's projected clouds and other produced images bind at
+        // draw time (a cloud sprite's own Clouds image is a layer).
+        const bool projectedClouds = sampler.reflected.name == "Clouds" &&
+                (materialIndex >= materials.nativeCloudUvMaterials.size() || materials.nativeCloudUvMaterials[materialIndex]);
+        if (projectedClouds || sampler.bitmapIndex >= layers.size()) continue;
         const sandbox::PhysicsSandboxMaterialBitmap *bitmap = nullptr;
         for (const auto &candidate : material.bitmaps)
             if (candidate.shaderTextureApplyIndex == sampler.bitmapIndex) bitmap = &candidate;

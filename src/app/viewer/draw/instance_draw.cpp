@@ -1458,7 +1458,10 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     }
     // Sprites whose quads' four vertices hold one point expand on the
     // GPU (see uSpriteExpand); the others' corners are made here.
-    const bool spriteExpand = preparedSprite && mesh.spriteShared && !packedLowQualitySprite;
+    // The game's programs read the corners the CPU expands (as the game's
+    // CPlugVisualSprite stream).
+    const bool authoredSprite = preparedSprite && CACHED_GETENV("FOREVERVIEWER_AUTHORED_SPRITES") != nullptr;
+    const bool spriteExpand = preparedSprite && mesh.spriteShared && !packedLowQualitySprite && !authoredSprite;
     setUniform1i(worldProgram_.spriteExpandSlot, spriteExpand);
     // A prepared sprite's corners (and colors) for this draw.
     vk::RingSpan spritePositions{};
@@ -2523,6 +2526,10 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             std::copy(frame.nativeVdepProjection.begin(), frame.nativeVdepProjection.end(), screen.begin());
             inputs.screenProjection = screen;
         }
+        // The camera's frustum (its far Z fades the clouds' opacity from
+        // 0.9 of it, 0x00d13ca0).
+        inputs.frustum = frame.camera.frustum;
+        inputs.cloudsOpacityStart = 0.9f;
         inputs.cloudsMin = {mood_.skyCloudsMin[0], mood_.skyCloudsMin[1], mood_.skyCloudsMin[2], 1.0f};
         inputs.cloudsMax = {mood_.skyCloudsMax[0], mood_.skyCloudsMax[1], mood_.skyCloudsMax[2], 1.0f};
         return inputs;
@@ -2720,8 +2727,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             materials_.authoredWorldOwnShadowPass[instance.materialIndex] != nullptr;
     if (!authoredDrawn && retained && colorPassCamera && nativeRaster && retainedPrelightReady && retainedShadowReady &&
             (nativeDiffuseIndex >= 0 || !retainedLayers.empty()) && !debugInstance && !frame.pass.water.fogPass && !headlightPassActive_ && !deferred_.prepassActive &&
-            !sourceMesh.sprite && (!instance.dynamicVehicle || authoredVehicle) &&
-            !instance.dynamicCloud) {
+            (!sourceMesh.sprite || authoredSprite) && (!instance.dynamicVehicle || authoredVehicle) &&
+            (!instance.dynamicCloud || authoredSprite)) {
         const VkBuffer vertices = gpu_->Handle(mesh.vertexBuffer);
         std::array<AuthoredVertexStream, 6> streams{{
             {EPlugVDcl_Position, EPlugVDclType_Float3, vertices, sizeof(GpuVertex), offsetof(GpuVertex, position)},
@@ -2746,6 +2753,15 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             streams[1].buffer = gpu_->Handle(mesh.nativeUnitVectorBuffer);
             streams[1].stride = sizeof(GpuNativeUnitVectors);
             streams[1].offset = offsetof(GpuNativeUnitVectors, packed);
+        }
+        if (spritePositions.buffer != VK_NULL_HANDLE) {
+            streams[0] = {EPlugVDcl_Position, EPlugVDclType_Float3, spritePositions.buffer,
+                          static_cast<std::uint32_t>(sizeof(NativeSpriteGeometry::Vector)),
+                          static_cast<std::size_t>(spritePositions.offset)};
+        }
+        if (spriteColors.buffer != VK_NULL_HANDLE) {
+            streams[2] = {EPlugVDcl_Color0, EPlugVDclType_ColorD3D, spriteColors.buffer, 4u,
+                          static_cast<std::size_t>(spriteColors.offset)};
         }
         std::array<AuthoredVertexStream, 11> allStreams{};
         std::copy(streams.begin(), streams.end(), allStreams.begin());
@@ -3029,12 +3045,11 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                             AuthoredShaderTextureBinding{0u, HasTexture(textures.preLight)
                                     ? textures_[static_cast<std::size_t>(textures.preLight)].name : lightMap_.texture,
                                     std::nullopt}) : std::nullopt;
-                if (sampler.name == "Clouds") {
+                if (sampler.name == "Clouds" && cloudUv) {
                     const std::uint32_t clouds = sceneTextures_.nativeCloudTexture;
-                    return cloudUv && clouds != 0u
-                            ? std::optional<AuthoredShaderTextureBinding>(AuthoredShaderTextureBinding{
-                                      0u, clouds, std::nullopt})
-                            : std::nullopt;
+                    return clouds != 0u ? std::optional<AuthoredShaderTextureBinding>(AuthoredShaderTextureBinding{
+                                                  0u, clouds, std::nullopt})
+                                        : std::nullopt;
                 }
                 auto &shader = activePass->Shader();
                 for (u32 layer = 0; layer < retainedLayers.size(); ++layer) {
