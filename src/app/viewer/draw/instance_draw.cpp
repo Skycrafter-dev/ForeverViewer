@@ -2435,7 +2435,10 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         NativeWorldShaderInputs inputs;
         inputs.world = cloudWorld;
         inputs.modelView = visualModelView;
-        std::copy(instanceNativeProjection.begin(), instanceNativeProjection.end(), inputs.projection.begin());
+        // The projection with the shader's depth requirement, as the camera
+        // constant composes it.
+        const auto depthProjection = NativeShaderProjection::ApplyDepth(instanceNativeProjection, projectionRequirements);
+        std::copy(depthProjection.begin(), depthProjection.end(), inputs.projection.begin());
         const glm::vec3 eye = frame.pass.water.cameraPosition != nullptr ? *frame.pass.water.cameraPosition
                                                                         : frame.camera.position;
         inputs.eye = {eye.x, eye.y, eye.z};
@@ -2476,10 +2479,31 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         inputs.cloudsMax = {mood_.skyCloudsMax[0], mood_.skyCloudsMax[1], mood_.skyCloudsMax[2], 1.0f};
         return inputs;
     };
+    // The scene pass draws through the game's programs.
+    // (Water captures follow once their fog pass draws through the game's
+    // programs too: its LEQUAL redraw needs the same position arithmetic.)
+    const bool colorPassCamera = frame.pass.mainSceneColor;
+    // D3D9 user clip plane 0 under a vertex program: the capture's world
+    // plane in the draw's visual space (the programs test their input
+    // position against it).
+    const auto authoredClipPlane = [&] {
+        std::array<float, 4> plane{0.0f, 0.0f, 0.0f, 1.0f};
+        if (!frame.pass.water.clipPlane || NativeShaderProjection::IgnoresUserClipPlanes(projectionRequirements))
+            return plane;
+        const auto &world = cloudWorld;
+        const auto &p = *frame.pass.water.clipPlane;
+        glm::dvec4 visual;
+        for (int column = 0; column < 3; ++column)
+            visual[column] = double(p[0]) * world[column] + double(p[1]) * world[3 + column] +
+                    double(p[2]) * world[6 + column];
+        visual[3] = double(p[0]) * world[9] + double(p[1]) * world[10] + double(p[2]) * world[11] + double(p[3]);
+        for (int i = 0; i < 4; ++i) plane[i] = static_cast<float>(visual[i]);
+        return plane;
+    };
     // A fixed-function material with its generated programs and recorded
     // pixel stages.
     const auto &fixedPass = materials_.authoredFixed[instance.materialIndex];
-    if (fixedPass && frame.pass.mainSceneColor && nativeRaster && !debugInstance && !frame.pass.water.fogPass &&
+    if (fixedPass && colorPassCamera && nativeRaster && !debugInstance && !frame.pass.water.fogPass &&
             !headlightPassActive_ && !deferred_.prepassActive && !sourceMesh.sprite && !instance.dynamicVehicle &&
             !instance.dynamicCloud) {
         const VkBuffer vertices = gpu_->Handle(mesh.vertexBuffer);
@@ -2518,6 +2542,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         draw.alphaTest.fog = nativeDrawFog;
         draw.alphaTest.fogColor = frame.fog.packedColor;
         draw.alphaTest.zeroAlpha = zeroOutputAlpha;
+        draw.alphaTest.clipPlane = authoredClipPlane();
         draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
             if (request.definition != 0u || request.usage != 0u || count != 4u) return false;
             std::array<std::array<float, 4>, 4> rows;
@@ -2564,7 +2589,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 headlightPassActive_, deferred_.prepassActive, sourceMesh.sprite, instance.dynamicVehicle, instance.dynamicCloud);
     // A receiver through its own shadow map keeps the hand-written mode.
     const bool retainedShadowReady = !instanceReceivesShadows || !materials_.authoredWorldOwnShadow[instance.materialIndex];
-    if (!authoredDrawn && retained && frame.pass.mainSceneColor && nativeRaster && retainedPrelightReady && retainedShadowReady &&
+    if (!authoredDrawn && retained && colorPassCamera && nativeRaster && retainedPrelightReady && retainedShadowReady &&
             (nativeDiffuseIndex >= 0 || !retainedLayers.empty()) && !debugInstance && !frame.pass.water.fogPass && !headlightPassActive_ && !deferred_.prepassActive &&
             !sourceMesh.sprite && !instance.dynamicVehicle && !instance.dynamicCloud) {
         const VkBuffer vertices = gpu_->Handle(mesh.vertexBuffer);
@@ -2626,6 +2651,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             draw.alphaTest.fogColor = frame.fog.packedColor;
             draw.alphaTest.zeroAlpha = zeroOutputAlpha;
         }
+        draw.alphaTest.clipPlane = authoredClipPlane();
         draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
             if (!genericBindings && request.definition == 0u && request.usage == 0u && count == 4u) {
                 std::array<std::array<float, 4>, 4> rows;

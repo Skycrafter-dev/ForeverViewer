@@ -58,7 +58,7 @@ struct AuthoredShaderPipeline::State {
     std::array<std::vector<Block>, 2> blocks;
     std::array<std::vector<Sampler>, 2> samplers;
     std::array<vk::Constant, 3> alphaUniforms{};
-    vk::Constant fogEnabled{}, fogColor{}, zeroAlpha{};
+    vk::Constant fogEnabled{}, fogColor{}, zeroAlpha{}, clipPlane{};
     bool bound = false;
 };
 
@@ -151,6 +151,7 @@ std::unique_ptr<AuthoredShaderPipeline> AuthoredShaderPipeline::Create(vk::Gpu &
                 if (!slot.Valid()) continue;
                 state->samplers[index].push_back({sampler, slot});
             }
+            if (index == 0) state->clipPlane = state->program->Uniform("fv_clip_plane");
             if (index == 1 && source.alphaTest) {
                 constexpr const char *names[]{"fv_alpha_compare", "fv_alpha_reference", "fv_alpha_precision"};
                 for (unsigned field = 0; field < state->alphaUniforms.size(); ++field)
@@ -220,6 +221,7 @@ std::unique_ptr<AuthoredShaderDrawScope> AuthoredShaderPipeline::Bind(
         if (state_->fogEnabled.Valid()) state.SetUnsigned(state_->fogEnabled, pixel.alphaTest.fog ? 1u : 0u);
         if (state_->fogColor.Valid()) state.SetFloats(state_->fogColor, pixel.alphaTest.fogColor.data(), 3u, 1);
         if (state_->zeroAlpha.Valid()) state.SetUnsigned(state_->zeroAlpha, pixel.alphaTest.zeroAlpha ? 1u : 0u);
+        if (state_->clipPlane.Valid()) state.SetFloats(state_->clipPlane, pixel.alphaTest.clipPlane.data(), 4u, 1);
         return std::unique_ptr<AuthoredShaderDrawScope>(new AuthoredShaderDrawScope(std::move(previous)));
     } catch (const std::exception &failure) {
         if (error) *error = failure.what();

@@ -332,6 +332,8 @@ int RunVideoCapture(
                                   timeUs < 0 ? nullptr : &vehicleEffectsState);
                 }
                 renderer.SetFrameStageRawDump({});
+                if (std::getenv("FOREVERVIEWER_POSE_SWEEP_WATER") != nullptr)
+                    renderer.DumpWaterTargets(outDir + "/" + std::to_string(id));
                 std::string poseError;
                 int poseWidth = 0, poseHeight = 0;
                 if (!renderer.ReadFramePixels(&pixels, &poseWidth, &poseHeight, &poseError) ||

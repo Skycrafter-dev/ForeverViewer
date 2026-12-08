@@ -3,6 +3,7 @@
 // A water capture: the reflection or refraction a water material samples,
 // drawn from its own camera into its own target before the scene.
 
+#include <optional>
 #include "app/viewer/native_water_camera.h"
 #include "app/viewer/native_water_targets.h"
 #include "app/vk/gpu.h"
@@ -52,6 +53,8 @@ struct WaterPassState {
     bool stencilMask = false;
     bool topOrigin = false;
     bool fogPass = false;
+    // The capture's world-space clip plane while its draws are clipped.
+    std::optional<std::array<float, 4>> clipPlane;
 };
 
 }  // namespace foreverviewer

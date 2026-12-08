@@ -38,6 +38,8 @@ struct AuthoredShaderAlphaTest {
     // The output alpha written as zero (an IsNight alpha-tested opaque draw
     // leaves no lamp reflection mask).
     bool zeroAlpha = false;
+    // User clip plane 0 in clip space (applied while the draw state enables it).
+    std::array<float, 4> clipPlane{0.0f, 0.0f, 0.0f, 1.0f};
 };
 
 struct AuthoredShaderStageBindings {

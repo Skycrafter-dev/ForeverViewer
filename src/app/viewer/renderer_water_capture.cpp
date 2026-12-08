@@ -792,6 +792,7 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
         };
         const auto bindWaterClipPlane = [&](bool enabled) {
             captureClipEnabled = enabled;
+            context.pass.water.clipPlane = enabled && clipPlane ? clipPlane : std::nullopt;
             ds.Set(worldProgram_.clipEnabledSlot, enabled ? true : false);
             if (enabled) ds.ClipPlaneEnable(0, true);
             else ds.ClipPlaneEnable(0, false);
@@ -982,6 +983,7 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
     waterCaptureStencilMask = false;
     waterCaptureBitmap = nullptr;
     activeWaterCapture = nullptr;
+    context.pass.water.clipPlane.reset();
     waterCaptureCameraPosition = nullptr;
     waterCaptureVisibleFilters = nullptr;
     context.mips.waterCapture.reset();

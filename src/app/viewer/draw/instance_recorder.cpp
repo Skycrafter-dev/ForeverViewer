@@ -293,10 +293,11 @@ bool Renderer::DrawNeedsFrameThread(const FrameContext &frame, const sandbox::Ph
 static const bool vehicleDrawsOnFrameThread =
         std::getenv("FOREVERVIEWER_VEHICLE_DRAWS_ON_FRAME_THREAD") != nullptr;
     if (instance.dynamicVehicle && vehicleDrawsOnFrameThread) return true;
-    // Authored shaders draw only in the scene's color pass (not in
-    // captures, fog, headlight or deferred pre-passes): elsewhere their
-    // materials take the world program, drawn anywhere.
-    if (!frame.pass.mainSceneColor || frame.pass.water.fogPass || headlightPassActive_ || deferred_.prepassActive) return false;
+    // Authored shaders draw in the scene's color pass (not in captures,
+    // fog, headlight or deferred pre-passes): elsewhere their materials
+    // take the world program, drawn anywhere.
+    if (!frame.pass.mainSceneColor || frame.pass.water.fogPass || headlightPassActive_ || deferred_.prepassActive)
+        return false;
     const std::uint8_t needs = instance.materialIndex < materials_.drawsOnFrameThread.size()
             ? materials_.drawsOnFrameThread[instance.materialIndex] : 0u;
     return (instance.dynamicVehicle ? needs & 1u : needs) != 0u;

@@ -409,6 +409,9 @@ public:
     // Reads the current output framebuffer (window back buffer, or the
     // headless presentation framebuffer) as top-down RGB24 rows.
     // CaptureFrame is implemented on top of this.
+    // Diagnostic: each water capture target's colour as PREFIX-waterN.rgba
+    // (rows bottom-up as the stage dumps write them).
+    void DumpWaterTargets(const std::string &prefix);
     bool ReadFramePixels(std::vector<unsigned char> *rgbTopDown, int *width,
                          int *height, std::string *error) const;
     // Diagnostic: while set, every drawn frame writes its stages as raw RGBA

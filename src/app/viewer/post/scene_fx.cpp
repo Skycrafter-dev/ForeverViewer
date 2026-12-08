@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include "app/viewer/native_water_targets.h"
 
 namespace foreverviewer {
 
@@ -237,6 +238,20 @@ void Renderer::DumpFrameStage(const char *stage, vk::TextureId texture, std::uin
     std::ofstream out(std::string(prefix) + "-" + stage + ".ppm", std::ios::binary);
     out << "P6\n" << w << ' ' << h << "\n255\n";
     out.write(reinterpret_cast<const char *>(rgb.data()), rgb.size());
+}
+
+void Renderer::DumpWaterTargets(const std::string &prefix) {
+    if (!water_.targets) return;
+    std::uint32_t ordinal = 0u;
+    water_.targets->ForEach([&](const NativeWaterTarget &target) {
+        if (target.nativeColor == 0u) return;
+        vk::Image &image = gpu_->ImageOf(target.nativeColor);
+        const auto w = static_cast<std::int32_t>(image.Width()), h = static_cast<std::int32_t>(image.Height());
+        const auto texels = gpu_->Read(image, 0u, 0u, 0, 0, image.Width(), image.Height());
+        std::ofstream out(prefix + "-water" + std::to_string(ordinal++) + "-" + std::to_string(w) + "x" +
+                std::to_string(h) + ".rgba", std::ios::binary);
+        out.write(reinterpret_cast<const char *>(texels.data()), static_cast<std::streamsize>(texels.size()));
+    });
 }
 
 }  // namespace foreverviewer

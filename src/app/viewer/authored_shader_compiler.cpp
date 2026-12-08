@@ -566,6 +566,17 @@ public:
             statement("if (fv_zero_alpha != 0u) ", to_expression(color), ".w = 0.0;");
         });
     }
+    // D3D9 user clip plane 0 with a vertex program bound, evaluated on the
+    // input position with the plane carried into the visual's space (the
+    // same plane through the program's affine position transform). The draw
+    // state's clip mask enables it.
+    void ClipPlane(std::optional<std::uint32_t> position) {
+        add_header_line("uniform vec4 fv_clip_plane;");
+        get<spirv_cross::SPIRFunction>(get_entry_point().self).fixup_hooks_out.push_back([this, position] {
+            if (position) statement("gl_ClipDistance[0] = dot(vec4(fv_attribute_", *position, ".xyz, 1.0), fv_clip_plane);");
+            else statement("gl_ClipDistance[0] = 1.0;");
+        });
+    }
 private:
     void emit_instruction(const spirv_cross::Instruction &instruction) override {
         // Keep the compiled legacy instruction graph intact in the GL driver.
@@ -651,6 +662,13 @@ void Translate(const StageCompilation &stage, CompiledAuthoredShader &output,
         }
         compiler.set_name(resource.id, std::string(vertex ? "fv_attribute_" : "fv_varying_") + std::to_string(location));
     }
+    if (vertex) {
+        std::optional<std::uint32_t> position;
+        for (const auto &input : stage.output.inputs)
+            if (!input.systemValue && input.index == 0u && FoldCase(input.name) == FoldCase("POSITION"))
+                position = input.location;
+        compiler.ClipPlane(position);
+    }
     for (const auto &resource : resources.stage_outputs) {
         Require(compiler.has_decoration(resource.id, spv::DecorationLocation), "Missing shader output location");
         const auto location = compiler.get_decoration(resource.id, spv::DecorationLocation);
@@ -664,6 +682,14 @@ void Translate(const StageCompilation &stage, CompiledAuthoredShader &output,
         }
     }
     output.glsl = compiler.compile();
+    if (vertex) {
+        // The output block lists the program's own built-ins; the clip
+        // epilogue's distance joins it.
+        const auto block = output.glsl.find("out gl_PerVertex");
+        const auto position = block == std::string::npos ? block : output.glsl.find("vec4 gl_Position;", block);
+        Require(position != std::string::npos, "Missing vertex output block");
+        output.glsl.insert(position + std::strlen("vec4 gl_Position;"), "\n    float gl_ClipDistance[1];");
+    }
 }
 
 CompiledAuthoredShaderPair LinkStages(const StageCompilation &vs, const StageCompilation &ps,

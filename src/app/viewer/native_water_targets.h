@@ -94,6 +94,9 @@ public:
         return *target;
     }
     std::size_t Size() const { return targets_.size(); }
+    template <typename Visit> void ForEach(Visit &&visit) const {
+        for (const auto &[identity, target] : targets_) if (target) visit(*target);
+    }
 
 private:
     vk::Gpu &gpu_;
