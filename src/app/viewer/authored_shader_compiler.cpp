@@ -579,6 +579,17 @@ public:
     }
 private:
     void emit_instruction(const spirv_cross::Instruction &instruction) override {
+        // D3D's dsy steps down the screen: scaled by fv_dsy_sign (-1 while
+        // the target's rows run upward).
+        if (instruction.op == spv::OpDPdy || instruction.op == spv::OpDPdyFine || instruction.op == spv::OpDPdyCoarse) {
+            const auto *operands = stream(instruction);
+            const char *function = instruction.op == spv::OpDPdy ? "dFdy"
+                    : instruction.op == spv::OpDPdyFine ? "dFdyFine" : "dFdyCoarse";
+            emit_op(operands[0], operands[1], std::string("(fv_dsy_sign * ") + function + "(" +
+                    to_expression(operands[2]) + "))", should_forward(operands[2]));
+            inherit_expression_dependencies(operands[1], operands[2]);
+            return;
+        }
         // Keep the compiled legacy instruction graph intact in the GL driver.
         // Explicit MAD remains fma; separate arithmetic must not reassociate.
         if (instruction.op == spv::OpFMul || instruction.op == spv::OpFAdd ||
@@ -662,6 +673,7 @@ void Translate(const StageCompilation &stage, CompiledAuthoredShader &output,
         }
         compiler.set_name(resource.id, std::string(vertex ? "fv_attribute_" : "fv_varying_") + std::to_string(location));
     }
+    if (!vertex) compiler.add_header_line("uniform float fv_dsy_sign;");
     if (vertex) {
         std::optional<std::uint32_t> position;
         for (const auto &input : stage.output.inputs)

@@ -6,11 +6,15 @@
 #include "app/viewer/native_deferred_effects_draw.h"
 #include "app/viewer/native_deferred_occlusion.h"
 #include "app/viewer/native_deferred_prepass.h"
+#include "app/viewer/authored_std_gpu_pass.h"
+#include "app/viewer/native_std_gpu_programs.h"
+#include "app/viewer/native_world_resources.h"
 #include "app/viewer/renderer_internals.h"
 #include "app/viewer/renderer_shared.h"
 #include "app/viewer/shadows/shadow_cascades.h"
 #include "app/viewer/standalone_lightmap_baker.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -98,6 +102,53 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
         gpu_->DepthOnly(nullptr);
         deferred_.prepassActive = false;
     };
+    // The game's pre-pass programs, made once: GeomToDepth (vertex 3, pixel
+    // GeomToDepth[_Alpha01]) and GeomToFaceNormalInC (vertex 7, pixel
+    // GeomToFaceNormalInC[_Alpha01]), as 0099aa80 pairs them.
+    if (!deferred_.stdGpuTried && nativeWorldResources_ && CACHED_GETENV("FOREVERVIEWER_AUTHORED_WORLD") != nullptr) {
+        deferred_.stdGpuTried = true;
+        namespace P = NativeStdGpuPixel;
+        namespace V = NativeStdGpuVertex;
+        const std::array<std::array<std::uint32_t, 3>, 4> pairs{{
+                {V::GeomToDepth, 0u, P::GeomToDepth}, {V::GeomToDepth, V::Alpha01Flags, P::Alpha01(P::GeomToDepth)},
+                {V::GeomToFaceNormalInC, 0u, P::GeomToFaceNormalInC},
+                {V::GeomToFaceNormalInC, V::Alpha01Flags, P::Alpha01(P::GeomToFaceNormalInC)}}};
+        for (std::size_t index = 0; index < pairs.size(); ++index) {
+            std::string error;
+            deferred_.stdGpu[index] = AuthoredStdGpuPass::Create(*gpu_, *nativeWorldResources_, pairs[index][0],
+                    pairs[index][1], pairs[index][2], &error);
+            if (!deferred_.stdGpu[index]) std::fprintf(stderr, "Pre-pass program %zu unavailable: %s\n", index, error.c_str());
+        }
+    }
+    if (CACHED_GETENV("FOREVERVIEWER_AUTHORED_WORLD") != nullptr &&
+            std::all_of(deferred_.stdGpu.begin(), deferred_.stdGpu.end(), [](const auto &pass) { return pass != nullptr; })) {
+        // As the game draws them: GeomToDepth into the linear depth, then
+        // GeomToFaceNormalInC into the face normals over the same depth.
+        std::vector<const sandbox::PhysicsSandboxRenderInstance *> residentPrepass;
+        for (const auto *instance : resident_.deferredMaster)
+            if (mainOpaqueVisible(*instance)) residentPrepass.push_back(instance);
+        const auto drawStdGpu = [&](std::uint32_t mode) {
+            deferred_.prepassActive = true;
+            deferred_.stdGpuMode = mode;
+            DrawInstances(frame, residentPrepass);
+            DrawInstances(frame, vehiclePrepass);
+            frame.pass.nativeWorld = true;
+            DrawInstances(frame, nativeOpaque);
+            frame.pass.nativeWorld = false;
+            deferred_.stdGpuMode = 0u;
+            deferred_.prepassActive = false;
+        };
+        gpu_->SetTarget(TextureTarget(*gpu_, deferred_.depthTexture, deferred_.depthStencil));
+        ds.Viewport(0.0f, 0.0f, static_cast<float>(frame.width), static_cast<float>(frame.height));
+        ds.ClearColor(1.0f, 1.0f, 1.0f, 1.0f, 0u);
+        ds.ClearDepthStencil(true, 1.0f);
+        ds.ColorMask(true, true, true, true, 0u);
+        drawStdGpu(1u);
+        gpu_->SetTarget(TextureTarget(*gpu_, deferred_.normalTexture, deferred_.depthStencil));
+        ds.Viewport(0.0f, 0.0f, static_cast<float>(frame.width), static_cast<float>(frame.height));
+        ds.ClearColor(127.0f / 255.0f, 127.0f / 255.0f, 0.0f, 0.0f, 0u);
+        drawStdGpu(2u);
+    } else {
     // (Native draws the two in turn; one pass with both targets writes
     // the same values.)
     vk::PassTarget prepassTarget = TextureTarget(*gpu_, deferred_.depthTexture, deferred_.depthStencil);
@@ -114,6 +165,7 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
     ds.ClearColor(127.0f / 255.0f, 127.0f / 255.0f, 0.0f, 0.0f, 1u);
     ds.ClearDepthStencil(true, 1.0f);
     drawPrepass(deferred_.depthRule);
+    }
     // The native chain keeps its targets top row first: copy the two.
     const auto flipInto = [&](vk::TextureId destination, vk::TextureId source) {
         gpu_->SetTarget(TextureTarget(*gpu_, destination));

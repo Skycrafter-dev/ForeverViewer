@@ -85,6 +85,7 @@ namespace foreverviewer {
 class AuthoredPreLight;
 class AuthoredTSelfI;
 class AuthoredWorldPass;
+class AuthoredStdGpuPass;
 class AuthoredFixedPass;
 class TextureUnitBindings;
 class NativeTexturePost;
@@ -1778,6 +1779,12 @@ private:
         bool maskReady = false;
         // The deferred pre-pass draws (authored native paths stand aside).
         bool prepassActive = false;
+        // The game's pre-pass programs: GeomToDepth and GeomToFaceNormalInC,
+        // each plain and _Alpha01 (index = 2 * normals + alpha). While a
+        // pass draws through them, its kind: 1 depth, 2 face normals.
+        std::array<std::shared_ptr<AuthoredStdGpuPass>, 4> stdGpu;
+        bool stdGpuTried = false;
+        std::uint32_t stdGpuMode = 0u;
     };
     DeferredTargets deferred_;
     // The vehicle flares' vertex inputs, texture and states.

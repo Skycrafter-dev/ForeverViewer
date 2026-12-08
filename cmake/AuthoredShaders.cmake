@@ -188,7 +188,9 @@ add_library(foreverviewer_authored_shaders STATIC
     "${CMAKE_CURRENT_LIST_DIR}/../src/app/viewer/authored_world_pass.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/app/viewer/authored_fixed_pass.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/app/viewer/authored_prelight.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/../src/app/viewer/authored_tselfi.cpp")
+    "${CMAKE_CURRENT_LIST_DIR}/../src/app/viewer/authored_tselfi.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/app/viewer/authored_std_gpu_pass.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/app/viewer/native_std_gpu_programs.cpp")
 target_include_directories(foreverviewer_authored_shaders PUBLIC
     "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/include")
 target_link_libraries(foreverviewer_authored_shaders

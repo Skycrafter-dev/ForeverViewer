@@ -64,6 +64,8 @@ public:
     bool LoadConstants(const NativeAuthoredValueRequest &request, const NativeWorldShaderInputs &draw,
                        NativeAuthoredWords *destination, std::size_t count) const;
     CPlugShader &Shader() const { return *shader_; }
+    // The selected pass while it is still the shader's.
+    const CPlugShaderPass *Pass() const { return HasCurrentPass() ? pass_ : nullptr; }
     const CompiledAuthoredShaderPair &Shaders() const { return pipeline_->Shaders(); }
     // Snapshot of the actual selected/compiled pass, not a material-mode preset.
     const Contract &Inputs() const { return contract_; }

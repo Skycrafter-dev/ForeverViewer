@@ -296,6 +296,8 @@ static const bool vehicleDrawsOnFrameThread =
     // Authored shaders draw in the scene's color pass (not in captures,
     // fog, headlight or deferred pre-passes): elsewhere their materials
     // take the world program, drawn anywhere.
+    // The pre-pass through the game's programs draws every instance on it.
+    if (deferred_.prepassActive && deferred_.stdGpuMode != 0u) return true;
     if (!frame.pass.mainSceneColor || frame.pass.water.fogPass || headlightPassActive_ || deferred_.prepassActive)
         return false;
     const std::uint8_t needs = instance.materialIndex < materials_.drawsOnFrameThread.size()

@@ -58,6 +58,7 @@
 #include "app/viewer/authored_prelight.h"
 #include "app/viewer/authored_tselfi.h"
 #include "app/viewer/authored_world_pass.h"
+#include "app/viewer/authored_std_gpu_pass.h"
 #include "app/viewer/authored_fixed_pass.h"
 #include "app/viewer/scene_adapter_time.h"
 #endif
@@ -2500,6 +2501,63 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         for (int i = 0; i < 4; ++i) plane[i] = static_cast<float>(visual[i]);
         return plane;
     };
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    // The deferred pre-pass through the game's programs: GeomToDepth or
+    // GeomToFaceNormalInC (deferred_.stdGpuMode), the _Alpha01 variant for an
+    // alpha-tested draw, with its alpha image.
+    if (deferred_.stdGpuMode != 0u && deferred_.prepassActive && !sourceMesh.sprite) {
+        const bool alphaTested = alphaTest.compare + 2 != 8;
+        auto &pass = deferred_.stdGpu[(deferred_.stdGpuMode == 2u ? 2u : 0u) + (alphaTested ? 1u : 0u)];
+        if (!pass) return;
+        const VkBuffer vertices = gpu_->Handle(mesh.vertexBuffer);
+        std::array<AuthoredVertexStream, 2> streams{{
+            {EPlugVDcl_Position, EPlugVDclType_Float3, vertices, sizeof(GpuVertex), offsetof(GpuVertex, position)},
+            {EPlugVDcl_TexCoord0, EPlugVDclType_Float2, vertices, sizeof(GpuVertex), offsetof(GpuVertex, uv)}}};
+        if (visualCoordinates == 2 || visualCoordinates == 3) {
+            streams[0].buffer = gpu_->Handle(worldPacked_.positionBuffer);
+            streams[0].stride = 3 * sizeof(float);
+            streams[0].offset = worldPacked_.positionOffsets[instanceIndex] * 3 * sizeof(float);
+        }
+        // The alpha image: the program's output-alpha layer, else the diffuse.
+        vk::TextureId alphaTexture = 0u;
+        std::optional<vk::SamplerDesc> alphaSampler;
+        if (alphaTested) {
+            const auto &layers = materials_.authoredWorldLayers[instance.materialIndex];
+            const auto &retainedPass = materials_.authoredWorld[instance.materialIndex];
+            std::uint32_t layer = 0u;
+            if (retainedPass && retainedPass->Pass() && retainedPass->Pass()->FileGpu(1))
+                layer = retainedPass->Pass()->FileGpu(1)->OutputAlphaTextureApplyIndex();
+            if (layer < layers.size() && layers[layer].texture != 0u) {
+                alphaTexture = layers[layer].texture;
+                alphaSampler = layers[layer].sampler;
+            } else if (nativeDiffuseIndex >= 0) {
+                alphaTexture = textures_[static_cast<std::size_t>(nativeDiffuseIndex)].name;
+            }
+            if (alphaTexture == 0u) return;
+        }
+        AuthoredStdGpuPass::Draw draw;
+        draw.streams = streams.data();
+        draw.streamCount = streams.size();
+        draw.indices = gpu_->Handle(mesh.indexBuffer);
+        draw.count = mesh.indexCount;
+        const auto reference = static_cast<std::uint32_t>(std::lround(alphaTest.reference * 255.0f));
+        draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
+            NativeWorldShaderInputs inputs = nativeDrawInputs();
+            inputs.frustum = frame.camera.frustum;
+            inputs.alphaReference = reference;
+            return NativeWorldShaderConstants(inputs)(request, words, count);
+        };
+        draw.texture = [&](const NativeAuthoredSampler &sampler) -> std::optional<AuthoredShaderTextureBinding> {
+            if (sampler.name != "Alpha01" || alphaTexture == 0u) return {};
+            return AuthoredShaderTextureBinding{0u, alphaTexture, alphaSampler};
+        };
+        std::string diagnostic;
+        if (!pass->DrawElements(draw, &diagnostic) && CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+            std::fprintf(stderr, "authored-prepass instance=%zu mode=%u failed: %s\n", instanceIndex,
+                    deferred_.stdGpuMode, diagnostic.c_str());
+        return;
+    }
+#endif
     // A fixed-function material with its generated programs and recorded
     // pixel stages.
     const auto &fixedPass = materials_.authoredFixed[instance.materialIndex];
