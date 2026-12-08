@@ -46,6 +46,7 @@
 #include "app/viewer/vehicle/vehicle_frame.h"
 #include "app/viewer/vehicle_light_from_map.h"
 #include "app/viewer/vehicle/light_from_map_camera.h"
+#include "format/archive/archive_class_ids.h"
 #include "app/viewer/water_height_normal.h"
 #include "app/viewer/world_fog.h"
 #include "app/viewer/world_light_binding.h"
@@ -2504,6 +2505,24 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             local.cosOuter = light.outerCosine;
             (spot ? inputs.spots : inputs.balls).push_back(local);
         }
+        // The map's generated light map (PreLightGen): GbxVTexCoordToLightGenP
+        // is the corpus' atlas placement as float4x2 columns over (u, v, 0, 1)
+        // (v reversed: the light map's rows run bottom up here), and
+        // GbxLightGenP_ScaleAD_TransDA the mood's scale and translation.
+        if (hasPreLightMapping)
+            inputs.lightGen = std::array<float, 8>{preLightMapping[0], 0.0f, 0.0f, preLightMapping[2],
+                                                   0.0f, -preLightMapping[1], 0.0f, 1.0f - preLightMapping[3]};
+        inputs.prelightScale = {mood_.lightGenScaleTrans[0], mood_.lightGenScaleTrans[1],
+                                mood_.lightGenScaleTrans[2], mood_.lightGenScaleTrans[3]};
+        // A camera render (the fences' VDep capture) is projected with the
+        // capture's own frustum (texgen 16 over the screen projection).
+        if (std::any_of(instanceMaterial.bitmaps.begin(), instanceMaterial.bitmaps.end(), [](const auto &bitmap) {
+                return bitmap.renderClassId == TMNF_CLASS_CPlugBitmapRenderCamera;
+            })) {
+            NativeVisualTransform::Matrix screen{};
+            std::copy(frame.nativeVdepProjection.begin(), frame.nativeVdepProjection.end(), screen.begin());
+            inputs.screenProjection = screen;
+        }
         inputs.cloudsMin = {mood_.skyCloudsMin[0], mood_.skyCloudsMin[1], mood_.skyCloudsMin[2], 1.0f};
         inputs.cloudsMax = {mood_.skyCloudsMax[0], mood_.skyCloudsMax[1], mood_.skyCloudsMax[2], 1.0f};
         return inputs;
@@ -2728,9 +2747,29 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             streams[1].stride = sizeof(GpuNativeUnitVectors);
             streams[1].offset = offsetof(GpuNativeUnitVectors, packed);
         }
-        std::array<AuthoredVertexStream, 7> allStreams{};
+        std::array<AuthoredVertexStream, 11> allStreams{};
         std::copy(streams.begin(), streams.end(), allStreams.begin());
         std::size_t streamCount = streams.size();
+        // The tangent frame (TANGENT = TangentU, BINORMAL = TangentV): the
+        // packed visuals' rotated as their positions.
+        if ((visualCoordinates == 2 || visualCoordinates == 3) && worldPacked_.tangentBuffer != 0u) {
+            const std::size_t offset = worldPacked_.positionOffsets[instanceIndex] * 3 * sizeof(float);
+            allStreams[streamCount++] = {EPlugVDcl_TangentU, EPlugVDclType_Float3,
+                                         gpu_->Handle(worldPacked_.tangentBuffer), 3 * sizeof(float), offset};
+            allStreams[streamCount++] = {EPlugVDcl_TangentV, EPlugVDclType_Float3,
+                                         gpu_->Handle(worldPacked_.binormalBuffer), 3 * sizeof(float), offset};
+        }
+        if (visualCoordinates == 1) {
+            allStreams[streamCount++] = {EPlugVDcl_TangentU, EPlugVDclType_Float3, vertices, sizeof(GpuVertex),
+                                         offsetof(GpuVertex, tangent)};
+            allStreams[streamCount++] = {EPlugVDcl_TangentV, EPlugVDclType_Float3, vertices, sizeof(GpuVertex),
+                                         offsetof(GpuVertex, binormal)};
+            // A tween's second key (POSITION1, NORMAL1).
+            allStreams[streamCount++] = {EPlugVDcl_Position1, EPlugVDclType_Float3, vertices, sizeof(GpuVertex),
+                                         offsetof(GpuVertex, position1)};
+            allStreams[streamCount++] = {EPlugVDcl_Normal1, EPlugVDclType_Float3, vertices, sizeof(GpuVertex),
+                                         offsetof(GpuVertex, normal1)};
+        }
         if (retainedPrelit) {
             allStreams[2] = {EPlugVDcl_Color0, EPlugVDclType_ColorD3D, gpu_->Handle(geometry_.worldVertexPrelightBuffer),
                              4u, geometry_.worldVertexPrelightOffsets[instanceIndex]};
@@ -2970,11 +3009,33 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                     if (sampler.name == "Diffuse_Gloss" && useVehicleSkin && nativeSkin != 0u)
                         return AuthoredShaderTextureBinding{0u, nativeSkin, std::nullopt};
                 }
-                if (sampler.name == "Clouds")
-                    return cloudUv && sceneTextures_.nativeCloudTexture != 0u
+                // The fences' camera render (CPlugBitmapRenderCamera): the VDep capture.
+                {
+                    const auto &bitmaps = instanceMaterial.bitmaps;
+                    const auto bitmap = std::find_if(bitmaps.begin(), bitmaps.end(), [&](const auto &candidate) {
+                        return candidate.samplerName == sampler.name;
+                    });
+                    if (bitmap != bitmaps.end() && bitmap->renderClassId != 0u &&
+                            CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+                        std::fprintf(stderr, "render-bitmap sampler=%s class=%08x vdep=%u\n", sampler.name.c_str(),
+                                bitmap->renderClassId, static_cast<unsigned>(vdep_.colorTexture));
+                    if (bitmap != bitmaps.end() && bitmap->renderClassId == TMNF_CLASS_CPlugBitmapRenderCamera)
+                        return vdep_.colorTexture != 0u ? std::optional<AuthoredShaderTextureBinding>(
+                                AuthoredShaderTextureBinding{0u, vdep_.colorTexture, std::nullopt}) : std::nullopt;
+                }
+                // The map's light map: its loaded image, else the baked one.
+                if (sampler.name == "PreLightGen")
+                    return hasPreLightMapping ? std::optional<AuthoredShaderTextureBinding>(
+                            AuthoredShaderTextureBinding{0u, HasTexture(textures.preLight)
+                                    ? textures_[static_cast<std::size_t>(textures.preLight)].name : lightMap_.texture,
+                                    std::nullopt}) : std::nullopt;
+                if (sampler.name == "Clouds") {
+                    const std::uint32_t clouds = sceneTextures_.nativeCloudTexture;
+                    return cloudUv && clouds != 0u
                             ? std::optional<AuthoredShaderTextureBinding>(AuthoredShaderTextureBinding{
-                                      0u, sceneTextures_.nativeCloudTexture, std::nullopt})
+                                      0u, clouds, std::nullopt})
                             : std::nullopt;
+                }
                 auto &shader = activePass->Shader();
                 for (u32 layer = 0; layer < retainedLayers.size(); ++layer) {
                     if (shader.GetBitmapAdrToRenderFromId(layer) != &address) continue;

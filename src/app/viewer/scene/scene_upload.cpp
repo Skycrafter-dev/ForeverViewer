@@ -464,7 +464,7 @@ bool Renderer::UploadScene(
     BuildInstanceFrustumBoxes();
     if (!BuildWorldVertexPrelight(upload.files, upload.moodDirectory,
                                   upload.moodImageRemaps, upload.systemDisplay.shaderQuality,
-                                  upload.error)) return false;
+                                  upload.decorationMood.remappedTime, upload.error)) return false;
     upload.loadMarks.Next("vertex prelight");
     FinishPipelinePrewarm(earlyPipelines);
     upload.loadMarks.Next("pipelines");

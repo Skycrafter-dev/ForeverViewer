@@ -1849,6 +1849,10 @@ void Renderer::DestroyGpuResources() {
     worldPacked_.positionBuffer = 0u;
     gpu_->DestroyBuffer(worldPacked_.normalBuffer);
     worldPacked_.normalBuffer = 0u;
+    gpu_->DestroyBuffer(worldPacked_.tangentBuffer);
+    worldPacked_.tangentBuffer = 0u;
+    gpu_->DestroyBuffer(worldPacked_.binormalBuffer);
+    worldPacked_.binormalBuffer = 0u;
     worldPacked_.positionOffsets.clear();
     worldPacked_.spriteCenters.clear();
     worldPacked_.spriteOffsets.clear();

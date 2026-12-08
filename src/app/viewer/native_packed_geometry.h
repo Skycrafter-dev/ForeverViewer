@@ -16,6 +16,8 @@ struct NativePackedVisualPositions {
     // Each packed position's normal, rotated as the position (the packed
     // visual and position paths only; the sprite centers have none).
     std::vector<std::array<float, 3u>> normals;
+    // The tangent frame (tangent, binormal), rotated as the normals.
+    std::vector<std::array<float, 3u>> tangents, binormals;
     std::vector<std::size_t> instanceOffsets;
     std::vector<std::optional<NativeVisualTransform::Pose>> instanceFrames;
 };
@@ -126,6 +128,10 @@ inline NativePackedWorldPositions BuildNativePackedWorldPositions(
                         {{vertex.position.x, vertex.position.y, vertex.position.z}}, matrix));
                 result.normals.push_back(NativePackedRotate(
                         {{vertex.normal.x, vertex.normal.y, vertex.normal.z}}, matrix));
+                result.tangents.push_back(NativePackedRotate(
+                        {{vertex.tangent.x, vertex.tangent.y, vertex.tangent.z}}, matrix));
+                result.binormals.push_back(NativePackedRotate(
+                        {{vertex.binormal.x, vertex.binormal.y, vertex.binormal.z}}, matrix));
             }
         }
     }
@@ -164,6 +170,12 @@ inline NativePackedVisualPositions BuildNativePackedVisualPositions(
                         group.frame->sourceTransforms[member]));
                 result.normals.push_back(NativePackedRotate(
                         {{vertex.normal.x, vertex.normal.y, vertex.normal.z}},
+                        group.frame->sourceTransforms[member]));
+                result.tangents.push_back(NativePackedRotate(
+                        {{vertex.tangent.x, vertex.tangent.y, vertex.tangent.z}},
+                        group.frame->sourceTransforms[member]));
+                result.binormals.push_back(NativePackedRotate(
+                        {{vertex.binormal.x, vertex.binormal.y, vertex.binormal.z}},
                         group.frame->sourceTransforms[member]));
             }
         }

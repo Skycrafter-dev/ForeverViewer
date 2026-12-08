@@ -43,7 +43,7 @@ bool Renderer::BuildWorldVertexPrelight(
     const assets::Provider &files,
     const assets::GameFile &moodDirectory,
     const std::vector<GameSkinImageRemap> &imageRemaps,
-    std::uint32_t shaderQuality, std::string *error) {
+    std::uint32_t shaderQuality, float moodTime, std::string *error) {
     LoadMarks marks("prelight");
     geometry_.worldVertexPrelightOffsets.assign(scene_->instances.size(),
                                        std::numeric_limits<std::size_t>::max());
@@ -85,6 +85,19 @@ bool Renderer::BuildWorldVertexPrelight(
     worldPacked_.positionBuffer = 0u;
     gpu_->DestroyBuffer(worldPacked_.normalBuffer);
     worldPacked_.normalBuffer = 0u;
+    gpu_->DestroyBuffer(worldPacked_.tangentBuffer);
+    worldPacked_.tangentBuffer = 0u;
+    gpu_->DestroyBuffer(worldPacked_.binormalBuffer);
+    worldPacked_.binormalBuffer = 0u;
+    if (!packedPositions.positions.empty() && packedPositions.tangents.size() == packedPositions.positions.size() &&
+            packedPositions.binormals.size() == packedPositions.positions.size()) {
+        worldPacked_.tangentBuffer = gpu_->CreateBuffer(
+                packedPositions.tangents.size() * sizeof(packedPositions.tangents[0]),
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vk::MemoryUse::Device, packedPositions.tangents.data());
+        worldPacked_.binormalBuffer = gpu_->CreateBuffer(
+                packedPositions.binormals.size() * sizeof(packedPositions.binormals[0]),
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vk::MemoryUse::Device, packedPositions.binormals.data());
+    }
     if (!packedPositions.positions.empty() && packedPositions.normals.size() == packedPositions.positions.size())
         worldPacked_.normalBuffer = gpu_->CreateBuffer(
                 packedPositions.normals.size() * sizeof(packedPositions.normals[0]),
@@ -162,10 +175,25 @@ bool Renderer::BuildWorldVertexPrelight(
                 scene_->collectionPrelightMode, shaderQuality);
     }
     // SetCreateParams selects quality 2 only for mode 1 on a PC3 device.
-    // Quality 1 folds authored COLOR1 into the CPU stream instead.
+    // Quality 1 folds authored COLOR1 into the CPU stream instead. Mode 2
+    // (packer +0xf8 bit 0x10 kept) bakes the same stream and adds the
+    // directional lights to it, while its prelight is active.
     marks.Next("shadow sources+mip runtime");
-    if (scene_->collectionPrelightMode != 1u || shaderQuality < 3u)
+    // The game's programs read the stream of every object whose shader was
+    // reloaded prelit (ShaderPreLit_GetCopy); the hand-written modes, theirs.
+    const bool gamePrograms = CACHED_GETENV("FOREVERVIEWER_AUTHORED_WORLD") != nullptr;
+    // (Mode 2 is opt-in until its stream is checked against the game's.)
+    const bool directionalPrelight = scene_->collectionPrelightMode == 2u &&
+            CACHED_GETENV("FOREVERVIEWER_AUTHORED_MODE2_PRELIGHT") != nullptr;
+    if (shaderQuality < 3u || (scene_->collectionPrelightMode != 1u &&
+            !(gamePrograms && directionalPrelight && NativeWorldPrelightActive(*scene_, shaderQuality, moodTime))))
         return true;
+    // The mood's directional light (its color, double-sided color and the
+    // direction to it, -GetLine(2)).
+    const std::array<float, 3> sunRgb{mood_.sunColor[0], mood_.sunColor[1], mood_.sunColor[2]};
+    const std::array<float, 3> sunDoubleSidedRgb{mood_.doubleSidedLightColor[0], mood_.doubleSidedLightColor[1],
+                                                 mood_.doubleSidedLightColor[2]};
+    const std::array<float, 3> toSun{mood_.sunDirection[0], mood_.sunDirection[1], mood_.sunDirection[2]};
     const auto lightTree = BuildNativeVpackerLightTree(*scene_, mood_.isNight);
     if (!lightTree) return true;
     const auto instanceCells = NativeVpackerPrelightInstanceCells(*scene_, mipPacked_.worldMipRefreshCells);
@@ -234,12 +262,14 @@ bool Renderer::BuildWorldVertexPrelight(
     LoadParallelFor(scene_->instances.size(), 16u, [&](std::size_t index) {
         const auto &instance = scene_->instances[index];
         const auto *packedGroup = packedPrelightGroups[index];
+        const bool prelitProgram = gamePrograms && instance.materialIndex < materials_.authoredWorldPrelit.size() &&
+                materials_.authoredWorldPrelit[instance.materialIndex];
         // Moving trees (CFuncTree) keep the dynamic vertex-light program:
         // vertex color x (ambient + sun N.L), never a prelight stream.
         if (instance.dynamicVehicle || instance.dynamicCloud || instance.funcTreeAnimation ||
             instance.meshIndex >= scene_->meshes.size() ||
             instance.materialIndex >= materials_.modes.size() ||
-            ((materials_.modes[instance.materialIndex] < 13 ||
+            (!prelitProgram && (materials_.modes[instance.materialIndex] < 13 ||
               materials_.modes[instance.materialIndex] > 15) &&
              materials_.modes[instance.materialIndex] != 10 &&
              materials_.modes[instance.materialIndex] != 11 &&
@@ -264,17 +294,17 @@ bool Renderer::BuildWorldVertexPrelight(
         const auto &transform = instance.worldTransform;
         const auto &mesh = scene_->meshes[instance.meshIndex];
         const auto &material = scene_->materials[instance.materialIndex];
-        if ((materials_.modes[instance.materialIndex] == 31 ||
+        if (!prelitProgram && (materials_.modes[instance.materialIndex] == 31 ||
              materials_.modes[instance.materialIndex] == 32) &&
             !NativeBayProgramPairMatches(material.shaderPasses,
                     materials_.modes[instance.materialIndex]))
             return;
         // Mode-0 TDiff uses the same merged prelight stream as other PC3
         // diffuse shaders. Faded variants still need their alpha witness.
-        if (materials_.modes[instance.materialIndex] == 16 &&
+        if (!prelitProgram && materials_.modes[instance.materialIndex] == 16 &&
             material.shaderTransTreeMipEnabled)
             return;
-        if ((materials_.modes[instance.materialIndex] == 18 ||
+        if (!prelitProgram && (materials_.modes[instance.materialIndex] == 18 ||
              materials_.modes[instance.materialIndex] == 24 ||
              materials_.modes[instance.materialIndex] == 25 ||
              materials_.modes[instance.materialIndex] == 46 ||
@@ -282,18 +312,18 @@ bool Renderer::BuildWorldVertexPrelight(
             material.shaderTransTreeMipEnabled)
             return;
         // TDiffG_SelfI CSpecL's vertex program reads the same streams.
-        if (materials_.modes[instance.materialIndex] == 13 && material.shaderPath !=
+        if (!prelitProgram && materials_.modes[instance.materialIndex] == 13 && material.shaderPath !=
                     "Techno\\Media\\Shader\\TDiffG PX2 CSpecL PC3.Shader.Gbx" &&
             !materials_.selfIllumCSpecL[instance.materialIndex])
             return;
-        if (packedGroup && materials_.modes[instance.materialIndex] == 38 &&
+        if (!prelitProgram && packedGroup && materials_.modes[instance.materialIndex] == 38 &&
             !NativeWorldPackedNormYPrelightShader(material))
             return;
         const bool twoSided = materials_.modes[instance.materialIndex] == 17 &&
                 NativeWorldTwoSidedDiffusePrelightShader(material);
         // NoDot ignores the material's fade request because its source does
         // not declare TransTreeMip. Ordinary faded shaders remain separate.
-        if (materials_.modes[instance.materialIndex] == 17 &&
+        if (!prelitProgram && materials_.modes[instance.materialIndex] == 17 &&
             !twoSided &&
             (material.shaderTransTreeMipEnabled || material.shaderPath !=
                     "Techno\\Media\\Shader\\TDiff PX2 Trans PC3.Shader.Gbx"))
@@ -470,6 +500,20 @@ bool Renderer::BuildWorldVertexPrelight(
                     runtimeAmbient,
                     {{ambientDirection.x, ambientDirection.y,
                       ambientDirection.z}}, useNormals).rgb;
+            }
+            if (directionalPrelight) {
+                if (useNormals) {
+                    // PrecalcLighting 00561313: N.L of the visual's own
+                    // normal with the light's world direction, never below 0.
+                    const float lit = std::max(0.0f, vertex.normal.x * toSun[0] + vertex.normal.y * toSun[1] +
+                                                             vertex.normal.z * toSun[2]);
+                    for (int c = 0; c < 3; ++c) prelight.rgb[c] += lit * sunRgb[c];
+                } else {
+                    // The constant (no-normal) ambient takes the light's
+                    // double-sided color, saturated.
+                    for (int c = 0; c < 3; ++c)
+                        prelight.rgb[c] = std::clamp(prelight.rgb[c] + sunDoubleSidedRgb[c], 0.0f, 1.0f);
+                }
             }
             NativeWorldPrelightVertex input{
                 {vertex.position.x, vertex.position.y, vertex.position.z},

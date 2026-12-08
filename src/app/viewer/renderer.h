@@ -548,7 +548,7 @@ private:
     bool BuildWorldVertexPrelight(const assets::Provider &files,
                                   const assets::GameFile &moodDirectory,
                                   const std::vector<GameSkinImageRemap> &imageRemaps,
-                                  std::uint32_t shaderQuality,
+                                  std::uint32_t shaderQuality, float moodTime,
                                   std::string *error);
     void ApplyDefaultState();
     bool BuildAllPrograms(std::string *error);
@@ -1571,6 +1571,8 @@ private:
         // The packed positions' normals (same offsets), when every packed
         // position has one.
         std::uint32_t normalBuffer = 0u;
+        // Their tangents and binormals (same offsets), likewise.
+        std::uint32_t tangentBuffer = 0u, binormalBuffer = 0u;
         std::vector<std::size_t> positionOffsets;
         // Per instance, the box of its packed positions (center, half extent;
         // half[3] 1 when it has them), for GPU culling.

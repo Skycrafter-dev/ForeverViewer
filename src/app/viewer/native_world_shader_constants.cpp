@@ -8,6 +8,8 @@
 #include "engine/rendering/native_directional_flare.h"
 #include "engine/rendering/native_water_fog.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -100,6 +102,11 @@ bool NativeWorldShaderConstants::TextureProjection(std::uint32_t usage, Pose &re
     const auto &sampler = *selected;
     const auto mode = sampler.uvState & 0xffu;
     result = Identity;
+    static const bool traceTexgen = std::getenv("FOREVERVIEWER_TRACE_TEXGEN") != nullptr;
+    if (traceTexgen)
+        std::fprintf(stderr, "texgen usage=%u mode=%u bitmapFlags=%08x plane=%d kind=%u image=%ux%u\n", usage, mode,
+                sampler.bitmapFlags, sampler.plane ? 1 : 0, sampler.plane ? sampler.plane->kind : 0u,
+                sampler.image ? sampler.image->width : 0u, sampler.image ? sampler.image->height : 0u);
     switch (mode) {
     case 3:
         result = NativeVisualTransform::Compose(inputs_.world, {1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0});
@@ -474,6 +481,8 @@ bool NativeWorldShaderConstants::Evaluate(std::uint32_t definition, std::uint32_
         if (in.lightGen) for (std::size_t row = 0; row < 2; ++row)
             std::copy_n(in.lightGen->begin() + row * 4, 4, result[row].begin());
         break;
+    // 0xbc: the mood's (scale A, translation A, scale D, 1).
+    case 188: value = {in.prelightScale[0], in.prelightScale[3], in.prelightScale[1], 1}; break;
     case 189: value = in.prelightScale; break;
     case 194: value = LeftMultiply(in.modelView, in.lightFromMapCameraToWhite); break;
     case 196: value = in.lightFromMapScaleADTranslationDA; break;

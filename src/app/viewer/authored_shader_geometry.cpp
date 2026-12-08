@@ -9,6 +9,9 @@ namespace {
 void Require(bool condition, const char *message) {
     if (!condition) throw std::runtime_error(message);
 }
+void Require(bool condition, const std::string &message) {
+    if (!condition) throw std::runtime_error(message);
+}
 
 std::optional<VkFormat> VertexFormat(EPlugVDclType type, std::uint32_t usedMask) {
     // Types emitted by GetPlugRegType (00972cc0) / AddDeclarationStream
@@ -111,7 +114,8 @@ std::unique_ptr<AuthoredGeometryScope> AuthoredShaderGeometry::Bind(
         };
         for (const auto &input : state_->inputs) {
             const auto *stream = source(input.declaration);
-            Require(stream && stream->buffer != VK_NULL_HANDLE, "Missing native vertex stream");
+            Require(stream && stream->buffer != VK_NULL_HANDLE,
+                    "Missing native vertex stream " + std::to_string(static_cast<unsigned>(input.declaration)));
             Require(VertexFormat(stream->type, input.usedMask).has_value(), "Unsupported native vertex format");
         }
         auto previous = std::make_unique<AuthoredGeometryScope::State>(state_);
