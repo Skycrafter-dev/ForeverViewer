@@ -1811,6 +1811,7 @@ void Renderer::DestroyGpuResources() {
     materials_.authoredWorld.clear();
     materials_.authoredFixed.clear();
     materials_.authoredFixedLayers.clear();
+    materials_.trafficLightGlows.clear();
     materials_.authoredWorldLayers.clear();
     materials_.authoredWorldPrelit.clear();
     materials_.authoredWorldShadow.clear();

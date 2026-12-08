@@ -877,11 +877,12 @@ private:
     // every layer bound (FOREVERVIEWER_AUTHORED_WORLD).
     void PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t materialIndex);
     NativeWorldResources::Material RetainedMaterial(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxRenderMaterial &material, bool explain = false,
-                                                    bool fixedFunction = false, bool prelit = false);
+                                                    bool fixedFunction = false, bool prelit = false, bool lightOcc = false);
 #endif
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
     std::shared_ptr<AuthoredWorldPass> RetainedBasePass(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxRenderMaterial &material,
-                                                        std::string *diagnosticOut = nullptr, bool prelit = false);
+                                                        std::string *diagnosticOut = nullptr, bool prelit = false,
+                                                        bool lightOcc = false);
     void WriteAuthoredInventory(MaterialUpload &materials, std::size_t materialIndex);
 #endif
     void UploadSceneTexture(std::uint32_t index);
@@ -1692,6 +1693,16 @@ private:
         };
         std::vector<std::shared_ptr<AuthoredFixedPass>> authoredFixed;
         std::vector<std::vector<FixedLayer>> authoredFixedLayers;
+        // The start traffic lights' glow layer (its three states side by
+        // side: along U, else along V), selected by the countdown.
+        struct TrafficLightGlow {
+            std::uint32_t layer = 0;
+            bool horizontal = true;
+            // Stadium's start sign: three frames in one column, from the
+            // race control clock (its CFuncShaderLayerUV type 3).
+            bool startSign = false;
+        };
+        std::vector<std::optional<TrafficLightGlow>> trafficLightGlows;
         // Programmable materials drawn with their own programs: per layer,
         // the native-row texture and sampler (empty: the PreLight/TSelfI
         // bindings).

@@ -1,3 +1,4 @@
+#include "app/viewer/game_programs.h"
 #include "app/viewer/draw/instance_recording.h"
 #include "app/viewer/frame/frame_camera.h"
 #include "app/viewer/frame/frame_context.h"
@@ -105,7 +106,7 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
     // The game's pre-pass programs, made once: GeomToDepth (vertex 3, pixel
     // GeomToDepth[_Alpha01]) and GeomToFaceNormalInC (vertex 7, pixel
     // GeomToFaceNormalInC[_Alpha01]), as 0099aa80 pairs them.
-    if (!deferred_.stdGpuTried && nativeWorldResources_ && CACHED_GETENV("FOREVERVIEWER_AUTHORED_WORLD") != nullptr) {
+    if (!deferred_.stdGpuTried && nativeWorldResources_ && GamePrograms()) {
         deferred_.stdGpuTried = true;
         namespace P = NativeStdGpuPixel;
         namespace V = NativeStdGpuVertex;
@@ -120,7 +121,7 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
             if (!deferred_.stdGpu[index]) std::fprintf(stderr, "Pre-pass program %zu unavailable: %s\n", index, error.c_str());
         }
     }
-    if (CACHED_GETENV("FOREVERVIEWER_AUTHORED_WORLD") != nullptr &&
+    if (GamePrograms() &&
             std::all_of(deferred_.stdGpu.begin(), deferred_.stdGpu.end(), [](const auto &pass) { return pass != nullptr; })) {
         // As the game draws them: GeomToDepth into the linear depth, then
         // GeomToFaceNormalInC into the face normals over the same depth.
@@ -231,7 +232,7 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
         // The game's own receiver programs (FOREVERVIEWER_AUTHORED_WORLD) read
         // the resolved mask, as the game's do.
         const bool resolveShadows = CACHED_GETENV("FOREVERVIEWER_DEFERRED_DUMP") != nullptr ||
-                CACHED_GETENV("FOREVERVIEWER_AUTHORED_WORLD") != nullptr;
+                GamePrograms();
         if (const auto constants = resolveShadows
                 ? BuildNativeDeferredShadowConstants(frustum, cameraToShadow, splitWeights)
                 : std::nullopt) {

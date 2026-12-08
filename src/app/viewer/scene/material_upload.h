@@ -38,6 +38,9 @@ struct MaterialUpload {
 #endif
     // Per material, whether its UV functions are the projected clouds'.
     std::vector<bool> nativeCloudUvMaterials{};
+    // Per material, whether clouds draw with it (their shaders load with
+    // LightOcc when the clouds' light occlusion renders).
+    std::vector<bool> cloudMaterials{};
     // The mood's UV function and bitmap remaps, and its bitmap pack.
     std::unordered_map<std::string, std::vector<MaterialRenderShaderUvFunctionDefinition>> remappedUvFunctions{};
     std::vector<GameSkinRemapRule> moodBitmapRemaps{};

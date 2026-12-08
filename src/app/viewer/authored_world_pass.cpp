@@ -40,6 +40,28 @@ std::unique_ptr<AuthoredWorldPass> AuthoredWorldPass::Create(vk::Gpu &gpu,
         result->pass_ = shader->GetPassToRender(passIndex);
         result->passIndex_ = passIndex;
         result->gpu_ = &gpu;
+        // A shader model 1.0-1.3 pixel program samples a projected layer's
+        // stage with its coordinates divided by W (the layer's UV state bit
+        // 8 sets D3DTTFF_PROJECTED on the stage, 009706b0): recompile it so.
+        if (auto *pixel = dynamic_cast<AuthoredShaderGpu *>(result->pass_->FileGpu(1u)); pixel && pixel->CompiledProgram()) {
+            // (Assembled programs carry their version in the text: empty profile.)
+            const auto profile = pixel->CompiledProgram()->stage.Profile();
+            if (profile.empty() || profile.rfind("ps_1_", 0) == 0) {
+                const auto offset = NativeShaderPassSamplerOffset(*shader, result->pass_, {}, error);
+                if (!offset) return {};
+                std::uint32_t mask = 0;
+                for (const auto &sampler : pixel->CompiledProgram()->bindings.samplers) {
+                    const auto declaration = pixel->FindSamplerIndex(CMwId::CreateFromLocalName(sampler.name.c_str()));
+                    if (declaration == UINT32_MAX) continue;
+                    const auto *address = shader->GetBitmapAdrToRenderFromId(*offset + declaration);
+                    if (address && (address->UvState() & 0x100u) != 0u && sampler.slot < 32u) mask |= 1u << sampler.slot;
+                }
+                if (mask != pixel->ProjectedTextureMask()) {
+                    pixel->SetProjectedTextureMask(mask);
+                    if (!pixel->Compile(1, error)) return {};
+                }
+            }
+        }
         result->pipeline_ = AuthoredShaderPipeline::Create(gpu, *result->pass_, error);
         if (!result->pipeline_) return {};
         const auto offset = NativeShaderPassSamplerOffset(*shader, result->pass_, {}, error);

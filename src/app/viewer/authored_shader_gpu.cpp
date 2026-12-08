@@ -48,6 +48,7 @@ std::optional<NativeAuthoredRegisters> AuthoredShaderGpu::ResolveRegisters(
 bool AuthoredShaderGpu::Compile(int, std::string *error) {
     auto source = source_;
     source.text = Text().String();
+    source.projectedTextureMask = projectedTextureMask_;
     // Bind the current instance only for this call, not in copyable source state.
     if (includeResolver_) {
         source.beginAttempt = [this] {

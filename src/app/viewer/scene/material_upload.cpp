@@ -1,3 +1,4 @@
+#include "app/viewer/game_programs.h"
 #include "app/viewer/scene/material_upload.h"
 
 #include "app/viewer/draw/material_samplers.h"
@@ -92,7 +93,7 @@ void Renderer::LoadAuthoredCommon(MaterialUpload &materials) {
 
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
 NativeWorldResources::Material Renderer::RetainedMaterial(MaterialUpload &materials, const sandbox::PhysicsSandboxRenderMaterial &material, bool explain,
-                                                          bool fixedFunction, bool prelit) {
+                                                          bool fixedFunction, bool prelit, bool lightOcc) {
     std::string diagnostic;
     const auto unavailable = [&](const char *reason) -> NativeWorldResources::Material {
         if (explain) std::fprintf(stderr, "Particle material unavailable (%s): %s [%s]\n",
@@ -142,6 +143,10 @@ NativeWorldResources::Material Renderer::RetainedMaterial(MaterialUpload &materi
     if (prelit)
         parameters.AddParam(CSystemFidParameters::SParam_Id(CMwId::CreateFromLocalName("PreLightV"), 1u,
                 AnyAssetAudience(), 0));
+    // The clouds' build (007d32d8) reloads their shader with LightOcc = 1.
+    if (lightOcc)
+        parameters.AddParam(CSystemFidParameters::SParam_Id(CMwId::CreateFromLocalName("LightOcc"), 1u,
+                AnyAssetAudience(), 0));
     CSystemFidParameters::Scope parameterScope(parameters, 0);
     auto retained = nativeWorldResources_->LoadMaterial(material.sourcePath, &diagnostic);
     if (!retained) return unavailable("load");
@@ -187,6 +192,24 @@ void Renderer::PrepareFixedFunctionPass(MaterialUpload &materials, std::size_t m
     const bool prelit = materialIndex < materials.prelitMaterials->size() && (*materials.prelitMaterials)[materialIndex];
     auto retained = RetainedMaterial(materials, material, true, true, prelit);
     if (!retained || !nativeWorldResources_) return;
+    // The start traffic lights: the race selects the lit state of their glow
+    // layer (its third operation) through the layer's texture-coordinate
+    // transform, which the generated program then applies.
+    const bool speedLights = material.shaderPath == "Speed\\Media\\Shader\\SpeedAnimatedTrafficLight.Shader.Gbx";
+    const bool islandLights = material.shaderPath == "Island\\Media\\Shader\\IslandTrafficLightPC1.Shader.Gbx";
+    const bool startSign = material.sourcePath == "Stadium\\Media\\Material\\StadiumStartSignGlow.Material.Gbx";
+    if (speedLights || islandLights || startSign) {
+        for (const auto &bitmap : material.bitmaps) {
+            if (bitmap.archivedTextureOperation != (startSign ? 1u : 3u) || !bitmap.shaderTextureApplyIndex) continue;
+            auto owner = retained.Enter();
+            if (auto *layer = retained.Shader() ? retained.Shader()->GetBitmapAdrToRenderFromId(*bitmap.shaderTextureApplyIndex)
+                                                : nullptr) {
+                layer->EnableTexCoordTransfo(true, true);
+                materials_.trafficLightGlows[materialIndex] = MaterialTables::TrafficLightGlow{
+                        *bitmap.shaderTextureApplyIndex, speedLights, startSign};
+            }
+        }
+    }
     std::string diagnostic;
     std::shared_ptr<AuthoredFixedPass> pass = AuthoredFixedPass::Create(*gpu_, *nativeWorldResources_, retained, &materials.fixedPrograms, &diagnostic);
     if (!pass) {
@@ -243,7 +266,7 @@ void Renderer::PrepareFixedFunctionPass(MaterialUpload &materials, std::size_t m
 
 void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t materialIndex) {
     const auto &material = scene_->materials[materialIndex];
-    if (CACHED_GETENV("FOREVERVIEWER_AUTHORED_WORLD") == nullptr) return;
+    if (!GamePrograms()) return;
     if (material.shaderPasses.size() != 1u || materials_.authoredWorld[materialIndex]) {
         if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
             std::fprintf(stderr, "world-pass-skipped material=%s passes=%zu retained=%d\n", material.sourcePath.c_str(),
@@ -266,7 +289,9 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
                 materials.upload.decorationMood.remappedTime);
     const bool prelit = materialIndex < materials.prelitMaterials->size() && (*materials.prelitMaterials)[materialIndex];
     std::string diagnostic;
-    auto pass = RetainedBasePass(materials, material, &diagnostic, prelit);
+    const bool lightOcc = materialIndex < materials.cloudMaterials.size() && materials.cloudMaterials[materialIndex] &&
+            cloudLightOcc_.targetSize > 0;
+    auto pass = RetainedBasePass(materials, material, &diagnostic, prelit, lightOcc);
     if (!pass) {
         if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
             std::fprintf(stderr, "world-pass-unavailable material=%s: %s\n", material.sourcePath.c_str(), diagnostic.c_str());
@@ -395,13 +420,13 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
 }
 
 std::shared_ptr<AuthoredWorldPass> Renderer::RetainedBasePass(MaterialUpload &materials, const sandbox::PhysicsSandboxRenderMaterial &material,
-                                                              std::string *diagnosticOut, bool prelit) {
+                                                              std::string *diagnosticOut, bool prelit, bool lightOcc) {
     if (material.shaderPasses.size() != 1u) {
         if (diagnosticOut) *diagnosticOut = material.shaderPasses.empty() ? "no programmable pass" : "several passes";
         return {};
     }
     auto retained = RetainedMaterial(materials, material,
-            CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr, false, prelit);
+            CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr, false, prelit, lightOcc);
     if (!retained) {
         if (diagnosticOut) *diagnosticOut = "native material not retained";
         return {};
@@ -1900,6 +1925,7 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
     materials_.authoredWorld.assign(scene_->materials.size(), nullptr);
     materials_.authoredFixed.assign(scene_->materials.size(), nullptr);
     materials_.authoredFixedLayers.assign(scene_->materials.size(), {});
+    materials_.trafficLightGlows.assign(scene_->materials.size(), std::nullopt);
     materials_.authoredWorldLayers.assign(scene_->materials.size(), {});
     materials_.authoredWorldPrelit.assign(scene_->materials.size(), false);
     materials_.authoredWorldShadow.assign(scene_->materials.size(), nullptr);
@@ -1962,6 +1988,10 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
     materials_.nativeWorldStates.assign(scene_->materials.size(), std::nullopt);
     materials_.usesVisualProjection.assign(scene_->materials.size(), false);
     materials.nativeCloudUvMaterials = std::vector<bool>(scene_->materials.size(), false);
+    materials.cloudMaterials = std::vector<bool>(scene_->materials.size(), false);
+    for (const auto &instance : scene_->instances)
+        if (instance.dynamicCloud && instance.materialIndex < materials.cloudMaterials.size())
+            materials.cloudMaterials[instance.materialIndex] = true;
     for (const auto &instance : scene_->instances) {
         if (!instance.visible || instance.meshIndex >= scene_->meshes.size() ||
             instance.materialIndex >= scene_->materials.size()) continue;

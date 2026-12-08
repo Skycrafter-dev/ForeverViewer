@@ -334,6 +334,7 @@ std::vector<AuthoredShaderSemantic> Semantics(const vkd3d_shader_signature &sign
 }
 
 struct StageCompilation {
+    std::uint32_t projectedTextureMask = 0;
     ShaderCode bytecode;
     ShaderCode spirv;
     Scan scan;
@@ -505,11 +506,23 @@ void PrepareStage(StageCompilation &compiled, const std::string &sourceName) {
     target.type = VKD3D_SHADER_STRUCTURE_TYPE_SPIRV_TARGET_INFO;
     target.next = &interface;
     target.environment = VKD3D_SHADER_SPIRV_ENVIRONMENT_OPENGL_4_5;
+    vkd3d_shader_parameter1 projected{};
+    projected.name = VKD3D_SHADER_PARAMETER_NAME_PROJECTED_TEXTURE_MASK;
+    projected.type = VKD3D_SHADER_PARAMETER_TYPE_IMMEDIATE_CONSTANT;
+    projected.data_type = VKD3D_SHADER_PARAMETER_DATA_TYPE_UINT32;
+    projected.u.immediate_constant.u.u32 = compiled.projectedTextureMask;
+    vkd3d_shader_parameter_info parameters{};
+    parameters.type = VKD3D_SHADER_STRUCTURE_TYPE_PARAMETER_INFO;
+    parameters.next = &interface;
+    parameters.parameters = &projected;
+    parameters.parameter_count = 1;
+    if (compiled.projectedTextureMask != 0) target.next = &parameters;
     info.next = &target;
     Compile(info, compiled.spirv);
 }
 
 void CompileStage(const AuthoredShaderSource &source, StageCompilation &compiled) {
+    compiled.projectedTextureMask = source.projectedTextureMask;
     CompileStageBytecode(source, compiled);
     PrepareStage(compiled, source.name);
 }

@@ -1,3 +1,4 @@
+#include "app/viewer/game_programs.h"
 #include "app/viewer/draw/instance_recording.h"
 #include "app/viewer/draw/world_vertex_layout.h"
 #include "app/viewer/draw_profile.h"
@@ -299,7 +300,7 @@ static const bool vehicleDrawsOnFrameThread =
     // The pre-pass and the water fog pass through the game's programs draw
     // every instance on it.
     if (deferred_.prepassActive && deferred_.stdGpuMode != 0u) return true;
-    static const bool authoredWorld = std::getenv("FOREVERVIEWER_AUTHORED_WORLD") != nullptr;
+    static const bool authoredWorld = GamePrograms();
     if (frame.pass.water.fogPass && authoredWorld)
         return !water_.fogPassesTried || std::any_of(water_.fogPasses.begin(), water_.fogPasses.end(),
                 [](const auto &pass) { return pass != nullptr; });

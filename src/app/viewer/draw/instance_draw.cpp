@@ -1,3 +1,4 @@
+#include "app/viewer/game_programs.h"
 #include "app/viewer/draw/texture_unit_bindings.h"
 #include "app/viewer/draw/material_helpers.h"
 #include "app/viewer/draw/sprite_sorting.h"
@@ -1329,7 +1330,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             materials_.cloudUvCaches[instance.materialIndex].Value();
     // The game's car programs read the scene camera (cF40..43), not the
     // later effect paint's.
-    const bool useVehicleCamera = CACHED_GETENV("FOREVERVIEWER_AUTHORED_VEHICLES") == nullptr &&
+    const bool useVehicleCamera = !GamePrograms() &&
             frame.pass.localVehicleCamera && instance.dynamicVehicle &&
             instance.dynamicVehicleIndex == 0u &&
             frame.vehicleCamera.separate &&
@@ -1404,7 +1405,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     }
     // The game's programs draw vehicles in their visual space too.
     const bool authoredVehicle = instance.dynamicVehicle &&
-            CACHED_GETENV("FOREVERVIEWER_AUTHORED_VEHICLES") != nullptr;
+            GamePrograms();
     const int visualCoordinates = NativeVisualProjectionCoordinates(
             programmable, sourceMesh.sprite, instance.dynamicVehicle && !authoredVehicle,
             instanceIndex < worldPacked_.instances.size() && worldPacked_.instances[instanceIndex],
@@ -1460,17 +1461,22 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     // GPU (see uSpriteExpand); the others' corners are made here.
     // The game's programs read the corners the CPU expands (as the game's
     // CPlugVisualSprite stream).
-    const bool authoredSprite = preparedSprite && CACHED_GETENV("FOREVERVIEWER_AUTHORED_SPRITES") != nullptr;
+    const bool authoredSprite = preparedSprite && GamePrograms();
     const bool spriteExpand = preparedSprite && mesh.spriteShared && !packedLowQualitySprite && !authoredSprite;
     setUniform1i(worldProgram_.spriteExpandSlot, spriteExpand);
     // A prepared sprite's corners (and colors) for this draw.
     vk::RingSpan spritePositions{};
     vk::RingSpan spriteColors{};
+    vk::RingSpan spriteUvs{};
     if (preparedSprite) {
         // Projection reflects X (viewport bit 0). RenderCameraNormal sets
         // camera bit 0; TexRender_Water_PlaneR clears it for reflection.
         const auto axes = NativeSpriteGeometry::Initialize(visualModelView, 1u,
                 frame.pass.water.viewProjection != nullptr && frame.pass.water.mirrored ? 0u : 1u);
+        if (instance.dynamicCloud && CACHED_GETENV("FOREVERVIEWER_TRACE_CLOUD_AXES") != nullptr)
+            std::fprintf(stderr, "cloud-axes height=%g width=%g\n",
+                    std::sqrt(axes.height[0] * axes.height[0] + axes.height[1] * axes.height[1] + axes.height[2] * axes.height[2]),
+                    std::sqrt(axes.width[0] * axes.width[0] + axes.width[1] * axes.width[1] + axes.width[2] * axes.width[2]));
         constexpr std::array<unsigned, 4> PerimeterToNative{0u, 1u, 3u, 2u};
         if (spriteExpand) {
             const std::array<float, 8> spriteAxes{axes.height[0], axes.height[1], axes.height[2], 0.0f,
@@ -1504,6 +1510,25 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             }
         }
         if (!spriteExpand) spritePositions = ds.Stream(positions.data(), positions.size() * sizeof(positions[0]), 4u);
+        if (authoredSprite) {
+            // LoadSprites' texture coordinates: the corner's within the atlas
+            // cell the point selects (the integer in its normal's Y; the
+            // clouds' 4x4 atlas, else the visual's grid when it has one), in
+            // D3D's rows.
+            const bool atlas = instance.dynamicCloud || (sourceMesh.spriteFlags & 0x40u) != 0u;
+            const std::uint32_t gridU = instance.dynamicCloud ? 4u : std::max(1u, sourceMesh.spriteAtlasGridU);
+            const std::uint32_t gridV = instance.dynamicCloud ? 4u : std::max(1u, sourceMesh.spriteAtlasGridV);
+            std::vector<std::array<float, 2>> uvs(sourceMesh.vertices.size());
+            for (std::size_t vertex = 0; vertex < uvs.size(); ++vertex) {
+                const auto &point = sourceMesh.vertices[vertex];
+                std::uint32_t tile = 0u;
+                if (atlas) std::memcpy(&tile, &point.normal.y, sizeof tile);
+                if (tile >= gridU * gridV) tile = 0u;
+                uvs[vertex] = {(static_cast<float>(tile % gridU) + point.uv0.x) / static_cast<float>(gridU),
+                               (static_cast<float>(tile / gridU) + point.uv0.y) / static_cast<float>(gridV)};
+            }
+            spriteUvs = ds.Stream(uvs.data(), uvs.size() * sizeof(uvs[0]), 4u);
+        }
         if (materialMode == 64 && !spriteExpand) {
             const auto corners = NativeSpriteGeometry::LowQualityColors(axes, NativeVisualWorldPose(spriteModel));
             std::vector<std::uint32_t> colors(positions.size());
@@ -2478,6 +2503,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         sun.rgb = {mood_.sunColor[0], mood_.sunColor[1], mood_.sunColor[2]};
         sun.doubleSidedRgb = {mood_.doubleSidedLightColor[0], mood_.doubleSidedLightColor[1],
                               mood_.doubleSidedLightColor[2]};
+        // GbxLightDirRgbFlare: ComputeFlareRGB over the light's base colour.
+        sun.flare = NativeWorldShaderLight::Flare{sun.rgb, directionalFlare_.parameter};
         inputs.lights.push_back(sun);
         // GPU_LoadCstFloats case 112: the viewport adapter time.
         inputs.time = {NativeGpuTimeSeconds(frame.times.presentationAdapterTimeMs), 0.0f, 0.0f};
@@ -2530,6 +2557,14 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         // 0.9 of it, 0x00d13ca0).
         inputs.frustum = frame.camera.frustum;
         inputs.cloudsOpacityStart = 0.9f;
+        // The visual's box (GbxVisualMadBBox01 and the box-relative constants).
+        NativeWorldShaderInputs::Bounds box;
+        for (int axis = 0; axis < 3; ++axis) {
+            const float low = (&sourceMesh.boundsMin.x)[axis], high = (&sourceMesh.boundsMax.x)[axis];
+            box.center[axis] = 0.5f * (low + high);
+            box.halfExtent[axis] = 0.5f * (high - low);
+        }
+        inputs.bounds = box;
         inputs.cloudsMin = {mood_.skyCloudsMin[0], mood_.skyCloudsMin[1], mood_.skyCloudsMin[2], 1.0f};
         inputs.cloudsMax = {mood_.skyCloudsMax[0], mood_.skyCloudsMax[1], mood_.skyCloudsMax[2], 1.0f};
         return inputs;
@@ -2677,6 +2712,27 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         draw.alphaTest.zeroAlpha = zeroOutputAlpha;
         draw.alphaTest.clipPlane = authoredClipPlane();
         draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
+            // The start lights' glow: red, amber from -866.7 ms, green from
+            // the start (a third of the glow image each).
+            if (const auto &glow = materials_.trafficLightGlows[instance.materialIndex];
+                    glow && request.definition == 149u && request.usage == glow->layer && count == 2u) {
+                const auto time = frame.state.racePresentationTimeMs;
+                if (glow->startSign) {
+                    // Frames 0, 1, 2 at D3D offsets 2/3, 1/3, 0.
+                    const float animation = NativeStadiumStartLightPhase(time);
+                    const float frameIndex = std::floor(3.0f * animation * 0.99999f);
+                    const std::array<std::array<float, 4>, 2> rows{{{1, 0, 0, 0},
+                                                                    {0, 1.0f / 3.0f, 0, (2.0f - frameIndex) / 3.0f}}};
+                    std::memcpy(words, rows.data(), sizeof rows);
+                    return true;
+                }
+                const float phase = 3 * time < -2600 ? 0.0f : time < 0 ? 1.0f / 3.0f : 2.0f / 3.0f;
+                const std::array<std::array<float, 4>, 2> rows = glow->horizontal
+                        ? std::array<std::array<float, 4>, 2>{{{1.0f / 3.0f, 0, 0, phase}, {0, 1, 0, 0}}}
+                        : std::array<std::array<float, 4>, 2>{{{1, 0, 0, 0}, {0, 1.0f / 3.0f, 0, phase}}};
+                std::memcpy(words, rows.data(), sizeof rows);
+                return true;
+            }
             if (request.definition != 0u || request.usage != 0u || count != 4u) return false;
             std::array<std::array<float, 4>, 4> rows;
             for (std::size_t row = 0; row < 4; ++row)
@@ -2699,8 +2755,9 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         authoredDrawn = fixedPass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, &diagnostic) &&
                 fixedPass->DrawElements(draw, &diagnostic);
         if (!authoredDrawn || CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
-            std::fprintf(stderr, "authored-fixed-draw instance=%zu material=%u drawn=%d diagnostic=%s\n",
-                    instanceIndex, instance.materialIndex, authoredDrawn, diagnostic.c_str());
+            std::fprintf(stderr, "authored-fixed-draw instance=%zu material=%u drawn=%d source=%s shader=%s diagnostic=%s\n",
+                    instanceIndex, instance.materialIndex, authoredDrawn, instanceMaterial.sourcePath.c_str(),
+                    instanceMaterial.shaderPath.c_str(), diagnostic.c_str());
     }
     const auto &retained = materials_.authoredWorld[instance.materialIndex];
     const auto &retainedLayers = materials_.authoredWorldLayers[instance.materialIndex];
@@ -2762,6 +2819,10 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         if (spriteColors.buffer != VK_NULL_HANDLE) {
             streams[2] = {EPlugVDcl_Color0, EPlugVDclType_ColorD3D, spriteColors.buffer, 4u,
                           static_cast<std::size_t>(spriteColors.offset)};
+        }
+        if (spriteUvs.buffer != VK_NULL_HANDLE) {
+            streams[3] = {EPlugVDcl_TexCoord0, EPlugVDclType_Float2, spriteUvs.buffer, 2u * sizeof(float),
+                          static_cast<std::size_t>(spriteUvs.offset)};
         }
         std::array<AuthoredVertexStream, 11> allStreams{};
         std::copy(streams.begin(), streams.end(), allStreams.begin());
@@ -2915,6 +2976,12 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         AuthoredWorldPass::Draw draw;
         draw.streams = allStreams.data(); draw.streamCount = streamCount;
         draw.indices = gpu_->Handle(mesh.indexBuffer); draw.count = mesh.indexCount;
+        // Sprites drawn in the order their sort put them (back to front).
+        if (authoredSprite && ds.Vertices().indexBuffer != VK_NULL_HANDLE &&
+                ds.Vertices().indexType == VK_INDEX_TYPE_UINT32) {
+            draw.indices = ds.Vertices().indexBuffer;
+            draw.indexByteOffset = static_cast<std::size_t>(ds.Vertices().indexOffset);
+        }
         draw.alphaTest = {static_cast<std::uint32_t>(alphaTest.compare + 2),
                 static_cast<std::uint32_t>(std::lround(alphaTest.reference * 255.0f)), 0u};
         if (genericBindings) {
@@ -2949,6 +3016,12 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 return true;
             }
             if (instance.dynamicVehicle && genericBindings && VehicleConstant(request, words, count)) return true;
+            // GbxVisualPz01LightOcc: the visual into the light occlusion map.
+            if (instance.dynamicCloud && request.definition == 179u && count == 3u && frame.cloudLightOccWorldProjection) {
+                const auto rows = NativeCloudLightOcc::ProjectionRows(cloudWorld, *frame.cloudLightOccWorldProjection);
+                std::memcpy(words, rows.data(), sizeof rows);
+                return true;
+            }
             if (ownReceiver && request.definition == 118u && request.usage == 0u && count == 4u) {
                 const auto rows = ownShadowRows();
                 std::memcpy(words, rows.data(), sizeof rows);
@@ -3040,6 +3113,12 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                                 AuthoredShaderTextureBinding{0u, vdep_.colorTexture, std::nullopt}) : std::nullopt;
                 }
                 // The map's light map: its loaded image, else the baked one.
+                // The clouds' light occlusion (CPlugBitmapRenderLightOcc).
+                if (instance.dynamicCloud && (sampler.name == "Occlusion" || sampler.name.find("LightOcc") != std::string::npos))
+                    return cloudLightOcc_.texture != 0u && frame.cloudLightOccWorldProjection
+                            ? std::optional<AuthoredShaderTextureBinding>(AuthoredShaderTextureBinding{
+                                      0u, cloudLightOcc_.texture, std::nullopt})
+                            : std::nullopt;
                 if (sampler.name == "PreLightGen")
                     return hasPreLightMapping ? std::optional<AuthoredShaderTextureBinding>(
                             AuthoredShaderTextureBinding{0u, HasTexture(textures.preLight)
@@ -3152,7 +3231,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
     // The refraction's water fog through FogRender's standard shaders.
     if (frame.pass.water.fogPass && visualCoordinates != 0 && nativeWorldResources_ &&
-            CACHED_GETENV("FOREVERVIEWER_AUTHORED_WORLD") != nullptr && frame.pass.water.fogTexture != 0u) {
+            GamePrograms() && frame.pass.water.fogTexture != 0u) {
         if (!water_.fogPassesTried) {
             water_.fogPassesTried = true;
             for (std::uint32_t index = 0; index < water_.fogPasses.size(); ++index) {

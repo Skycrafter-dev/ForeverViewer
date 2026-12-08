@@ -31,6 +31,9 @@ struct AuthoredShaderSource {
     // Assembly carries its own version and has no entry point or CTAB.
     // Its include handler is disabled, as in the game's D3DX assembler call.
     AuthoredShaderLanguage language = AuthoredShaderLanguage::Hlsl;
+    // Pixel shader model 1.0-1.3: the stages whose coordinates D3D divides
+    // by their W (D3DTTFF_PROJECTED on the stage), bit N for sampler N.
+    std::uint32_t projectedTextureMask = 0;
     // Native clears include tracking for each actual HLSL attempt, not when a
     // target is skipped or compilation is rejected before invoking the compiler.
     std::function<void()> beginAttempt;

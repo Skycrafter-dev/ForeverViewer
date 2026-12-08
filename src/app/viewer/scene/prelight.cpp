@@ -1,3 +1,4 @@
+#include "app/viewer/game_programs.h"
 #include "app/viewer/installed_user_content.h"
 #include "app/viewer/lighting/local_lights.h"
 #include "app/viewer/load_parallel.h"
@@ -181,7 +182,7 @@ bool Renderer::BuildWorldVertexPrelight(
     marks.Next("shadow sources+mip runtime");
     // The game's programs read the stream of every object whose shader was
     // reloaded prelit (ShaderPreLit_GetCopy); the hand-written modes, theirs.
-    const bool gamePrograms = CACHED_GETENV("FOREVERVIEWER_AUTHORED_WORLD") != nullptr;
+    const bool gamePrograms = GamePrograms();
     // (Mode 2 is opt-in until its stream is checked against the game's.)
     const bool directionalPrelight = scene_->collectionPrelightMode == 2u &&
             CACHED_GETENV("FOREVERVIEWER_AUTHORED_MODE2_PRELIGHT") != nullptr;

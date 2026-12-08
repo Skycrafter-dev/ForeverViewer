@@ -21,6 +21,10 @@ public:
                       std::optional<PlugGpuParameterContext> parameters = std::nullopt);
     bool Compile(int force, std::string *error = nullptr) override;
     void SetSourceText(std::string text);
+    // The stages a shader model 1.0-1.3 pixel program samples projected
+    // (applied at the next Compile).
+    void SetProjectedTextureMask(std::uint32_t mask) { projectedTextureMask_ = mask; }
+    std::uint32_t ProjectedTextureMask() const { return projectedTextureMask_; }
     using IncludeResolver = std::function<std::optional<std::string>(
         NativeShaderIncludeState &, std::string_view, bool)>;
     void SetNativeIncludeResolver(IncludeResolver resolver, std::function<void()> beginAttempt = {});
@@ -31,6 +35,7 @@ public:
 
 private:
     AuthoredShaderSource source_;
+    std::uint32_t projectedTextureMask_ = 0;
     PlugGpuCompileCapabilities capabilities_;
     std::shared_ptr<const Program> program_;
     NativeAuthoredBindings bindingState_;
