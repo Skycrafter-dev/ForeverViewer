@@ -210,6 +210,8 @@ SceneFrameValues Renderer::SetSceneFrameUniforms(vk::DrawState &ds, const FrameC
     ds.SetTexture(worldProgram_.backgroundDepthTextureSlot, targets_.backgroundDepthTexture);
     deferred_.maskReady = false;
     ds.SetTexture(worldProgram_.deferredMaskSlot, WaterReflectionStandIn(0xffffffffu));
+    // The draws' white and black stand-ins exist before the workers record.
+    WaterReflectionStandIn(0xff000000u);
     ds.SetFloats(worldProgram_.ambientOccMidGraySlot, mood_.ambientSettings.parameters.midGray.data(), 3u, 1);
     ds.SetTexture(worldProgram_.headlightTextureSlot, sceneTextures_.headlightTexture != 0u ? sceneTextures_.headlightTexture : WaterReflectionStandIn(0xff000000u));
     ds.Set(worldProgram_.headlightPassSlot, false);

@@ -235,6 +235,8 @@ bool Renderer::ApplySceneSystemConfig(SceneUpload &upload) {
     mood_.vehicleLightFromMapAdMapping[1] = 1.0f;
     mood_.vehicleLightFromMapAdMapping[2] = 0.0f;
     mood_.vehicleLightFromMapAdMapping[3] = 0.0f;
+    mood_.vehicleLightFromMapRgbScaleTrans[0] = 1.0f;
+    mood_.vehicleLightFromMapRgbScaleTrans[1] = 0.0f;
     bool hasVehicleLightFromMapAdMapping = false;
     for (const auto &material : scene_->materials) {
         for (const auto &bitmap : material.bitmaps) {
@@ -251,6 +253,11 @@ bool Renderer::ApplySceneSystemConfig(SceneUpload &upload) {
             mood_.vehicleLightFromMapAdMapping[2] =
                     mapping.directionalTranslation;
             mood_.vehicleLightFromMapAdMapping[3] = mapping.ambientTranslation;
+            if (bitmap.lightFromMapRgbRange) {
+                const auto rgb = ScaleTransFromMinMax(*bitmap.lightFromMapRgbRange);
+                mood_.vehicleLightFromMapRgbScaleTrans[0] = rgb[0];
+                mood_.vehicleLightFromMapRgbScaleTrans[1] = rgb[1];
+            }
             hasVehicleLightFromMapAdMapping = true;
             break;
         }

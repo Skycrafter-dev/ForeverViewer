@@ -8,6 +8,19 @@ namespace foreverviewer {
 
 class NativeWorldFixedState;
 
+// One light of the draw's corpus set (the selection ComputeCorpusLighted
+// keeps, max 8 balls and 8 spots), in world space. A ball reads the first
+// four fields; a spot all of them.
+struct NativeWorldShaderLocalLight {
+    float fade = 1.0f;
+    std::array<float, 4> rgbInverseRadius2{};
+    std::array<float, 3> position{};
+    // Balls: radius squared; spots: 1 / (cos inner - cos outer).
+    float positionW = 0.0f;
+    std::array<float, 3> direction{};
+    float cosOuter = 0.0f;
+};
+
 struct NativeWorldShaderLight {
     NativeVisualTransform::Pose world{};
     std::array<float, 3> rgb{}, doubleSidedRgb{};
@@ -97,6 +110,7 @@ struct NativeWorldShaderInputs {
     // owns definition 111; an unwritten cache is not replaced with Fog defaults.
     const NativeWorldFixedState *fixedState = nullptr;
     std::vector<NativeWorldShaderLight> lights;
+    std::vector<NativeWorldShaderLocalLight> balls, spots;
     std::optional<Bounds> bounds;
     std::optional<Mip> mip;
     std::optional<Material> material;
@@ -136,6 +150,7 @@ public:
     bool operator()(const NativeAuthoredValueRequest &request,
                     NativeAuthoredWords *destination, std::size_t count) const;
 private:
+    bool LocalLights(std::uint32_t definition, NativeAuthoredWords *destination, std::size_t count) const;
     bool Evaluate(std::uint32_t definition, std::uint32_t usage,
                   std::array<std::array<float, 4>, 4> &result) const;
     bool TextureProjection(std::uint32_t usage, NativeVisualTransform::Pose &result) const;

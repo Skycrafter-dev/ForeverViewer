@@ -210,11 +210,15 @@ CPlugFileGPU *CPlugShaderPass::LoadFileGpuWithParams(
 }
 
 void CPlugShaderPass::LoadGpuFromFiles(const std::vector<CMwId> *additionalSkips) {
+    static const bool trace = std::getenv("FOREVERVIEWER_TRACE_ARCHIVE_LOAD") != nullptr;
     for (unsigned long pipeline = 0u; pipeline < gpu_.size(); ++pipeline) {
         CSystemFid *source = archivedPipelines_[pipeline].source;
         if (source != nullptr) {
             CMwNodRef<CPlugFileGPU> loaded(LoadFileGpuWithParams(source, additionalSkips));
-            SetFileGpu(pipeline, loaded.Get());
+            std::string compileError;
+            if (!SetFileGpu(pipeline, loaded.Get(), &compileError) && trace)
+                std::fprintf(stderr, "pass-load pass=%p pipeline=%lu compile failed: %s\n", static_cast<void *>(this),
+                        pipeline, compileError.c_str());
         } else if (FileGpu(pipeline) == nullptr) {
             continue;
         }

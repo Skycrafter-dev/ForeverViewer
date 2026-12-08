@@ -538,6 +538,8 @@ void Renderer::ApplyInstalledTextureFiltering() {
     // anisotropic sampler for both LED and United bitmap-font pages.
     apply(sceneTextures_.vehicleSkinTexture);
     apply(ghost_.vehicleSkinTexture);
+    apply(sceneTextures_.vehicleSkinNativeTexture);
+    apply(ghost_.vehicleSkinNativeTexture);
     apply(sceneTextures_.ledFontTexture);
     for (const std::uint32_t texture : sceneTextures_.unitedFontTextures) {
         apply(texture);
@@ -1100,6 +1102,7 @@ void Renderer::Draw(
                           vehicleReadsLightFromMap);
     const glm::mat3 worldToHemi = RenderVehicleHemisphere(ds, state, vehicleCamera, diagnostics, frameCamera,
                                                           vehicleCameraView, vehicleFrame, sunDirection, width, height);
+    hemi_.worldToEye = worldToHemi;
     if (profile != nullptr) profile->Mark("hemisphere");
     const SceneFrameValues sceneValues = SetSceneFrameUniforms(ds, frameCamera, frameTimes, shadowCascades, worldToHemi);
     const float cloudPhase = sceneValues.cloudPhase;
@@ -1817,6 +1820,9 @@ void Renderer::DestroyGpuResources() {
     materials_.particleBitmapBindings.clear();
     materials_.nativeWaterTargets.clear();
     materials_.nativeShaders.clear();
+    // The standard programs' passes hold scopes of the resources.
+    for (auto &pass : deferred_.stdGpu) pass.reset();
+    for (auto &pass : water_.fogPasses) pass.reset();
     nativeWorldResources_.reset();
     materials_.authoredTSelfISamplers.clear();
     ;
@@ -1914,6 +1920,10 @@ void Renderer::DestroyGpuResources() {
     sceneTextures_.vehicleSkinTexture = 0u;
     gpu_->DestroyTexture(ghost_.vehicleSkinTexture);
     ghost_.vehicleSkinTexture = 0u;
+    gpu_->DestroyTexture(sceneTextures_.vehicleSkinNativeTexture);
+    sceneTextures_.vehicleSkinNativeTexture = 0u;
+    gpu_->DestroyTexture(ghost_.vehicleSkinNativeTexture);
+    ghost_.vehicleSkinNativeTexture = 0u;
     skyProgram_.program.reset();
     for (vk::TextureId texture : sceneTextures_.unitedFontTextures) gpu_->DestroyTexture(texture);
     sceneTextures_.unitedFontTextures.clear();

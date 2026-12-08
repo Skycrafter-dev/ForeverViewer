@@ -606,10 +606,9 @@
          if (!new_instr)
          {
 -            new_instr = value->node;
--        }
--        else if (new_instr != value->node)
 +            new_instr = source;
-+        }
+         }
+-        else if (new_instr != value->node)
 +        else if (new_instr != source && !(legacy_float && same_legacy_float_value(new_instr, source)))
          {
              TRACE_(copyprop)("No single source for propagating load from %s[%u-%u]%s\n",
@@ -702,23 +701,21 @@
  static bool flatten_conditional_branches(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
  {
      struct flatten_conditional_block_ctx flatten_ctx;
-@@ -4735,6 +4793,10 @@
-     iff = hlsl_ir_if(instr);
- 
+@@ -4737,6 +4795,10 @@
      if (iff->flatten_type == HLSL_IF_FORCE_BRANCH)
-+        return false;
-+
-+    /* VS 2.0 supports static Boolean branches, despite not supporting IFC. */
-+    if (iff->flatten_type != HLSL_IF_FORCE_FLATTEN && sm1_reserved_boolean_load(ctx, iff->condition.node))
          return false;
  
-     force_flatten = iff->flatten_type == HLSL_IF_FORCE_FLATTEN
-@@ -5515,6 +5577,387 @@
-     if (!is_float)
-         ret = hlsl_block_add_cast(ctx, block, ret, instr->data_type, &instr->loc);
-     return ret;
-+}
++    /* VS 2.0 supports static Boolean branches, despite not supporting IFC. */
++    if (iff->flatten_type != HLSL_IF_FORCE_FLATTEN && sm1_reserved_boolean_load(ctx, iff->condition.node))
++        return false;
 +
+     force_flatten = iff->flatten_type == HLSL_IF_FORCE_FLATTEN
+             || hlsl_version_lt(ctx, 2, 1); /* Always flatten branches for SM < 2.1. */
+ 
+@@ -5517,6 +5579,387 @@
+     return ret;
+ }
+ 
 +/* Preserve the multiplication trees emitted by the game's D3DX 9.12 compiler.
 + * Only independently qualified constant exponents are strength-reduced here. */
 +static struct hlsl_ir_node *lower_legacy_pow(struct hlsl_ctx *ctx,
@@ -1098,9 +1095,11 @@
 +    list_move_before(&instr->entry, &block.instrs);
 +    hlsl_replace_node(instr, candidate);
 +    return true;
- }
- 
++}
++
  /* Lower SQRT to RSQ + RCP. */
+ static struct hlsl_ir_node *lower_sqrt(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, struct hlsl_block *block)
+ {
 @@ -6636,6 +7079,260 @@
      compute_liveness_recurse(body, 0, 0);
  }
@@ -1373,7 +1372,37 @@
      {
          instr->reg.writemask = vkd3d_write_mask_from_component_count(instr->data_type->e.numeric.dimx);
          instr->reg.allocation_size = 1;
-@@ -7495,6 +8194,7 @@
+@@ -7438,6 +8137,29 @@
+         return false;
+     loop = hlsl_ir_loop(instr);
+ 
++    if (loop->limiter)
++    {
++        struct hlsl_ir_var *var = loop->limiter;
++        struct hlsl_reg *reg = &var->regs[HLSL_REGSET_NUMERIC];
++
++        /* The loop conditional was removed, so the limiter lives in i# only,
++         * as native places it. */
++        if (!reg->allocated)
++        {
++            *reg = allocate_register(ctx, allocator, 4, 4, 0, false, false, false);
++            reg->type = VKD3DSPR_CONSTINT;
++            var->bind_count[HLSL_REGSET_NUMERIC] = 1;
++            if (!var->last_read)
++                var->last_read = 1;
++            TRACE("Allocated limiter %s to %s.\n", var->name, debug_register(*reg, var->data_type));
++        }
++        else if (reg->type != VKD3DSPR_CONSTINT)
++        {
++            hlsl_fixme(ctx, &instr->loc, "Loop limiter also read as a float constant.");
++        }
++        return false;
++    }
++
+     if (!loop->limiter)
+     {
+         ctx->d3d255intconst = allocate_register(ctx, allocator, 4, 4, 0, false, false, false);
+@@ -7495,6 +8217,7 @@
      struct register_allocator allocator = {.type = VKD3DSPR_CONST}, allocator_used = {.type = VKD3DSPR_CONST};
      struct register_allocator allocator_constint = {.type = VKD3DSPR_CONSTINT};
      struct hlsl_ir_var *var;
@@ -1381,11 +1410,10 @@
  
      sort_uniforms_by_bind_count(ctx, HLSL_REGSET_NUMERIC);
  
-@@ -7505,6 +8205,26 @@
- 
+@@ -7506,6 +8229,26 @@
          if (!var->is_uniform || reg_size == 0)
              continue;
-+
+ 
 +        if (sm1_is_reserved_boolean(ctx, var) && bind_count)
 +        {
 +            unsigned int reg_idx = var->reg_reservation.reg_index;
@@ -1405,25 +1433,26 @@
 +            reg->allocated = true;
 +            continue;
 +        }
- 
++
          if (var->reg_reservation.reg_type == 'c')
          {
-@@ -7551,6 +8271,14 @@
-             TRACE("Allocated %s to %s.\n", var->name,
-                     debug_register(var->regs[HLSL_REGSET_NUMERIC], var->data_type));
+             unsigned int reg_idx = var->reg_reservation.reg_index;
+@@ -7553,6 +8296,14 @@
          }
-+    }
-+
+     }
+ 
 +    if (boolean_reservations)
 +    {
 +        ctx->d3dboolconst = allocate_numeric_registers_for_type(ctx, &allocator,
 +                hlsl_get_vector_type(ctx, HLSL_TYPE_FLOAT, 4));
 +        record_constant(ctx, ctx->d3dboolconst.id * 4, 0.0f, &ctx->location);
 +        record_constant(ctx, ctx->d3dboolconst.id * 4 + 1, 1.0f, &ctx->location);
-     }
- 
++    }
++
      allocate_const_registers_recurse(ctx, body, &allocator);
-@@ -9386,6 +10114,9 @@
+ 
+     allocate_sincos_const_registers(ctx, body, &allocator);
+@@ -9386,6 +10137,9 @@
          progress = hlsl_run_folding_passes(ctx, body);
          progress |= hlsl_transform_ir(ctx, flatten_conditional_branches, body, NULL);
      } while (progress);
@@ -1433,7 +1462,7 @@
  }
  
  static void generate_vsir_signature_entry(struct hlsl_ctx *ctx, struct vsir_program *program,
-@@ -10559,6 +11290,24 @@
+@@ -10559,6 +11313,24 @@
              sm1_generate_vsir_instr_expr_per_component_instr_op(ctx, program, expr, VSIR_OP_RCP);
              break;
  
@@ -1458,23 +1487,22 @@
          case HLSL_OP1_REINTERPRET:
              generate_vsir_instr_expr_single_instr_op(ctx, program, expr, VSIR_OP_MOV, 0, 0, true);
              break;
-@@ -10617,6 +11366,11 @@
- 
-         case HLSL_OP2_MUL:
+@@ -10619,6 +11391,11 @@
              generate_vsir_instr_expr_single_instr_op(ctx, program, expr, VSIR_OP_MUL, 0, 0, true);
-+            break;
-+
+             break;
+ 
 +        case HLSL_OP2_POW:
 +            VKD3D_ASSERT(type->e.numeric.dimx == 1 && ctx->profile->major_version >= 2);
 +            generate_vsir_instr_expr_single_instr_op(ctx, program, expr, VSIR_OP_POW, 0, 0, true);
-             break;
- 
++            break;
++
          case HLSL_OP1_FRACT:
-@@ -10902,6 +11656,36 @@
-     struct vkd3d_shader_instruction *ins;
+             generate_vsir_instr_expr_single_instr_op(ctx, program, expr, VSIR_OP_FRC, 0, 0, true);
+             break;
+@@ -10903,6 +11680,36 @@
  
      VKD3D_ASSERT(instr->reg.allocated);
-+
+ 
 +    if (sm1_is_reserved_boolean(ctx, load->src.var))
 +    {
 +        struct vsir_src_operand *src;
@@ -1504,10 +1532,11 @@
 +        }
 +        return;
 +    }
- 
++
      if (load->src.rel_offset.node)
          sm1_generate_vsir_instr_mova(ctx, program, load->src.rel_offset.node);
-@@ -11053,23 +11837,34 @@
+ 
+@@ -11053,23 +11860,34 @@
      struct hlsl_ir_node *instr = &iff->node;
      struct vkd3d_shader_instruction *ins;
      struct vsir_src_operand *src;
@@ -1521,14 +1550,6 @@
 -    if (!(ins = generate_vsir_add_program_instruction(ctx, program, &instr->loc, VSIR_OP_IFC, 0, 2)))
 -        return;
 -    ins->flags = VKD3D_SHADER_REL_OP_NE;
--
--    src = &ins->src[0];
--    vsir_src_from_hlsl_node(src, ctx, condition, VKD3DSP_WRITEMASK_ALL);
--    src->modifiers = 0;
--
--    src = &ins->src[1];
--    vsir_src_from_hlsl_node(src, ctx, condition, VKD3DSP_WRITEMASK_ALL);
--    src->modifiers = VKD3DSPSM_NEG;
 +    if (boolean)
 +    {
 +        if (!(ins = generate_vsir_add_program_instruction(ctx, program, &instr->loc, VSIR_OP_IF, 0, 1)))
@@ -1544,11 +1565,17 @@
 +        if (!(ins = generate_vsir_add_program_instruction(ctx, program, &instr->loc, VSIR_OP_IFC, 0, 2)))
 +            return;
 +        ins->flags = VKD3D_SHADER_REL_OP_NE;
-+
+ 
+-    src = &ins->src[0];
+-    vsir_src_from_hlsl_node(src, ctx, condition, VKD3DSP_WRITEMASK_ALL);
+-    src->modifiers = 0;
 +        src = &ins->src[0];
 +        vsir_src_from_hlsl_node(src, ctx, condition, VKD3DSP_WRITEMASK_ALL);
 +        src->modifiers = 0;
-+
+ 
+-    src = &ins->src[1];
+-    vsir_src_from_hlsl_node(src, ctx, condition, VKD3DSP_WRITEMASK_ALL);
+-    src->modifiers = VKD3DSPSM_NEG;
 +        src = &ins->src[1];
 +        vsir_src_from_hlsl_node(src, ctx, condition, VKD3DSP_WRITEMASK_ALL);
 +        src->modifiers = VKD3DSPSM_NEG;
@@ -1556,21 +1583,58 @@
  
      sm1_generate_vsir_block(ctx, &iff->then_block, program);
  
-@@ -11525,7 +12320,8 @@
+@@ -11089,19 +11907,30 @@
+     struct vkd3d_shader_instruction *ins;
+     struct vsir_src_operand *src;
+ 
+-    if (loop->limiter)
+-    {
+-        hlsl_fixme(ctx, &instr->loc, "Loops with user-defined limiter int uniform.");
+-        return;
+-    }
+-
+     if (!(ins = generate_vsir_add_program_instruction(ctx, program, &instr->loc, VSIR_OP_REP, 0, 1)))
+         return;
+     src = &ins->src[0];
+     vsir_src_operand_init(src, VKD3DSPR_CONSTINT, VSIR_DATA_I32, 1);
+     src->reg.dimension = VSIR_DIMENSION_VEC4;
+     src->swizzle = VKD3D_SHADER_NO_SWIZZLE;
+-    src->reg.idx[0].offset = ctx->d3d255intconst.id;
++    if (loop->limiter)
++    {
++        const struct hlsl_reg *reg = &loop->limiter->regs[HLSL_REGSET_NUMERIC];
++
++        if (!reg->allocated || reg->type != VKD3DSPR_CONSTINT)
++        {
++            hlsl_fixme(ctx, &instr->loc, "Loop limiter without an integer register.");
++            return;
++        }
++        /* rep reads the count from .x */
++        src->reg.idx[0].offset = reg->id + loop->limiter_component / 4;
++        if (loop->limiter_component % 4)
++            src->swizzle = vkd3d_shader_create_swizzle(loop->limiter_component % 4, 0, 0, 0);
++    }
++    else
++    {
++        src->reg.idx[0].offset = ctx->d3d255intconst.id;
++    }
+ 
+     sm1_generate_vsir_block(ctx, &loop->body, program);
+ 
+@@ -11525,7 +12354,8 @@
              put_u32(buffer, 0); /* name */
              if (r == HLSL_REGSET_NUMERIC)
              {
 -                put_u32(buffer, vkd3d_make_u32(D3DXRS_FLOAT4, var->regs[r].id));
-+                put_u32(buffer, vkd3d_make_u32(var->regs[r].type == VKD3DSPR_CONSTBOOL
-+                        ? D3DXRS_BOOL : D3DXRS_FLOAT4, var->regs[r].id));
++                put_u32(buffer, vkd3d_make_u32(var->regs[r].type == VKD3DSPR_CONSTBOOL ? D3DXRS_BOOL
++                        : var->regs[r].type == VKD3DSPR_CONSTINT ? D3DXRS_INT4 : D3DXRS_FLOAT4, var->regs[r].id));
                  put_u32(buffer, var->bind_count[r]);
              }
              else
-@@ -11581,6 +12377,14 @@
-                 unsigned int comp_count = hlsl_type_component_count(var->data_type);
+@@ -11582,6 +12412,14 @@
                  unsigned int default_value_offset;
                  unsigned int k;
-+
+ 
 +                if (var->regs[r].type == VKD3DSPR_CONSTBOOL)
 +                {
 +                    default_value_offset = put_u32(buffer, !!var->default_values[0].number.u);
@@ -1578,10 +1642,30 @@
 +                    ++uniform_count;
 +                    continue;
 +                }
- 
++
                  default_value_offset = bytecode_reserve_bytes(buffer, reg_size * sizeof(uint32_t));
                  set_u32(buffer, var_offset + 4 * sizeof(uint32_t), default_value_offset - ctab_start);
-@@ -16234,6 +17038,21 @@
+ 
+@@ -15447,7 +16285,18 @@
+     }
+ 
+     if (identify_limiter)
++    {
++        struct hlsl_ir_if *limiter_if;
++
++        /* Every iteration k ended on 'k < limiter' alone: rep i# runs exactly
++         * those iterations, so the loop keeps no exit test of its own. */
++        if (loop->limiter && (limiter_if = find_loop_conditional(&loop->body)))
++        {
++            list_remove(&limiter_if->node.entry);
++            hlsl_free_instr(&limiter_if->node);
++        }
+         goto fail;
++    }
+ 
+     hlsl_block_cleanup(&loop_body);
+     copy_propagation_state_destroy(&state);
+@@ -16234,6 +17083,21 @@
      loop_unrolling_execute(ctx, body);
      hlsl_run_const_passes(ctx, body);
  
@@ -1603,11 +1687,10 @@
      remove_unreachable_code(ctx, body);
      hlsl_transform_ir(ctx, normalize_switch_cases, body, NULL);
  
-@@ -16264,6 +17083,17 @@
-     do
+@@ -16265,6 +17129,17 @@
          compute_liveness(ctx, body);
      while (hlsl_transform_ir(ctx, dce, body, NULL));
-+
+ 
 +    if (profile->major_version < 4)
 +    {
 +        do
@@ -1618,10 +1701,11 @@
 +            progress |= hlsl_run_folding_passes(ctx, body);
 +        } while (progress);
 +    }
- 
++
      hlsl_transform_ir(ctx, track_components_usage, body, NULL);
      if (hlsl_version_lt(ctx, 4, 0))
-@@ -16312,6 +17142,20 @@
+         sort_synthetic_combined_samplers_first(ctx);
+@@ -16312,6 +17187,20 @@
      replace_ir(ctx, validate_nonconstant_vector_store_derefs, body);
  
      hlsl_run_folding_passes(ctx, body);

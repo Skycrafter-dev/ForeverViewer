@@ -83,6 +83,7 @@ class CPlugBitmap;
 namespace foreverviewer {
 
 class AuthoredPreLight;
+struct LightCandidate;
 class AuthoredTSelfI;
 class AuthoredWorldPass;
 class AuthoredStdGpuPass;
@@ -684,6 +685,8 @@ private:
         vk::VertexInputState vertexInput;
         std::uint32_t specTexture = 0u;
         std::int32_t specTargetSize = 32;
+        // The frame's GbxHemiWorldToEye basis (world to the hemisphere's eye).
+        glm::mat3 worldToEye{1.0f};
         std::uint32_t normalTexture = 0u;
         // The scene's lights the vehicle hemisphere may take (by index, in
         // order), for the scene and mood they were made for.
@@ -972,7 +975,8 @@ private:
                                             const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
                                             const FrameContext &frame, std::size_t instanceIndex, const glm::mat4 &model,
                                             InstanceDynamics *dynamics, const glm::vec3 &worldCenter,
-                                            const glm::vec3 &lightReference, const glm::vec3 &localHalfExtent);
+                                            const glm::vec3 &lightReference, const glm::vec3 &localHalfExtent,
+                                            std::vector<LightCandidate> *selected = nullptr);
     bool PackedWorldSpriteSupported(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
     bool CaptureOmits(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
                       const WaterPassState &water, bool *maskReplacement) const;
@@ -1494,6 +1498,8 @@ private:
         forevervalidator::config::DecorationMoodAmbientSettings ambientSettings;
         float lightGenScaleTrans[4]{0.65f, 1.0f, 0.0f, 0.35f};
         float vehicleLightFromMapAdMapping[4]{1.0f, 1.0f, 0.0f, 0.0f};
+        // The night permutation's RGB scale and translation (its RGB range).
+        float vehicleLightFromMapRgbScaleTrans[2]{1.0f, 0.0f};
         float skyCloudsMin[3]{0.0f, 0.0f, 0.0f};
         float skyCloudsMax[3]{1.0f, 1.0f, 1.0f};
         bool vehicleRgbLightFromMap = false;
@@ -1881,6 +1887,8 @@ private:
         std::uint32_t materialEnvironmentTexture = 0u;
         std::uint32_t ambientCubeTexture = 0u;
         std::uint32_t vehicleSkinTexture = 0u;
+        // The skin in the game's (DDS_InvertY) rows, for the game's programs.
+        std::uint32_t vehicleSkinNativeTexture = 0u;
         std::vector<std::uint32_t> unitedFontTextures;
         std::uint32_t ledFontTexture = 0u;
         std::uint32_t silverMedalTexture = 0u;
@@ -2377,6 +2385,7 @@ private:
     // The ghost vehicle: its skin, flares and trajectory.
     struct GhostVehicleState {
         std::uint32_t vehicleSkinTexture = 0u;
+        std::uint32_t vehicleSkinNativeTexture = 0u;
         std::vector<VehicleFlareState> vehicleFlareStates;
         std::vector<std::array<float, 3u>> trajectoryPositions;
         std::vector<std::array<float, 4u>> trajectoryRotations;

@@ -378,6 +378,9 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
                         CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
                     std::fprintf(stderr, "world-shadow material=%s unavailable: %s\n", material.sourcePath.c_str(),
                             shadowDiagnostic.c_str());
+            } else if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr) {
+                std::fprintf(stderr, "world-shadow material=%s none: fid=%d canShadow=%d\n", material.sourcePath.c_str(),
+                        shader.fid != nullptr, shader.ParamId_CanShadow() ? 1 : 0);
             }
         } catch (const std::exception &failure) {
             if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
@@ -1966,7 +1969,8 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
             materials.nativeCloudUvMaterials[instance.materialIndex] = true;
         }
         const auto &instanceMaterial = scene_->materials[instance.materialIndex];
-        if (!mesh.sprite && !instance.dynamicVehicle && !instance.dynamicCloud &&
+        // (Vehicles too: their programs project the clouds from the visual.)
+        if (!mesh.sprite && !instance.dynamicCloud &&
             ((NativeMaterialUsesVisualProjection(instanceMaterial, upload.systemDisplay.shaderQuality) &&
               std::any_of(instanceMaterial.bitmaps.begin(), instanceMaterial.bitmaps.end(),
                       [](const auto &bitmap) { return NativeCloudUvSampler(bitmap, "Clouds"); })) ||
@@ -2085,6 +2089,16 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
     vdep_.gutterPassCount = 0u;
     vdep_.visibleFilters = {824u, 0u, 824u, 0u};
     mood_.hasNativeSkyMaterial = false;
+    // A skin for the game's programs: block-compressed rows as the game
+    // reads them (none when the format has no such rows).
+    const auto UploadNativeRowsSkin = [&](const std::vector<unsigned char> &bytes, std::uint32_t *texture) {
+        bool nativeRows = false;
+        if (UploadDdsBytes(*gpu_, bytes, true, texture, options_.textureMipSkipCount, false, false, true, nullptr,
+                           &nativeRows) && !nativeRows) {
+            gpu_->DestroyTexture(*texture);
+            *texture = 0u;
+        }
+    };
     if (!upload.vehicleSkinPath.empty()) {
         const assets::GameFile skinArchive =
                 ResolveUserContent(upload.files, upload.vehicleSkinPath);
@@ -2093,6 +2107,7 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
             ExtractZipFile(skinArchive, "Diffuse.dds", &diffuse) &&
             UploadDdsBytes(*gpu_, diffuse, true, &sceneTextures_.vehicleSkinTexture,
                            options_.textureMipSkipCount)) {
+            UploadNativeRowsSkin(diffuse, &sceneTextures_.vehicleSkinNativeTexture);
             if (RenderDiagnostics::Get().diagnostics) {
                 std::fprintf(stderr, "vehicle skin uploaded: %s\n",
                              skinArchive.c_str());
@@ -2111,6 +2126,7 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
             UploadDdsBytes(*gpu_, 
                     diffuse, true, &ghost_.vehicleSkinTexture,
                     options_.textureMipSkipCount)) {
+            UploadNativeRowsSkin(diffuse, &ghost_.vehicleSkinNativeTexture);
             if (RenderDiagnostics::Get().diagnostics) {
                 std::fprintf(stderr, "replay ghost skin uploaded: %s\n",
                              skinArchive.c_str());

@@ -489,6 +489,53 @@ bool NativeWorldShaderConstants::Evaluate(std::uint32_t definition, std::uint32_
     return true;
 }
 
+// The corpus light set's constants: the integer loader (009b87c4) writes
+// (min(count, N), 0, 1, 0) for LightNBallCount (83-85) and LightNSpotCount
+// (95-97); GPU_LoadCstFloats 0x56-0x5e and 0x62-0x6d write the N slots of
+// the balls (fade, rgb + 1/r^2, position, r^2) and spots (the same, then
+// direction, cos outer), positions and directions into the visual's space.
+// Only slot N - 1 is scaled by its fade (0055ef00).
+bool NativeWorldShaderConstants::LocalLights(std::uint32_t definition, NativeAuthoredWords *destination,
+        std::size_t count) const {
+    const auto words = [&](std::size_t index, const std::array<float, 4> &value) {
+        std::memcpy(&destination[index], value.data(), sizeof(NativeAuthoredWords));
+    };
+    const auto counts = [&](std::size_t lights, std::uint32_t slots) {
+        const NativeAuthoredWords value{static_cast<std::uint32_t>(std::min<std::size_t>(lights, slots)), 0u, 1u, 0u};
+        destination[0] = value;
+    };
+    if (definition <= 85u) {
+        if (count != 1u) return false;
+        counts(inputs_.balls.size(), 2u << (definition - 83u));
+        return true;
+    }
+    if (definition >= 95u && definition <= 97u) {
+        if (count != 1u) return false;
+        counts(inputs_.spots.size(), 2u << (definition - 95u));
+        return true;
+    }
+    const bool spot = definition >= 98u;
+    const std::uint32_t first = spot ? 98u : 86u;
+    const std::uint32_t group = (definition - first) / 3u;  // whole, rgb, position[, direction]
+    const std::uint32_t slots = 2u << ((definition - first) % 3u);
+    const std::uint32_t perLight = group == 0u ? (spot ? 3u : 2u) : 1u;
+    if (count != slots * perLight) return false;
+    const auto &lights = spot ? inputs_.spots : inputs_.balls;
+    std::size_t out = 0;
+    for (std::uint32_t slot = 0; slot < slots; ++slot) {
+        const NativeWorldShaderLocalLight light = slot < lights.size() ? lights[slot] : NativeWorldShaderLocalLight{};
+        auto rgb = light.rgbInverseRadius2;
+        if (slot + 1u == slots)
+            for (auto &component : rgb) component = light.fade * component;
+        const auto position = Transform(inverse_, light.position, true);
+        const auto direction = Transform(inverse_, light.direction, false);
+        if (group == 0u || group == 1u) words(out++, rgb);
+        if (group == 0u || group == 2u) words(out++, {position[0], position[1], position[2], light.positionW});
+        if (spot && (group == 0u || group == 3u)) words(out++, {direction[0], direction[1], direction[2], light.cosOuter});
+    }
+    return true;
+}
+
 bool NativeWorldShaderConstants::operator()(const NativeAuthoredValueRequest &request,
         NativeAuthoredWords *destination, std::size_t count) const {
     if (request.parameter || !request.sampler.empty() || !destination)
@@ -501,9 +548,11 @@ bool NativeWorldShaderConstants::operator()(const NativeAuthoredValueRequest &re
         definition = static_cast<std::uint32_t>(found - registry.begin());
     }
     if (definition >= registry.size() || registry[definition].name != request.name ||
-            count != registry[definition].registers || request.bank != registry[definition].bank || count > 4) return false;
+            count != registry[definition].registers || request.bank != registry[definition].bank) return false;
+    if (count > 4 && !(definition >= 83u && definition <= 109u)) return false;
     if (registry[definition].fixedRegister != UINT32_MAX)
         return inputs_.fixedState && (*inputs_.fixedState)(request, destination, count);
+    if (definition >= 83u && definition <= 109u) return LocalLights(definition, destination, count);
     if (request.bank != AuthoredConstantBank::Float) return false;
     Rows result{};
     if (!Evaluate(definition, request.usage, result)) return false;
