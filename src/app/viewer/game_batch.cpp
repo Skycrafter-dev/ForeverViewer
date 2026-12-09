@@ -286,77 +286,117 @@ void GameBatch::Add(vk::DrawState &ds, const vk::DrawState::Saved &state, bool i
 std::uint32_t *GameBatch::Append(vk::DrawState &ds, const vk::DrawState::Saved &state, bool interned,
                                  const GameBatchProgram &program, VkBuffer indices, std::uint32_t indexCount,
                                  std::uint32_t firstIndex, std::int32_t vertexOffset) {
-    if (!commands_.empty() && (program_ != &program || indices_ != indices ||
-                               (state_ != &state && !SameRun(*state_, state))))
-        Flush(ds);
-    if (commands_.empty()) {
-        program_ = &program;
-        indices_ = indices;
-        if (interned) {
-            state_ = &state;
+    const auto matches = [&](const Run &run) {
+        return run.program == &program && run.indices == indices && (run.state == &state || SameRun(*run.state, state));
+    };
+    std::size_t at = runs_;
+    if (unordered_) {
+        for (std::size_t index = 0; index < runs_; ++index)
+            if (matches(runList_[index])) at = index;
+    } else if (runs_ != 0u) {
+        if (matches(runList_[0])) {
+            at = 0u;
         } else {
-            owned_ = state;
-            state_ = &owned_;
+            static const bool trace = std::getenv("FOREVERVIEWER_TRACE_GAME_BATCH") != nullptr;
+            if (trace) {
+                static std::atomic<std::uint64_t> why[3]{}, total{0};
+                const Run &run = runList_[0];
+                ++why[run.program != &program ? 0 : run.indices != indices ? 1 : 2];
+                if (++total % 20000u == 0u)
+                    std::fprintf(stderr, "game-batch breaks: program %llu indices %llu state %llu\n",
+                                 static_cast<unsigned long long>(why[0].exchange(0)),
+                                 static_cast<unsigned long long>(why[1].exchange(0)),
+                                 static_cast<unsigned long long>(why[2].exchange(0)));
+            }
+            Flush(ds);
+            at = 0u;
         }
     }
+    if (at == runs_) {
+        if (runList_.size() <= runs_) runList_.emplace_back();
+        Run &run = runList_[runs_++];
+        run.program = &program;
+        run.indices = indices;
+        if (interned) {
+            run.state = &state;
+        } else {
+            run.owned = state;
+            run.state = &run.owned;
+        }
+        run.slots.clear();
+        run.commands.clear();
+    }
+    Run &run = runList_[at];
+    last_ = at;
     const std::size_t words = static_cast<std::size_t>(program.SlotUnits()) * 4u;
     VkDrawIndexedIndirectCommand command{};
     command.indexCount = indexCount;
     command.instanceCount = 1u;
     command.firstIndex = firstIndex;
     command.vertexOffset = vertexOffset;
-    command.firstInstance = static_cast<std::uint32_t>(commands_.size());
-    commands_.push_back(command);
-    const std::size_t at = slots_.size();
-    slots_.resize(at + words);
-    return slots_.data() + at;
+    command.firstInstance = static_cast<std::uint32_t>(run.commands.size());
+    run.commands.push_back(command);
+    const std::size_t first = run.slots.size();
+    run.slots.resize(first + words);
+    return run.slots.data() + first;
 }
 
-void GameBatch::DropLast() {
-    if (commands_.empty()) return;
-    commands_.pop_back();
-    slots_.resize(static_cast<std::size_t>(program_->SlotUnits()) * 4u * commands_.size());
-    if (commands_.empty()) program_ = nullptr;
+void GameBatch::DropLast() { DropLastOf(last_); }
+
+void GameBatch::DropLastOf(std::size_t index) {
+    if (index >= runs_) return;
+    Run &run = runList_[index];
+    if (run.commands.empty()) return;
+    run.commands.pop_back();
+    run.slots.resize(static_cast<std::size_t>(run.program->SlotUnits()) * 4u * run.commands.size());
+    // (An emptied last run is no longer pending.)
+    if (run.commands.empty() && index + 1u == runs_) --runs_;
 }
 
 void GameBatch::Flush(vk::DrawState &ds) {
-    if (commands_.empty()) return;
+    if (runs_ == 0u) return;
+    const vk::DrawState::Saved current = ds.Save();
+    const bool batching = ds.Batching();
+    ds.Batch(false);
+    for (std::size_t index = 0; index < runs_; ++index)
+        if (!runList_[index].commands.empty()) FlushRun(ds, runList_[index]);
+    ds.Restore(current);
+    ds.Batch(batching);
+    runs_ = 0u;
+}
+
+void GameBatch::FlushRun(vk::DrawState &ds, Run &run) {
     // FOREVERVIEWER_TRACE_GAME_BATCH: draws per run, per 2000 runs.
     static const bool trace = std::getenv("FOREVERVIEWER_TRACE_GAME_BATCH") != nullptr;
     if (trace) {
         static std::atomic<std::uint64_t> runs{0}, draws{0};
-        draws += commands_.size();
+        draws += run.commands.size();
         if (++runs % 2000u == 0u)
             std::fprintf(stderr, "game-batch runs 2000, draws %llu\n", static_cast<unsigned long long>(draws.exchange(0)));
     }
-    const vk::DrawState::Saved current = ds.Save();
-    const bool batching = ds.Batching();
-    ds.Batch(false);
-    ds.Restore(*state_);
-    ds.UseProgram(program_->Program());
+    const GameBatchProgram &program = *run.program;
+    ds.Restore(*run.state);
+    ds.UseProgram(program.Program());
     vk::VertexInputState &vertices = ds.Vertices();
     vertices.Clear();
-    vertices.indexBuffer = indices_;
+    vertices.indexBuffer = run.indices;
     vertices.indexType = VK_INDEX_TYPE_UINT32;
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-    if (program_->DsySign().Valid()) {
+    if (program.DsySign().Valid()) {
         const float sign = ds.IsTopOrigin() ? 1.0f : -1.0f;
-        ds.SetFloats(program_->DsySign(), &sign, 1u, 1);
+        ds.SetFloats(program.DsySign(), &sign, 1u, 1);
     }
-    if (program_->TableBinding() >= 0)
-        ds.StorageBuffer(static_cast<std::uint32_t>(program_->TableBinding()), program_->Table(), 0u,
-                         program_->TableBytes());
-    const vk::RingSpan slots = ds.Stream(slots_.data(), slots_.size() * sizeof(std::uint32_t));
-    ds.StorageBuffer(static_cast<std::uint32_t>(program_->SlotBinding()), slots.buffer, slots.offset,
-                     slots_.size() * sizeof(std::uint32_t));
-    const vk::RingSpan commands = ds.Stream(commands_.data(), commands_.size() * sizeof(VkDrawIndexedIndirectCommand));
-    ds.DrawIndexedIndirect(commands.buffer, commands.offset, static_cast<std::uint32_t>(commands_.size()),
+    if (program.TableBinding() >= 0)
+        ds.StorageBuffer(static_cast<std::uint32_t>(program.TableBinding()), program.Table(), 0u, program.TableBytes());
+    const vk::RingSpan slots = ds.Stream(run.slots.data(), run.slots.size() * sizeof(std::uint32_t));
+    ds.StorageBuffer(static_cast<std::uint32_t>(program.SlotBinding()), slots.buffer, slots.offset,
+                     run.slots.size() * sizeof(std::uint32_t));
+    const vk::RingSpan commands = ds.Stream(run.commands.data(),
+                                            run.commands.size() * sizeof(VkDrawIndexedIndirectCommand));
+    ds.DrawIndexedIndirect(commands.buffer, commands.offset, static_cast<std::uint32_t>(run.commands.size()),
                            sizeof(VkDrawIndexedIndirectCommand));
-    ds.Restore(current);
-    ds.Batch(batching);
-    commands_.clear();
-    slots_.clear();
-    program_ = nullptr;
+    run.commands.clear();
+    run.slots.clear();
 }
 
 bool GameBuiltinPerFrame(std::uint32_t definition) {
@@ -417,10 +457,14 @@ namespace {
 thread_local const vk::DrawState *batchScope = nullptr;
 }
 
-GameBatchScope::GameBatchScope(vk::DrawState &ds) : ds_(ds), previous_(batchScope) { batchScope = &ds; }
+GameBatchScope::GameBatchScope(vk::DrawState &ds, bool unordered) : ds_(ds), previous_(batchScope) {
+    batchScope = &ds;
+    GameBatch::For(ds).Unordered(unordered);
+}
 
 GameBatchScope::~GameBatchScope() {
     FlushGameBatch(ds_);
+    GameBatch::For(ds_).Unordered(false);
     batchScope = previous_;
 }
 

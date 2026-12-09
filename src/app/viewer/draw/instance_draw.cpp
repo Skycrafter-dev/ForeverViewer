@@ -2983,19 +2983,24 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
     const Mesh &mesh = geometry_.meshes[instance.meshIndex];
 
     // The draws kept from an earlier frame of this pass (see GameSlotAdd):
-    // drawn again with this frame's per-frame values. Not of a packed
-    // object's member (the list decides which member draws it) nor of a
-    // receiver the headlight reaches.
+    // drawn again with this frame's per-frame values. Not of a receiver
+    // the headlight reaches (a packed object's member: when its list chose
+    // as when they were kept, see ReplayGameSlots).
     static const bool noKept = CACHED_GETENV("FOREVERVIEWER_GAME_NO_KEPT") != nullptr;
     // (Record form: DrawState batches the draws; packets keep them.)
     const bool batchable = GameBatching() && !GameRecordForm() && GameBatchScope::Active(ds);
     GameStaticValues *kept = batchable && !noKept && instanceIndex < gameStaticValues_.size() &&
-            !(instanceIndex < packedDraws_.instanceGroup.size() && packedDraws_.instanceGroup[instanceIndex] >= 0) &&
             !(!prepass && frameHeadlight_ && frame.pass.mainSceneColor &&
               materials_.authoredWorldProjector[materialIndex][0] && HeadlightReaches(*frameHeadlight_, instance))
             ? &gameStaticValues_[instanceIndex] : nullptr;
     std::uint64_t passKey = 0u;
     const std::uint64_t generation = gpu_->ResourceGeneration();
+    // (A packed object's member: its list's choice, a kept draw of each.)
+    const std::int32_t packedGroupIndex = instanceIndex < packedDraws_.instanceGroup.size()
+            ? packedDraws_.instanceGroup[instanceIndex] : -1;
+    const bool packedWholeNow = packedGroupIndex >= 0 &&
+            packedDraws_.whole[static_cast<std::size_t>(packedGroupIndex)] == packedDraws_.list &&
+            packedDraws_.leader[static_cast<std::size_t>(packedGroupIndex)] == instanceIndex;
     if (kept != nullptr) {
         passKey = 0xcbf29ce484222325ull;
         const auto mix = [&](std::uint64_t word) { passKey = (passKey ^ word) * 0x100000001b3ull; };
@@ -3017,7 +3022,7 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
                  static_cast<std::uint64_t>(frame.pass.water.reflection), static_cast<std::uint64_t>(frame.pass.water.mirrored),
                  static_cast<std::uint64_t>(frame.pass.water.topOrigin), static_cast<std::uint64_t>(frame.fog.enabled),
                  static_cast<std::uint64_t>(frame.fog.worldEnabled), static_cast<std::uint64_t>(deferred_.maskReady),
-                 vk::PipelineDescHash{}(desc)}) {
+                 vk::PipelineDescHash{}(desc), static_cast<std::uint64_t>(packedWholeNow)}) {
             mix(word);
         }
         for (const float value : base.viewport) {
@@ -3244,6 +3249,8 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
         entry.preLightMapping = setup.preLightMapping;
         entry.cameraBitmap = std::any_of(instanceMaterial.bitmaps.begin(), instanceMaterial.bitmaps.end(),
                 [](const auto &bitmap) { return bitmap.renderClassId == TMNF_CLASS_CPlugBitmapRenderCamera; });
+        entry.packedGroup = instanceIndex < packedDraws_.instanceGroup.size() ? packedDraws_.instanceGroup[instanceIndex] : -1;
+        entry.packedWhole = recorder.pose.packedWhole;
         GameStaticValues::Lock lock(*kept);
         if (!kept->slots) kept->slots = std::make_shared<GameSlotEntries>();
         auto &entries = kept->slots->entries;
@@ -3291,6 +3298,16 @@ bool Renderer::ReplayGameSlots(const GameSlotEntry &entry, const sandbox::Physic
                                const FrameContext &frame, std::size_t instanceIndex, const glm::mat4 &model,
                                bool capture, bool verify) {
     static const bool trace = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_KEPT") != nullptr;
+    // A packed object's member: drawn again only when its list chose as when
+    // it was kept (the group whole, it the first member; else alone).
+    bool claimGroup = false;
+    if (entry.packedGroup >= 0) {
+        const auto group = static_cast<std::size_t>(entry.packedGroup);
+        if (group >= packedDraws_.whole.size()) return false;
+        const bool whole = packedDraws_.whole[group] == packedDraws_.list && packedDraws_.leader[group] == instanceIndex;
+        if (whole != entry.packedWhole) return false;
+        claimGroup = whole;
+    }
     // (Layers whose values changed since: made again.)
     for (const auto &timed : entry.timed) {
         if (!timed.pass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, nullptr) ||
@@ -3357,7 +3374,8 @@ bool Renderer::ReplayGameSlots(const GameSlotEntry &entry, const sandbox::Physic
     const auto plainShadow = inputs.shadows[0];
     const auto plainKeeper = inputs.keeperFlags;
     const auto plainTarget = inputs.renderTargetSize;
-    std::size_t appended = 0u;
+    thread_local std::vector<std::size_t> appendedRuns;
+    appendedRuns.clear();
     bool made = true;
     thread_local std::vector<std::uint32_t> verifyWords;
     for (const GameSlotAdd &add : entry.adds) {
@@ -3368,7 +3386,7 @@ bool Renderer::ReplayGameSlots(const GameSlotEntry &entry, const sandbox::Physic
         } else {
             words = batch.Append(target, *add.state, true, *add.program, add.indices, add.count, add.firstIndex,
                                  add.vertexOffset);
-            ++appended;
+            appendedRuns.push_back(batch.LastRun());
         }
         std::memcpy(words, add.words.data(), add.words.size() * sizeof(std::uint32_t));
         if (add.complete == 1u) {
@@ -3431,7 +3449,9 @@ bool Renderer::ReplayGameSlots(const GameSlotEntry &entry, const sandbox::Physic
     }
     // (Nothing draws when a value could not be made.)
     if (!made)
-        while (appended-- > 0u) batch.DropLast();
+        for (auto run = appendedRuns.rbegin(); run != appendedRuns.rend(); ++run) batch.DropLastOf(*run);
+    if (made && claimGroup && !verify)
+        packedDraws_.drawn[static_cast<std::size_t>(entry.packedGroup)].store(packedDraws_.list, std::memory_order_relaxed);
     return made;
 }
 bool Renderer::GameDynamicWords(const GameSlotEntry &entry, const sandbox::PhysicsSandboxRenderInstance &instance,
@@ -3660,7 +3680,7 @@ bool Renderer::DrawGamePrepass(const GameDrawSetup &setup, const FrameContext &f
             if (skip) return true;
         }
         if (packedGroup != nullptr)
-            if (GameSlotRecorder *recorder = GameSlotRecording(); recorder != nullptr && recorder->records)
+            if (GameSlotRecorder *recorder = GameSlotRecording(); recorder != nullptr)
                 recorder->pose.packedWhole = true;
         if (packedGroup != nullptr) {
             streams[0].offset = worldPacked_.positionOffsets[packedGroup->members.front()] * 3u * sizeof(float);
@@ -4221,7 +4241,7 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
                 if (skip) return true;  // (another member draws it)
             }
         if (packedGroup != nullptr)
-            if (GameSlotRecorder *recorder = GameSlotRecording(); recorder != nullptr && recorder->records)
+            if (GameSlotRecorder *recorder = GameSlotRecording(); recorder != nullptr)
                 recorder->pose.packedWhole = true;
         }
         if (packedGroup != nullptr) {

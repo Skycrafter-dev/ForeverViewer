@@ -559,7 +559,7 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
         std::optional<NativeWorldResources::Scope> engine;
         if (nativeWorldResources_) engine.emplace(nativeWorldResources_->Enter());
         {
-            const GameBatchScope batchScope(main);
+            const GameBatchScope batchScope(main, prepassMerges);
             for (const auto *instance : instances) {
                 beforeEach(main, *instance);
                 DrawInstance(*instance, main, frame);
@@ -646,7 +646,8 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
         std::optional<NativeWorldResources::Scope> engine;
         if (nativeWorldResources_) engine.emplace(nativeWorldResources_->Enter());
         std::size_t replayed = 0u, captured = 0u;
-        std::optional<GameBatchScope> batchScope(std::in_place, ds);
+        // (The depth pre-pass's draws give the same depths in any order.)
+        std::optional<GameBatchScope> batchScope(std::in_place, ds, prepassMerges);
         for (std::size_t draw = chunk.first; draw < chunk.last; ++draw) {
             const auto &instance = *instances[draw];
             beforeEach(ds, instance);
@@ -725,7 +726,7 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
             std::optional<NativeWorldResources::Scope> engine;
             if (nativeWorldResources_) engine.emplace(nativeWorldResources_->Enter());
             {
-                const GameBatchScope batchScope(main);
+                const GameBatchScope batchScope(main, prepassMerges);
                 for (std::size_t draw = chunk.first; draw < chunk.last; ++draw) {
                     beforeEach(main, *instances[draw]);
                     DrawInstance(*instances[draw], main, frame);

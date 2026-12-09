@@ -13,6 +13,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -97,17 +98,33 @@ public:
                           const GameBatchProgram &program, VkBuffer indices, std::uint32_t indexCount,
                           std::uint32_t firstIndex, std::int32_t vertexOffset);
     void DropLast();
-    // Draws the pending run, if any.
+    // The run the last append went to, and DropLast of that run's last draw.
+    std::size_t LastRun() const { return last_; }
+    void DropLastOf(std::size_t run);
+    // Draws the pending runs, if any (in the order they began).
     void Flush(vk::DrawState &ds);
-    bool Empty() const { return commands_.empty(); }
+    bool Empty() const { return runs_ == 0u; }
+    // Unordered: draws of any pending run's program, indices and state join
+    // it (the order of draws of different runs is not kept: for passes
+    // whose result does not depend on it); else only the last run is
+    // pending and another draws it first.
+    void Unordered(bool on) { unordered_ = on; }
 
 private:
-    const GameBatchProgram *program_ = nullptr;
-    VkBuffer indices_ = VK_NULL_HANDLE;
-    const vk::DrawState::Saved *state_ = nullptr;
-    vk::DrawState::Saved owned_{};
-    std::vector<std::uint32_t> slots_;
-    std::vector<VkDrawIndexedIndirectCommand> commands_;
+    struct Run {
+        const GameBatchProgram *program = nullptr;
+        VkBuffer indices = VK_NULL_HANDLE;
+        const vk::DrawState::Saved *state = nullptr;
+        vk::DrawState::Saved owned{};
+        std::vector<std::uint32_t> slots;
+        std::vector<VkDrawIndexedIndirectCommand> commands;
+    };
+    void FlushRun(vk::DrawState &ds, Run &run);
+    // Pending runs: the first runs_ of runList_ (kept for their vectors;
+    // a deque: a run's state may point at its own copy).
+    std::deque<Run> runList_;
+    std::size_t runs_ = 0u, last_ = 0u;
+    bool unordered_ = false;
 };
 
 // Built-ins that follow the camera or the time (and read no light, layer
@@ -214,7 +231,9 @@ void FlushGameBatch(vk::DrawState &ds);
 // the batch at its end. Elsewhere every draw goes alone.
 class GameBatchScope {
 public:
-    explicit GameBatchScope(vk::DrawState &ds);
+    // `unordered`: its batch keeps runs of any program (see
+    // GameBatch::Unordered).
+    explicit GameBatchScope(vk::DrawState &ds, bool unordered = false);
     ~GameBatchScope();
     GameBatchScope(const GameBatchScope &) = delete;
     GameBatchScope &operator=(const GameBatchScope &) = delete;
