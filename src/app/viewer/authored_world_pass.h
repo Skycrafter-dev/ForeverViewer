@@ -48,6 +48,8 @@ public:
         VkBuffer indices = VK_NULL_HANDLE;
         std::uint32_t count = 0;
         std::size_t indexByteOffset = 0;
+        // Added to each index (an animated mesh's current frame).
+        std::int32_t vertexOffset = 0;
         AuthoredShaderAlphaTest alphaTest;
     };
     bool DrawElements(const Draw &draw, std::string *error);
@@ -86,6 +88,17 @@ private:
     std::array<std::shared_ptr<const AuthoredShaderGpu::Program>, 2> publications_;
     CMwNodRef<CFuncShader> function_;
     std::unique_ptr<CFuncShader::CCache> functionCache_;
+    // The current draw's inputs with this pass's layers and material, and
+    // their constant producer: built at its first request (DrawElements
+    // starts a new draw).
+    struct DrawConstants {
+        std::uint64_t draw = 0;
+        bool valid = false;
+        NativeWorldShaderInputs inputs;
+        std::optional<NativeWorldShaderConstants> producer;
+    };
+    mutable std::uint64_t drawSerial_ = 0;
+    mutable std::unique_ptr<DrawConstants> drawConstants_;
 };
 
 } // namespace foreverviewer

@@ -1405,7 +1405,9 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     }
     // The game's programs draw vehicles in their visual space too.
     const bool authoredVehicle = instance.dynamicVehicle &&
-            GamePrograms();
+            GamePrograms() && !GameProgramsExclude("vehicles") &&
+            !(instance.dynamicVehicleIndex == 1u && GameProgramsExclude("ghost")) &&
+            !(instance.dynamicVehicleIndex == 0u && GameProgramsExclude("player"));
     const int visualCoordinates = NativeVisualProjectionCoordinates(
             programmable, sourceMesh.sprite, instance.dynamicVehicle && !authoredVehicle,
             instanceIndex < worldPacked_.instances.size() && worldPacked_.instances[instanceIndex],
@@ -1461,7 +1463,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     // GPU (see uSpriteExpand); the others' corners are made here.
     // The game's programs read the corners the CPU expands (as the game's
     // CPlugVisualSprite stream).
-    const bool authoredSprite = preparedSprite && GamePrograms();
+    const bool authoredSprite = preparedSprite && GamePrograms() && !GameProgramsExclude("sprites");
     const bool spriteExpand = preparedSprite && mesh.spriteShared && !packedLowQualitySprite && !authoredSprite;
     setUniform1i(worldProgram_.spriteExpandSlot, spriteExpand);
     // A prepared sprite's corners (and colors) for this draw.
@@ -2647,6 +2649,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         draw.streamCount = streams.size();
         draw.indices = gpu_->Handle(mesh.indexBuffer);
         draw.count = mesh.indexCount;
+        draw.vertexOffset = MeshDrawFrame(mesh, instance.materialIndex, true, frame.times.subVisualTimeSeconds).first;
         const auto reference = static_cast<std::uint32_t>(std::lround(alphaTest.reference * 255.0f));
         draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
             NativeWorldShaderInputs inputs = nativeDrawInputs();
@@ -2785,7 +2788,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     if (!authoredDrawn && retained && colorPassCamera && nativeRaster && retainedPrelightReady && retainedShadowReady &&
             (nativeDiffuseIndex >= 0 || !retainedLayers.empty()) && !debugInstance && !frame.pass.water.fogPass && !headlightPassActive_ && !deferred_.prepassActive &&
             (!sourceMesh.sprite || authoredSprite) && (!instance.dynamicVehicle || authoredVehicle) &&
-            (!instance.dynamicCloud || authoredSprite)) {
+            (!instance.dynamicCloud || authoredSprite) && !GameProgramsExclude("world")) {
         const VkBuffer vertices = gpu_->Handle(mesh.vertexBuffer);
         std::array<AuthoredVertexStream, 6> streams{{
             {EPlugVDcl_Position, EPlugVDclType_Float3, vertices, sizeof(GpuVertex), offsetof(GpuVertex, position)},
@@ -2836,7 +2839,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             allStreams[streamCount++] = {EPlugVDcl_TangentV, EPlugVDclType_Float3,
                                          gpu_->Handle(worldPacked_.binormalBuffer), 3 * sizeof(float), offset};
         }
-        if (visualCoordinates == 1) {
+        if (visualCoordinates == 1 && !(instance.dynamicVehicle && GameProgramsExclude("carstreams"))) {
             allStreams[streamCount++] = {EPlugVDcl_TangentU, EPlugVDclType_Float3, vertices, sizeof(GpuVertex),
                                          offsetof(GpuVertex, tangent)};
             allStreams[streamCount++] = {EPlugVDcl_TangentV, EPlugVDclType_Float3, vertices, sizeof(GpuVertex),
@@ -2864,12 +2867,21 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 !ownShadowMaterial && instanceReceivesShadows && deferred_.maskReady &&
                 deferred_.shadowTextures[0] != 0u;
         // The receivers on a map of their own (the shader's keeper keeps no
-        // shared mask, and every receiver in a capture): the base cascade.
+        // shared mask, every receiver in a capture, and every receiver on a
+        // mood without the image-space mask, lit by a light-map pack): the
+        // base cascade.
         const bool ownReceiver = genericBindings && ownShadowVariant && instanceReceivesShadows &&
-                (ownShadowMaterial || !frame.pass.mainSceneColor) && shadow_.depthTextures[0] != 0u;
+                (ownShadowMaterial || !frame.pass.mainSceneColor || !deferred_.maskReady) &&
+                shadow_.depthTextures[0] != 0u;
         const std::shared_ptr<AuthoredWorldPass> &activePass = receiverVariant ? shadowVariant
                 : ownReceiver ? ownShadowVariant : retained;
         NativeWorldShaderInputs inputs = genericBindings ? nativeDrawInputs() : NativeWorldShaderInputs{};
+        // An animated mesh (the flags' sub-visuals): its current frame's
+        // vertices, tweened toward the next (POSITION1) by constant 136.
+        const auto [frameVertex, frameWeight] = MeshDrawFrame(mesh, instance.materialIndex, true,
+                                                              frame.times.subVisualTimeSeconds);
+        if (frameVertex != 0 || frameWeight != 0.0f)
+            inputs.subVisualWeight = static_cast<std::uint8_t>(std::lround(std::clamp(frameWeight, 0.0f, 1.0f) * 255.0f));
         NativeWorldFixedState fixedState;
         if (genericBindings) {
             SetFixedState(fixedState);
@@ -2973,9 +2985,17 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             default: return false;
             }
         };
+        if (instance.dynamicVehicle && CACHED_GETENV("FOREVERVIEWER_TRACE_VEHICLE_STREAMS") != nullptr) {
+            std::uint32_t maxIndex = 0u;
+            for (const auto index : sourceMesh.indices) maxIndex = std::max(maxIndex, index);
+            std::fprintf(stderr, "vehicle-streams vehicle=%u material=%u coords=%d streams=%zu vertices=%zu indices=%zu/%u max=%u prelit=%d\n",
+                    instance.dynamicVehicleIndex, instance.materialIndex, visualCoordinates, streamCount,
+                    sourceMesh.vertices.size(), sourceMesh.indices.size(), mesh.indexCount, maxIndex, retainedPrelit ? 1 : 0);
+        }
         AuthoredWorldPass::Draw draw;
         draw.streams = allStreams.data(); draw.streamCount = streamCount;
         draw.indices = gpu_->Handle(mesh.indexBuffer); draw.count = mesh.indexCount;
+        if (spritePositions.buffer == VK_NULL_HANDLE) draw.vertexOffset = frameVertex;
         // Sprites drawn in the order their sort put them (back to front).
         if (authoredSprite && ds.Vertices().indexBuffer != VK_NULL_HANDLE &&
                 ds.Vertices().indexType == VK_INDEX_TYPE_UINT32) {
@@ -3072,9 +3092,13 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                                     0u, deferred_.shadowTextures[0], gpu_->Sampling(deferred_.shadowTextures[0])})
                             : std::nullopt;
                 }
+                if (instance.dynamicVehicle && CACHED_GETENV("FOREVERVIEWER_TRACE_VEHICLE_STREAMS") != nullptr)
+                    std::fprintf(stderr, "vehicle-sampler %s dimension=%u\n", sampler.name.c_str(), sampler.dimension);
                 if (instance.dynamicVehicle) {
                     // The car's render targets (TexRender_Hemisphere,
                     // TexRender_LightFromMap) and the player's skin.
+                    if (GameProgramsExclude("cartex"))
+                        return AuthoredShaderTextureBinding{0u, WaterReflectionStandIn(0xff000000u), std::nullopt};
                     if (sampler.name == "HemiSpec")
                         return hemi_.specTexture != 0u ? std::optional<AuthoredShaderTextureBinding>(
                                 AuthoredShaderTextureBinding{0u, hemi_.specTexture, std::nullopt}) : std::nullopt;
@@ -3131,11 +3155,19 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                                         : std::nullopt;
                 }
                 auto &shader = activePass->Shader();
+                static const bool traceSamplers = std::getenv("FOREVERVIEWER_TRACE_SAMPLERS") != nullptr;
                 for (u32 layer = 0; layer < retainedLayers.size(); ++layer) {
                     if (shader.GetBitmapAdrToRenderFromId(layer) != &address) continue;
+                    if (traceSamplers) {
+                        const auto *bitmap = address.Bitmap();
+                        std::fprintf(stderr, "sampler-layer %s layer=%u texture=%u bitmap=%s\n", sampler.name.c_str(), layer,
+                                retainedLayers[layer].texture,
+                                bitmap && bitmap->Image() ? "image" : bitmap ? "no-image" : "none");
+                    }
                     if (retainedLayers[layer].texture == 0u) return {};
                     return AuthoredShaderTextureBinding{0u, retainedLayers[layer].texture, retainedLayers[layer].sampler};
                 }
+                if (traceSamplers) std::fprintf(stderr, "sampler-unbound %s\n", sampler.name.c_str());
                 return {};
             }
             if (sampler.dimension != 1u) return {};
@@ -3231,7 +3263,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
     // The refraction's water fog through FogRender's standard shaders.
     if (frame.pass.water.fogPass && visualCoordinates != 0 && nativeWorldResources_ &&
-            GamePrograms() && frame.pass.water.fogTexture != 0u) {
+            GamePrograms() && !GameProgramsExclude("fog") && frame.pass.water.fogTexture != 0u) {
         if (!water_.fogPassesTried) {
             water_.fogPassesTried = true;
             for (std::uint32_t index = 0; index < water_.fogPasses.size(); ++index) {
@@ -3267,6 +3299,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             draw.streamCount = streams.size();
             draw.indices = gpu_->Handle(mesh.indexBuffer);
             draw.count = mesh.indexCount;
+            draw.vertexOffset = MeshDrawFrame(mesh, instance.materialIndex, true, frame.times.subVisualTimeSeconds).first;
             draw.alphaTest.clipPlane = authoredClipPlane();
             draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
                 if (request.definition >= 40u && request.definition <= 42u && count == 1u) {

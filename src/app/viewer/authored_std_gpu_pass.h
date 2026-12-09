@@ -36,6 +36,8 @@ public:
         VkBuffer indices = VK_NULL_HANDLE;
         std::uint32_t count = 0;
         std::size_t indexByteOffset = 0;
+        // Added to each index (an animated mesh's current frame).
+        std::int32_t vertexOffset = 0;
         // Constants by registry definition (both stages) and the pixel samplers.
         NativeAuthoredValueProvider value;
         std::function<std::optional<AuthoredShaderTextureBinding>(const NativeAuthoredSampler &)> texture;

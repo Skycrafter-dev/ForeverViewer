@@ -59,6 +59,7 @@ public:
     const PlugShaderFixedPixel &Stages() const { return stages_; }
     const std::vector<Sampler> &Samplers() const { return samplers_; }
     const std::string &VertexText() const { return vertexText_; }
+    CPlugShader *Shader() const { return shader_.Get(); }
     const std::string &PixelText() const { return pixelText_; }
 private:
     AuthoredFixedPass() = default;

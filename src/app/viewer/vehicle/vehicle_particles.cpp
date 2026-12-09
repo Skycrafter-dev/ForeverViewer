@@ -1,3 +1,4 @@
+#include "app/viewer/game_programs.h"
 #include "app/viewer/draw/glsl_program.h"
 #include "app/viewer/draw/material_helpers.h"
 #include "app/viewer/native_main_raster.h"
@@ -29,6 +30,7 @@
 #include "vehicle_particle_vert.h"
 
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
+#include "app/viewer/authored_fixed_pass.h"
 #include "app/viewer/authored_world_pass.h"
 #endif
 #include "app/viewer/vehicle/particle_helpers.h"
@@ -499,6 +501,67 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
                     drawn = authored->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, &diagnostic) && authored->DrawElements(draw, &diagnostic);
                     if (!drawn) std::fprintf(stderr, "particle authored draw material=%zu pass=%zu: %s\n", materialIndex, passIndex, diagnostic.c_str());
                 }
+            }
+            // A fixed-function material through its generated programs.
+            if (!drawn && material && material->shaderPasses.empty() && !GameProgramsExclude("particles") &&
+                    materialIndex < materials_.particleFixedPasses.size() && materials_.particleFixedPasses[materialIndex]) {
+                auto owner = nativeWorldResources_->Enter();
+                auto &fixedPass = *materials_.particleFixedPasses[materialIndex];
+                std::vector<std::uint32_t> indices(vertices.size());
+                std::iota(indices.begin(), indices.end(), 0u);
+                const vk::RingSpan indexSpan = ds.Stream(indices.data(), indices.size() * sizeof(std::uint32_t));
+                const std::array<AuthoredVertexStream, 5> streams{{
+                    {EPlugVDcl_Position,EPlugVDclType_Float3,particleVertices.buffer,sizeof(VehicleParticleVertex),particleVertices.offset+offsetof(VehicleParticleVertex,position)},
+                    {EPlugVDcl_Color0,EPlugVDclType_Float4,particleVertices.buffer,sizeof(VehicleParticleVertex),particleVertices.offset+offsetof(VehicleParticleVertex,color)},
+                    {EPlugVDcl_TexCoord0,EPlugVDclType_Float2,particleVertices.buffer,sizeof(VehicleParticleVertex),particleVertices.offset+offsetof(VehicleParticleVertex,uv)},
+                    {EPlugVDcl_Normal,EPlugVDclType_Float3,particleVertices.buffer,sizeof(VehicleParticleVertex),particleVertices.offset+offsetof(VehicleParticleVertex,normal)},
+                    {EPlugVDcl_TexCoord1,EPlugVDclType_Float3,particleVertices.buffer,sizeof(VehicleParticleVertex),particleVertices.offset+offsetof(VehicleParticleVertex,tangent)}}};
+                AuthoredFixedPass::Draw draw;
+                draw.inputs = &inputs;
+                draw.streams = streams.data(); draw.streamCount = streams.size();
+                draw.indices = indexSpan.buffer; draw.count = static_cast<std::uint32_t>(indices.size());
+                draw.indexByteOffset = indexSpan.offset;
+                draw.alphaTest = {passState.alphaTestEnabled
+                        ? static_cast<std::uint32_t>(passState.alpha.compare + 2) : 8u,
+                        static_cast<std::uint32_t>(std::lround(passState.alpha.reference * 255.0f)), 0u};
+                draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
+                    if (request.definition != 0u || count != 4u) return false;
+                    auto projection = glm::make_mat4(viewProjectionData);
+                    std::array<std::array<float, 4>, 4> rows;
+                    for (std::size_t r = 0; r < 4; ++r) for (std::size_t c = 0; c < 4; ++c)
+                        rows[r][c] = r == 2 ? 0.5f * (projection[c][2] + projection[c][3]) : projection[c][r];
+                    std::memcpy(words, rows.data(), sizeof rows);
+                    return true;
+                };
+                // A layer's bitmap: the material's bitmap the layer applies.
+                const auto bindingOf = [&](std::uint32_t layer) -> const ParticleBitmapBinding * {
+                    for (std::size_t i = 0; i < material->bitmaps.size(); ++i)
+                        if (material->bitmaps[i].shaderTextureApplyIndex == layer &&
+                                materials_.particleBitmapBindings[materialIndex][i].texture >= 0)
+                            return &materials_.particleBitmapBindings[materialIndex][i];
+                    return nullptr;
+                };
+                draw.texture = [&](const NativeAuthoredSampler &, std::uint32_t layer, CPlugBitmapAddress &)
+                        -> std::optional<AuthoredShaderTextureBinding> {
+                    const auto *binding = bindingOf(layer);
+                    if (!binding) return {};
+                    return AuthoredShaderTextureBinding{0u, textures_[static_cast<std::size_t>(binding->texture)].name,
+                                                        binding->sampler};
+                };
+                draw.flippedRows = [&](std::uint32_t layer) {
+                    for (std::size_t i = 0; i < material->bitmaps.size(); ++i) {
+                        const auto &binding = materials_.particleBitmapBindings[materialIndex][i];
+                        if (material->bitmaps[i].shaderTextureApplyIndex != layer || binding.texture < 0) continue;
+                        return NativeBitmapIsDds(material->bitmaps[i]) &&
+                                !textures_[static_cast<std::size_t>(binding.texture)].nativeDxtRows;
+                    }
+                    return false;
+                };
+                std::string diagnostic;
+                NativeMainRasterScope raster(ds, true, particleViewport[2], particleViewport[3]);
+                drawn = fixedPass.UpdateUvFunctions(shaderFunctionAdapterTimeMs_, &diagnostic) &&
+                        fixedPass.DrawElements(draw, &diagnostic);
+                if (!drawn) std::fprintf(stderr, "particle fixed draw material=%zu: %s\n", materialIndex, diagnostic.c_str());
             }
 #endif
             if (!drawn && (!material || material->shaderPasses.empty())) {

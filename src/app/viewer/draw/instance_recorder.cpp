@@ -309,7 +309,8 @@ static const bool vehicleDrawsOnFrameThread =
         return false;
     const std::uint8_t needs = instance.materialIndex < materials_.drawsOnFrameThread.size()
             ? materials_.drawsOnFrameThread[instance.materialIndex] : 0u;
-    return (instance.dynamicVehicle ? needs & 1u : needs) != 0u;
+    // Vehicles take the authored passes only with the game's programs.
+    return (instance.dynamicVehicle && !authoredWorld ? needs & 1u : needs) != 0u;
 }
 
 // Per window key met this frame, how many windows had it (few keys: a list,

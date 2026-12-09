@@ -415,6 +415,18 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
                 std::fprintf(stderr, "world-shadow material=%s failed: %s\n", material.sourcePath.c_str(), failure.what());
         }
     }
+    // FOREVERVIEWER_TRACE_PASS_DEFINES (diagnostic): the pass's sampler skips per stage.
+    if (CACHED_GETENV("FOREVERVIEWER_TRACE_PASS_DEFINES") != nullptr && pass->Pass()) {
+        for (unsigned stage = 0; stage < 2u; ++stage) {
+            const auto *gpu = dynamic_cast<const AuthoredShaderGpu *>(pass->Pass()->FileGpu(stage));
+            if (!gpu || !gpu->CompiledProgram()) continue;
+            std::string defines;
+            for (const auto &[name, value] : gpu->CompiledProgram()->stage.Macros())
+                defines += " " + name + "=" + value;
+            std::fprintf(stderr, "pass-defines material=%s stage=%u%s\n", material.sourcePath.c_str(), stage,
+                         defines.c_str());
+        }
+    }
     materials_.authoredWorld[materialIndex] = std::move(pass);
     materials_.authoredWorldLayers[materialIndex] = std::move(layers);
 }
@@ -1932,6 +1944,7 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
     materials_.authoredWorldOwnShadowPass.assign(scene_->materials.size(), nullptr);
     materials_.authoredWorldOwnShadow.assign(scene_->materials.size(), false);
     materials_.particleAuthoredPasses.assign(scene_->materials.size(), {});
+    materials_.particleFixedPasses.assign(scene_->materials.size(), nullptr);
     materials_.particleBitmapBindings.assign(scene_->materials.size(), {});
     options_.particleViewportShadowQuality = upload.systemDisplay.shadowQuality;
     materials_.nativeShaders.assign(scene_->materials.size(), nullptr);
@@ -2392,6 +2405,18 @@ bool Renderer::PrepareVehicleParticleMaterial(MaterialUpload &materials, std::si
                 materials_.particleAuthoredPasses[materialIndex].push_back(std::move(authored));
                 if (!diagnostic.empty()) std::fprintf(stderr,
                         "particle authored pass %zu/%zu: %s\n", materialIndex, pass, diagnostic.c_str());
+            }
+        }
+        // A fixed-function particle material: the vertex program the engine
+        // generates for it and its recorded pixel stages.
+        if (material.shaderPasses.empty() && GamePrograms()) {
+            auto fixed = RetainedMaterial(materials, material, false, true);
+            if (fixed && nativeWorldResources_) {
+                std::string diagnostic;
+                materials_.particleFixedPasses[materialIndex] = AuthoredFixedPass::Create(*gpu_,
+                        *nativeWorldResources_, std::move(fixed), &materials.fixedPrograms, &diagnostic);
+                if (!materials_.particleFixedPasses[materialIndex])
+                    std::fprintf(stderr, "particle fixed pass %zu: %s\n", materialIndex, diagnostic.c_str());
             }
         }
 #endif

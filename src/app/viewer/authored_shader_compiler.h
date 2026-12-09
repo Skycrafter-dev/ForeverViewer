@@ -104,6 +104,10 @@ public:
     const PlugGpuCompileMacros &Macros() const;
     // Full D3D token. HLSL resources publish its low word; Psh retains its parsed source version.
     std::uint32_t BytecodeVersion() const;
+    // The instruction tally the game's disassembler (FUN_009bf5a0) makes of
+    // a program, which orders the shader keepers (from this compiler's
+    // bytecode: a native compiler's may differ).
+    std::uint32_t InstructionSlots() const;
 private:
     struct State;
     explicit CompiledAuthoredShaderStage(std::shared_ptr<const State> state);

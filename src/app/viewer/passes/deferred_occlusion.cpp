@@ -106,7 +106,7 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
     // The game's pre-pass programs, made once: GeomToDepth (vertex 3, pixel
     // GeomToDepth[_Alpha01]) and GeomToFaceNormalInC (vertex 7, pixel
     // GeomToFaceNormalInC[_Alpha01]), as 0099aa80 pairs them.
-    if (!deferred_.stdGpuTried && nativeWorldResources_ && GamePrograms()) {
+    if (!deferred_.stdGpuTried && nativeWorldResources_ && GamePrograms() && !GameProgramsExclude("prepass")) {
         deferred_.stdGpuTried = true;
         namespace P = NativeStdGpuPixel;
         namespace V = NativeStdGpuVertex;

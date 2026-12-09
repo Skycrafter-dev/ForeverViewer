@@ -85,7 +85,26 @@ void main() {
         uv = (vec2(float(tile % spriteAtlasGrid.x),
                 float(tile / spriteAtlasGrid.x)) + uv) / vec2(spriteAtlasGrid);
     }
+#ifdef FV_GAME_PROGRAM
+    // The game's caster program (see NativeGameCasterVertexGlsl): the
+    // vertex as its stream holds it, GbxVisualPrCamera as its constants
+    // hold it (register i the matrix's column i, our row i).
+    mat4 visualPrCamera = (spritePrepared || retainedProjection) ? model : uLightViewProjection * model;
+    for (int i = 0; i < 4; ++i)
+        FV_GAME_CONSTANTS[FV_GAME_PR_REGISTER + i] = vec4(visualPrCamera[0][i], visualPrCamera[1][i],
+                visualPrCamera[2][i], visualPrCamera[3][i]);
+    FV_GAME_POSITION = vec4(position, 1.0);
+#ifdef FV_GAME_TEXCOORD
+    FV_GAME_TEXCOORD = vec4(uv, 0.0, 1.0);
+#endif
+    fvGameMain();
+#ifdef FV_GAME_TEXCOORD_OUT
+    uv = FV_GAME_TEXCOORD_OUT.xy;
+#endif
+    vUv = nativeDxtRows ? uv : vec2(uv.x, 1.0 - uv.y);
+#else
     vUv = nativeDxtRows ? uv : vec2(uv.x, 1.0 - uv.y);
     gl_Position = (spritePrepared || retainedProjection) ? model * vec4(position, 1.0) :
             uLightViewProjection * model * vec4(position, 1.0);
+#endif
 }

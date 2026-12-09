@@ -1,3 +1,9 @@
+#include "app/viewer/game_programs.h"
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+#include "app/viewer/authored_fixed_pass.h"
+#include "app/viewer/authored_shader_gpu.h"
+#include "app/viewer/authored_world_pass.h"
+#endif
 #include "app/viewer/draw/material_helpers.h"
 #include "app/viewer/frame/frame_context.h"
 #include "app/viewer/frame/instance_poses.h"
@@ -8,6 +14,8 @@
 #include "app/viewer/world_light_binding.h"
 
 #include <algorithm>
+#include <array>
+#include <unordered_map>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -231,6 +239,33 @@ void Renderer::ClassifyFrameInstances(const FrameContext &frame) {
     // block's draws keep their relative order, so its coplanar parts still
     // resolve as natively; between blocks only exact depth ties can change,
     // a few pixels per frame. The order is kept while the opaque list is.
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    // With the game's programs, the shader keepers' order (qsort with
+    // 009564c0: the shader's signed 7-bit priority, word +0x1c bits 19-25;
+    // the pixel programs' average instruction tally; the first layer's
+    // bitmap, by allocation, here by first load), each keeper's draws in
+    // their insertion order.
+    if (classifyAll && GamePrograms() && CACHED_GETENV("FOREVERVIEWER_NATIVE_DRAW_ORDER") == nullptr) {
+        if (lists_.classifiedLists.worldOpaque == lists_.opaqueOrderInput) {
+            classifiedOpaque = lists_.opaqueOrderOutput;
+        } else {
+            lists_.opaqueOrderInput = lists_.classifiedLists.worldOpaque;
+            const auto keys = KeeperOrderKeys();
+            std::vector<std::pair<std::array<std::int64_t, 4>, std::uint32_t>> order;
+            order.reserve(lists_.opaqueOrderInput.size());
+            for (std::size_t position = 0u; position < lists_.opaqueOrderInput.size(); ++position) {
+                const auto material = lists_.opaqueOrderInput[position]->materialIndex;
+                order.emplace_back(material < keys.size() ? keys[material]
+                                                          : std::array<std::int64_t, 4>{0, 0, INT64_MAX, material},
+                                   static_cast<std::uint32_t>(position));
+            }
+            std::sort(order.begin(), order.end());
+            lists_.opaqueOrderOutput.clear();
+            for (const auto &entry : order) lists_.opaqueOrderOutput.push_back(lists_.opaqueOrderInput[entry.second]);
+            classifiedOpaque = lists_.opaqueOrderOutput;
+        }
+    } else
+#endif
     if (classifyAll && CACHED_GETENV("FOREVERVIEWER_NATIVE_DRAW_ORDER") == nullptr) {
         if (lists_.classifiedLists.worldOpaque == lists_.opaqueOrderInput) {
             classifiedOpaque = lists_.opaqueOrderOutput;
@@ -274,6 +309,43 @@ void Renderer::ClassifyFrameInstances(const FrameContext &frame) {
         lists_.classifiedKey = classifyKey;
     }
 }
+
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+// Per material, its shader keeper's sort key: priority, pixel instruction
+// tally, first bitmap's load order, then the keeper itself (its draws stay
+// together). Materials the game's programs do not draw come last.
+std::vector<std::array<std::int64_t, 4>> Renderer::KeeperOrderKeys() const {
+    std::vector<std::array<std::int64_t, 4>> keys(scene_->materials.size(),
+            std::array<std::int64_t, 4>{0, 0, INT64_MAX, INT64_MAX});
+    std::unordered_map<const void *, std::int64_t> bitmapOrder, keeperOrder;
+    for (std::size_t material = 0u; material < scene_->materials.size(); ++material) {
+        CPlugShader *shader = nullptr;
+        std::uint32_t tally = 0u;
+        if (material < materials_.authoredWorld.size() && materials_.authoredWorld[material]) {
+            const auto &pass = *materials_.authoredWorld[material];
+            shader = &pass.Shader();
+            if (const auto *pixel = pass.Pass() ? dynamic_cast<const AuthoredShaderGpu *>(pass.Pass()->FileGpu(1u)) : nullptr;
+                    pixel && pixel->CompiledProgram())
+                tally = pixel->CompiledProgram()->stage.InstructionSlots();
+        } else if (material < materials_.authoredFixed.size() && materials_.authoredFixed[material]) {
+            shader = materials_.authoredFixed[material]->Shader();
+        }
+        if (shader == nullptr) continue;
+        const std::int32_t word = static_cast<std::int32_t>(shader->Requirement().RenderStateWord(0u));
+        const std::int64_t priority = static_cast<std::int32_t>(static_cast<std::uint32_t>(word) << 6u) >> 25;
+        std::int64_t bitmap = 0;
+        if (shader->GetBitmapAdrToRenderCount() != 0u) {
+            if (const auto *address = shader->GetBitmapAdrToRenderFromId(0u); address && address->Bitmap())
+                bitmap = bitmapOrder.try_emplace(address->Bitmap(), static_cast<std::int64_t>(bitmapOrder.size() + 1u))
+                                 .first->second;
+        }
+        const std::int64_t keeper = keeperOrder.try_emplace(shader, static_cast<std::int64_t>(keeperOrder.size()))
+                                            .first->second;
+        keys[material] = {priority, static_cast<std::int64_t>(tally), bitmap, keeper};
+    }
+    return keys;
+}
+#endif
 
 // A material's shader apply fields as its draws take them.
 std::uint32_t Renderer::EffectiveShaderApplyFor(std::uint32_t materialIndex) const {

@@ -447,6 +447,9 @@ private:
                              const glm::vec3 &up, const glm::vec3 &forward);
     bool BuildCloudLightOccProgram(std::string *error);
     bool BuildShadowProgram(std::string *error);
+    bool BuildShadowCasterPrograms(std::string *error);
+    bool BuildShadowTargets();
+    void EnsureGameShadowPrograms();
     bool BuildVehicleShadowProgram(std::string *error);
     bool BuildVehicleProjectorProgram(std::string *error);
     bool BuildVehicleFlareProgram(std::string *error);
@@ -927,6 +930,9 @@ private:
     // The frame's draw lists (draw/instance_classification.cpp).
     void ClassifyFrameInstances(const FrameContext &frame);
     std::uint32_t EffectiveShaderApplyFor(std::uint32_t materialIndex) const;
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    std::vector<std::array<std::int64_t, 4>> KeeperOrderKeys() const;
+#endif
     // The clouds' culling and light occlusion (clouds/cloud_light_occlusion.cpp).
     CloudCull BuildCloudCull(const FrameScheduler &scheduler, const InstancePoses &instancePoses) const;
     bool CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext &frame, const FrameScheduler &scheduler,
@@ -1718,6 +1724,8 @@ private:
         std::vector<std::shared_ptr<AuthoredWorldPass>> authoredWorldOwnShadowPass;
         std::vector<bool> authoredWorldOwnShadow;
         std::vector<std::vector<std::shared_ptr<AuthoredWorldPass>>> particleAuthoredPasses;
+        // Fixed-function particle materials: the engine's generated programs.
+        std::vector<std::shared_ptr<AuthoredFixedPass>> particleFixedPasses;
         std::vector<std::vector<ParticleBitmapBinding>> particleBitmapBindings;
         std::vector<CPlugShader *> nativeShaders;
         std::vector<std::array<CPlugBitmap *, 2u>> nativeWaterTargets;
@@ -1824,6 +1832,9 @@ private:
         std::vector<VehicleFlareState> states;
     };
     VehicleFlareResources vehicleFlare_;
+    // The lens flares' pass through the game's generated programs.
+    std::shared_ptr<AuthoredStdGpuPass> flarePass_;
+    bool flarePassTried_ = false;
     // The directional (sun) flare and its delayed camera positions.
     struct DirectionalFlareState {
         bool enabled = false;
@@ -2175,6 +2186,9 @@ private:
     struct FlareFrame;
     void UpdateFlares(FlareFrame &frame);
     void DrawFlares(const FlareFrame &frame);
+    bool DrawFlareQuad(vk::DrawState &ds, const FrameContext &context, std::uint32_t texture, const glm::vec3 &center,
+                       const glm::vec3 &right, const glm::vec3 &up, float size, const glm::vec3 &color,
+                       const glm::mat4 &viewProjection, const glm::vec3 &eye);
     // The particles, marks, flares and fog over the scene (passes/particles_fog.cpp).
     vk::TextureId DrawParticlesAndFog(vk::DrawState &ds, const FrameContext &frame, const FlareFrame &flareFrame,
                                       bool deferStandardParticles, bool deferVehicleMarks);

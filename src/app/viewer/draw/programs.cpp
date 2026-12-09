@@ -28,6 +28,10 @@
 #include "shadow_frag.h"
 #include "shadow_opaque_frag.h"
 #include "shadow_vert.h"
+#include "app/viewer/game_programs.h"
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+#include "app/viewer/native_game_caster_program.h"
+#endif
 #include "sky_frag.h"
 #include "sky_vert.h"
 #include "vdep_gutter_frag.h"
@@ -779,10 +783,22 @@ bool Renderer::BuildLampReflectionProgram(std::string *error) {
 
 
 bool Renderer::BuildShadowProgram(std::string *error) {
+    if (!BuildShadowCasterPrograms(error)) return false;
+    return BuildShadowTargets();
+}
+
+bool Renderer::BuildShadowCasterPrograms(std::string *error) {
     // Casters take their values from per-draw slots (see ShadowVertexShader);
     // sprites whose quads each hold one point expand in their own program.
-    const auto shadowVertexSource = [](bool expand) {
+    // With the game's programs, its caster programs (standard shaders 2 and
+    // 1) transform the vertices our front end rebuilds.
+    const auto shadowVertexSource = [&](bool expand, bool opaque = false) {
         std::string vertexSource = ShadowVertexShader;
+        const std::string &game = shadowPrograms_.gameVertex[opaque ? 1 : 0];
+        if (!game.empty()) {
+            const auto main = vertexSource.rfind("\nvoid main()");
+            vertexSource.insert(main + 1u, "#define FV_GAME_PROGRAM\n" + game + "\n");
+        }
         if (expand) {
             vertexSource.insert(vertexSource.find('\n', vertexSource.find("#version")) + 1u,
                                 "#define FV_SPRITE_EXPAND\n");
@@ -795,10 +811,10 @@ bool Renderer::BuildShadowProgram(std::string *error) {
     // FOREVERVIEWER_NO_SHADOW_OPAQUE_PROGRAM draws every caster through
     // the alpha-tested program.
     if (std::getenv("FOREVERVIEWER_NO_SHADOW_OPAQUE_PROGRAM") == nullptr) {
-        shadowPrograms_.opaqueProgram = BuildGlslProgram(*gpu_, vertexSource, ShadowOpaqueFragmentShader, "shadow opaque",
-                                                error);
+        shadowPrograms_.opaqueProgram = BuildGlslProgram(*gpu_, shadowVertexSource(false, true),
+                                                         ShadowOpaqueFragmentShader, "shadow opaque", error);
         if (!shadowPrograms_.opaqueProgram) return false;
-        shadowPrograms_.opaqueSpriteProgram = BuildGlslProgram(*gpu_, shadowVertexSource(true), ShadowOpaqueFragmentShader,
+        shadowPrograms_.opaqueSpriteProgram = BuildGlslProgram(*gpu_, shadowVertexSource(true, true), ShadowOpaqueFragmentShader,
                                                       "shadow opaque sprite", error);
         if (!shadowPrograms_.opaqueSpriteProgram) return false;
     }
@@ -835,6 +851,43 @@ bool Renderer::BuildShadowProgram(std::string *error) {
             return false;
         }
     }
+    return true;
+}
+
+// Swaps in the caster programs calling the game's (once its programs can be
+// compiled: the installed resources open with the first map). The previous
+// programs stay alive: frames in flight may still use them.
+void Renderer::EnsureGameShadowPrograms() {
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    if (shadowPrograms_.gameTried || !GamePrograms() || GameProgramsExclude("casters") || !nativeWorldResources_)
+        return;
+    shadowPrograms_.gameTried = true;
+    std::string error;
+    auto alpha = NativeGameCasterVertexGlsl(*nativeWorldResources_, 2u, &error);
+    auto opaque = alpha ? NativeGameCasterVertexGlsl(*nativeWorldResources_, 1u, &error) : std::nullopt;
+    if (!alpha || !opaque) {
+        std::fprintf(stderr, "Game caster programs unavailable: %s\n", error.c_str());
+        return;
+    }
+    for (auto *program : {&shadowPrograms_.program, &shadowPrograms_.opaqueProgram, &shadowPrograms_.spriteProgram,
+                          &shadowPrograms_.opaqueSpriteProgram})
+        if (*program) shadowPrograms_.retired.push_back(std::move(*program));
+    shadowPrograms_.gameVertex = {*alpha, *opaque};
+    if (BuildShadowCasterPrograms(&error)) {
+        if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+            std::fprintf(stderr, "game caster programs in use\n%s\n", alpha->c_str());
+        return;
+    }
+    std::fprintf(stderr, "Game caster programs failed: %s\n", error.c_str());
+    if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+        std::fprintf(stderr, "%s\n", alpha->c_str());
+    shadowPrograms_.gameVertex = {};
+    if (!BuildShadowCasterPrograms(&error))
+        std::fprintf(stderr, "Shadow caster programs failed: %s\n", error.c_str());
+#endif
+}
+
+bool Renderer::BuildShadowTargets() {
 
     // InitShadows_Default (005e63b0) short-circuits to 2048 for every non-NVIDIA
     // adapter, independently of memory or display settings. Keep the existing

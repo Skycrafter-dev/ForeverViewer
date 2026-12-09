@@ -1818,12 +1818,15 @@ void Renderer::DestroyGpuResources() {
     materials_.authoredWorldOwnShadowPass.clear();
     materials_.authoredWorldOwnShadow.clear();
     materials_.particleAuthoredPasses.clear();
+    materials_.particleFixedPasses.clear();
     materials_.particleBitmapBindings.clear();
     materials_.nativeWaterTargets.clear();
     materials_.nativeShaders.clear();
     // The standard programs' passes hold scopes of the resources.
     for (auto &pass : deferred_.stdGpu) pass.reset();
     for (auto &pass : water_.fogPasses) pass.reset();
+    flarePass_.reset();
+    flarePassTried_ = false;
     nativeWorldResources_.reset();
     materials_.authoredTSelfISamplers.clear();
     ;

@@ -81,7 +81,8 @@ bool AuthoredStdGpuPass::DrawElements(const Draw &draw, std::string *error) {
     auto geometry = geometry_->Bind(draw.streams, draw.streamCount, draw.indices, error);
     if (!geometry) return false;
     gpu_->Main().Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-    gpu_->Main().DrawIndexed(draw.count, static_cast<std::uint32_t>(draw.indexByteOffset / sizeof(std::uint32_t)));
+    gpu_->Main().DrawIndexed(draw.count, static_cast<std::uint32_t>(draw.indexByteOffset / sizeof(std::uint32_t)),
+                             draw.vertexOffset);
     return true;
 }
 

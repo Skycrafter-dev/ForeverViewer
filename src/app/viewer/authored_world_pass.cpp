@@ -210,21 +210,33 @@ bool AuthoredWorldPass::ProjectsClouds(std::uint32_t usage) const {
 bool AuthoredWorldPass::LoadConstants(const NativeAuthoredValueRequest &request, const NativeWorldShaderInputs &draw,
         NativeAuthoredWords *destination, std::size_t count) const {
     if (!HasCurrentPass() || request.parameter) return false;
-    NativeWorldShaderInputs inputs = draw;
-    if (!AddLayers(*shader_, pass_, inputs)) return false;
-    if (const auto *generic = dynamic_cast<const CPlugShaderGeneric *>(shader_.Get())) {
-        const auto &material = generic->Material();
-        NativeWorldShaderInputs::Material colours;
-        colours.flags = generic->MaterialFlags();
-        colours.diffuse = {material.diffuseColor.x, material.diffuseColor.y, material.diffuseColor.z,
-                           material.diffuseColor.w};
-        colours.emissive = {material.emissiveColor.x, material.emissiveColor.y, material.emissiveColor.z};
-        colours.ambient = {material.classicLighting.x, material.classicLighting.y, material.classicLighting.z};
-        inputs.material = colours;
+    if (!drawConstants_) drawConstants_ = std::make_unique<DrawConstants>();
+    DrawConstants &cached = *drawConstants_;
+    if (cached.draw != drawSerial_ || drawSerial_ == 0u) {
+        cached.draw = drawSerial_;
+        cached.producer.reset();
+        cached.inputs = draw;
+        cached.valid = AddLayers(*shader_, pass_, cached.inputs);
+        if (cached.valid) {
+            if (const auto *generic = dynamic_cast<const CPlugShaderGeneric *>(shader_.Get())) {
+                const auto &material = generic->Material();
+                NativeWorldShaderInputs::Material colours;
+                colours.flags = generic->MaterialFlags();
+                colours.diffuse = {material.diffuseColor.x, material.diffuseColor.y, material.diffuseColor.z,
+                                   material.diffuseColor.w};
+                colours.emissive = {material.emissiveColor.x, material.emissiveColor.y, material.emissiveColor.z};
+                colours.ambient = {material.classicLighting.x, material.classicLighting.y,
+                                   material.classicLighting.z};
+                cached.inputs.material = colours;
+            }
+            cached.producer.emplace(cached.inputs);
+        }
     }
-    const bool loaded = NativeWorldShaderConstants(inputs)(request, destination, count);
+    if (!cached.valid) return false;
+    const bool loaded = (*cached.producer)(request, destination, count);
     // FOREVERVIEWER_TRACE_FIXED_CONSTANTS (diagnostic): the loaded values.
-    if (loaded && std::getenv("FOREVERVIEWER_TRACE_FIXED_CONSTANTS") != nullptr) {
+    static const bool traceConstants = std::getenv("FOREVERVIEWER_TRACE_FIXED_CONSTANTS") != nullptr;
+    if (loaded && traceConstants) {
         std::fprintf(stderr, "world-constant shader=%p name=%.*s usage=%u", static_cast<void *>(shader_.Get()),
                 static_cast<int>(request.name.size()), request.name.data(), request.usage);
         for (std::size_t i = 0; i < count; ++i)
@@ -245,7 +257,10 @@ bool AuthoredWorldPass::DrawElements(const Draw &draw, std::string *error) {
         return false;
     }
     auto owner = material_.Enter();
-    if (std::getenv("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") && draw.streams)
+    // A new draw: its constants are built afresh.
+    ++drawSerial_;
+    static const bool traceShaders = std::getenv("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr;
+    if (traceShaders && draw.streams)
         for (std::size_t index = 0; index < draw.streamCount; ++index) {
             const auto &stream = draw.streams[index];
             std::fprintf(stderr, "authored-contract-stream shader=%p pass=%u declaration=%u type=%u buffer=%p stride=%u offset=%zu\n",
@@ -274,7 +289,8 @@ bool AuthoredWorldPass::DrawElements(const Draw &draw, std::string *error) {
     auto geometry = geometry_->Bind(draw.streams, draw.streamCount, draw.indices, error);
     if (!geometry) return false;
     gpu_->Main().Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-    gpu_->Main().DrawIndexed(draw.count, static_cast<std::uint32_t>(draw.indexByteOffset / sizeof(std::uint32_t)));
+    gpu_->Main().DrawIndexed(draw.count, static_cast<std::uint32_t>(draw.indexByteOffset / sizeof(std::uint32_t)),
+                             draw.vertexOffset);
     return true;
 }
 

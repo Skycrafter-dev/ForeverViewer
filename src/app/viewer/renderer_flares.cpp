@@ -10,6 +10,11 @@
 #include "app/viewer/authored_prelight.h"
 #include "app/viewer/authored_tselfi.h"
 #include "app/viewer/authored_world_pass.h"
+#include "app/viewer/authored_std_gpu_pass.h"
+#include "app/viewer/game_programs.h"
+#include "app/viewer/native_flare_programs.h"
+#include "app/viewer/native_main_raster.h"
+#include "engine/rendering/plug_shader_fixed_pixel.h"
 #include "app/viewer/draw_profile.h"
 #include "app/vk/load_profile.h"
 #include "app/viewer/load_parallel.h"
@@ -627,6 +632,114 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
     }
 }
 
+// A lens flare through the game's programs: CDx9Flare's camera-facing quad
+// (its corners made here, as the game's are), the vertex program the engine
+// generates for that fixed-function pass and its stage (texture x diffuse).
+// False when the pass is unavailable (the hand-written draw stands in).
+bool Renderer::DrawFlareQuad(vk::DrawState &ds, const FrameContext &context, std::uint32_t texture,
+                             const glm::vec3 &center, const glm::vec3 &right, const glm::vec3 &up, float size,
+                             const glm::vec3 &color, const glm::mat4 &viewProjection, const glm::vec3 &eye) {
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    if (!GamePrograms() || GameProgramsExclude("flares") || !nativeWorldResources_ || texture == 0u) return false;
+    if (!flarePassTried_) {
+        flarePassTried_ = true;
+        PlugShaderFixedPixel record;
+        PlugShaderFixedPixelStage stage;
+        stage.colorOp = 4u;   // D3DTOP_MODULATE
+        stage.colorArg1 = 2u; // D3DTA_TEXTURE
+        stage.colorArg2 = 0u; // D3DTA_DIFFUSE
+        stage.alphaOp = 4u;
+        stage.alphaArg1 = 2u;
+        stage.alphaArg2 = 0u;
+        stage.layer = 0u;
+        record.stages.push_back(stage);
+        std::string diagnostic;
+        const std::string pixel = PlugShaderFixedPHlsl(record, &diagnostic);
+        if (!pixel.empty()) {
+            auto scope = nativeWorldResources_->Enter();
+            flarePass_ = AuthoredStdGpuPass::CreateFromText(*gpu_, *nativeWorldResources_, NativeFlareVertexProgram,
+                                                            pixel.c_str(), &diagnostic);
+        }
+        if (!flarePass_) std::fprintf(stderr, "Flare programs unavailable: %s\n", diagnostic.c_str());
+    }
+    if (!flarePass_) return false;
+    struct Vertex {
+        float position[3];
+        std::uint32_t color;
+        float uv[2];
+    };
+    // D3DCOLOR (BGRA bytes), the color already on byte steps.
+    const auto byte = [](float value) {
+        return static_cast<std::uint32_t>(std::lround(std::clamp(value, 0.0f, 1.0f) * 255.0f));
+    };
+    const std::uint32_t packed = 0xff000000u | (byte(color.r) << 16u) | (byte(color.g) << 8u) | byte(color.b);
+    constexpr float corners[4][4]{{-1, -1, 0, 1}, {1, -1, 1, 1}, {1, 1, 1, 0}, {-1, 1, 0, 0}};
+    std::array<Vertex, 4> vertices{};
+    for (std::size_t i = 0; i < 4; ++i) {
+        const glm::vec3 position = center + (right * corners[i][0] + up * corners[i][1]) * size;
+        vertices[i] = {{position.x, position.y, position.z}, packed, {corners[i][2], corners[i][3]}};
+    }
+    constexpr std::array<std::uint32_t, 6> indices{0, 1, 2, 0, 2, 3};
+    const vk::RingSpan vertexSpan = ds.Stream(vertices.data(), sizeof vertices);
+    const vk::RingSpan indexSpan = ds.Stream(indices.data(), sizeof indices);
+    const std::array<AuthoredVertexStream, 3> streams{{
+            {EPlugVDcl_Position, EPlugVDclType_Float3, vertexSpan.buffer, sizeof(Vertex),
+             static_cast<std::size_t>(vertexSpan.offset) + offsetof(Vertex, position)},
+            {EPlugVDcl_Color0, EPlugVDclType_ColorD3D, vertexSpan.buffer, sizeof(Vertex),
+             static_cast<std::size_t>(vertexSpan.offset) + offsetof(Vertex, color)},
+            {EPlugVDcl_TexCoord0, EPlugVDclType_Float2, vertexSpan.buffer, sizeof(Vertex),
+             static_cast<std::size_t>(vertexSpan.offset) + offsetof(Vertex, uv)}}};
+    AuthoredStdGpuPass::Draw draw;
+    draw.streams = streams.data();
+    draw.streamCount = streams.size();
+    draw.indices = indexSpan.buffer;
+    draw.indexByteOffset = static_cast<std::size_t>(indexSpan.offset);
+    draw.count = static_cast<std::uint32_t>(indices.size());
+    draw.alphaTest = {8u, 0u, 0u};
+    draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
+        if (request.parameter != nullptr) {
+            std::array<float, 4> value{1, 1, 1, 1};
+            if (request.name == "FixedRows0") value = {0, 1, 0, 0};
+            else if (request.name != "FixedTextureFactor") return false;
+            std::memcpy(words, value.data(), sizeof value);
+            return true;
+        }
+        if (request.name == "VisualPrCamera" && count == 4u) {
+            // The corners are world positions: the camera's rows, D3D depth.
+            std::array<std::array<float, 4>, 4> rows;
+            for (std::size_t r = 0; r < 4; ++r)
+                for (std::size_t c = 0; c < 4; ++c)
+                    rows[r][c] = r == 2 ? 0.5f * (viewProjection[c][2] + viewProjection[c][3]) : viewProjection[c][r];
+            std::memcpy(words, rows.data(), sizeof rows);
+            return true;
+        }
+        if (request.name == "EyeInVisual" && count == 1u) {
+            const std::array<float, 4> value{eye.x, eye.y, eye.z, 1.0f};
+            std::memcpy(words, value.data(), sizeof value);
+            return true;
+        }
+        return false;
+    };
+    draw.texture = [&](const NativeAuthoredSampler &) -> std::optional<AuthoredShaderTextureBinding> {
+        return AuthoredShaderTextureBinding{0u, texture, std::nullopt};
+    };
+    std::string diagnostic;
+    auto scope = nativeWorldResources_->Enter();
+    NativeMainRasterScope raster(ds, true, context.width, context.height);
+    const bool drawn = flarePass_->DrawElements(draw, &diagnostic);
+    if (!drawn) std::fprintf(stderr, "Flare draw failed: %s\n", diagnostic.c_str());
+    // The hand-written flare program is current again for the next.
+    ds.UseProgram(vehicleFlareProgram_.program.get());
+    ds.Vertices() = vehicleFlare_.vertexInput;
+    ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    return drawn;
+#else
+    (void)ds; (void)context; (void)texture; (void)center; (void)right; (void)up; (void)size; (void)color;
+    (void)viewProjection; (void)eye;
+    return false;
+#endif
+}
+
 void Renderer::DrawFlares(const FlareFrame &frame) {
     const FrameContext &context = frame.context;
     vk::DrawState &ds = MainState();
@@ -792,6 +905,8 @@ void Renderer::DrawFlares(const FlareFrame &frame) {
                                  color.g, color.b, light.flareSize,
                                  flareTexture);
                 }
+                if (DrawFlareQuad(ds, context, flareTexture, worldPosition, lightCameraRight, lightCameraUp,
+                                  light.flareSize, color, lightViewProjection, lightCameraPosition)) continue;
                 ds.Set(vehicleFlareProgram_.centerSizeSlot, worldPosition.x, worldPosition.y, worldPosition.z, light.flareSize);
                 ds.Draw(6u);
             }

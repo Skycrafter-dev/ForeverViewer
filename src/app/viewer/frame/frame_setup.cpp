@@ -1,3 +1,4 @@
+#include "app/viewer/game_programs.h"
 #include "app/viewer/draw/material_helpers.h"
 #include "app/viewer/draw/material_samplers.h"
 #include "app/viewer/frame/instance_table.h"
@@ -25,12 +26,16 @@ namespace foreverviewer {
 namespace sandbox = forevervalidator::experimental;
 
 // Whether this frame draws through the resident windows, from trials of
-// both ways' frame times (FOREVERVIEWER_RESIDENT=0/1 forces it).
+// both ways' frame times (FOREVERVIEWER_RESIDENT=0/1 forces it). The
+// game's programs draw without them: each of their draws binds its own
+// program, constants and streams, a run of its own, and the bundles of
+// thousands of runs take gigabytes.
 void Renderer::ChooseResidentDrawing() {
     ResidentChoice &choice = resident_.choice;
     static const int forced = [] {
         const char *value = std::getenv("FOREVERVIEWER_RESIDENT");
-        return value == nullptr || *value == '\0' ? -1 : std::strcmp(value, "0") != 0 ? 1 : 0;
+        if (value == nullptr || *value == '\0') return GamePrograms() ? 0 : -1;
+        return std::strcmp(value, "0") != 0 ? 1 : 0;
     }();
     ++choice.frame;
     // Trials: from frame 150, 16 frames with the resident windows, then

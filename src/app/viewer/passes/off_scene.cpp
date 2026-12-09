@@ -57,6 +57,7 @@ void Renderer::RecordOffScene(vk::DrawState &ds, DrawProfile *const profile, con
 void Renderer::StartOffScene(OffSceneRun &run, vk::DrawState &ds, DrawProfile *profile, const OffSceneFrame &frame,
                              OffSceneMode mode) {
     run.frame = &frame;
+    EnsureGameShadowPrograms();
     if (!offScene_.start) offScene_.start = std::make_unique<vk::DrawState>(*gpu_);
     offScene_.start->KeepValuesOf(ds);
     const bool threaded = mode == OffSceneMode::Threaded && !vk::StateAudit::On();

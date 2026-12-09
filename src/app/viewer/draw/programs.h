@@ -9,6 +9,8 @@
 #include <array>
 #include <future>
 #include <memory>
+#include <vector>
+#include <string>
 
 namespace foreverviewer {
 
@@ -284,6 +286,11 @@ struct ShadowPrograms {
     vk::Constant textureSlot;
     vk::Constant alphaCompareSlot;
     vk::Constant alphaReferenceSlot;
+    // The game's caster programs as GLSL (alpha-tested, opaque; see
+    // NativeGameCasterVertexGlsl), once tried; programs replaced since.
+    std::array<std::string, 2> gameVertex;
+    bool gameTried = false;
+    std::vector<std::unique_ptr<vk::Program>> retired;
 };
 
 // The vehicle shadow caster, blur and receiver programs and slots.

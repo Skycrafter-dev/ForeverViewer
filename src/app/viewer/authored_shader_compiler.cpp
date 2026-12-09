@@ -805,6 +805,60 @@ std::uint32_t CompiledAuthoredShaderStage::BytecodeVersion() const {
     return foreverviewer::BytecodeVersion(state_->compiled->bytecode);
 }
 
+namespace {
+// FUN_009bf5a0's slots per D3D9 opcode: EXP and LOG 10; NRM, POW, SGN, FRC,
+// M4x3, M3x3, LOOP, REP, IF, BREAKP, TEXLDL, TEXLDD and CALLNZ 3; M4x4 and
+// M3x4 4; CRS, M3x2, BEM, DP2ADD, DSX, DSY, ENDLOOP and ENDREP 2; the
+// declarations and definitions none; every other instruction 1.
+std::uint32_t InstructionSlotCost(std::uint32_t opcode) {
+    switch (opcode) {
+    case 14: case 15: return 10;                            // EXP, LOG
+    case 36: case 32: case 34: case 19: case 21: case 23:   // NRM, POW, SGN, FRC, M4x3, M3x3
+    case 27: case 38: case 40: case 96: case 95: case 93:   // LOOP, REP, IF, BREAKP, TEXLDL, TEXLDD
+    case 26: return 3;                                      // CALLNZ
+    case 20: case 22: return 4;                             // M4x4, M3x4
+    case 33: case 24: case 89: case 90: case 91: case 92:   // CRS, M3x2, BEM, DP2ADD, DSX, DSY
+    case 29: case 39: return 2;                             // ENDLOOP, ENDREP
+    case 31: case 81: case 48: case 47: return 0;           // DCL, DEF, DEFI, DEFB
+    default: return 1;
+    }
+}
+} // namespace
+
+std::uint32_t CompiledAuthoredShaderStage::InstructionSlots() const {
+    const auto &code = state_->compiled->bytecode.value;
+    const auto *words = static_cast<const std::uint32_t *>(code.code);
+    const std::size_t count = code.size / sizeof(std::uint32_t);
+    if (count == 0) return 0;
+    const std::uint32_t major = (words[0] >> 8u) & 0xffu;
+    std::uint32_t slots = 0;
+    for (std::size_t index = 1; index < count;) {
+        const std::uint32_t token = words[index];
+        const std::uint32_t opcode = token & 0xffffu;
+        if (opcode == 0xffffu) break;                       // END
+        if (opcode == 0xfffeu) {                            // COMMENT
+            index += 1 + ((token >> 16u) & 0x7fffu);
+            continue;
+        }
+        if (opcode == 0xfffdu) {                            // PHASE
+            ++index;
+            continue;
+        }
+        slots += InstructionSlotCost(opcode);
+        // Shader model 2 and later state each instruction's length; before
+        // that the parameters follow (bit 31 set), DEF's four literals aside.
+        if (major >= 2u) {
+            index += 1 + ((token >> 24u) & 0xfu);
+        } else if (opcode == 81u) {
+            index += 6;
+        } else {
+            ++index;
+            while (index < count && (words[index] & 0x80000000u) != 0u) ++index;
+        }
+    }
+    return slots;
+}
+
 std::optional<CompiledAuthoredShaderStage> CompileAuthoredShaderStage(
         const AuthoredShaderSource &source, std::string *error) {
     if (error) error->clear();
