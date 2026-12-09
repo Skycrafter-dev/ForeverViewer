@@ -806,6 +806,18 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     // in the scene pass: from only what it reads (FOREVERVIEWER_GAME_FULL_SETUP:
     // through the whole setup below, to compare).
     static const bool fullSetup = CACHED_GETENV("FOREVERVIEWER_GAME_FULL_SETUP") != nullptr;
+    static const bool traceTimes = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_TIMES") != nullptr;
+    static std::atomic<std::uint64_t> fastNs{0}, fastDraws{0};
+    const std::uint64_t fastStart = traceTimes ? DrawSplitNow() : 0u;
+    struct FastTime {
+        bool on; std::uint64_t start;
+        ~FastTime() {
+            if (!on) return;
+            fastNs += DrawSplitNow() - start;
+            if (++fastDraws % 20000u == 0u)
+                std::fprintf(stderr, "game-times per fast-path call: %.2f us\n", fastNs.exchange(0) / 20000e3);
+        }
+    } fastTime{traceTimes, fastStart};
     static const bool traceFast = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_FAST") != nullptr;
     if (!fullSetup && ds.SuppressedValues() != nullptr &&
             DrawGameInstanceFast(instance, ds, frame, instanceIndex, model)) {
@@ -3083,6 +3095,64 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
 #endif
 
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
+namespace {
+// Built-ins whose value for a pass and object does not change from frame to
+// frame (they read the object's pose, the mood, the material, its layers'
+// fixed sizes, its light-map placement): GPU_LoadCstFloats' cases.
+bool GameBuiltinStatic(const NativeAuthoredValueRequest &request) {
+    if (request.parameter != nullptr || !request.sampler.empty()) return false;
+    switch (request.definition) {
+    case 5: case 32: case 39: case 43: case 46: case 48: case 51: case 53: case 55: case 115: case 125: case 126:
+    case 158: case 159: case 160: case 161: case 162: case 170: case 181: case 182: case 184: case 187: case 188:
+    case 189: case 196: case 205:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Built-ins that follow the camera or the time and read no light, layer or
+// fixed register: from the inputs without lights.
+bool GameBuiltinFast(const NativeAuthoredValueRequest &request) {
+    if (request.parameter != nullptr || !request.sampler.empty()) return false;
+    switch (request.definition) {
+    case 0: case 4: case 7: case 9: case 35: case 36: case 112: case 118: case 119: case 137: case 140: case 164:
+    case 165: case 173: case 174: case 175: case 176: case 177: case 200:
+        return true;
+    default:
+        return false;
+    }
+}
+}  // namespace
+
+bool Renderer::GameStaticValues::Find(std::uint64_t key, NativeAuthoredWords *words, std::size_t count) {
+    Lock lock(*this);
+    for (const auto &entry : entries)
+        if (entry.key == key && entry.count == count) {
+            std::copy_n(entry.words.begin(), count, words);
+            return true;
+        }
+    return false;
+}
+
+void Renderer::GameStaticValues::Store(std::uint64_t key, const NativeAuthoredWords *words, std::size_t count) {
+    Lock lock(*this);
+    for (const auto &entry : entries)
+        if (entry.key == key) return;
+    Entry entry;
+    entry.key = key;
+    entry.count = static_cast<std::uint8_t>(count);
+    std::copy_n(words, count, entry.words.begin());
+    entries.push_back(entry);
+}
+
+std::uint64_t Renderer::GameStaticValues::Key(const void *pass, bool packed, const NativeAuthoredValueRequest &request) {
+    return (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pass)) << 16u) ^
+            (static_cast<std::uint64_t>(packed) << 63u) ^ (static_cast<std::uint64_t>(request.bank) << 60u) ^
+            (static_cast<std::uint64_t>(request.definition & 0xffffu) << 32u) ^ request.usage;
+}
+
+
 // The deferred pre-pass through the game's programs: GeomToDepth or
 // GeomToFaceNormalInC (deferred_.stdGpuMode), the _Alpha01 variant for an
 // alpha-tested draw, with its alpha image. (True: the pre-pass took it.)
@@ -3166,7 +3236,8 @@ bool Renderer::DrawGamePrepass(const GameDrawSetup &setup, vk::DrawState &ds, co
 
 // The retained state the game's programs read for a draw: poses,
 // projection, eye, mood light, adapter time, fog and clouds.
-NativeWorldShaderInputs Renderer::GameDrawInputs(const GameDrawSetup &setup, const FrameContext &frame) const {
+NativeWorldShaderInputs Renderer::GameDrawInputs(const GameDrawSetup &setup, const FrameContext &frame,
+                                                 bool withoutLights) const {
     const auto &instanceMaterial = *setup.material;
     const auto &sourceMesh = *setup.sourceMesh;
     const auto &cloudWorld = setup.cloudWorld;
@@ -3204,7 +3275,7 @@ NativeWorldShaderInputs Renderer::GameDrawInputs(const GameDrawSetup &setup, con
                           mood_.doubleSidedLightColor[2]};
     // GbxLightDirRgbFlare: ComputeFlareRGB over the light's base colour.
     sun.flare = NativeWorldShaderLight::Flare{sun.rgb, directionalFlare_.parameter};
-    inputs.lights.push_back(sun);
+    if (!withoutLights) inputs.lights.push_back(sun);
     // GPU_LoadCstFloats case 112: the viewport adapter time.
     inputs.time = {NativeGpuTimeSeconds(frame.times.presentationAdapterTimeMs), 0.0f, 0.0f};
     // Linear fog (D3DFOG_LINEAR) for a material that enables fog.
@@ -3221,7 +3292,7 @@ NativeWorldShaderInputs Renderer::GameDrawInputs(const GameDrawSetup &setup, con
     // GbxPrelight_ScaleTrans: the collection's prelight range.
     const auto prelightScaleTrans = NativeVertexPrelightScaleTrans(scene_->collectionPrelightRange);
     inputs.prelightScaleTranslation = {prelightScaleTrans[0], prelightScaleTrans[1]};
-    for (const LightCandidate &candidate : corpusLights) {
+    for (const LightCandidate &candidate : withoutLights ? std::vector<LightCandidate>{} : corpusLights) {
         const auto &light = *candidate.light;
         const bool spot = light.type == sandbox::PhysicsSandboxRenderLightType::Spot;
         NativeWorldShaderLocalLight local;
@@ -3508,25 +3579,58 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
         const std::shared_ptr<AuthoredWorldPass> &activePass =
                 projector != nullptr && projectorPasses[variantIndex] ? projectorPasses[variantIndex]
                 : receiverVariant ? shadowVariant : ownReceiver ? ownShadowVariant : retained;
-        NativeWorldShaderInputs inputs = genericBindings ? nativeDrawInputs() : NativeWorldShaderInputs{};
         // An animated mesh (the flags' sub-visuals): its current frame's
         // vertices, tweened toward the next (POSITION1) by constant 136.
         const auto [frameVertex, frameWeight] = MeshDrawFrame(mesh, instance.materialIndex, true,
                                                               frame.times.subVisualTimeSeconds);
-        if (frameVertex != 0 || frameWeight != 0.0f)
-            inputs.subVisualWeight = static_cast<std::uint8_t>(std::lround(std::clamp(frameWeight, 0.0f, 1.0f) * 255.0f));
         NativeWorldFixedState fixedState;
-        if (genericBindings) {
-            SetFixedState(fixedState);
-            inputs.fixedState = &fixedState;
-        }
-        if (receiverVariant) {
-            const auto &mask = gpu_->ImageOf(deferred_.shadowTextures[0]);
-            inputs.shadows[0] = NativeWorldShaderInputs::Shadow{0x8000u, {}};
-            inputs.keeperFlags |= 0x400000u;
-            inputs.renderTargetSize = std::array<std::uint32_t, 2>{mask.Width(), mask.Height()};
-        }
-        if (ownReceiver) inputs.shadows[0] = NativeWorldShaderInputs::Shadow{0u, {}};
+        // The packed object this draws, if any (set below; its light-map
+        // coordinates come pre-placed).
+        PackedDrawGroups::Group *packedGroup = nullptr;
+        // The inputs the built-ins read, made on the first request that
+        // needs them (`withoutLights`: those of the built-ins that follow the
+        // camera and the time, which read no light: see GameBuiltinFast).
+        std::optional<NativeWorldShaderInputs> fullInputs, fastInputs;
+        std::optional<NativeWorldShaderConstants> fastProducer;
+        const auto completeInputs = [&](NativeWorldShaderInputs &made) {
+            if (frameVertex != 0 || frameWeight != 0.0f)
+                made.subVisualWeight = static_cast<std::uint8_t>(std::lround(std::clamp(frameWeight, 0.0f, 1.0f) * 255.0f));
+            if (receiverVariant) {
+                const auto &mask = gpu_->ImageOf(deferred_.shadowTextures[0]);
+                made.shadows[0] = NativeWorldShaderInputs::Shadow{0x8000u, {}};
+                made.keeperFlags |= 0x400000u;
+                made.renderTargetSize = std::array<std::uint32_t, 2>{mask.Width(), mask.Height()};
+            }
+            if (ownReceiver) made.shadows[0] = NativeWorldShaderInputs::Shadow{0u, {}};
+            if (packedGroup != nullptr && packedGroup->lightUvOffset != std::numeric_limits<std::size_t>::max() &&
+                    hasPreLightMapping)
+                made.lightGen = std::array<float, 8>{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 1.0f};
+        };
+        const auto inputsFor = [&]() -> NativeWorldShaderInputs & {
+            if (!fullInputs) {
+                fullInputs.emplace(genericBindings ? nativeDrawInputs() : NativeWorldShaderInputs{});
+                if (genericBindings) {
+                    SetFixedState(fixedState);
+                    fullInputs->fixedState = &fixedState;
+                }
+                completeInputs(*fullInputs);
+            }
+            return *fullInputs;
+        };
+        const auto fastValue = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words,
+                                   std::size_t count) {
+            if (!fastProducer) {
+                fastInputs.emplace(GameDrawInputs(setup, frame, true));
+                completeInputs(*fastInputs);
+                fastProducer.emplace(*fastInputs);
+            }
+            return (*fastProducer)(request, words, count);
+        };
+        // The built-ins of this pass and object that do not change from
+        // frame to frame, kept from its first draw.
+        static const bool noStaticValues = CACHED_GETENV("FOREVERVIEWER_GAME_NO_STATIC_VALUES") != nullptr;
+        GameStaticValues *staticValues = instanceIndex < gameStaticValues_.size() && genericBindings && !noStaticValues
+                ? &gameStaticValues_[instanceIndex] : nullptr;
         // GbxVisualPw01Shadow0 of an own-map receiver: visual to the base
         // cascade's [0, 1] map coordinates (rows as the camera's).
         const auto ownShadowRows = [&] {
@@ -3628,7 +3732,6 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
         // A packed object draws whole, as the game draws its merged visual:
         // the members' vertices from the merged buffers, the packed streams
         // from its first member on.
-        PackedDrawGroups::Group *packedGroup = nullptr;
         if (spritePositions.buffer == VK_NULL_HANDLE && frameVertex == 0 && instanceIndex < packedDraws_.instanceGroup.size() &&
                 packedDraws_.instanceGroup[instanceIndex] >= 0) {
             const auto &candidate = packedDraws_.groups[static_cast<std::size_t>(packedDraws_.instanceGroup[instanceIndex])];
@@ -3672,7 +3775,6 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
                     stream = {declaration, EPlugVDclType_Float2, gpu_->Handle(packedDraws_.lightUvBuffer),
                               2u * sizeof(float), packedGroup->lightUvOffset};
                 }
-                inputs.lightGen = std::array<float, 8>{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 1.0f};
             }
         }
         // The pass being drawn (a shader of several passes draws each).
@@ -3702,6 +3804,20 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
         }
         draw.alphaTest.clipPlane = authoredClipPlane();
         draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
+            // FOREVERVIEWER_TRACE_GAME_LOADS (diagnostic): the built-ins the
+            // game's world draws load, by definition, per 200000 loads.
+            static const bool traceLoads = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_LOADS") != nullptr;
+            if (traceLoads && !request.parameter) {
+                static std::array<std::atomic<std::uint32_t>, 256> loadCounts{};
+                static std::atomic<std::uint32_t> loads{0};
+                if (request.definition < loadCounts.size()) ++loadCounts[request.definition];
+                if (++loads % 200000u == 0u) {
+                    std::string line = "game-loads";
+                    for (std::size_t d = 0; d < loadCounts.size(); ++d)
+                        if (const auto n = loadCounts[d].exchange(0)) line += " " + std::to_string(d) + ":" + std::to_string(n);
+                    std::fprintf(stderr, "%s\n", line.c_str());
+                }
+            }
             if (!genericBindings && request.definition == 0u && request.usage == 0u && count == 4u) {
                 std::array<std::array<float, 4>, 4> rows;
                 for (std::size_t row = 0; row < 4; ++row)
@@ -3794,10 +3910,21 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
                 return true;
             }
             if (!genericBindings) return drawingPass->LoadUvConstants(request, words, count);
-            if (drawingPass->LoadConstants(request, inputs, words, count)) return true;
+            // A built-in that does not change from frame to frame: kept from
+            // this pass's first draw of the object; one that follows the camera
+            // or the time: from the inputs without lights.
+            const bool staticBuiltin = staticValues != nullptr && GameBuiltinStatic(request) && count <= 4u;
+            const std::uint64_t staticKey = staticBuiltin ? GameStaticValues::Key(drawingPass, packedGroup != nullptr,
+                                                                                 request) : 0u;
+            if (staticBuiltin && staticValues->Find(staticKey, words, count)) return true;
+            if (GameBuiltinFast(request) && fastValue(request, words, count)) return true;
+            if (drawingPass->LoadConstants(request, inputsFor(), words, count)) {
+                if (staticBuiltin) staticValues->Store(staticKey, words, count);
+                return true;
+            }
             // The map's sampler constants (the cascade has no bitmap of the material's).
             if (ownReceiver && request.definition >= 158u && request.definition <= 162u) {
-                NativeWorldShaderInputs sized = inputs;
+                NativeWorldShaderInputs sized = inputsFor();
                 sized.samplers.assign(request.usage + 1u, NativeWorldShaderSampler{});
                 sized.precedingSamplers = 0u;
                 const auto &map = gpu_->ImageOf(shadow_.depthTextures[0]);

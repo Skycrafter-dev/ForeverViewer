@@ -33,6 +33,7 @@
 #include <glm/gtc/type_ptr.hpp>
 
 #include <algorithm>
+#include <optional>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -493,6 +494,8 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
     if (!drawWorkers_ || frame.pass.water.stencilMask || instances.size() < std::min(InstanceRecording::MinimumRecordedDraws, minimumChunk)) {
         BindStreams(main, true);
         main.Batch(InstanceRecording::WorldBatching());
+        std::optional<NativeWorldResources::Scope> engine;
+        if (nativeWorldResources_) engine.emplace(nativeWorldResources_->Enter());
         for (const auto *instance : instances) {
             beforeEach(main, *instance);
             DrawInstance(*instance, main, frame);
@@ -573,6 +576,10 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
         BindStreams(ds, true);
         ds.Batch(InstanceRecording::WorldBatching());
         ds.CullInto(cullPass != nullptr ? &gpu_->Culling() : nullptr, cullPass, cullView);
+        // (The game's programs' draws enter the engine's resources once for
+        // the chunk, not each.)
+        std::optional<NativeWorldResources::Scope> engine;
+        if (nativeWorldResources_) engine.emplace(nativeWorldResources_->Enter());
         std::size_t replayed = 0u, captured = 0u;
         for (std::size_t draw = chunk.first; draw < chunk.last; ++draw) {
             const auto &instance = *instances[draw];
@@ -643,6 +650,8 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
             BindStreams(main, true);
             main.Batch(InstanceRecording::WorldBatching());
             main.CullInto(cullPass != nullptr ? &gpu_->Culling() : nullptr, cullPass, cullView);
+            std::optional<NativeWorldResources::Scope> engine;
+            if (nativeWorldResources_) engine.emplace(nativeWorldResources_->Enter());
             for (std::size_t draw = chunk.first; draw < chunk.last; ++draw) {
                 beforeEach(main, *instances[draw]);
                 DrawInstance(*instances[draw], main, frame);

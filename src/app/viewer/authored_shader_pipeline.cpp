@@ -4,6 +4,13 @@
 #include "engine/rendering/plug_shader.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <chrono>
+#include <atomic>
+#include <cstdlib>
+#include <regex>
+#include <string>
+#include <vector>
 #include <cstring>
 #include <stdexcept>
 
@@ -46,12 +53,49 @@ const void *BankData(const AuthoredShaderConstantValues &values, AuthoredConstan
     throw std::runtime_error("Sampler cannot be a constant bank");
 }
 
+// A stage's constant banks (`uniform NAME { vec4 M[N]; } I;`, blocks) as
+// array uniforms of the program's constant block (`uniform vec4 fvb_NAME[N];`),
+// so that a draw's registers are constant words like any value (captured
+// and replayed with the draw, batched in its record).
+std::string BankUniforms(const std::string &glsl, bool *changed) {
+    static const std::regex bank(
+            R"(layout\s*\([^)]*\)\s*(?:readonly\s+buffer|uniform)\s+(\w+)\s*\{\s*(\w+)\s+(\w+)\s*\[\s*(\d+)\s*\]\s*;\s*\}\s*(\w+)\s*;)");
+    std::string text = glsl;
+    std::smatch match;
+    std::string out;
+    std::vector<std::pair<std::string, std::string>> renames;
+    auto begin = text.cbegin();
+    while (std::regex_search(begin, text.cend(), match, bank)) {
+        const std::string name = match[1].str(), type = match[2].str(), member = match[3].str(), count = match[4].str(),
+                instance = match[5].str();
+        if (name == "FvRecords") {
+            out.append(begin, match[0].second);
+        } else {
+            out.append(begin, match[0].first);
+            out += "uniform " + type + " fvb_" + name + "[" + count + "];";
+            renames.emplace_back(instance + "." + member + "[", "fvb_" + name + "[");
+        }
+        begin = match[0].second;
+    }
+    out.append(begin, text.cend());
+    for (const auto &[from, to] : renames) {
+        for (std::size_t at = out.find(from); at != std::string::npos; at = out.find(from, at + to.size()))
+            out.replace(at, from.size(), to);
+    }
+    if (changed) *changed = !renames.empty();
+    return out;
+}
+
 } // namespace
 
 struct AuthoredShaderPipeline::State {
     struct Block {
         int binding = -1;
         AuthoredShaderUniformBlock layout;
+        // The bank as the program's array uniform (see BankUniforms): its
+        // slot and registers.
+        vk::Constant slot{};
+        std::uint32_t registers = 0u;
     };
     struct Sampler {
         AuthoredShaderSampler layout;
@@ -147,8 +191,12 @@ std::unique_ptr<AuthoredShaderPipeline> AuthoredShaderPipeline::Create(vk::Gpu &
         state->shaders = std::move(shaders);
         vk::ProgramSources sources;
         sources.name = "authored shader";
-        sources.vertex = state->shaders.vertex.glsl;
-        sources.fragment = state->shaders.pixel.glsl;
+        // FOREVERVIEWER_GAME_BANK_UNIFORMS=1 (experimental): the banks as
+        // constant-block uniforms (see BankUniforms); else storage blocks
+        // streamed per draw (cheaper while each draw writes its own).
+        static const bool bankUniforms = std::getenv("FOREVERVIEWER_GAME_BANK_UNIFORMS") != nullptr;
+        sources.vertex = bankUniforms ? BankUniforms(state->shaders.vertex.glsl, nullptr) : state->shaders.vertex.glsl;
+        sources.fragment = bankUniforms ? BankUniforms(state->shaders.pixel.glsl, nullptr) : state->shaders.pixel.glsl;
         std::string message;
         state->program = vk::Program::Build(gpu.GetDevice(), sources, &message);
         if (!state->program) throw std::runtime_error(message);
@@ -156,12 +204,21 @@ std::unique_ptr<AuthoredShaderPipeline> AuthoredShaderPipeline::Create(vk::Gpu &
             const auto &source = index ? state->shaders.pixel : state->shaders.vertex;
             state->blocks[index].reserve(source.uniformBlocks.size());
             for (const auto &layout : source.uniformBlocks) {
+                const vk::Constant &slot = state->program->Uniform("fvb_" + layout.name);
+                if (slot.Valid()) {
+                    Require(layout.bytes > 0 && layout.bytes <= BankCapacity(layout.bank) && layout.bytes % 16u == 0u &&
+                                    slot.count * 16u <= layout.bytes,
+                            "Unexpected constant bank layout");
+                    state->blocks[index].push_back({-1, layout, slot, slot.count});
+                    continue;
+                }
+                // (A bank left a block: bound as one.)
                 const int binding = state->program->BlockBinding(layout.name);
                 if (binding < 0) continue;
                 Require(layout.bytes > 0 && layout.bytes <= BankCapacity(layout.bank) &&
                                 binding < static_cast<int>(vk::StorageBufferBindings),
                         "Unexpected constant bank layout");
-                state->blocks[index].push_back({binding, layout});
+                state->blocks[index].push_back({binding, layout, {}, 0u});
             }
             for (const auto &sampler : source.samplers) {
                 const vk::Constant &slot = state->program->Sampler(sampler.name);
@@ -218,10 +275,15 @@ std::unique_ptr<AuthoredShaderDrawScope> AuthoredShaderPipeline::Bind(
         state.UseProgram(state_->program.get());
         for (unsigned index = 0; index < 2; ++index) {
             for (const auto &block : state_->blocks[index]) {
-                const vk::RingSpan span = state.Stream(BankData(*inputs[index]->constants, block.layout.bank),
-                                                       block.layout.bytes);
-                state.StorageBuffer(static_cast<std::uint32_t>(block.binding), span.buffer, span.offset,
-                                    block.layout.bytes);
+                const void *data = BankData(*inputs[index]->constants, block.layout.bank);
+                if (block.binding >= 0) {
+                    const vk::RingSpan span = state.Stream(data, block.layout.bytes);
+                    state.StorageBuffer(static_cast<std::uint32_t>(block.binding), span.buffer, span.offset,
+                                        block.layout.bytes);
+                    continue;
+                }
+                // (The words as they are: an integer or boolean bank's too.)
+                state.SetFloats(block.slot, static_cast<const float *>(data), 4u, block.registers);
             }
             for (const auto &sampler : state_->samplers[index]) {
                 const auto &textures = inputs[index]->textures;
@@ -291,6 +353,22 @@ std::unique_ptr<AuthoredShaderDrawScope> AuthoredShaderPipeline::BindNativeResol
         std::string *error) {
     if (error) error->clear();
     try {
+        static const bool traceTimes = std::getenv("FOREVERVIEWER_TRACE_GAME_TIMES") != nullptr;
+        static std::atomic<std::uint64_t> resolveNs{0}, bindNs{0}, binds{0};
+        const auto now = [] { return static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()); };
+        const std::uint64_t t0 = traceTimes ? now() : 0u;
+        std::uint64_t resolved = 0u;
+        struct Times {
+            bool on; std::uint64_t start; std::uint64_t *resolved; std::uint64_t (*now)();
+            ~Times() {
+                if (!on || *resolved == 0u) return;
+                const std::uint64_t end = now();
+                resolveNs += *resolved - start; bindNs += end - *resolved;
+                if (++binds % 20000u == 0u)
+                    std::fprintf(stderr, "game-times per bind: resolve %.2f us, bind %.2f us\n",
+                                 resolveNs.exchange(0) / 20000e3, bindNs.exchange(0) / 20000e3);
+            }
+        } times{traceTimes, t0, &resolved, +now};
         std::array<AuthoredShaderConstantValues, 2> constants;
         std::array<AuthoredShaderStageBindings, 2> bindings;
         for (unsigned stage = 0; stage < layouts.size(); ++stage) {
@@ -311,6 +389,7 @@ std::unique_ptr<AuthoredShaderDrawScope> AuthoredShaderPipeline::BindNativeResol
             }
         }
         // Bind uploads immediately and owns no pointers to these CPU vectors.
+        if (traceTimes) resolved = now();
         return Bind(bindings[0], bindings[1], error);
     } catch (const std::exception &failure) {
         if (error) *error = failure.what();

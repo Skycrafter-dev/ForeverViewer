@@ -5,7 +5,10 @@
 #include "app/viewer/native_world_shader_constants.h"
 #include "engine/resources/plug_file_gpu.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <unordered_map>
 #include <stdexcept>
 #include <cstdio>
 #include <cstdlib>
@@ -178,9 +181,15 @@ struct DrawConstants {
     const AuthoredWorldPass *pass = nullptr;
     std::uint64_t draw = 0;
     bool valid = false;
-    NativeWorldShaderInputs inputs;
     std::optional<NativeWorldShaderConstants> producer;
 };
+// Per pass, the layers AddLayers made at a UV time (this thread's).
+struct PassLayers {
+    std::uint64_t uvTime = 0u;
+    std::uint32_t precedingSamplers = 0u;
+    std::vector<NativeWorldShaderSampler> samplers;
+};
+thread_local std::unordered_map<const AuthoredWorldPass *, PassLayers> passLayers;
 thread_local std::uint64_t drawSerial = 0;
 thread_local DrawConstants currentDrawConstants;
 } // namespace
@@ -232,7 +241,7 @@ bool AuthoredWorldPass::ProjectsClouds(std::uint32_t usage) const {
     return address && (address->UvState() & 0xffu) == 12u;
 }
 
-bool AuthoredWorldPass::LoadConstants(const NativeAuthoredValueRequest &request, const NativeWorldShaderInputs &draw,
+bool AuthoredWorldPass::LoadConstants(const NativeAuthoredValueRequest &request, NativeWorldShaderInputs &draw,
         NativeAuthoredWords *destination, std::size_t count) const {
     if (request.parameter) return false;
     DrawConstants &cached = currentDrawConstants;
@@ -240,8 +249,24 @@ bool AuthoredWorldPass::LoadConstants(const NativeAuthoredValueRequest &request,
         cached.pass = this;
         cached.draw = drawSerial;
         cached.producer.reset();
-        cached.inputs = draw;
-        cached.valid = HasCurrentPass() && AddLayers(*shader_, pass_, cached.inputs);
+        // The layers at this UV time (made once per time on this thread).
+        const std::uint64_t uvTime = uvCurrent_.load(std::memory_order_acquire);
+        PassLayers &layers = passLayers[this];
+        cached.valid = HasCurrentPass();
+        if (cached.valid && (layers.uvTime != uvTime || uvTime == 0u)) {
+            NativeWorldShaderInputs made;
+            cached.valid = AddLayers(*shader_, pass_, made);
+            layers.uvTime = uvTime;
+            layers.precedingSamplers = made.precedingSamplers;
+            layers.samplers = std::move(made.samplers);
+            if (!cached.valid) layers.uvTime = 0u;
+        }
+        if (cached.valid) {
+            draw.precedingSamplers = layers.precedingSamplers;
+            draw.samplers = layers.samplers;
+        }
+        draw.material.reset();
+        auto &inputs = draw;
         if (cached.valid) {
             if (const auto *generic = dynamic_cast<const CPlugShaderGeneric *>(shader_.Get())) {
                 const auto &material = generic->Material();
@@ -252,9 +277,9 @@ bool AuthoredWorldPass::LoadConstants(const NativeAuthoredValueRequest &request,
                 colours.emissive = {material.emissiveColor.x, material.emissiveColor.y, material.emissiveColor.z};
                 colours.ambient = {material.classicLighting.x, material.classicLighting.y,
                                    material.classicLighting.z};
-                cached.inputs.material = colours;
+                inputs.material = colours;
             }
-            cached.producer.emplace(cached.inputs);
+            cached.producer.emplace(inputs);
         }
     }
     if (!cached.valid) return false;
@@ -309,13 +334,28 @@ bool AuthoredWorldPass::DrawElements(const Draw &draw, std::string *error) {
         }
         return {};
     };
+    // FOREVERVIEWER_TRACE_GAME_TIMES (diagnostic): this draw's time in its
+    // constants and binding, its streams, and the draw, summed over threads.
+    static const bool traceTimes = std::getenv("FOREVERVIEWER_TRACE_GAME_TIMES") != nullptr;
+    static std::atomic<std::uint64_t> bindNs{0}, geometryNs{0}, drawNs{0}, draws{0};
+    const auto now = [] { return static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()); };
+    const std::uint64_t t0 = traceTimes ? now() : 0u;
     auto program = pipeline_->BindNative(*pass_, vertex, pixel, error);
     if (!program) return false;
+    const std::uint64_t t1 = traceTimes ? now() : 0u;
     auto geometry = geometry_->Bind(draw.streams, draw.streamCount, draw.indices, error);
     if (!geometry) return false;
+    const std::uint64_t t2 = traceTimes ? now() : 0u;
     AuthoredTarget(*gpu_).Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     AuthoredTarget(*gpu_).DrawIndexed(draw.count, static_cast<std::uint32_t>(draw.indexByteOffset / sizeof(std::uint32_t)),
                              draw.vertexOffset);
+    if (traceTimes) {
+        const std::uint64_t t3 = now();
+        bindNs += t1 - t0; geometryNs += t2 - t1; drawNs += t3 - t2;
+        if (++draws % 20000u == 0u)
+            std::fprintf(stderr, "game-times per draw: bind+constants %.2f us, streams %.2f us, draw %.2f us\n",
+                         bindNs.exchange(0) / 20000e3, geometryNs.exchange(0) / 20000e3, drawNs.exchange(0) / 20000e3);
+    }
     return true;
 }
 

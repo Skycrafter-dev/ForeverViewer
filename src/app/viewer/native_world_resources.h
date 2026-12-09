@@ -42,7 +42,10 @@ public:
         friend class NativeWorldResources;
         struct Impl;
         explicit Scope(std::shared_ptr<State> state);
+        // (A scope entered while this thread is already in one of the same
+        // resources does nothing: impl_ stays null.)
         std::unique_ptr<Impl> impl_;
+        const State *previous_ = nullptr;
     };
     class Material {
     public:

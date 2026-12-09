@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cstring>
+#include <unordered_set>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -287,8 +288,14 @@ static std::optional<NativeAuthoredRegisters> ResolveRegisters(
         Bindings &bindings, const NativeAuthoredValueProvider &provider,
         std::string *error, const PlugGpuFxState *pass, CPlugShader *shader = nullptr) {
     if (error) error->clear();
+    static const bool traceFixed = std::getenv("FOREVERVIEWER_TRACE_FIXED_CONSTANTS") != nullptr;
     try {
-        if (pass) {
+        // (A stage and pass found in step once are not checked again: their
+        // layouts change only with a new GPU or pass.)
+        thread_local std::unordered_set<std::uint64_t> synchronized;
+        const std::uint64_t pair = pass ? (reinterpret_cast<std::uintptr_t>(&bindings) * 0x9e3779b97f4a7c15ull) ^
+                reinterpret_cast<std::uintptr_t>(pass) : 0u;
+        if (pass && synchronized.count(pair) == 0u) {
             if (pass->loads.size() != bindings.parameters.size() || pass->values.size() != bindings.defaults.size())
                 throw std::runtime_error("ShaderPass custom values are not synchronized with the GPU stage");
             for (std::size_t i = 0; i < pass->loads.size(); ++i) {
@@ -296,6 +303,7 @@ static std::optional<NativeAuthoredRegisters> ResolveRegisters(
                 if (pass->loads[i].name != expected.name || ((pass->loads[i].fields ^ expected.fields) & ~0x1c0u))
                     throw std::runtime_error("ShaderPass custom values are not synchronized with the GPU stage");
             }
+            synchronized.insert(pair);
         }
         NativeAuthoredRegisters out;
         const auto loadValue = [&](auto &load, AuthoredConstantBank bank) {
@@ -352,7 +360,7 @@ static std::optional<NativeAuthoredRegisters> ResolveRegisters(
             if (pass && !load.builtin) {
                 if (count) std::memcpy(destination, pass->values.data() + request.parameter->valueStart,
                                        count * sizeof(*destination));
-                if (count && std::getenv("FOREVERVIEWER_TRACE_FIXED_CONSTANTS") != nullptr) {
+                if (count && traceFixed) {
                     float value[4];
                     std::memcpy(value, destination, sizeof value);
                     std::fprintf(stderr, "parameter-constant name=%.*s pass %g %g %g %g\n", static_cast<int>(request.name.size()),
@@ -364,7 +372,7 @@ static std::optional<NativeAuthoredRegisters> ResolveRegisters(
             if (load.builtin)
                 throw std::runtime_error("Unresolved native constant: " + std::string(request.name));
             std::copy_n(bindings.defaults.begin() + request.parameter->valueStart, count, destination);
-            if (count && std::getenv("FOREVERVIEWER_TRACE_FIXED_CONSTANTS") != nullptr) {
+            if (count && traceFixed) {
                 float value[4];
                 std::memcpy(value, destination, sizeof value);
                 std::fprintf(stderr, "parameter-constant name=%.*s default %g %g %g %g\n", static_cast<int>(request.name.size()),

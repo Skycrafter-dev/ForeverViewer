@@ -139,12 +139,25 @@ struct NativeWorldResources::Scope::Impl {
           }) {}
 };
 
+namespace {
+// The resources this thread's outermost scope entered.
+thread_local const void *enteredResources = nullptr;
+}  // namespace
+
 NativeWorldResources::Scope::Scope(std::shared_ptr<State> state) {
     if (!state) throw std::logic_error("Missing world-resource owner");
+    if (enteredResources == state.get()) return;
+    previous_ = static_cast<const State *>(enteredResources);
+    enteredResources = state.get();
     impl_ = std::make_unique<Impl>(std::move(state));
 }
-NativeWorldResources::Scope::~Scope() = default;
-NativeWorldResources::Scope::Scope(Scope &&) noexcept = default;
+NativeWorldResources::Scope::~Scope() {
+    if (!impl_) return;
+    impl_.reset();
+    enteredResources = previous_;
+}
+NativeWorldResources::Scope::Scope(Scope &&other) noexcept
+    : impl_(std::move(other.impl_)), previous_(other.previous_) {}
 NativeWorldResources::NativeWorldResources(std::vector<Mount> mounts, Options options)
     : state_(std::make_shared<State>(std::move(mounts), std::move(options))) {}
 std::unique_ptr<NativeWorldResources> NativeWorldResources::OpenInstalled(

@@ -93,6 +93,7 @@ class AuthoredFixedPass;
 class TextureUnitBindings;
 class NativeWorldFixedState;
 struct NativeWorldShaderInputs;
+struct NativeAuthoredValueRequest;
 class NativeTexturePost;
 class NativeWaterStencil;
 class NativeWaterTargets;
@@ -1850,6 +1851,33 @@ private:
         std::vector<bool> ambientOcclusion;
     };
     MaterialTables materials_;
+    // (A data member: outside the FOREVERVIEWER_AUTHORED_SHADERS block, so that
+    // every translation unit sees one layout.)
+    // Per object, the built-ins of its game-program draws that do not change
+    // from frame to frame (by pass, packing, bank, definition and usage).
+    struct GameStaticValues {
+        struct Entry {
+            std::uint64_t key = 0u;
+            std::uint8_t count = 0u;
+            std::array<std::array<std::uint32_t, 4>, 4> words{};
+        };
+        std::vector<Entry> entries;
+        std::atomic_flag busy = ATOMIC_FLAG_INIT;
+        GameStaticValues() = default;
+        GameStaticValues(const GameStaticValues &) {}
+        GameStaticValues &operator=(const GameStaticValues &) { entries.clear(); return *this; }
+        struct Lock {
+            GameStaticValues &values;
+            explicit Lock(GameStaticValues &owner) : values(owner) {
+                while (values.busy.test_and_set(std::memory_order_acquire)) {}
+            }
+            ~Lock() { values.busy.clear(std::memory_order_release); }
+        };
+        bool Find(std::uint64_t key, std::array<std::uint32_t, 4> *words, std::size_t count);
+        void Store(std::uint64_t key, const std::array<std::uint32_t, 4> *words, std::size_t count);
+        static std::uint64_t Key(const void *pass, bool packed, const NativeAuthoredValueRequest &request);
+    };
+    std::vector<GameStaticValues> gameStaticValues_;
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
     // What a draw through the game's programs reads of its instance, mesh,
     // material and pass (DrawInstance fills it).
@@ -1881,7 +1909,8 @@ private:
     struct GameDrawTrace {
         bool retained = false, prelightReady = false, shadowReady = false;
     };
-    NativeWorldShaderInputs GameDrawInputs(const GameDrawSetup &setup, const FrameContext &frame) const;
+    NativeWorldShaderInputs GameDrawInputs(const GameDrawSetup &setup, const FrameContext &frame,
+                                           bool withoutLights = false) const;
     void GameFixedState(const GameDrawSetup &setup, const FrameContext &frame, NativeWorldFixedState &fixedState) const;
     std::array<float, 4> GameClipPlane(const GameDrawSetup &setup, const FrameContext &frame) const;
     bool DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, const FrameContext &frame, bool drawn,

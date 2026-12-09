@@ -65,7 +65,8 @@ public:
     bool ProjectsClouds(std::uint32_t usage) const;
     // Any builtin from the draw's retained state, with this pass's layers
     // (and, for a CPlugShaderGeneric, its material colours) added.
-    bool LoadConstants(const NativeAuthoredValueRequest &request, const NativeWorldShaderInputs &draw,
+    // (`draw` takes the pass's layers and material colours.)
+    bool LoadConstants(const NativeAuthoredValueRequest &request, NativeWorldShaderInputs &draw,
                        NativeAuthoredWords *destination, std::size_t count) const;
     CPlugShader &Shader() const { return *shader_; }
     // The selected pass while it is still the shader's.

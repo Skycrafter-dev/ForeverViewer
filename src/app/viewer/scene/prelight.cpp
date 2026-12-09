@@ -684,6 +684,7 @@ void Renderer::DestroyPackedDrawGroups() {
         *buffer = 0u;
     }
     packedDraws_.groups.clear();
+    gameStaticValues_.clear();
     packedDraws_.instanceGroup.clear();
     packedDraws_.drawn.reset();
 }
@@ -711,6 +712,8 @@ bool SameDrawMaterial(const sandbox::PhysicsSandboxRenderMaterial &a, const sand
 
 void Renderer::BuildPackedDrawGroups() {
     DestroyPackedDrawGroups();
+    // (And the game's draws' per-object built-ins, made afresh.)
+    if (scene_) gameStaticValues_.assign(scene_->instances.size(), GameStaticValues{});
     if (!GamePrograms() || GameProgramsExclude("packed") || !scene_) return;
     packedDraws_.instanceGroup.assign(scene_->instances.size(), -1);
     const auto packedGroups = NativeVpackerPackedPrelightGroups(*scene_);
