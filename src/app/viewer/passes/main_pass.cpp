@@ -46,6 +46,8 @@ namespace sandbox = forevervalidator::experimental;
 // then discarded so every world corpus is in front of it. Its lists draw
 // whole (as programs): opaque, transparent, additive, alpha additive.
 void Renderer::DrawBackground(vk::DrawState &ds, const FrameContext &frame) {
+    const bool sceneBackground = frame.pass.sceneBackground;
+    frame.pass.sceneBackground = frame.pass.water.capture == nullptr;
     const auto everyInstance = [](const sandbox::PhysicsSandboxRenderInstance &) { return true; };
     DrawVisibleAfter(frame, lists_.classifiedLists.backgroundOpaque, everyInstance, [](auto &, const auto &) {});
     ds.BlendEnable(true);
@@ -58,6 +60,7 @@ void Renderer::DrawBackground(vk::DrawState &ds, const FrameContext &frame) {
     DrawVisibleAfter(frame, lists_.classifiedLists.backgroundAlphaAdditive, everyInstance, [](auto &, const auto &) {});
     ds.BlendEnable(false);
     ds.DepthWrite(true);
+    frame.pass.sceneBackground = sceneBackground;
 }
 
 // The opaque world: the background (before, or after the opaque world
@@ -67,6 +70,8 @@ void Renderer::DrawBackground(vk::DrawState &ds, const FrameContext &frame) {
 void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, ResidentWindowFrame &residentFrame,
                                MainViewCulling &mainCulling, const ShadowCascades &shadowCascades, bool fullQuality,
                                bool reorderBackground) {
+    // The frame's headlight: its receivers draw their projector programs.
+    frameHeadlight_ = FindHeadlightPass(frame.vehicle, frame.activeVehicleLod);
     // Batched, the background lists draw after the main opaque window,
     // only where it left the target as cleared (it marks what it draws in
     // the stencil, which the scene's clear zeroed), and then the depth
@@ -403,7 +408,7 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
             fixedFunctionFog && NativeD3D9FixedFunctionFogEnabled(
                     NativeVehicleMarkFixedFunctionStateDword2),
             glm::value_ptr(fixedFunctionFogColor));
-    const std::optional<HeadlightPass> headlightPass = FindHeadlightPass(frame.vehicle, frame.activeVehicleLod);
+    const std::optional<HeadlightPass> headlightPass = frameHeadlight_;
     const auto drawHeadlightPass = [&](const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &list) {
         if (headlightPass) DrawHeadlightPass(ds, frame, *headlightPass, list);
     };

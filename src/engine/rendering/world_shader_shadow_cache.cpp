@@ -1,8 +1,11 @@
 #include "engine/rendering/world_shader_shadow_cache.h"
+#include "engine/resources/plug_file_gpu.h"
 #include "engine/resources/system_fid.h"
 #include "engine/resources/system_fid_parameter_types.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace {
@@ -74,7 +77,9 @@ bool CWorldShaderShadowCache::Create(CPlugShader &owner, u32 context, CPlugShade
         CSystemFidParameters::Scope scope(parameters, 1);
         entry->shader = viewport.reload(loadSource->fid, globals);
     }
+    static const bool trace = std::getenv("FOREVERVIEWER_TRACE_SHADOW_CACHE") != nullptr;
     if (entry->shader == loadSource) {
+        if (trace) std::fprintf(stderr, "shadow-cache context=%u reload returned its source\n", context);
         entry->shader = nullptr;
         return false;
     }
@@ -98,6 +103,24 @@ bool CWorldShaderShadowCache::Create(CPlugShader &owner, u32 context, CPlugShade
     for (u32 index = 0u; index < count; ++index) {
         auto *layer = entry->shader->GetLayer(entry->shader->FindLayerIndexByName(ShadowLayer(context, index)));
         if (!layer) {
+            if (trace) {
+                std::fprintf(stderr, "shadow-cache context=%u no layer %u: passes %u layers %u samplers", context, index,
+                             entry->shader->GetPassToRenderCount(), entry->shader->GetBitmapAdrToRenderCount());
+                for (u32 p = 0; p < entry->shader->GetPassToRenderCount(); ++p)
+                    if (const auto *gpu = entry->shader->GetPassToRender(p)->FileGpu(1u))
+                        for (const auto &name : gpu->SamplerNames()) std::fprintf(stderr, " %u:%s", p, name.GetString());
+                for (u32 l = 0; l < entry->shader->GetBitmapAdrToRenderCount(); ++l)
+                    if (const auto *layer = entry->shader->GetLayer(l))
+                        std::fprintf(stderr, " L%u=%s", l, layer->SamplerName().GetString());
+                for (u32 stage = 0; stage < 2u; ++stage)
+                    if (const auto *gpu = entry->shader->GetPassToRender(0u)->FileGpu(stage)) {
+                        bool can = false;
+                        try { can = gpu->CanFidParameterize(CMwId::CreateFromLocalName("Shadow")); } catch (...) {}
+                        std::fprintf(stderr, " stage%u can=%d same=%d", stage, can ? 1 : 0,
+                                     gpu == loadSource->GetPassToRender(0u)->FileGpu(stage) ? 1 : 0);
+                    }
+                std::fputc('\n', stderr);
+            }
             entry->shader = nullptr;
             return false;
         }

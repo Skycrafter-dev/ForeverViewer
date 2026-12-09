@@ -1,5 +1,7 @@
 #include "app/viewer/lighting/headlights.h"
 
+#include "app/viewer/game_programs.h"
+
 #include "app/viewer/draw_profile.h"
 #include "app/viewer/frame/frame_context.h"
 #include "app/viewer/frame/instance_visibility.h"
@@ -69,30 +71,40 @@ if (sceneTextures_.headlightTexture != 0u && vehicle_.localVehicleVisible && moo
         pass.projection = scale * pass.worldToLight;
         pass.position = glm::vec4(glm::vec3(lightWorld[3]), 1.0f / (pass.half.z * pass.half.z));
         pass.color = glm::vec3(light.color.x, light.color.y, light.color.z);
+        pass.baseColor = glm::vec3(light.baseColor.x, light.baseColor.y, light.baseColor.z);
         return pass;
     }
 }
     return std::nullopt;
 }
 
+// Whether the headlight's frustum reaches the instance (its bounding
+// sphere against the frustum's planes).
+bool Renderer::HeadlightReaches(const HeadlightPass &pass, const sandbox::PhysicsSandboxRenderInstance &instance) const {
+    const std::size_t index = static_cast<std::size_t>(&instance - scene_->instances.data());
+    if (index >= instanceWorldBoxes_.size()) return false;
+    const auto &box = instanceWorldBoxes_[index];
+    if (box[3] < 0.0f) return true;
+    const glm::vec3 sideX = glm::normalize(glm::vec3(1.0f, 0.0f, -pass.half.x));
+    const glm::vec3 sideY = glm::normalize(glm::vec3(0.0f, 1.0f, -pass.half.y));
+    const float radius = glm::length(glm::vec3(box[3], box[4], box[5]));
+    const glm::vec3 center(pass.worldToLight * glm::vec4(box[0], box[1], box[2], 1.0f));
+    if (center.z < -radius || glm::length(center) > pass.half.z + radius) return false;
+    const glm::vec3 mirroredX(std::fabs(center.x), center.y, center.z);
+    const glm::vec3 mirroredY(center.x, std::fabs(center.y), center.z);
+    return glm::dot(sideX, mirroredX) <= radius && glm::dot(sideY, mirroredY) <= radius;
+}
+
 // Draws the receivers in `list` that the headlight's frustum reaches again,
-// adding the projector's term.
+// adding the projector's term. (Under the game's programs the receivers
+// draw their projector programs in the scene pass instead: those add the
+// projector to their own light.)
 void Renderer::DrawHeadlightPass(vk::DrawState &ds, const FrameContext &frame, const HeadlightPass &pass,
                                  const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &list) {
     // The instance-ID image has no additive terms.
-    if (frame.diagnostics.instanceIds) return;
-    // A receiver's bounding sphere against the frustum's planes.
-    const glm::vec3 sideX = glm::normalize(glm::vec3(1.0f, 0.0f, -pass.half.x));
-    const glm::vec3 sideY = glm::normalize(glm::vec3(0.0f, 1.0f, -pass.half.y));
+    if (frame.diagnostics.instanceIds || GamePrograms()) return;
     const auto inFrustum = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
-        const auto &box = instanceWorldBoxes_[static_cast<std::size_t>(&instance - scene_->instances.data())];
-        if (box[3] < 0.0f) return true;
-        const float radius = glm::length(glm::vec3(box[3], box[4], box[5]));
-        const glm::vec3 center(pass.worldToLight * glm::vec4(box[0], box[1], box[2], 1.0f));
-        if (center.z < -radius || glm::length(center) > pass.half.z + radius) return false;
-        const glm::vec3 mirroredX(std::fabs(center.x), center.y, center.z);
-        const glm::vec3 mirroredY(center.x, std::fabs(center.y), center.z);
-        return glm::dot(sideX, mirroredX) <= radius && glm::dot(sideY, mirroredY) <= radius;
+        return HeadlightReaches(pass, instance);
     };
     std::vector<const sandbox::PhysicsSandboxRenderInstance *> receivers;
     for (const auto *instance : list) {

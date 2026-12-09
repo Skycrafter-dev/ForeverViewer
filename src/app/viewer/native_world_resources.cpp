@@ -8,6 +8,7 @@
 #include "engine/resources/system_engine.h"
 #include "engine/resources/system_fid_file.h"
 #include "engine/resources/system_fids.h"
+#include "engine/resources/system_fid_parameter_types.h"
 #include "format/archive/system_archive_nod.h"
 #include "format/pack/installed/installed_pack_fid_source.h"
 #include "format/pack/installed/plug_file_pack.h"
@@ -238,6 +239,22 @@ NativeWorldResources::Material NativeWorldResources::WrapShader(CPlugShader &sha
     material->GetSupportedShader();
     state_->materials.emplace(material.Get(), material);
     return Material(state_, material.Get());
+}
+
+NativeWorldResources::Material NativeWorldResources::ReloadWithParameter(CPlugShader &source, const char *parameter,
+                                                                        u32 value) const {
+    auto scope = Enter();
+    if (source.fid == nullptr) return {};
+    CSystemFidParameters parameters(source.fid->Parameters());
+    parameters.AddParam(CSystemFidParameters::SParam_Id(CMwId::CreateFromLocalName(parameter), value,
+                                                        AnyAssetAudience(), 0));
+    CMwNodRef<CPlugShaderApply> reloaded;
+    {
+        CSystemFidParameters::Scope parameterScope(parameters, 1);
+        reloaded = state_->ReloadShadow(source.fid, state_->shadows.globals);
+    }
+    if (!reloaded || reloaded.Get() == &source) return {};
+    return WrapShader(*reloaded);
 }
 
 NativeWorldResources::Material NativeWorldResources::LoadShaderMaterial(

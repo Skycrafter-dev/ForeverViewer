@@ -233,7 +233,7 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
         // The world programs shade their own shadow lookups (the same
         // values): the resolve runs for a dump of the mask and for the
         // game's own receiver programs.
-        // The game's own receiver programs (FOREVERVIEWER_AUTHORED_WORLD) read
+        // The game's own receiver programs read
         // the resolved mask, as the game's do.
         const bool resolveShadows = CACHED_GETENV("FOREVERVIEWER_DEFERRED_DUMP") != nullptr ||
                 GamePrograms();

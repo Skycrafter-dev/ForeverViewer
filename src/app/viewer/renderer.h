@@ -29,6 +29,8 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+
+#include "app/viewer/lighting/headlights.h"
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -108,7 +110,6 @@ struct ShadowCasterSet;
 struct PreparedShadowCaster;
 struct SceneUpload;
 struct MaterialUpload;
-struct HeadlightPass;
 struct NativeDeferredRealProvider;
 struct LightFromMapCamera;
 struct VehicleFrame;
@@ -809,6 +810,8 @@ private:
                                       glm::vec3 sunDirection, int width, int height);
     // The vehicle headlight projector's pass (lighting/headlights.cpp).
     std::optional<HeadlightPass> FindHeadlightPass(const VehicleFrame &vehicle, std::uint32_t activeVehicleLod) const;
+    bool HeadlightReaches(const HeadlightPass &pass,
+                          const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
     void DrawHeadlightPass(vk::DrawState &ds, const FrameContext &frame, const HeadlightPass &pass,
                            const std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> &list);
     // The ghost car's pose (vehicle/ghost_pose.cpp).
@@ -876,11 +879,12 @@ private:
     // (AuthoredFixedPass) and the layers' textures. FOREVERVIEWER_NO_FIXED_FUNCTION
     // keeps the hand-written material modes.
     void PrepareFixedFunctionPass(MaterialUpload &materials, std::size_t materialIndex);
-    // A single-pass programmable material drawn with its own programs and
-    // every layer bound (FOREVERVIEWER_AUTHORED_WORLD).
+    // A programmable material drawn with its own programs and
+    // every layer bound.
     void PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t materialIndex);
     NativeWorldResources::Material RetainedMaterial(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxRenderMaterial &material, bool explain = false,
-                                                    bool fixedFunction = false, bool prelit = false, bool lightOcc = false);
+                                                    bool fixedFunction = false, bool prelit = false, bool lightOcc = false,
+                                                    std::uint32_t projector = 0u);
 #endif
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
     std::shared_ptr<AuthoredWorldPass> RetainedBasePass(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxRenderMaterial &material,
@@ -1295,6 +1299,8 @@ private:
     CloudLightOccProgram cloudLightOccProgram_;
     vk::SamplerDesc cloudAtlasSampler_;
     bool headlightPassActive_ = false;
+    // The frame's headlight (its receivers draw their projector programs).
+    std::optional<HeadlightPass> frameHeadlight_;
     // VehicleFlareProgram (draw/programs.h).
     VehicleFlareProgram vehicleFlareProgram_;
     // VehicleParticleProgram (draw/programs.h).
@@ -1765,6 +1771,15 @@ private:
         // The receiver variant on a shadow map of its own (in-shader SoftShadow).
         std::vector<std::shared_ptr<AuthoredWorldPass>> authoredWorldOwnShadowPass;
         std::vector<bool> authoredWorldOwnShadow;
+        // A prelit material's programs as loaded without PreLightV (the
+        // shader of an object the packer gave no prelight: outside its cells)
+        // (base; the receiver variants, deferred mask and own map, unmade).
+        std::vector<std::array<std::shared_ptr<AuthoredWorldPass>, 3>> authoredWorldUnlit;
+        // A shader's passes after its first (drawn after it, in order).
+        std::vector<std::vector<std::shared_ptr<AuthoredWorldPass>>> authoredWorldExtraPasses;
+        // The passes reloaded with Projector = 1 (a headlight's receivers):
+        // of the base, the deferred-mask receiver and the own-map receiver.
+        std::vector<std::array<std::shared_ptr<AuthoredWorldPass>, 3>> authoredWorldProjector;
         std::vector<std::vector<std::shared_ptr<AuthoredWorldPass>>> particleAuthoredPasses;
         // Fixed-function particle materials: the engine's generated programs.
         std::vector<std::shared_ptr<AuthoredFixedPass>> particleFixedPasses;

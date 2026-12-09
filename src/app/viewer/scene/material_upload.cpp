@@ -51,6 +51,7 @@
 #endif
 
 #include <algorithm>
+#include <functional>
 #include <array>
 #include <cctype>
 #include <cstddef>
@@ -93,7 +94,8 @@ void Renderer::LoadAuthoredCommon(MaterialUpload &materials) {
 
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
 NativeWorldResources::Material Renderer::RetainedMaterial(MaterialUpload &materials, const sandbox::PhysicsSandboxRenderMaterial &material, bool explain,
-                                                          bool fixedFunction, bool prelit, bool lightOcc) {
+                                                          bool fixedFunction, bool prelit, bool lightOcc,
+                                                          std::uint32_t projector) {
     std::string diagnostic;
     const auto unavailable = [&](const char *reason) -> NativeWorldResources::Material {
         if (explain) std::fprintf(stderr, "Particle material unavailable (%s): %s [%s]\n",
@@ -147,6 +149,10 @@ NativeWorldResources::Material Renderer::RetainedMaterial(MaterialUpload &materi
     if (lightOcc)
         parameters.AddParam(CSystemFidParameters::SParam_Id(CMwId::CreateFromLocalName("LightOcc"), 1u,
                 AnyAssetAudience(), 0));
+    // A projector's receivers (the car's headlight) reload it with Projector.
+    if (projector != 0u)
+        parameters.AddParam(CSystemFidParameters::SParam_Id(CMwId::CreateFromLocalName("Projector"), projector,
+                AnyAssetAudience(), 0));
     CSystemFidParameters::Scope parameterScope(parameters, 0);
     auto retained = nativeWorldResources_->LoadMaterial(material.sourcePath, &diagnostic);
     if (!retained) return unavailable("load");
@@ -171,13 +177,39 @@ NativeWorldResources::Material Renderer::RetainedMaterial(MaterialUpload &materi
     if (!matches(shader->fid, material.shaderPath)) return unavailable("shader selection");
     for (std::size_t i = 0; i < material.shaderPasses.size(); ++i) {
         const auto *pass = shader->GetPassToRender(i);
-        if (!matches(pass->SourceFid(0u), material.shaderPasses[i].vertexProgram.sourcePath) ||
-                !matches(pass->SourceFid(1u), material.shaderPasses[i].pixelProgram.sourcePath))
+        // (A pass whose vertex program the scene left unnamed is not checked
+        // on it.)
+        if ((!material.shaderPasses[i].vertexProgram.sourcePath.empty() &&
+             !matches(pass->SourceFid(0u), material.shaderPasses[i].vertexProgram.sourcePath)) ||
+                !matches(pass->SourceFid(1u), material.shaderPasses[i].pixelProgram.sourcePath)) {
+            diagnostic = "pass " + std::to_string(i) + " scene " + material.shaderPasses[i].vertexProgram.sourcePath +
+                    " / " + material.shaderPasses[i].pixelProgram.sourcePath + " engine vertex " +
+                    (matches(pass->SourceFid(0u), material.shaderPasses[i].vertexProgram.sourcePath) ? "same" : "differs") +
+                    " pixel " + (matches(pass->SourceFid(1u), material.shaderPasses[i].pixelProgram.sourcePath) ? "same" : "differs");
             return unavailable("program selection");
+        }
     }
+    // (A selected function the engine loaded too is the same selection.)
+    const auto functionLoaded = [&](const std::string &path) {
+        std::function<bool(const CFuncShader *)> visit = [&](const CFuncShader *function) {
+            if (function == nullptr) return false;
+            if (function->fid != nullptr && (nativeWorldResources_->IsSelectedSource(function->fid, path) ||
+                                             nativeWorldResources_->IsSource(function->fid, path)))
+                return true;
+            if (const auto *group = dynamic_cast<const CFuncShaders *>(function))
+                for (u32 i = 0; i < group->Count(); ++i)
+                    if (visit(group->At(i))) return true;
+            return false;
+        };
+        return visit(shader->GetFuncShader());
+    };
     for (const auto &function : material.shaderUvFunctions)
         if (function.layerName != "Clouds" && !function.selectedPath.empty() &&
-                function.selectedPath != function.sourcePath) return unavailable("UV selection");
+                function.selectedPath != function.sourcePath && !functionLoaded(function.selectedPath)) {
+            diagnostic = "layer " + function.layerName + " source " + function.sourcePath + " selected " +
+                    function.selectedPath;
+            return unavailable("UV selection");
+        }
     return retained;
 }
 #endif
@@ -267,7 +299,8 @@ void Renderer::PrepareFixedFunctionPass(MaterialUpload &materials, std::size_t m
 void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t materialIndex) {
     const auto &material = scene_->materials[materialIndex];
     if (!GamePrograms()) return;
-    if (material.shaderPasses.size() != 1u || materials_.authoredWorld[materialIndex]) {
+    if (material.shaderPasses.empty() || materials_.authoredWorld[materialIndex] ||
+            (material.shaderPasses.size() > 1u && GameProgramsExclude("multipass"))) {
         if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
             std::fprintf(stderr, "world-pass-skipped material=%s passes=%zu retained=%d\n", material.sourcePath.c_str(),
                     material.shaderPasses.size(), materials_.authoredWorld[materialIndex] != nullptr);
@@ -306,8 +339,29 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
     float maximumAnisotropy = 1.0f;
     const bool anisotropySupported = gpu_->GetDevice().Capabilities().samplerAnisotropy;
     if (anisotropySupported) maximumAnisotropy = gpu_->GetDevice().Capabilities().maxAnisotropy;
+    // A shader of several passes: the passes after the first, drawn after
+    // it in order (each with its own render state).
+    std::vector<std::shared_ptr<AuthoredWorldPass>> extraPasses;
+    std::vector<AuthoredWorldPass::Contract::Sampler> passSamplers = pass->Inputs().samplers;
+    if (material.shaderPasses.size() > 1u) {
+        auto retainedMaterial = RetainedMaterial(materials, material,
+                CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr, false, prelit, lightOcc);
+        for (std::size_t passIndex = 1u; retainedMaterial && passIndex < material.shaderPasses.size(); ++passIndex) {
+            std::string passDiagnostic;
+            auto extra = AuthoredWorldPass::Create(*gpu_, retainedMaterial, static_cast<std::uint32_t>(passIndex),
+                                                   &passDiagnostic);
+            if (!extra) {
+                std::fprintf(stderr, "World pass %zu of %s unavailable: %s\n", passIndex, material.sourcePath.c_str(),
+                             passDiagnostic.c_str());
+                return;
+            }
+            passSamplers.insert(passSamplers.end(), extra->Inputs().samplers.begin(), extra->Inputs().samplers.end());
+            extraPasses.push_back(std::move(extra));
+        }
+        if (extraPasses.size() + 1u != material.shaderPasses.size()) return;
+    }
     std::vector<MaterialTables::FixedLayer> layers(pass->Shader().GetBitmapAdrToRenderCount());
-    for (const auto &sampler : pass->Inputs().samplers) {
+    for (const auto &sampler : passSamplers) {
         // The scene's projected clouds and other produced images bind at
         // draw time (a cloud sprite's own Clouds image is a layer).
         const bool projectedClouds = sampler.reflected.name == "Clouds" &&
@@ -371,14 +425,14 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
                     bitmap->imageSourcePath.c_str(), static_cast<int>(layer.texture),
                     layer.texture != 0u ? static_cast<int>(gpu_->ImageOf(layer.texture).Desc().format) : -1);
     }
-    // The receiver variant: CWorldShaderShadowCache context 3 (shadow, one
-    // map) on the shared deferred mask (volume flag 0x4000).
-    {
+    // The receiver variants: CWorldShaderShadowCache context 3 (shadow, one
+    // map) on the shared deferred mask (volume flag 0x4000), and on a map of
+    // its own.
+    const auto receiverVariants = [&](CPlugShader &shader, std::shared_ptr<AuthoredWorldPass> &shared,
+                                      std::shared_ptr<AuthoredWorldPass> &own) {
         auto scope = nativeWorldResources_->Enter();
-        CPlugShader &shader = pass->Shader();
         const u32 sharedShadow = NativeKeeperSharedShadowFlag(shader);
         nativeWorldResources_->ShadowCache().Keeper(shader).flags |= sharedShadow;
-        materials_.authoredWorldOwnShadow[materialIndex] = sharedShadow == 0u && shader.ParamId_CanShadow();
         CMwNodRef<CPlugBitmap> mask(new CPlugBitmap);
         CWorldShaderShadowCache::SVolume volume{0u, 0x4000u, nullptr, nullptr};
         CWorldShaderShadowCache::SViewport viewport;
@@ -391,19 +445,19 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
             const CWorldShaderShadowCache::SVolume ownVolume{0u, 0u, mask.Get(), nullptr};
             if (auto *variant = nativeWorldResources_->CreateShadowShader(shader, 3u, shader, ownVolume, viewport)) {
                 std::string ownDiagnostic;
-                materials_.authoredWorldOwnShadowPass[materialIndex] = AuthoredWorldPass::Create(*gpu_,
-                        nativeWorldResources_->WrapShader(*variant), 0u, &ownDiagnostic);
-                if (!materials_.authoredWorldOwnShadowPass[materialIndex] &&
-                        CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+                own = AuthoredWorldPass::Create(*gpu_, nativeWorldResources_->WrapShader(*variant), 0u, &ownDiagnostic);
+                if (!own && CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
                     std::fprintf(stderr, "world-own-shadow material=%s unavailable: %s\n", material.sourcePath.c_str(),
                             ownDiagnostic.c_str());
+            } else if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr) {
+                std::fprintf(stderr, "world-own-shadow material=%s none: fid=%d canShadow=%d shared=%x\n",
+                        material.sourcePath.c_str(), shader.fid != nullptr, shader.ParamId_CanShadow() ? 1 : 0, sharedShadow);
             }
             if (auto *variant = nativeWorldResources_->CreateShadowShader(shader, 3u, shader, volume, viewport)) {
                 std::string shadowDiagnostic;
-                materials_.authoredWorldShadow[materialIndex] = AuthoredWorldPass::Create(*gpu_,
-                        nativeWorldResources_->WrapShader(*variant), 0u, &shadowDiagnostic);
-                if (!materials_.authoredWorldShadow[materialIndex] &&
-                        CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+                shared = AuthoredWorldPass::Create(*gpu_, nativeWorldResources_->WrapShader(*variant), 0u,
+                                                   &shadowDiagnostic);
+                if (!shared && CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
                     std::fprintf(stderr, "world-shadow material=%s unavailable: %s\n", material.sourcePath.c_str(),
                             shadowDiagnostic.c_str());
             } else if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr) {
@@ -414,6 +468,49 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
             if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
                 std::fprintf(stderr, "world-shadow material=%s failed: %s\n", material.sourcePath.c_str(), failure.what());
         }
+        return sharedShadow;
+    };
+    {
+        const u32 sharedShadow = receiverVariants(pass->Shader(), materials_.authoredWorldShadow[materialIndex],
+                                                  materials_.authoredWorldOwnShadowPass[materialIndex]);
+        auto scope = nativeWorldResources_->Enter();
+        materials_.authoredWorldOwnShadow[materialIndex] = sharedShadow == 0u && pass->Shader().ParamId_CanShadow();
+    }
+    // The headlight receivers' programs (Projector = 1), at night: copies of
+    // the base and of its receiver variants (the shadow stays).
+    if (mood_.vehicleRearRunningLightEnabled && material.shaderPasses.size() == 1u) {
+        bool canProject = false;
+        {
+            auto scope = nativeWorldResources_->Enter();
+            canProject = pass->Shader().ParamId_CanProject();
+        }
+        auto &projectors = materials_.authoredWorldProjector[materialIndex];
+        const std::array<const AuthoredWorldPass *, 3> sources{pass.get(), materials_.authoredWorldShadow[materialIndex].get(),
+                                                              materials_.authoredWorldOwnShadowPass[materialIndex].get()};
+        for (std::size_t variant = 0u; canProject && variant < sources.size(); ++variant) {
+            if (sources[variant] == nullptr) continue;
+            std::string projectorDiagnostic;
+            if (auto copy = nativeWorldResources_->ReloadWithParameter(sources[variant]->Shader(), "Projector", 1u))
+                projectors[variant] = AuthoredWorldPass::Create(*gpu_, std::move(copy), 0u, &projectorDiagnostic);
+            if (!projectors[variant] && CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+                std::fprintf(stderr, "world-projector material=%s variant=%zu unavailable: %s\n", material.sourcePath.c_str(),
+                             variant, projectorDiagnostic.c_str());
+        }
+    }
+    // A prelit material's programs without PreLightV (objects without prelight).
+    if (materials_.authoredWorldPrelit[materialIndex] && !GameProgramsExclude("unlit")) {
+        std::string unlitDiagnostic;
+        auto &unlit = materials_.authoredWorldUnlit[materialIndex];
+        // (A copy reloaded with PreLightV = 0: loading the material again
+        // would reload the prelit shader's own programs.)
+        if (auto copy = nativeWorldResources_->ReloadWithParameter(pass->Shader(), "PreLightV", 0u))
+            unlit[0] = AuthoredWorldPass::Create(*gpu_, std::move(copy), 0u, &unlitDiagnostic);
+        // (No receiver variants of the copy: the shadow cache reloads a
+        // variant from its source's FID parameters, the prelit ones, and
+        // would reload the prelit shader's variants in their place.)
+        if (!unlit[0] && CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+            std::fprintf(stderr, "world-unlit material=%s unavailable: %s\n", material.sourcePath.c_str(),
+                         unlitDiagnostic.c_str());
     }
     // FOREVERVIEWER_TRACE_PASS_DEFINES (diagnostic): the pass's sampler skips per stage.
     if (CACHED_GETENV("FOREVERVIEWER_TRACE_PASS_DEFINES") != nullptr && pass->Pass()) {
@@ -429,12 +526,13 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
     }
     materials_.authoredWorld[materialIndex] = std::move(pass);
     materials_.authoredWorldLayers[materialIndex] = std::move(layers);
+    materials_.authoredWorldExtraPasses[materialIndex] = std::move(extraPasses);
 }
 
 std::shared_ptr<AuthoredWorldPass> Renderer::RetainedBasePass(MaterialUpload &materials, const sandbox::PhysicsSandboxRenderMaterial &material,
                                                               std::string *diagnosticOut, bool prelit, bool lightOcc) {
-    if (material.shaderPasses.size() != 1u) {
-        if (diagnosticOut) *diagnosticOut = material.shaderPasses.empty() ? "no programmable pass" : "several passes";
+    if (material.shaderPasses.empty()) {
+        if (diagnosticOut) *diagnosticOut = "no programmable pass";
         return {};
     }
     auto retained = RetainedMaterial(materials, material,
@@ -1943,6 +2041,9 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
     materials_.authoredWorldShadow.assign(scene_->materials.size(), nullptr);
     materials_.authoredWorldOwnShadowPass.assign(scene_->materials.size(), nullptr);
     materials_.authoredWorldOwnShadow.assign(scene_->materials.size(), false);
+    materials_.authoredWorldUnlit.assign(scene_->materials.size(), {});
+    materials_.authoredWorldExtraPasses.assign(scene_->materials.size(), {});
+    materials_.authoredWorldProjector.assign(scene_->materials.size(), {});
     materials_.particleAuthoredPasses.assign(scene_->materials.size(), {});
     materials_.particleFixedPasses.assign(scene_->materials.size(), nullptr);
     materials_.particleBitmapBindings.assign(scene_->materials.size(), {});

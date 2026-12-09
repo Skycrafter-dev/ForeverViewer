@@ -1,4 +1,5 @@
 #include "app/viewer/game_programs.h"
+#include "app/viewer/lighting/headlights.h"
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
 #include "app/viewer/authored_shader_pipeline.h"
 #endif
@@ -753,7 +754,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     } valueSkip{ds};
     // (The scene's color pass and the water captures draw the world
     // program's pass, the pre-pass its depth programs.)
-    const bool predictedPass = (frame.pass.mainSceneColor || frame.pass.water.capture != nullptr ||
+    const bool predictedPass = (frame.pass.mainSceneColor || frame.pass.water.capture != nullptr || frame.pass.vdepCapture || frame.pass.sceneBackground ||
                                 (deferred_.prepassActive && deferred_.stdGpuMode != 0u)) &&
             (!deferred_.prepassActive || deferred_.stdGpuMode != 0u);
     if (predictGame && predictGamePrograms && predictedPass &&
@@ -1414,7 +1415,12 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             (instanceIndex >= worldPacked_.instances.size() || !worldPacked_.instances[instanceIndex]);
     setUniform1i(worldProgram_.nativeUnitVectorCompressionSlot, nativeUnitVectorCompression);
     const bool hasPackedWorldPosition = hasPackedPosition && !hasPackedFramePosition;
-    const bool programmable = materials_.usesVisualProjection[instance.materialIndex];
+    // (Every material the game's programs draw is drawn in visual space.)
+    const bool programmable = materials_.usesVisualProjection[instance.materialIndex] ||
+            (GamePrograms() && ((instance.materialIndex < materials_.authoredWorld.size() &&
+                                 materials_.authoredWorld[instance.materialIndex]) ||
+                                (instance.materialIndex < materials_.authoredFixed.size() &&
+                                 materials_.authoredFixed[instance.materialIndex])));
     const bool preparedSprite = mesh.spritePositionStream &&
             !instance.dynamicVehicle && (materialMode == 60 || materialMode == 63 || materialMode == 64);
     setUniform1i(worldProgram_.spritePreparedSlot, preparedSprite);
@@ -1480,7 +1486,11 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             dynamics->cloudWorld = cloudWorld;
         }
     }
-    const bool nativeScenePass = frame.pass.mainSceneColor || frame.pass.water.viewProjection != nullptr;
+    // (The VDep capture draws through the game's programs as the scene
+    // pass does, from its own projection.)
+    const bool nativeScenePass = frame.pass.mainSceneColor || frame.pass.water.viewProjection != nullptr ||
+            (frame.pass.vdepCapture && GamePrograms() && GameVdepCapture()) ||
+            (frame.pass.sceneBackground && GamePrograms() && !GameProgramsExclude("background"));
     const bool nativeRaster = nativeScenePass && visualCoordinates != 0;
     setUniform1i(worldProgram_.nativeRasterSlot, nativeRaster);
     const auto &instanceNativeProjection = frame.pass.water.viewProjection != nullptr
@@ -2643,7 +2653,9 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     // The scene pass and the water captures draw through the game's programs.
     // The water captures too (their fog pass draws through the game's
     // standard shaders: its LEQUAL redraw has the same position arithmetic).
-    const bool colorPassCamera = frame.pass.mainSceneColor || frame.pass.water.capture != nullptr;
+    const bool colorPassCamera = frame.pass.mainSceneColor || frame.pass.water.capture != nullptr ||
+            (frame.pass.vdepCapture && GameVdepCapture()) ||
+            (frame.pass.sceneBackground && !GameProgramsExclude("background"));
     // D3D9 user clip plane 0 under a vertex program: the capture's world
     // plane in the draw's visual space (the programs test their input
     // position against it).
@@ -2740,8 +2752,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     // pixel stages.
     const auto &fixedPass = materials_.authoredFixed[instance.materialIndex];
     if (fixedPass && colorPassCamera && nativeRaster && !debugInstance && !frame.pass.water.fogPass &&
-            !headlightPassActive_ && !deferred_.prepassActive && !sourceMesh.sprite && !instance.dynamicVehicle &&
-            !instance.dynamicCloud) {
+            !headlightPassActive_ && !deferred_.prepassActive && !sourceMesh.sprite &&
+            (!instance.dynamicVehicle || authoredVehicle) && !instance.dynamicCloud) {
         const VkBuffer vertices = gpu_->Handle(mesh.vertexBuffer);
         std::array<AuthoredVertexStream, 6> streams{{
             {EPlugVDcl_Position, EPlugVDclType_Float3, vertices, sizeof(GpuVertex), offsetof(GpuVertex, position)},
@@ -2830,13 +2842,19 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                     instanceIndex, instance.materialIndex, authoredDrawn, instanceMaterial.sourcePath.c_str(),
                     instanceMaterial.shaderPath.c_str(), diagnostic.c_str());
     }
-    const auto &retained = materials_.authoredWorld[instance.materialIndex];
+    // Prelit programs read the generated vertex prelight as COLOR0; an
+    // object the packer gave none draws the programs loaded without it.
+    const bool prelightStream = instanceIndex < geometry_.worldVertexPrelightOffsets.size() &&
+            geometry_.worldVertexPrelightOffsets[instanceIndex] != std::numeric_limits<std::size_t>::max();
+    const auto &unlitPasses = materials_.authoredWorldUnlit[instance.materialIndex];
+    // (Not yet where the packer prelights in mode 2, whose stream is not
+    // made here: there the hand-written modes still draw them.)
+    const bool unlitInstead = materials_.authoredWorldPrelit[instance.materialIndex] && !prelightStream &&
+            unlitPasses[0] != nullptr && scene_->collectionPrelightMode == 1u && !GameProgramsExclude("useunlit");
+    const auto &retained = unlitInstead ? unlitPasses[0] : materials_.authoredWorld[instance.materialIndex];
     const auto &retainedLayers = materials_.authoredWorldLayers[instance.materialIndex];
-    // Prelit programs read the generated vertex prelight as COLOR0.
-    const bool retainedPrelit = materials_.authoredWorldPrelit[instance.materialIndex];
-    const bool retainedPrelightReady = !retainedPrelit ||
-            (instanceIndex < geometry_.worldVertexPrelightOffsets.size() &&
-             geometry_.worldVertexPrelightOffsets[instanceIndex] != std::numeric_limits<std::size_t>::max());
+    const bool retainedPrelit = materials_.authoredWorldPrelit[instance.materialIndex] && !unlitInstead;
+    const bool retainedPrelightReady = !retainedPrelit || prelightStream;
     if (retained && frame.pass.mainSceneColor && CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_GATE") != nullptr)
         std::fprintf(stderr, "authored-world-ready instance=%zu coordinates=%d material=%u prelit=%d prelightReady=%d receives=%d ownShadow=%d\n",
                 instanceIndex, visualCoordinates, instance.materialIndex, materials_.authoredWorldPrelit[instance.materialIndex] ? 1 : 0,
@@ -2848,13 +2866,28 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 instance.materialIndex, authoredDrawn, frame.pass.mainSceneColor, nativeRaster, nativeDiffuseIndex,
                 materials_.authoredWorldLayers[instance.materialIndex].size(), debugInstance, frame.pass.water.fogPass,
                 headlightPassActive_, deferred_.prepassActive, sourceMesh.sprite, instance.dynamicVehicle, instance.dynamicCloud);
-    // A receiver through its own shadow map keeps the hand-written mode.
-    // (Captures draw the plain programs, as the game's do.)
-    const bool retainedShadowReady = !frame.pass.mainSceneColor || !instanceReceivesShadows ||
-            !materials_.authoredWorldOwnShadow[instance.materialIndex] ||
-            materials_.authoredWorldOwnShadowPass[instance.materialIndex] != nullptr;
+    // (A receiver whose shadow variant the cache could not make, as the
+    // game's CreateShadowShader leaves it, draws its plain programs.)
+    const bool retainedShadowReady = true;
+    // A receiver the frame's headlight reaches (in the scene pass): the
+    // shader's projector programs.
+    const auto &projectorPasses = materials_.authoredWorldProjector[instance.materialIndex];
+    static const bool projectorExcluded = GameProgramsExclude("useprojector");
+    const HeadlightPass *projector = projectorPasses[0] && !unlitInstead && frameHeadlight_ &&
+            frame.pass.mainSceneColor && !projectorExcluded &&
+            !deferred_.prepassActive && [&] {
+                // (A packed object's, drawn whole: any of its members'.)
+                if (instanceIndex < packedDraws_.instanceGroup.size() && packedDraws_.instanceGroup[instanceIndex] >= 0) {
+                    for (const auto member : packedDraws_.groups[static_cast<std::size_t>(
+                                 packedDraws_.instanceGroup[instanceIndex])].members)
+                        if (HeadlightReaches(*frameHeadlight_, scene_->instances[member])) return true;
+                    return false;
+                }
+                return HeadlightReaches(*frameHeadlight_, instance);
+            }() ? &*frameHeadlight_ : nullptr;
     if (!authoredDrawn && retained && colorPassCamera && nativeRaster && retainedPrelightReady && retainedShadowReady &&
-            (nativeDiffuseIndex >= 0 || !retainedLayers.empty()) && !debugInstance && !frame.pass.water.fogPass && !headlightPassActive_ && !deferred_.prepassActive &&
+            (nativeDiffuseIndex >= 0 || !retainedLayers.empty()) && !debugInstance && !frame.pass.water.fogPass &&
+            !headlightPassActive_ && !deferred_.prepassActive &&
             (!sourceMesh.sprite || authoredSprite) && (!instance.dynamicVehicle || authoredVehicle) &&
             (!instance.dynamicCloud || authoredSprite) && !GameProgramsExclude("world") &&
             !GameProgramsSkipMaterial(instanceMaterial.sourcePath)) {
@@ -2943,8 +2976,9 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         const bool genericBindings = !retainedLayers.empty();
         // A shadow receiver draws the shader's receiver variant, which reads
         // the deferred shadow mask (CWorldShaderShadowCache context 3).
-        const auto &shadowVariant = materials_.authoredWorldShadow[instance.materialIndex];
-        const auto &ownShadowVariant = materials_.authoredWorldOwnShadowPass[instance.materialIndex];
+        const auto &shadowVariant = unlitInstead ? unlitPasses[1] : materials_.authoredWorldShadow[instance.materialIndex];
+        const auto &ownShadowVariant = unlitInstead ? unlitPasses[2]
+                : materials_.authoredWorldOwnShadowPass[instance.materialIndex];
         const bool ownShadowMaterial = materials_.authoredWorldOwnShadow[instance.materialIndex];
         // A mood lit by a light-map pack in its RGB context (Sunset, Night)
         // takes the permutations without the shadow stage: the light map
@@ -2963,8 +2997,11 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 (ownShadowMaterial || !frame.pass.mainSceneColor ||
                  (!deferred_.maskReady && !GameProgramsExclude("ownfallback"))) &&
                 shadow_.depthTextures[0] != 0u;
-        const std::shared_ptr<AuthoredWorldPass> &activePass = receiverVariant ? shadowVariant
-                : ownReceiver ? ownShadowVariant : retained;
+        // (A headlight's receiver: the projector copy of the variant it draws.)
+        const std::size_t variantIndex = receiverVariant ? 1u : ownReceiver ? 2u : 0u;
+        const std::shared_ptr<AuthoredWorldPass> &activePass =
+                projector != nullptr && projectorPasses[variantIndex] ? projectorPasses[variantIndex]
+                : receiverVariant ? shadowVariant : ownReceiver ? ownShadowVariant : retained;
         NativeWorldShaderInputs inputs = genericBindings ? nativeDrawInputs() : NativeWorldShaderInputs{};
         // An animated mesh (the flags' sub-visuals): its current frame's
         // vertices, tweened toward the next (POSITION1) by constant 136.
@@ -3132,6 +3169,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 inputs.lightGen = std::array<float, 8>{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 1.0f};
             }
         }
+        // The pass being drawn (a shader of several passes draws each).
+        const AuthoredWorldPass *drawingPass = activePass.get();
         AuthoredWorldPass::Draw draw;
         draw.streams = allStreams.data(); draw.streamCount = streamCount;
         draw.indices = gpu_->Handle(mesh.indexBuffer); draw.count = mesh.indexCount;
@@ -3166,7 +3205,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 return true;
             }
             if (request.definition == 152u && count == 2u && cloudUv &&
-                    (genericBindings ? activePass->ProjectsClouds(request.usage) : request.usage == 1u)) {
+                    (genericBindings ? drawingPass->ProjectsClouds(request.usage) : request.usage == 1u)) {
                 const auto rows = NativeProjectedCloudUvRows(cloudWorld, *cloudUv);
                 std::memcpy(words, rows.data(), sizeof rows);
                 return true;
@@ -3181,7 +3220,62 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 std::memcpy(words, capture->coordinates.data(), 12u * sizeof(float));
                 return true;
             }
+            // A water material's RenderEnv capture, projected over the screen
+            // (texgen 16 with the bitmap's own size and origin).
+            if (genericBindings && instanceMaterial.water && count == 3u &&
+                    (request.definition == 152u || request.definition == 153u || request.definition == 156u)) {
+                for (const auto &bitmap : instanceMaterial.bitmaps) {
+                    if (bitmap.samplerName != "RenderEnv" || !bitmap.generatedUv || !bitmap.shaderTextureApplyIndex ||
+                            *bitmap.shaderTextureApplyIndex != request.usage ||
+                            NativeShaderUvGenerateMode(*bitmap.generatedUv) != 16u ||
+                            bitmap.fileGenIntegerParameters.size() < 2 ||
+                            bitmap.fileGenIntegerParameters[0] == 0 || bitmap.fileGenIntegerParameters[1] == 0)
+                        continue;
+                    const auto visualProjection = NativeVisualTransform::Project(visualModelView,
+                            NativeShaderProjection::ApplyDepth(instanceNativeProjection, projectionRequirements));
+                    const auto rows = NativeScreenTextureProjection(visualProjection,
+                            bitmap.fileGenIntegerParameters[0], bitmap.fileGenIntegerParameters[1],
+                            1u, NativeBitmapOrigin(bitmap.archivedFlags54.value_or(0u), true),
+                            bitmap.textureCoordinateTransform);
+                    std::memcpy(words, rows.data(), sizeof rows);
+                    return true;
+                }
+            }
             if (instance.dynamicVehicle && genericBindings && VehicleConstant(request, words, count)) return true;
+            // The headlight's projector (PixelProjector): visual to its
+            // projective [0, 1] coordinates (x, y, w rows), its position in
+            // the visual with 1 / far^2, its colour.
+            if (projector != nullptr && request.usage == 0u) {
+                const HeadlightPass &light = *projector;
+                // (The pose's rows, as NativeVisualWorldPose lays them.)
+                glm::mat4 visualToWorld(1.0f);
+                for (int column = 0; column < 3; ++column)
+                    for (int row = 0; row < 3; ++row) visualToWorld[column][row] = cloudWorld[row * 3 + column];
+                for (int row = 0; row < 3; ++row) visualToWorld[3][row] = cloudWorld[9 + row];
+                if (request.name == "VisualPz01Projector" && count == 3u) {
+                    const glm::mat4 rows = light.projection * visualToWorld;
+                    std::array<std::array<float, 4>, 3> out;
+                    for (int column = 0; column < 4; ++column) {
+                        out[0][column] = rows[column][0];
+                        out[1][column] = rows[column][1];
+                        out[2][column] = rows[column][3];
+                    }
+                    std::memcpy(words, out.data(), sizeof out);
+                    return true;
+                }
+                if (request.name == "ProjectorPos_wInvFarZ2" && count == 1u) {
+                    const glm::vec4 position = glm::inverse(visualToWorld) * glm::vec4(glm::vec3(light.position), 1.0f);
+                    const std::array<float, 4> out{position.x, position.y, position.z, light.position.w};
+                    std::memcpy(words, out.data(), sizeof out);
+                    return true;
+                }
+                if ((request.name == "ProjectorRgb" || request.name == "ProjectorBaseRgb") && count == 1u) {
+                    const glm::vec3 &rgb = request.name == "ProjectorRgb" ? light.color : light.baseColor;
+                    const std::array<float, 4> out{rgb.x, rgb.y, rgb.z, 1.0f};
+                    std::memcpy(words, out.data(), sizeof out);
+                    return true;
+                }
+            }
             // GbxVisualPz01LightOcc: the visual into the light occlusion map.
             if (instance.dynamicCloud && request.definition == 179u && count == 3u && frame.cloudLightOccWorldProjection) {
                 const auto rows = NativeCloudLightOcc::ProjectionRows(cloudWorld, *frame.cloudLightOccWorldProjection);
@@ -3193,8 +3287,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 std::memcpy(words, rows.data(), sizeof rows);
                 return true;
             }
-            if (!genericBindings) return activePass->LoadUvConstants(request, words, count);
-            if (activePass->LoadConstants(request, inputs, words, count)) return true;
+            if (!genericBindings) return drawingPass->LoadUvConstants(request, words, count);
+            if (drawingPass->LoadConstants(request, inputs, words, count)) return true;
             // The map's sampler constants (the cascade has no bitmap of the material's).
             if (ownReceiver && request.definition >= 158u && request.definition <= 162u) {
                 NativeWorldShaderInputs sized = inputs;
@@ -3218,12 +3312,22 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                     return AuthoredShaderTextureBinding{0u, WaterReflectionStandIn(0xffffffffu), std::nullopt};
                 if (overridden(CACHED_GETENV("FOREVERVIEWER_AUTHORED_BLACK")))
                     return AuthoredShaderTextureBinding{0u, WaterReflectionStandIn(0xff000000u), std::nullopt};
-                if (instanceMaterial.water && (sampler.name == "Reflect" || sampler.name == "Refrac")) {
+                // (RenderEnv: the reflection capture another sampler name reads.)
+                if (instanceMaterial.water &&
+                        (sampler.name == "Reflect" || sampler.name == "Refrac" || sampler.name == "RenderEnv")) {
                     const auto &captures = frame.materialWaterCaptures[instance.materialIndex];
-                    const auto *capture = captures[sampler.name == "Reflect" ? 0u : 1u];
+                    const auto *capture = captures[sampler.name == "Refrac" ? 1u : 0u];
                     if (capture == nullptr) return {};
                     return AuthoredShaderTextureBinding{0u, capture->standIn != 0u ? capture->standIn
                             : capture->target->nativeColor, std::nullopt};
+                }
+                if (sampler.name == "Projector" && projector != nullptr) {
+                    vk::SamplerDesc clamp;
+                    clamp.addressU = clamp.addressV = clamp.addressW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                    return sceneTextures_.headlightTexture != 0u
+                            ? std::optional<AuthoredShaderTextureBinding>(AuthoredShaderTextureBinding{
+                                      0u, sceneTextures_.headlightTexture, clamp})
+                            : std::nullopt;
                 }
                 if (sampler.name == "GbxShadow0") {
                     if (ownReceiver) {
@@ -3298,14 +3402,14 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 if (traceClouds && sampler.name == "Clouds")
                     std::fprintf(stderr, "sampler-clouds material=%s cloudUv=%d projects=%d\n",
                                  instanceMaterial.sourcePath.c_str(), cloudUv ? 1 : 0,
-                                 activePass->ProjectsClouds(sampler.slot) ? 1 : 0);
+                                 drawingPass->ProjectsClouds(sampler.slot) ? 1 : 0);
                 if (sampler.name == "Clouds" && cloudUv) {
                     const std::uint32_t clouds = sceneTextures_.nativeCloudTexture;
                     return clouds != 0u ? std::optional<AuthoredShaderTextureBinding>(AuthoredShaderTextureBinding{
                                                   0u, clouds, std::nullopt})
                                         : std::nullopt;
                 }
-                auto &shader = activePass->Shader();
+                auto &shader = drawingPass->Shader();
                 static const bool traceSamplers = std::getenv("FOREVERVIEWER_TRACE_SAMPLERS") != nullptr;
                 for (u32 layer = 0; layer < retainedLayers.size(); ++layer) {
                     if (shader.GetBitmapAdrToRenderFromId(layer) != &address) continue;
@@ -3333,8 +3437,73 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         };
         std::string diagnostic;
         units.Apply(ds, worldSamplerUnits_);
-        authoredDrawn = activePass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, &diagnostic) &&
+        const auto &extraPasses = materials_.authoredWorldExtraPasses[instance.materialIndex];
+        // Each pass of a shader of several takes its own render state (as
+        // the keeper's Undirty sets it per pass); the state is restored after.
+        const vk::PipelineDesc keptPipeline = ds.Pipeline();
+        const bool keptCull = ds.CullEnabled();
+        const VkCullModeFlags keptCullFace = ds.CullFaceMode();
+        const std::array<float, 3> keptDepthBias = ds.DepthBiasValues();
+        const auto passState = [&](std::size_t passIndex) {
+            NativeWorldRenderStateInput stateInput;
+            stateInput.effectiveRequirementFlags = projectionRequirements;
+            stateInput.shaderApplyField = materials_.effectiveShaderApplyFields[instance.materialIndex].value_or(
+                    instanceMaterial.shaderApplyField);
+            stateInput.provenOutputAlphaAvailable =
+                    NativeWorldOutputAlphaAvailable(instanceMaterial, projectionRequirements).value_or(false);
+            stateInput.passIndex = passIndex;
+            stateInput.viewportShadowQuality = options_.particleViewportShadowQuality;
+            stateInput.passRenderState = instanceMaterial.shaderPasses[passIndex].renderState;
+            stateInput.passRenderStateAvailable = true;
+            const auto state = NativeWorldAutomaticRenderState(stateInput);
+            if (!state.IsSupported()) return false;
+            static constexpr std::array<VkBlendFactor, 11> factors{VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE,
+                    VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, VK_BLEND_FACTOR_SRC_ALPHA,
+                    VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
+                    VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_SRC_ALPHA_SATURATE};
+            static constexpr std::array<VkBlendOp, 5> operations{VK_BLEND_OP_ADD, VK_BLEND_OP_SUBTRACT,
+                    VK_BLEND_OP_REVERSE_SUBTRACT, VK_BLEND_OP_MIN, VK_BLEND_OP_MAX};
+            if (state.depthBias.Enabled()) {
+                ds.PolygonOffsetEnable(true);
+                ds.PolygonOffsetValues(state.depthBias.slope, state.depthBias.constant * WorldDepthBiasUnitsScale());
+            } else {
+                ds.PolygonOffsetEnable(false);
+            }
+            ds.BlendEnable(state.blendingEnabled);
+            ds.BlendEquation(operations[static_cast<std::size_t>(state.blendOperation)]);
+            ds.BlendFunc(factors[static_cast<std::size_t>(state.sourceFactor)],
+                         factors[static_cast<std::size_t>(state.destinationFactor)]);
+            ds.DepthWrite(state.depthWrite == NativeWorldDepthWritePolicy::Enabled);
+            ds.DepthCompare(state.depthCompare == NativeWorldDepthCompare::Less ? VK_COMPARE_OP_LESS
+                            : state.depthCompare == NativeWorldDepthCompare::Always ? VK_COMPARE_OP_ALWAYS
+                                                                                    : VK_COMPARE_OP_LESS_OR_EQUAL);
+            if (NativeWorldDisablesFaceCulling(projectionRequirements, stateInput.passRenderState)) {
+                ds.CullEnable(false);
+            } else {
+                ds.CullEnable(true);
+                ds.CullFace(((stateInput.passRenderState >> 8u) & 3u) == 1u ? VK_CULL_MODE_BACK_BIT
+                                                                             : VK_CULL_MODE_FRONT_BIT);
+            }
+            draw.alphaTest.compare = state.alphaTestEnabled ? static_cast<std::uint32_t>(state.alpha.compare + 2) : 8u;
+            draw.alphaTest.reference = static_cast<std::uint32_t>(std::lround(state.alpha.reference * 255.0f));
+            return true;
+        };
+        authoredDrawn = (extraPasses.empty() || passState(0u)) &&
+                activePass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, &diagnostic) &&
                 activePass->DrawElements(draw, &diagnostic);
+        for (std::size_t extra = 0u; authoredDrawn && extra < extraPasses.size(); ++extra) {
+            drawingPass = extraPasses[extra].get();
+            if (!passState(extra + 1u) || !extraPasses[extra]->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, &diagnostic) ||
+                    !extraPasses[extra]->DrawElements(draw, &diagnostic))
+                std::fprintf(stderr, "World pass %zu of %s not drawn: %s\n", extra + 1u, instanceMaterial.sourcePath.c_str(),
+                             diagnostic.c_str());
+        }
+        if (!extraPasses.empty()) {
+            ds.Pipeline() = keptPipeline;
+            ds.CullFace(keptCullFace);
+            ds.CullEnable(keptCull);
+            ds.PolygonOffsetValues(keptDepthBias[2], keptDepthBias[0], keptDepthBias[1]);
+        }
 
         if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
             std::fprintf(stderr, "authored-world-draw instance=%zu material=%u drawn=%d receiver=%d own=%d mask=%d diagnostic=%s\n",
@@ -3523,11 +3692,14 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     // hand-written modes, with what kept it from the game's programs.
     if (!authoredDrawn && CACHED_GETENV("FOREVERVIEWER_TRACE_DRAW_PATH") != nullptr)
         std::fprintf(stderr, "hand-draw instance=%zu material=%u mode=%d shader=%s main=%d prepass=%d headlight=%d waterfog=%d "
-                "fixed=%d retained=%d prelitReady=%d shadowReady=%d sprite=%d vehicle=%d cloud=%d debug=%d raster=%d\n",
+                "fixed=%d retained=%d prelitReady=%d shadowReady=%d sprite=%d vehicle=%d cloud=%d debug=%d raster=%d "
+                "capture=%d stencil=%d vdep=%d background=%d coordinates=%d\n",
                 instanceIndex, instance.materialIndex, materialMode, instanceMaterial.shaderPath.c_str(),
                 frame.pass.mainSceneColor, deferred_.prepassActive, headlightPassActive_, frame.pass.water.fogPass,
                 fixedPass != nullptr, retained != nullptr, retainedPrelightReady, retainedShadowReady,
-                sourceMesh.sprite, instance.dynamicVehicle, instance.dynamicCloud, debugInstance, nativeRaster);
+                sourceMesh.sprite, instance.dynamicVehicle, instance.dynamicCloud, debugInstance, nativeRaster,
+                frame.pass.water.capture != nullptr, frame.pass.water.stencilMask, frame.pass.vdepCapture,
+                frame.pass.sceneBackground, visualCoordinates);
     if (!authoredDrawn && materialMode == 8 && !frame.pass.water.fogPass) {
         ds.Set(worldProgram_.vehicleGlassPassSlot, 1);
         ds.BlendFunc(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO);

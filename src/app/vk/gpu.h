@@ -219,6 +219,8 @@ public:
     bool DepthWriteEnabled() const { return desc_.depthWrite != 0u; }
     VkCompareOp DepthCompareOp() const { return static_cast<VkCompareOp>(desc_.depthCompare); }
     bool CullEnabled() const { return cullEnabled_; }
+    VkCullModeFlags CullFaceMode() const { return cullFace_; }
+    const std::array<float, 3> &DepthBiasValues() const { return depthBias_; }
     std::uint32_t ColorWriteMask(std::uint32_t attachment = 0u) const { return desc_.blend[attachment].writeMask; }
     void Depth(bool test, bool write, VkCompareOp compare = VK_COMPARE_OP_LESS);
     void DepthTest(bool test) { AuditWrite(AuditDepthTest); desc_.depthTest = test; }

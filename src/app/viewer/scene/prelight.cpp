@@ -262,6 +262,19 @@ bool Renderer::BuildWorldVertexPrelight(
     std::vector<std::uint8_t> instanceShaded(scene_->instances.size(), 0u);
     std::vector<std::optional<NativeWorldVertexOctree>> vertexOctrees(scene_->meshes.size());
     std::vector<std::once_flag> vertexOctreesBuilt(scene_->meshes.size());
+    // FOREVERVIEWER_TRACE_PRELIGHT_SKIP (diagnostic): the prelit programs'
+    // instances left without a stream, by the test that left them.
+    static const bool traceSkips = CACHED_GETENV("FOREVERVIEWER_TRACE_PRELIGHT_SKIP") != nullptr;
+    std::mutex skipMutex;
+    std::map<std::pair<int, std::string>, int> skips;
+    const auto skipReason = [&](int reason, std::size_t index) {
+        if (!traceSkips) return;
+        const auto &instance = scene_->instances[index];
+        if (instance.materialIndex >= materials_.authoredWorldPrelit.size() ||
+                !materials_.authoredWorldPrelit[instance.materialIndex]) return;
+        std::lock_guard<std::mutex> lock(skipMutex);
+        ++skips[{reason, scene_->materials[instance.materialIndex].sourcePath}];
+    };
     LoadParallelFor(scene_->instances.size(), 16u, [&](std::size_t index) {
         const auto &instance = scene_->instances[index];
         const auto *packedGroup = packedPrelightGroups[index];
@@ -293,7 +306,7 @@ bool Renderer::BuildWorldVertexPrelight(
              materials_.modes[instance.materialIndex] != 48) ||
             (worldPacked_.instances[index] && !packedGroup) ||
             instanceCells[index] >= mipPacked_.worldMipRefreshCells.size())
-            return;
+            { skipReason(1, index); return; }
         const auto &transform = instance.worldTransform;
         const auto &mesh = scene_->meshes[instance.meshIndex];
         const auto &material = scene_->materials[instance.materialIndex];
@@ -301,27 +314,27 @@ bool Renderer::BuildWorldVertexPrelight(
              materials_.modes[instance.materialIndex] == 32) &&
             !NativeBayProgramPairMatches(material.shaderPasses,
                     materials_.modes[instance.materialIndex]))
-            return;
+            { skipReason(2, index); return; }
         // Mode-0 TDiff uses the same merged prelight stream as other PC3
         // diffuse shaders. Faded variants still need their alpha witness.
         if (!prelitProgram && materials_.modes[instance.materialIndex] == 16 &&
             material.shaderTransTreeMipEnabled)
-            return;
+            { skipReason(3, index); return; }
         if (!prelitProgram && (materials_.modes[instance.materialIndex] == 18 ||
              materials_.modes[instance.materialIndex] == 24 ||
              materials_.modes[instance.materialIndex] == 25 ||
              materials_.modes[instance.materialIndex] == 46 ||
              materials_.modes[instance.materialIndex] == 48) &&
             material.shaderTransTreeMipEnabled)
-            return;
+            { skipReason(4, index); return; }
         // TDiffG_SelfI CSpecL's vertex program reads the same streams.
         if (!prelitProgram && materials_.modes[instance.materialIndex] == 13 && material.shaderPath !=
                     "Techno\\Media\\Shader\\TDiffG PX2 CSpecL PC3.Shader.Gbx" &&
             !materials_.selfIllumCSpecL[instance.materialIndex])
-            return;
+            { skipReason(5, index); return; }
         if (!prelitProgram && packedGroup && materials_.modes[instance.materialIndex] == 38 &&
             !NativeWorldPackedNormYPrelightShader(material))
-            return;
+            { skipReason(6, index); return; }
         const bool twoSided = materials_.modes[instance.materialIndex] == 17 &&
                 NativeWorldTwoSidedDiffusePrelightShader(material);
         // NoDot ignores the material's fade request because its source does
@@ -330,7 +343,7 @@ bool Renderer::BuildWorldVertexPrelight(
             !twoSided &&
             (material.shaderTransTreeMipEnabled || material.shaderPath !=
                     "Techno\\Media\\Shader\\TDiff PX2 Trans PC3.Shader.Gbx"))
-            return;
+            { skipReason(7, index); return; }
         const auto ambientNormal = NativeWorldVertexPrelightUsesNormal(material);
         if (twoSided && !ambientNormal.has_value()) return;
         // The image path is controlled by SMaterial's authored normal bit,
@@ -339,12 +352,12 @@ bool Renderer::BuildWorldVertexPrelight(
         if (!mesh.boundsCenter || !mesh.boundsHalfExtents ||
             !NativeWorldCanVertexPrelight(mesh, material) ||
             (!useNormals && !twoSided))
-            return;
+            { skipReason(8, index); return; }
         const bool usesAmbient = NativeWorldVertexPrelightUsesAmbient(material);
         // Mode 1 on PC3 clears packer +0xf8 bit 0x10, so neither the
         // non-normal nor the no-image path adds directional RGB on the CPU.
         if (usesAmbient && !ambient)
-            return;
+            { skipReason(9, index); return; }
         GmIso4 world;
         world.rotation.basisX = {transform.basisX.x, transform.basisX.y,
                                  transform.basisX.z};
@@ -544,6 +557,8 @@ bool Renderer::BuildWorldVertexPrelight(
                 prelight.rgb, prelight.alpha, material.genericMaterialValues[6]));
         }
     });
+    for (const auto &[key, count] : skips)
+        std::fprintf(stderr, "prelight-skip reason=%d count=%d material=%s\n", key.first, count, key.second.c_str());
     std::vector<std::uint32_t> colors;
     for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
         if (!instanceShaded[index]) continue;

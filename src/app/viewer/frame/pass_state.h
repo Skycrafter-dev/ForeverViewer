@@ -27,6 +27,9 @@ struct PassState {
     bool nativeWorld = false;
     // The VDep depth capture.
     bool vdepCapture = false;
+    // The background lists of the scene's colour pass (drawn by the game's
+    // programs from the scene camera, without the scene pass's own rules).
+    bool sceneBackground = false;
     // Whether draws gate their mips on the main camera's levels.
     bool useMainMipLevels = false;
     // The water capture being drawn, if any.
