@@ -1,3 +1,4 @@
+#include "app/viewer/authored_shader_pipeline.h"
 #include "app/viewer/authored_prelight.h"
 #include "app/vk/load_profile.h"
 #include "app/viewer/native_authored_common.h"
@@ -153,8 +154,8 @@ bool AuthoredPreLight::DrawElements(const Draw &draw, std::string *error) {
         {EPlugVDcl_TexCoord0, EPlugVDclType_Float2, draw.uv.buffer, draw.uv.stride, draw.uv.offset}}};
     auto geometry = geometry_->Bind(streams.data(), streams.size(), draw.indices, error);
     if (!geometry) return false;
-    gpu_->Main().Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-    gpu_->Main().DrawIndexed(draw.count);
+    AuthoredTarget(*gpu_).Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    AuthoredTarget(*gpu_).DrawIndexed(draw.count);
     return true;
 }
 

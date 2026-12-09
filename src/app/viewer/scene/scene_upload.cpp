@@ -466,6 +466,8 @@ bool Renderer::UploadScene(
                                   upload.moodImageRemaps, upload.systemDisplay.shaderQuality,
                                   upload.decorationMood.remappedTime, upload.error)) return false;
     upload.loadMarks.Next("vertex prelight");
+    BuildPackedDrawGroups();
+    upload.loadMarks.Next("packed draws");
     FinishPipelinePrewarm(earlyPipelines);
     upload.loadMarks.Next("pipelines");
     // (The upload's own references go first: `scene` is this call's.)

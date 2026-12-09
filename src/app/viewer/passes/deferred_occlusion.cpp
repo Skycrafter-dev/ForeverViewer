@@ -37,7 +37,7 @@ namespace sandbox = forevervalidator::experimental;
 void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &frame,
                                      MainViewCulling &culling, const ShadowCascades &shadows,
                                      FunctionRef<bool(const sandbox::PhysicsSandboxRenderInstance &)> mainOpaqueVisible,
-                                     FunctionRef<void()> drawMainWindow) {
+                                     FunctionRef<void()> drawMainWindow, bool occlusionPass) {
     // DeferedShadow_RenderImageSpace's pre-passes: the opaque draws
     // (the main lists, native-bound and +415 output-alpha) into the
     // linear depth, then into the face normals over the same depth.
@@ -249,7 +249,9 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
             raster.colorMask = 7u;
             deferred_.effects->DrawHardwareShadow(quad, resolve, raster);
         }
-        // OccZCmp: occlusion into the alpha.
+        // OccZCmp: occlusion into the alpha (none on a mood lit by a
+        // light-map pack: the alpha keeps the clear's one).
+        if (occlusionPass) {
         const float radius = mood_.ambientSettings.parameters.radius;
         const auto occlusion = BuildNativeDeferredOcclusionConstants(frustum, W, H, true, true, radius);
         NativeDeferredEffectParameters ao;
@@ -308,6 +310,7 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
             // (the shadow RGB stays the resolve's, unblurred).
             raster.colorMask = vertical ? 8u : 15u;
             deferred_.effects->Draw(quad, blur, raster);
+        }
         }
     }
     if (const char *prefix = CACHED_GETENV("FOREVERVIEWER_DEFERRED_DUMP")) {

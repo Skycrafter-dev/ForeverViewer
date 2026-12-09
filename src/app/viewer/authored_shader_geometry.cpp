@@ -1,4 +1,5 @@
 #include "app/viewer/authored_shader_geometry.h"
+#include "app/viewer/authored_shader_pipeline.h"
 #include "engine/resources/plug_gpu_geometry.h"
 
 #include <algorithm>
@@ -54,15 +55,11 @@ struct AuthoredShaderGeometry::State {
 
 struct AuthoredGeometryScope::State {
     std::shared_ptr<AuthoredShaderGeometry::State> geometry;
+    vk::DrawState *target;
     vk::VertexInputState vertices;
     explicit State(std::shared_ptr<AuthoredShaderGeometry::State> owner)
-        : geometry(std::move(owner)), vertices(geometry->gpu->Main().Vertices()) {
-        geometry->active = true;
-    }
-    ~State() {
-        geometry->gpu->Main().Vertices() = vertices;
-        geometry->active = false;
-    }
+        : geometry(std::move(owner)), target(&AuthoredTarget(*geometry->gpu)), vertices(target->Vertices()) {}
+    ~State() { target->Vertices() = vertices; }
 };
 
 AuthoredGeometryScope::AuthoredGeometryScope(std::unique_ptr<State> state) : state_(std::move(state)) {}
@@ -101,7 +98,6 @@ std::unique_ptr<AuthoredGeometryScope> AuthoredShaderGeometry::Bind(
         const AuthoredVertexStream *streams, std::size_t count, VkBuffer indices, std::string *error) {
     if (error) error->clear();
     try {
-        Require(!state_->active, "Geometry already has an active draw scope");
         Require(indices != VK_NULL_HANDLE && (streams != nullptr || count == 0),
                 "Incomplete vertex stream request");
         const auto source = [&](EPlugVDcl declaration) -> const AuthoredVertexStream * {
@@ -119,7 +115,7 @@ std::unique_ptr<AuthoredGeometryScope> AuthoredShaderGeometry::Bind(
             Require(VertexFormat(stream->type, input.usedMask).has_value(), "Unsupported native vertex format");
         }
         auto previous = std::make_unique<AuthoredGeometryScope::State>(state_);
-        vk::VertexInputState &vertices = state_->gpu->Main().Vertices();
+        vk::VertexInputState &vertices = previous->target->Vertices();
         vertices.Clear();
         // One binding per input: each stream starts at its own offset.
         std::uint32_t binding = 0u;

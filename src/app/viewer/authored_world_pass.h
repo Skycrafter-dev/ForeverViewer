@@ -6,6 +6,7 @@
 #include "app/viewer/native_world_resources.h"
 #include "app/viewer/native_world_shader_constants.h"
 #include "engine/core/func_shader.h"
+#include <mutex>
 
 class CPlugBitmapAddress;
 
@@ -88,17 +89,9 @@ private:
     std::array<std::shared_ptr<const AuthoredShaderGpu::Program>, 2> publications_;
     CMwNodRef<CFuncShader> function_;
     std::unique_ptr<CFuncShader::CCache> functionCache_;
-    // The current draw's inputs with this pass's layers and material, and
-    // their constant producer: built at its first request (DrawElements
-    // starts a new draw).
-    struct DrawConstants {
-        std::uint64_t draw = 0;
-        bool valid = false;
-        NativeWorldShaderInputs inputs;
-        std::optional<NativeWorldShaderConstants> producer;
-    };
-    mutable std::uint64_t drawSerial_ = 0;
-    mutable std::unique_ptr<DrawConstants> drawConstants_;
+    // UpdateUvFunctions' last time: passes draw from several threads, the
+    // first draw at a new time updates the layers.
+    std::uint32_t uvTime_ = UINT32_MAX;
 };
 
 } // namespace foreverviewer

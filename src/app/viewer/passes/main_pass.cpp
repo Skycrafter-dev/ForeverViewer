@@ -1,3 +1,4 @@
+#include "app/viewer/game_programs.h"
 #include "app/viewer/passes/main_pass.h"
 
 #include "app/viewer/clouds/cloud_cull.h"
@@ -113,10 +114,16 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
     // quality 5. A mood without its own CHmsAmbientOcc takes the defaults
     // (Bay and Coast draw OccZCmp with radius 0.024); a mood lit by a
     // light-map pack (Stadium) draws none.
-    const bool deferredOcclusion = deferred_.imageSpace && !frame.worldGpuCulling && deferred_.depthTexture != 0u &&
-            options_.particleViewportShadowQuality >= 5u && mood_.ambientSettings.lightMapPackPath.empty() &&
+    // From quality 4 the pass resolves the world shadows into the mask the
+    // game's receivers read; its occlusion is drawn from quality 5, on a
+    // mood without a light-map pack (the hand-written programs read the
+    // mask only for that occlusion).
+    const bool deferredShadows = deferred_.imageSpace && !frame.worldGpuCulling && deferred_.depthTexture != 0u &&
             options_.worldShadowMapsEnabled && mood_.directionalLightCastsShadows && !lowSunWithoutWorldShadows_;
-    if (deferredOcclusion) {
+    const bool deferredOcclusion = deferredShadows && options_.particleViewportShadowQuality >= 5u &&
+            mood_.ambientSettings.lightMapPackPath.empty();
+    const bool deferredMask = deferredShadows && GamePrograms() && options_.particleViewportShadowQuality >= 4u;
+    if (deferredOcclusion || deferredMask) {
         // The main window's instances from their own recordings.
         const auto drawMainWindow = [&] {
             DrawResidentMain(residentFrame, resident_.deferred, MainState(), resident_.deferredMasterVersion, resident_.deferredCommands.get(),
@@ -124,7 +131,8 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
                              !mainCulling.disableScene && !mainCulling.disableFence, &frame.camera.scenePlanes,
                              &mainCulling.worldPlaneVisibility, mainCulling.lazyBranches ? nullptr : &mainCulling.highMipBranchRejected);
         };
-        DrawDeferredOcclusion(ds, frame, mainCulling, shadowCascades, mainOpaqueVisible, drawMainWindow);
+        DrawDeferredOcclusion(ds, frame, mainCulling, shadowCascades, mainOpaqueVisible, drawMainWindow,
+                              deferredOcclusion);
     }
     // The main opaque window's commands written by the GPU, before the pass (the
     // background may begin it).

@@ -299,11 +299,9 @@ static const bool vehicleDrawsOnFrameThread =
     // take the world program, drawn anywhere.
     // The pre-pass and the water fog pass through the game's programs draw
     // every instance on it.
-    if (deferred_.prepassActive && deferred_.stdGpuMode != 0u) return true;
     static const bool authoredWorld = GamePrograms();
-    if (frame.pass.water.fogPass && authoredWorld)
-        return !water_.fogPassesTried || std::any_of(water_.fogPasses.begin(), water_.fogPasses.end(),
-                [](const auto &pass) { return pass != nullptr; });
+    // (The fog passes are made by the first fog draw.)
+    if (frame.pass.water.fogPass && authoredWorld && !water_.fogPassesTried) return true;
     if (!(frame.pass.mainSceneColor || frame.pass.water.capture != nullptr) || headlightPassActive_ ||
             deferred_.prepassActive)
         return false;
@@ -442,6 +440,23 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
                                   std::size_t minimumChunkDraws) {
     const std::size_t minimumChunk = minimumChunkDraws != 0u ? minimumChunkDraws : InstanceRecording::MinimumChunkDraws;
     vk::DrawState &main = MainState();
+    // A packed object draws once per list (see PackedDrawGroups), when all
+    // its members draw in it.
+    const std::uint64_t packedList = ++packedDraws_.list;
+    if (!packedDraws_.groups.empty()) {
+        for (const auto *instance : instances) {
+            const auto index = static_cast<std::size_t>(instance - scene_->instances.data());
+            if (index >= packedDraws_.instanceGroup.size() || packedDraws_.instanceGroup[index] < 0) continue;
+            if (!frame.visibility.DrawEligible(*instance)) continue;
+            const auto group = static_cast<std::size_t>(packedDraws_.instanceGroup[index]);
+            if (packedDraws_.counted[group] != packedList) {
+                packedDraws_.counted[group] = packedList;
+                packedDraws_.count[group] = 0u;
+            }
+            if (++packedDraws_.count[group] == packedDraws_.groups[group].members.size())
+                packedDraws_.whole[group] = packedList;
+        }
+    }
     if (frame.profile != nullptr && InstanceRecording::InstanceStats()) {
         // Diagnostic: the window's distinct mesh+material pairs.
         thread_local std::unordered_set<std::uint64_t> pairs;

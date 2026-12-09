@@ -6,6 +6,7 @@
 #include <optional>
 #include <array>
 #include <memory>
+#include <mutex>
 
 class CPlugShaderPass;
 
@@ -62,6 +63,22 @@ struct NativeAuthoredStageResources {
 // convention, blend/depth and target stay with the renderer. The scope
 // restores the preceding program and bank bindings and keeps its resources
 // alive. Rebinding the same pipeline while scoped is rejected.
+// The draw state the authored passes bind and draw into on this thread: the
+// one an AuthoredTargetScope names (a worker's), else the GPU's main state.
+vk::DrawState &AuthoredTarget(vk::Gpu &gpu);
+// Held while a pass's shader functions update its layers (passes draw from
+// several threads and may share their shader).
+std::mutex &AuthoredUvMutex();
+class AuthoredTargetScope {
+public:
+    explicit AuthoredTargetScope(vk::DrawState &state);
+    ~AuthoredTargetScope();
+    AuthoredTargetScope(const AuthoredTargetScope &) = delete;
+    AuthoredTargetScope &operator=(const AuthoredTargetScope &) = delete;
+private:
+    vk::DrawState *previous_;
+};
+
 class AuthoredShaderDrawScope {
 public:
     ~AuthoredShaderDrawScope();

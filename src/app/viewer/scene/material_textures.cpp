@@ -515,7 +515,10 @@ int Renderer::NativeRowsTexture(MaterialUpload &materials, const sandbox::Physic
     if (legacy < 0) return -1;
     {
         const auto &texture = textures_[static_cast<std::size_t>(legacy)];
-        if (texture.cube || texture.video) return -1;
+        if (texture.cube) return -1;
+        // A video's frames are uploaded in the game's rows (as images other
+        // than DDS) into this texture: the layer reads it as it plays.
+        if (texture.video) return legacy;
         if (texture.nativeDxtRows || !NativeBitmapIsDds(bitmap)) return legacy;
     }
     const auto format = gpu_->ImageOf(textures_[static_cast<std::size_t>(legacy)].name).Desc().format;

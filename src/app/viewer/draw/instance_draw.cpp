@@ -1,4 +1,7 @@
 #include "app/viewer/game_programs.h"
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+#include "app/viewer/authored_shader_pipeline.h"
+#endif
 #include "app/viewer/draw/texture_unit_bindings.h"
 #include "app/viewer/draw/material_helpers.h"
 #include "app/viewer/draw/sprite_sorting.h"
@@ -720,6 +723,15 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     if (frame.diagnostics.instanceInclude != nullptr && !ListedIndex(frame.diagnostics.instanceInclude, instanceIndex)) {
         return;
     }
+    // A member of a packed object another member drew in this list.
+    if (instanceIndex < packedDraws_.instanceGroup.size() && packedDraws_.instanceGroup[instanceIndex] >= 0 &&
+            packedDraws_.drawn[static_cast<std::size_t>(packedDraws_.instanceGroup[instanceIndex])].load(
+                    std::memory_order_relaxed) == packedDraws_.list)
+        return;
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    // The game's programs bind and draw into this draw's state (a worker's).
+    AuthoredTargetScope authoredTarget(ds);
+#endif
     if (frame.diagnostics.instanceExclude != nullptr && ListedIndex(frame.diagnostics.instanceExclude, instanceIndex)) {
         return;
     }
@@ -747,8 +759,14 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     if (dynamics != nullptr) {
         dynamics->instanceIndex = static_cast<std::uint32_t>(instanceIndex);
         dynamics->model = model;
+        // The game's programs bind their own constants and streams per draw.
+        static const bool gamePrograms = GamePrograms();
         dynamics->uncacheable = dynamics->uncacheable || instance.dynamicVehicle || instance.dynamicCloud ||
-                instance.funcTreeAnimation.has_value();
+                instance.funcTreeAnimation.has_value() ||
+                (gamePrograms && ((instance.materialIndex < materials_.authoredWorld.size() &&
+                                   materials_.authoredWorld[instance.materialIndex]) ||
+                                  (instance.materialIndex < materials_.authoredFixed.size() &&
+                                   materials_.authoredFixed[instance.materialIndex])));
     }
     if (const char *value = frame.diagnostics.instanceInfo) {
         if (instanceIndex == static_cast<std::size_t>(
@@ -2544,6 +2562,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         if (hasPreLightMapping)
             inputs.lightGen = std::array<float, 8>{preLightMapping[0], 0.0f, 0.0f, preLightMapping[2],
                                                    0.0f, -preLightMapping[1], 0.0f, 1.0f - preLightMapping[3]};
+        inputs.turboRoulette = turboRouletteRgb_;
         inputs.prelightScale = {mood_.lightGenScaleTrans[0], mood_.lightGenScaleTrans[1],
                                 mood_.lightGenScaleTrans[2], mood_.lightGenScaleTrans[3]};
         // A camera render (the fences' VDep capture) is projected with the
@@ -2650,19 +2669,36 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         draw.indices = gpu_->Handle(mesh.indexBuffer);
         draw.count = mesh.indexCount;
         draw.vertexOffset = MeshDrawFrame(mesh, instance.materialIndex, true, frame.times.subVisualTimeSeconds).first;
+        // A packed object draws whole (see PackedDrawGroups).
+        PackedDrawGroups::Group *packedGroup = nullptr;
+        if (draw.vertexOffset == 0) {
+            bool skip = false;
+            packedGroup = ClaimPackedGroup(instanceIndex, visualCoordinates, &skip);
+            if (skip) return;
+        }
+        if (packedGroup != nullptr) {
+            streams[0].offset = worldPacked_.positionOffsets[packedGroup->members.front()] * 3u * sizeof(float);
+            streams[1].buffer = gpu_->Handle(packedDraws_.vertexBuffer);
+            streams[1].offset = offsetof(GpuVertex, uv) + static_cast<std::size_t>(packedGroup->firstVertex) * sizeof(GpuVertex);
+            draw.indices = gpu_->Handle(packedDraws_.indexBuffer);
+            draw.indexByteOffset = static_cast<std::size_t>(packedGroup->firstIndex) * sizeof(std::uint32_t);
+            draw.count = packedGroup->indexCount;
+        }
         const auto reference = static_cast<std::uint32_t>(std::lround(alphaTest.reference * 255.0f));
+        NativeWorldShaderInputs prepassInputs = nativeDrawInputs();
+        prepassInputs.frustum = frame.camera.frustum;
+        prepassInputs.alphaReference = reference;
+        const NativeWorldShaderConstants prepassConstants(prepassInputs);
         draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
-            NativeWorldShaderInputs inputs = nativeDrawInputs();
-            inputs.frustum = frame.camera.frustum;
-            inputs.alphaReference = reference;
-            return NativeWorldShaderConstants(inputs)(request, words, count);
+            return prepassConstants(request, words, count);
         };
         draw.texture = [&](const NativeAuthoredSampler &sampler) -> std::optional<AuthoredShaderTextureBinding> {
             if (sampler.name != "Alpha01" || alphaTexture == 0u) return {};
             return AuthoredShaderTextureBinding{0u, alphaTexture, alphaSampler};
         };
         std::string diagnostic;
-        if (!pass->DrawElements(draw, &diagnostic) && CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+        const bool drawn = pass->DrawElements(draw, &diagnostic);
+        if (!drawn && CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
             std::fprintf(stderr, "authored-prepass instance=%zu mode=%u failed: %s\n", instanceIndex,
                     deferred_.stdGpuMode, diagnostic.c_str());
         return;
@@ -2788,7 +2824,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     if (!authoredDrawn && retained && colorPassCamera && nativeRaster && retainedPrelightReady && retainedShadowReady &&
             (nativeDiffuseIndex >= 0 || !retainedLayers.empty()) && !debugInstance && !frame.pass.water.fogPass && !headlightPassActive_ && !deferred_.prepassActive &&
             (!sourceMesh.sprite || authoredSprite) && (!instance.dynamicVehicle || authoredVehicle) &&
-            (!instance.dynamicCloud || authoredSprite) && !GameProgramsExclude("world")) {
+            (!instance.dynamicCloud || authoredSprite) && !GameProgramsExclude("world") &&
+            !GameProgramsSkipMaterial(instanceMaterial.sourcePath)) {
         const VkBuffer vertices = gpu_->Handle(mesh.vertexBuffer);
         std::array<AuthoredVertexStream, 6> streams{{
             {EPlugVDcl_Position, EPlugVDclType_Float3, vertices, sizeof(GpuVertex), offsetof(GpuVertex, position)},
@@ -2992,10 +3029,65 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                     instance.dynamicVehicleIndex, instance.materialIndex, visualCoordinates, streamCount,
                     sourceMesh.vertices.size(), sourceMesh.indices.size(), mesh.indexCount, maxIndex, retainedPrelit ? 1 : 0);
         }
+        // A packed object draws whole, as the game draws its merged visual:
+        // the members' vertices from the merged buffers, the packed streams
+        // from its first member on.
+        PackedDrawGroups::Group *packedGroup = nullptr;
+        if (spritePositions.buffer == VK_NULL_HANDLE && frameVertex == 0 && instanceIndex < packedDraws_.instanceGroup.size() &&
+                packedDraws_.instanceGroup[instanceIndex] >= 0) {
+            const auto &candidate = packedDraws_.groups[static_cast<std::size_t>(packedDraws_.instanceGroup[instanceIndex])];
+            if (!retainedPrelit || (candidate.prelightOffset != std::numeric_limits<std::size_t>::max() &&
+                                    packedDraws_.prelightBuffer != 0u)) {
+                bool skip = false;
+                packedGroup = ClaimPackedGroup(instanceIndex, visualCoordinates, &skip);
+                if (skip) return;
+            }
+        }
+        if (packedGroup != nullptr) {
+            const VkBuffer merged = gpu_->Handle(packedDraws_.vertexBuffer);
+            const std::size_t firstPacked = worldPacked_.positionOffsets[packedGroup->members.front()] * 3u * sizeof(float);
+            const VkBuffer packedBuffers[4]{
+                    gpu_->Handle(worldPacked_.positionBuffer),
+                    worldPacked_.normalBuffer != 0u ? gpu_->Handle(worldPacked_.normalBuffer) : VK_NULL_HANDLE,
+                    worldPacked_.tangentBuffer != 0u ? gpu_->Handle(worldPacked_.tangentBuffer) : VK_NULL_HANDLE,
+                    worldPacked_.binormalBuffer != 0u ? gpu_->Handle(worldPacked_.binormalBuffer) : VK_NULL_HANDLE};
+            const VkBuffer prelight = geometry_.worldVertexPrelightBuffer != 0u
+                    ? gpu_->Handle(geometry_.worldVertexPrelightBuffer) : VK_NULL_HANDLE;
+            for (std::size_t index = 0u; index < streamCount; ++index) {
+                auto &stream = allStreams[index];
+                if (stream.buffer == vertices) {
+                    stream.buffer = merged;
+                    stream.offset += static_cast<std::size_t>(packedGroup->firstVertex) * sizeof(GpuVertex);
+                } else if (stream.buffer != VK_NULL_HANDLE &&
+                           std::find(std::begin(packedBuffers), std::end(packedBuffers), stream.buffer) !=
+                                   std::end(packedBuffers)) {
+                    stream.offset = firstPacked;
+                } else if (prelight != VK_NULL_HANDLE && stream.buffer == prelight) {
+                    stream.buffer = gpu_->Handle(packedDraws_.prelightBuffer);
+                    stream.offset = packedGroup->prelightOffset;
+                }
+            }
+            if (packedGroup->lightUvOffset != std::numeric_limits<std::size_t>::max() && hasPreLightMapping) {
+                const auto declaration = packedGroup->lightUvIndex == 1u ? EPlugVDcl_TexCoord1 : EPlugVDcl_TexCoord2;
+                for (std::size_t index = 0u; index < streamCount; ++index) {
+                    auto &stream = allStreams[index];
+                    if (stream.declaration != declaration) continue;
+                    stream = {declaration, EPlugVDclType_Float2, gpu_->Handle(packedDraws_.lightUvBuffer),
+                              2u * sizeof(float), packedGroup->lightUvOffset};
+                }
+                inputs.lightGen = std::array<float, 8>{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 1.0f};
+            }
+        }
         AuthoredWorldPass::Draw draw;
         draw.streams = allStreams.data(); draw.streamCount = streamCount;
         draw.indices = gpu_->Handle(mesh.indexBuffer); draw.count = mesh.indexCount;
         if (spritePositions.buffer == VK_NULL_HANDLE) draw.vertexOffset = frameVertex;
+        if (packedGroup != nullptr) {
+            draw.indices = gpu_->Handle(packedDraws_.indexBuffer);
+            draw.indexByteOffset = static_cast<std::size_t>(packedGroup->firstIndex) * sizeof(std::uint32_t);
+            draw.count = packedGroup->indexCount;
+            draw.vertexOffset = 0;
+        }
         // Sprites drawn in the order their sort put them (back to front).
         if (authoredSprite && ds.Vertices().indexBuffer != VK_NULL_HANDLE &&
                 ds.Vertices().indexType == VK_INDEX_TYPE_UINT32) {
@@ -3148,6 +3240,11 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                             AuthoredShaderTextureBinding{0u, HasTexture(textures.preLight)
                                     ? textures_[static_cast<std::size_t>(textures.preLight)].name : lightMap_.texture,
                                     std::nullopt}) : std::nullopt;
+                static const bool traceClouds = std::getenv("FOREVERVIEWER_TRACE_SAMPLERS") != nullptr;
+                if (traceClouds && sampler.name == "Clouds")
+                    std::fprintf(stderr, "sampler-clouds material=%s cloudUv=%d projects=%d\n",
+                                 instanceMaterial.sourcePath.c_str(), cloudUv ? 1 : 0,
+                                 activePass->ProjectsClouds(sampler.slot) ? 1 : 0);
                 if (sampler.name == "Clouds" && cloudUv) {
                     const std::uint32_t clouds = sceneTextures_.nativeCloudTexture;
                     return clouds != 0u ? std::optional<AuthoredShaderTextureBinding>(AuthoredShaderTextureBinding{
@@ -3184,6 +3281,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         units.Apply(ds, worldSamplerUnits_);
         authoredDrawn = activePass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, &diagnostic) &&
                 activePass->DrawElements(draw, &diagnostic);
+
         if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
             std::fprintf(stderr, "authored-world-draw instance=%zu material=%u drawn=%d receiver=%d own=%d mask=%d diagnostic=%s\n",
                     instanceIndex, instance.materialIndex, authoredDrawn, receiverVariant ? 1 : 0, ownReceiver ? 1 : 0,
@@ -3300,15 +3398,32 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             draw.indices = gpu_->Handle(mesh.indexBuffer);
             draw.count = mesh.indexCount;
             draw.vertexOffset = MeshDrawFrame(mesh, instance.materialIndex, true, frame.times.subVisualTimeSeconds).first;
+            // A packed object draws whole (see PackedDrawGroups).
+            PackedDrawGroups::Group *packedGroup = nullptr;
+            if (draw.vertexOffset == 0) {
+                bool skip = false;
+                packedGroup = ClaimPackedGroup(instanceIndex, visualCoordinates, &skip);
+                if (skip) return;
+            }
+            if (packedGroup != nullptr) {
+                streams[0].offset = worldPacked_.positionOffsets[packedGroup->members.front()] * 3u * sizeof(float);
+                streams[1].buffer = gpu_->Handle(packedDraws_.vertexBuffer);
+                streams[1].offset = offsetof(GpuVertex, uv) +
+                        static_cast<std::size_t>(packedGroup->firstVertex) * sizeof(GpuVertex);
+                draw.indices = gpu_->Handle(packedDraws_.indexBuffer);
+                draw.indexByteOffset = static_cast<std::size_t>(packedGroup->firstIndex) * sizeof(std::uint32_t);
+                draw.count = packedGroup->indexCount;
+            }
             draw.alphaTest.clipPlane = authoredClipPlane();
+            NativeWorldShaderInputs fogInputs = nativeDrawInputs();
+            fogInputs.dayTime = {0.0f, frame.pass.water.fogDayTime, 0.0f, 0.0f};
+            const NativeWorldShaderConstants fogConstants(fogInputs);
             draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
                 if (request.definition >= 40u && request.definition <= 42u && count == 1u) {
                     std::memcpy(words, frame.pass.water.fogConstants[request.definition - 40u].data(), 16u);
                     return true;
                 }
-                NativeWorldShaderInputs inputs = nativeDrawInputs();
-                inputs.dayTime = {0.0f, frame.pass.water.fogDayTime, 0.0f, 0.0f};
-                return NativeWorldShaderConstants(inputs)(request, words, count);
+                return fogConstants(request, words, count);
             };
             draw.texture = [&](const NativeAuthoredSampler &sampler) -> std::optional<AuthoredShaderTextureBinding> {
                 if (sampler.name == "WaterFogDayTimed")

@@ -68,16 +68,28 @@ struct AuthoredShaderPipeline::State {
     bool bound = false;
 };
 
+namespace {
+thread_local vk::DrawState *authoredTarget = nullptr;
+}
+
+std::mutex &AuthoredUvMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+vk::DrawState &AuthoredTarget(vk::Gpu &gpu) { return authoredTarget != nullptr ? *authoredTarget : gpu.Main(); }
+AuthoredTargetScope::AuthoredTargetScope(vk::DrawState &state) : previous_(authoredTarget) { authoredTarget = &state; }
+AuthoredTargetScope::~AuthoredTargetScope() { authoredTarget = previous_; }
+
 struct AuthoredShaderDrawScope::State {
+    vk::DrawState *target;
     vk::DrawState::Saved previous;
     std::shared_ptr<AuthoredShaderPipeline::State> owner;
 
     explicit State(std::shared_ptr<AuthoredShaderPipeline::State> pipelineState)
-            : previous(pipelineState->gpu->Main().Save()), owner(std::move(pipelineState)) {
-        owner->bound = true;
-    }
+            : target(&AuthoredTarget(*pipelineState->gpu)), previous(target->Save()), owner(std::move(pipelineState)) {}
     ~State() {
-        vk::DrawState &state = owner->gpu->Main();
+        vk::DrawState &state = *target;
         // The renderer's fixed-function state is its own; only the program
         // and bank bindings go back.
         auto now = state.Save();
@@ -87,7 +99,6 @@ struct AuthoredShaderDrawScope::State {
         now.storage = previous.storage;
         now.storageBuffers = previous.storageBuffers;
         state.Restore(now);
-        owner->bound = false;
     }
 };
 
@@ -181,7 +192,6 @@ std::unique_ptr<AuthoredShaderDrawScope> AuthoredShaderPipeline::Bind(
         std::string *error) {
     if (error) error->clear();
     try {
-        Require(!state_->bound, "Authored shader pipeline already has an active draw scope");
         Require(vertex.alphaTest.compare == 8, "Alpha test belongs to the pixel stage");
         Require(pixel.alphaTest.compare >= 1 && pixel.alphaTest.compare <= 8 &&
                 pixel.alphaTest.reference <= 255 &&
@@ -204,7 +214,7 @@ std::unique_ptr<AuthoredShaderDrawScope> AuthoredShaderPipeline::Bind(
             }
         }
         auto previous = std::make_unique<AuthoredShaderDrawScope::State>(state_);
-        vk::DrawState &state = gpu.Main();
+        vk::DrawState &state = *previous->target;
         state.UseProgram(state_->program.get());
         for (unsigned index = 0; index < 2; ++index) {
             for (const auto &block : state_->blocks[index]) {

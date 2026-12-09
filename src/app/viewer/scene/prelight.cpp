@@ -1,4 +1,5 @@
 #include "app/viewer/game_programs.h"
+#include "app/viewer/draw/world_vertex_layout.h"
 #include "app/viewer/installed_user_content.h"
 #include "app/viewer/lighting/local_lights.h"
 #include "app/viewer/load_parallel.h"
@@ -658,6 +659,207 @@ void Renderer::BuildStaticLightInteractions() {
         sortAndFade(&cache.point);
         sortAndFade(&cache.spot);
     });
+}
+
+void Renderer::DestroyPackedDrawGroups() {
+    for (auto *buffer : {&packedDraws_.vertexBuffer, &packedDraws_.indexBuffer, &packedDraws_.prelightBuffer,
+                         &packedDraws_.lightUvBuffer}) {
+        if (*buffer != 0u) gpu_->DestroyBuffer(*buffer);
+        *buffer = 0u;
+    }
+    packedDraws_.groups.clear();
+    packedDraws_.instanceGroup.clear();
+    packedDraws_.drawn.reset();
+}
+
+// A packed object qualifies when its members share the material, draw from
+// the packed streams in member order (contiguous positions), are neither
+// sprites nor animated, and all or none have prelight.
+namespace {
+// Two scene materials the game's packer sees as one shader: the same
+// material and shader files and the same bitmaps.
+bool SameDrawMaterial(const sandbox::PhysicsSandboxRenderMaterial &a, const sandbox::PhysicsSandboxRenderMaterial &b) {
+    if (a.sourcePath != b.sourcePath || a.shaderPath != b.shaderPath || a.bitmaps.size() != b.bitmaps.size())
+        return false;
+    for (std::size_t i = 0; i < a.bitmaps.size(); ++i) {
+        const auto &x = a.bitmaps[i], &y = b.bitmaps[i];
+        if (x.samplerName != y.samplerName || x.sourcePath != y.sourcePath || x.imageSourcePath != y.imageSourcePath ||
+                x.archivedSamplerFlags != y.archivedSamplerFlags ||
+                x.replacementImage.has_value() != y.replacementImage.has_value() ||
+                (x.replacementImage && x.replacementImage->path != y.replacementImage->path))
+            return false;
+    }
+    return true;
+}
+}  // namespace
+
+void Renderer::BuildPackedDrawGroups() {
+    DestroyPackedDrawGroups();
+    if (!GamePrograms() || GameProgramsExclude("packed") || !scene_) return;
+    packedDraws_.instanceGroup.assign(scene_->instances.size(), -1);
+    const auto packedGroups = NativeVpackerPackedPrelightGroups(*scene_);
+    struct Copy { std::uint32_t source; VkDeviceSize from, to, bytes; };
+    std::vector<Copy> vertexCopies, prelightCopies;
+    std::vector<std::uint32_t> indices;
+    std::vector<std::array<float, 2>> lightUvs;
+    std::uint32_t vertexCount = 0u;
+    std::size_t prelightBytes = 0u;
+    std::size_t members = 0u;
+    std::array<std::size_t, 6> rejected{};
+    std::size_t packedMembers = 0u, sameSource = 0u;
+    for (const auto &packed : packedGroups) {
+        packedMembers += packed.sourceInstanceIndices.size();
+        bool same = !packed.sourceInstanceIndices.empty();
+        for (const auto index : packed.sourceInstanceIndices) {
+            const auto &a = scene_->materials[scene_->instances[packed.sourceInstanceIndices.front()].materialIndex];
+            const auto &b = scene_->materials[scene_->instances[index].materialIndex];
+            if (a.sourcePath != b.sourcePath || a.shaderPath != b.shaderPath) same = false;
+        }
+        if (same) ++sameSource;
+    }
+    for (const auto &packed : packedGroups) {
+        const auto &sources = packed.sourceInstanceIndices;
+        if (sources.size() < 2u) { ++rejected[5]; continue; }
+        bool ok = true;
+        const auto first = sources.front();
+        if (first >= scene_->instances.size()) continue;
+        const auto material = scene_->instances[first].materialIndex;
+        std::size_t expected = first < worldPacked_.positionOffsets.size() ? worldPacked_.positionOffsets[first]
+                                                                            : NativePackedWorldPositions::Missing;
+        const bool prelit = first < geometry_.worldVertexPrelightOffsets.size() &&
+                geometry_.worldVertexPrelightOffsets[first] != std::numeric_limits<std::size_t>::max();
+        bool packedColor = false;
+        const bool lightMapped = material < materials_.hasPreLightGen.size() && materials_.hasPreLightGen[material];
+        const std::uint32_t lightUvIndex = lightMapped && material < materials_.preLightUvIndices.size()
+                ? static_cast<std::uint32_t>(std::max(0, materials_.preLightUvIndices[material])) : 0u;
+        for (std::size_t i = 0; i < sources.size() && ok; ++i) {
+            const auto index = sources[i];
+            if (index >= scene_->instances.size()) { ok = false; break; }
+            const auto &instance = scene_->instances[index];
+            if (instance.materialIndex != material && !SameDrawMaterial(scene_->materials[material],
+                                                                         scene_->materials[instance.materialIndex])) {
+                ++rejected[0]; ok = false; break;
+            }
+            // Each member's light-map placement is written into the
+            // coordinates: on a channel of its own, placed.
+            if (lightMapped && instance.meshIndex < scene_->meshes.size()) {
+                const auto &channels = scene_->meshes[instance.meshIndex];
+                const bool hasChannel = lightUvIndex == 1u ? channels.hasUv1 : lightUvIndex == 2u && channels.hasUv2;
+                if (!hasChannel || index >= preLightMappings_.size() || !(preLightMappings_[index][0] > 0.0f) ||
+                        !(preLightMappings_[index][1] > 0.0f)) { ++rejected[4]; ok = false; break; }
+            }
+            if ( instance.dynamicVehicle || instance.dynamicCloud ||
+                    instance.funcTreeAnimation || instance.meshIndex >= geometry_.meshes.size()) { ok = false; break; }
+            const auto &mesh = geometry_.meshes[instance.meshIndex];
+            const auto &source = scene_->meshes[instance.meshIndex];
+            if (source.sprite || source.hasPosition1 || mesh.subVisualCount > 1u || mesh.vertexBuffer == 0u ||
+                    mesh.classicDynamic) { ++rejected[1]; ok = false; break; }
+            if (i == 0u) packedColor = mesh.packedColor;
+            else if (mesh.packedColor != packedColor) { ++rejected[2]; ok = false; break; }
+            if (expected == NativePackedWorldPositions::Missing || worldPacked_.positionOffsets[index] != expected) {
+                ++rejected[3]; ok = false; break;
+            }
+            expected += source.vertices.size();
+            const bool memberPrelit = geometry_.worldVertexPrelightOffsets[index] != std::numeric_limits<std::size_t>::max();
+            if (memberPrelit != prelit) { ++rejected[4]; ok = false; break; }
+        }
+        if (!ok) continue;
+        PackedDrawGroups::Group group;
+        group.members = sources;
+        group.firstVertex = vertexCount;
+        group.firstIndex = static_cast<std::uint32_t>(indices.size());
+        if (prelit) group.prelightOffset = prelightBytes;
+        if (lightMapped) {
+            group.lightUvOffset = lightUvs.size() * sizeof(lightUvs[0]);
+            group.lightUvIndex = lightUvIndex;
+        }
+        std::uint32_t base = 0u;
+        for (const auto index : sources) {
+            const auto &instance = scene_->instances[index];
+            const auto &mesh = geometry_.meshes[instance.meshIndex];
+            const auto &source = scene_->meshes[instance.meshIndex];
+            const auto count = static_cast<std::uint32_t>(source.vertices.size());
+            vertexCopies.push_back({mesh.vertexBuffer, 0u, static_cast<VkDeviceSize>(vertexCount + base) * sizeof(GpuVertex),
+                                    static_cast<VkDeviceSize>(count) * sizeof(GpuVertex)});
+            if (prelit)
+                prelightCopies.push_back({geometry_.worldVertexPrelightBuffer, geometry_.worldVertexPrelightOffsets[index],
+                                          prelightBytes + static_cast<VkDeviceSize>(base) * 4u, count * 4u});
+            for (const auto vertex : source.indices) indices.push_back(vertex + base);
+            if (lightMapped) {
+                const auto &m = preLightMappings_[index];
+                for (const auto &vertex : source.vertices) {
+                    const auto &uv = lightUvIndex == 1u ? vertex.uv1 : vertex.uv2;
+                    lightUvs.push_back({m[0] * uv.x + m[2], m[1] * uv.y + m[3]});
+                }
+            }
+            base += count;
+        }
+        group.indexCount = static_cast<std::uint32_t>(indices.size()) - group.firstIndex;
+        vertexCount += base;
+        if (prelit) prelightBytes += static_cast<std::size_t>(base) * 4u;
+        const auto groupIndex = static_cast<std::int32_t>(packedDraws_.groups.size());
+        for (const auto index : sources) packedDraws_.instanceGroup[index] = groupIndex;
+        members += sources.size();
+        packedDraws_.groups.push_back(std::move(group));
+    }
+    packedDraws_.whole.assign(packedDraws_.groups.size(), 0u);
+    packedDraws_.counted.assign(packedDraws_.groups.size(), 0u);
+    packedDraws_.count.assign(packedDraws_.groups.size(), 0u);
+    packedDraws_.drawn = std::make_unique<std::atomic<std::uint64_t>[]>(packedDraws_.groups.size());
+    for (std::size_t i = 0; i < packedDraws_.groups.size(); ++i) packedDraws_.drawn[i].store(0u);
+    if (packedDraws_.groups.empty()) {
+        if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+            std::fprintf(stderr, "packed draws: none of %zu packed objects; rejected material %zu kind %zu color %zu"
+                         " positions %zu prelight %zu single %zu\n", packedGroups.size(), rejected[0], rejected[1],
+                         rejected[2], rejected[3], rejected[4], rejected[5]);
+        return;
+    }
+    packedDraws_.vertexBuffer = gpu_->CreateBuffer(static_cast<VkDeviceSize>(vertexCount) * sizeof(GpuVertex),
+                                                   VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vk::MemoryUse::Device);
+    packedDraws_.indexBuffer = gpu_->CreateBuffer(indices.size() * sizeof(std::uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                                                  vk::MemoryUse::Device, indices.data());
+    if (!lightUvs.empty())
+        packedDraws_.lightUvBuffer = gpu_->CreateBuffer(lightUvs.size() * sizeof(lightUvs[0]),
+                                                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vk::MemoryUse::Device,
+                                                        lightUvs.data());
+    if (prelightBytes != 0u)
+        packedDraws_.prelightBuffer = gpu_->CreateBuffer(prelightBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                                         vk::MemoryUse::Device);
+    gpu_->Immediate([&](VkCommandBuffer commands) {
+        const VkBuffer vertices = gpu_->Handle(packedDraws_.vertexBuffer);
+        for (const auto &copy : vertexCopies) {
+            const VkBufferCopy region{copy.from, copy.to, copy.bytes};
+            vkCmdCopyBuffer(commands, gpu_->Handle(copy.source), vertices, 1u, &region);
+        }
+        if (packedDraws_.prelightBuffer != 0u) {
+            const VkBuffer prelight = gpu_->Handle(packedDraws_.prelightBuffer);
+            for (const auto &copy : prelightCopies) {
+                const VkBufferCopy region{copy.from, copy.to, copy.bytes};
+                vkCmdCopyBuffer(commands, gpu_->Handle(copy.source), prelight, 1u, &region);
+            }
+        }
+    });
+    if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+        std::fprintf(stderr, "packed draws: %zu groups of %zu instances (%zu packed objects, %zu instances), %u vertices;"
+                     " rejected material %zu kind %zu color %zu positions %zu prelight %zu single %zu; members %zu, same source %zu\n",
+                     packedDraws_.groups.size(), members, packedGroups.size(), scene_->instances.size(), vertexCount,
+                     rejected[0], rejected[1], rejected[2], rejected[3], rejected[4], rejected[5], packedMembers, sameSource);
+}
+
+Renderer::PackedDrawGroups::Group *Renderer::ClaimPackedGroup(std::size_t instanceIndex, int coordinates, bool *skip) {
+    *skip = false;
+    if (instanceIndex >= packedDraws_.instanceGroup.size() || packedDraws_.instanceGroup[instanceIndex] < 0 ||
+            (coordinates != 2 && coordinates != 3))
+        return nullptr;
+    const auto group = static_cast<std::size_t>(packedDraws_.instanceGroup[instanceIndex]);
+    const std::uint64_t list = packedDraws_.list;
+    if (packedDraws_.whole[group] != list) return nullptr;
+    std::uint64_t last = packedDraws_.drawn[group].load(std::memory_order_relaxed);
+    if (last == list || !packedDraws_.drawn[group].compare_exchange_strong(last, list)) {
+        *skip = true;
+        return nullptr;
+    }
+    return &packedDraws_.groups[group];
 }
 
 }  // namespace foreverviewer

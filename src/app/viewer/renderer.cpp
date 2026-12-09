@@ -1851,6 +1851,7 @@ void Renderer::DestroyGpuResources() {
     geometry_.worldIdentityPackedInstances.clear();
     gpu_->DestroyBuffer(worldPacked_.positionBuffer);
     worldPacked_.positionBuffer = 0u;
+    DestroyPackedDrawGroups();
     gpu_->DestroyBuffer(worldPacked_.normalBuffer);
     worldPacked_.normalBuffer = 0u;
     gpu_->DestroyBuffer(worldPacked_.tangentBuffer);

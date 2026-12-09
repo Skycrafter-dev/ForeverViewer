@@ -1,3 +1,4 @@
+#include "app/viewer/authored_shader_pipeline.h"
 #include "app/viewer/authored_fixed_pass.h"
 #include "app/vk/load_profile.h"
 #include "app/viewer/native_shader_uv.h"
@@ -98,7 +99,9 @@ AuthoredFixedPass::~AuthoredFixedPass() = default;
 bool AuthoredFixedPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *error) {
     if (error) error->clear();
     auto owner = material_.Enter();
+    std::lock_guard<std::mutex> lock(AuthoredUvMutex());
     auto *function = shader_->GetFuncShader();
+    if (function != nullptr && function == function_ && timeMs == uvTime_) return true;
     if (!TimeDrivenUv(function)) {
         if (error) *error = "Fixed pass requires an unavailable shader-function producer";
         return false;
@@ -112,6 +115,7 @@ bool AuthoredFixedPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *err
     try {
         function->ComputeFromTime(timeMs, *shader_, cache);
         functionCache_.reset(cache);
+        uvTime_ = timeMs;
         return true;
     } catch (const std::exception &failure) {
         functionCache_.reset(cache);
@@ -220,8 +224,8 @@ bool AuthoredFixedPass::DrawElements(const Draw &draw, std::string *error) {
     if (!program) return false;
     auto geometry = programs_->geometry->Bind(draw.streams, draw.streamCount, draw.indices, error);
     if (!geometry) return false;
-    gpu_->Main().Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-    gpu_->Main().DrawIndexed(draw.count, static_cast<std::uint32_t>(draw.indexByteOffset / sizeof(std::uint32_t)));
+    AuthoredTarget(*gpu_).Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    AuthoredTarget(*gpu_).DrawIndexed(draw.count, static_cast<std::uint32_t>(draw.indexByteOffset / sizeof(std::uint32_t)));
     return true;
 }
 

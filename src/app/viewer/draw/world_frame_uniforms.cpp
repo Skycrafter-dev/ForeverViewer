@@ -127,6 +127,7 @@ void Renderer::SetWorldFrameUniforms(vk::DrawState &ds, const forevervalidator::
             ? glm::vec3(255.0f, 49.0f, 0.0f) / 255.0f
             : glm::vec3(255.0f, 230.0f, 88.0f) / 255.0f;
     ds.SetFloats(worldProgram_.turboRouletteRgbSlot, glm::value_ptr(turboRouletteRgb), 3u, 1);
+    turboRouletteRgb_ = {turboRouletteRgb.r, turboRouletteRgb.g, turboRouletteRgb.b, 1.0f};
     // Start lights: red through the first two thirds of the 2.6 s countdown,
     // amber for its last third (from -866.7 ms, -860 on the 10 ms clock),
     // green from the start on.
@@ -178,6 +179,20 @@ SceneFrameValues Renderer::SetSceneFrameUniforms(vk::DrawState &ds, const FrameC
     ds.SetFloats(worldProgram_.cameraUpSlot, glm::value_ptr(frameCamera.up), 3u, 1);
     ds.SetMatrix4(worldProgram_.lightViewProjectionsSlot, glm::value_ptr(shadowCascades.textureProjections[0]), static_cast<std::int32_t>(ShadowCascadeCount), false);
     shadow_.baseTextureProjection = shadowCascades.textureProjections[0];
+    // FOREVERVIEWER_TRACE_SHADOW_CASCADES (diagnostic): each cascade's light
+    // projection rows, first split and split weights.
+    if (CACHED_GETENV("FOREVERVIEWER_TRACE_SHADOW_CASCADES") != nullptr) {
+        for (std::size_t cascade = 0; cascade < ShadowCascadeCount; ++cascade) {
+            const glm::mat4 &m = shadowCascades.lightViewProjections[cascade];
+            std::fprintf(stderr, "shadow-cascade %zu first=%d", cascade, shadowCascades.firstSplit);
+            for (int row = 0; row < 4; ++row)
+                for (int column = 0; column < 4; ++column) std::fprintf(stderr, " %.5g", m[column][row]);
+            if (cascade > 0)
+                std::fprintf(stderr, " weight %.5g %.5g", shadowCascades.splitWeights[cascade - 1].x,
+                             shadowCascades.splitWeights[cascade - 1].y);
+            std::fputc('\n', stderr);
+        }
+    }
     ds.SetFloats(worldProgram_.shadowSplitWeightsSlot, glm::value_ptr(shadowCascades.splitWeights[0]), 2u, static_cast<std::int32_t>(shadowCascades.splitWeights.size()));
     ds.Set(worldProgram_.shadowFirstSplitSlot, shadowCascades.firstSplit);
     ds.SetFloats(worldProgram_.cameraForwardSlot, glm::value_ptr(frameCamera.forward), 3u, 1);

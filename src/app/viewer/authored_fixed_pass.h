@@ -75,5 +75,6 @@ private:
     std::vector<Sampler> samplers_;
     CMwNodRef<CFuncShader> function_;
     std::unique_ptr<CFuncShader::CCache> functionCache_;
+    std::uint32_t uvTime_ = UINT32_MAX;
 };
 } // namespace foreverviewer

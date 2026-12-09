@@ -310,10 +310,12 @@ void Renderer::UpdateDrawFacts() {
             // filter is a sampler description of the draw.
             std::uint8_t needsGl = 0u;
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
-            if ((index < materials_.authoredWorld.size() && materials_.authoredWorld[index]) ||
+            // (The game's programs draw on any thread: see AuthoredTarget.
+            // The older PreLight and TSelfI passes keep to the frame thread.)
+            if ((!GamePrograms() && ((index < materials_.authoredWorld.size() && materials_.authoredWorld[index]) ||
+                                     (index < materials_.authoredFixed.size() && materials_.authoredFixed[index]))) ||
                 (index < materials_.authoredPreLight.size() && materials_.authoredPreLight[index]) ||
-                (index < materials_.authoredTSelfI.size() && materials_.authoredTSelfI[index]) ||
-                (index < materials_.authoredFixed.size() && materials_.authoredFixed[index])) {
+                (index < materials_.authoredTSelfI.size() && materials_.authoredTSelfI[index])) {
                 needsGl |= 2u;
             }
 #endif

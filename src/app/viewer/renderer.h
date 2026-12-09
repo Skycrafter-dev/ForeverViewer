@@ -789,7 +789,7 @@ private:
     void DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &frame,
                                MainViewCulling &culling, const ShadowCascades &shadows,
                                FunctionRef<bool(const forevervalidator::experimental::PhysicsSandboxRenderInstance &)> mainOpaqueVisible,
-                               FunctionRef<void()> drawMainWindow);
+                               FunctionRef<void()> drawMainWindow, bool occlusionPass);
     // FOREVERVIEWER_SHADOW_CAPTURE (shadows/shadow_dump.cpp).
     void DumpShadowMaps(const char *path);
     // The world program's frame values (draw/world_frame_uniforms.cpp).
@@ -1589,6 +1589,46 @@ private:
         std::vector<std::size_t> spriteOffsets;
     };
     WorldPackedPositions worldPacked_;
+    // The vpacker's packed objects as single draws of the game's programs
+    // (each the merged visual of its source instances, as CHmsZoneVPacker
+    // draws it): the members' vertices and prelight in one buffer each, in
+    // member order (the packed streams' order), their indices rebased.
+    struct PackedDrawGroups {
+        struct Group {
+            std::vector<std::uint32_t> members;
+            std::uint32_t firstVertex = 0u;
+            std::uint32_t firstIndex = 0u, indexCount = 0u;
+            std::size_t prelightOffset = std::numeric_limits<std::size_t>::max();
+            // The light-map coordinates with each member's atlas placement
+            // applied (as ConvertPreLightVertexToTexel writes them), for
+            // TEXCOORD lightUvIndex; drawn with the identity placement.
+            std::size_t lightUvOffset = std::numeric_limits<std::size_t>::max();
+            std::uint32_t lightUvIndex = 0u;
+        };
+        std::vector<Group> groups;
+        std::vector<std::int32_t> instanceGroup;
+        // Per group, the list it last drew in (claimed by the member that
+        // draws it: lists draw from several threads).
+        std::unique_ptr<std::atomic<std::uint64_t>[]> drawn;
+        // Per group, the list in which every member draws (the merged draw
+        // stands for them only then: members of other levels of detail, or
+        // outside the list, leave the members to draw alone), and the
+        // count behind it.
+        std::vector<std::uint64_t> whole, counted;
+        std::vector<std::uint32_t> count;
+        std::uint32_t vertexBuffer = 0u, indexBuffer = 0u, prelightBuffer = 0u, lightUvBuffer = 0u;
+        // Bumped per drawn list: a group draws once in each.
+        std::uint64_t list = 0u;
+    };
+    PackedDrawGroups packedDraws_;
+    // The turbo roulette's current colour (GetRouletteValue01's sample).
+    std::array<float, 4> turboRouletteRgb_{0.0f, 0.0f, 0.0f, 1.0f};
+    // The packed object of `instanceIndex` if it has one that draws whole in
+    // visual coordinates `coordinates`, claimed for this list; `skip` when
+    // another member drew or draws it.
+    PackedDrawGroups::Group *ClaimPackedGroup(std::size_t instanceIndex, int coordinates, bool *skip);
+    void BuildPackedDrawGroups();
+    void DestroyPackedDrawGroups();
     std::vector<std::optional<NativeShadowPhysicalSource>> worldShadowPhysicalSources_;
     std::optional<NativeWorldPlaneCullScene> worldPlaneCullScene_;
     // Per instance of worldPlaneCullScene_, whether only outside objects

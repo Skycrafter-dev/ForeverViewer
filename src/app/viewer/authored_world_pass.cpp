@@ -1,3 +1,4 @@
+#include "app/viewer/authored_shader_pipeline.h"
 #include "app/viewer/authored_world_pass.h"
 #include "app/vk/load_profile.h"
 #include "app/viewer/native_shader_pass_samplers.h"
@@ -138,7 +139,9 @@ bool AuthoredWorldPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *err
         return false;
     }
     auto owner = material_.Enter();
+    std::lock_guard<std::mutex> lock(AuthoredUvMutex());
     auto *function = shader_->GetFuncShader();
+    if (function != nullptr && function == function_ && timeMs == uvTime_) return true;
     if (!TimeDrivenUv(function)) {
         if (error) *error = "World pass requires an unavailable shader-function producer";
         return false;
@@ -152,6 +155,7 @@ bool AuthoredWorldPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *err
     try {
         function->ComputeFromTime(timeMs, *shader_, cache);
         functionCache_.reset(cache);
+        uvTime_ = timeMs;
         return true;
     } catch (const std::exception &failure) {
         functionCache_.reset(cache);
@@ -159,6 +163,21 @@ bool AuthoredWorldPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *err
         return false;
     }
 }
+
+namespace {
+// This thread's current draw (DrawElements starts one), and the inputs with
+// the pass's layers and material and their constant producer, built at the
+// draw's first request.
+struct DrawConstants {
+    const AuthoredWorldPass *pass = nullptr;
+    std::uint64_t draw = 0;
+    bool valid = false;
+    NativeWorldShaderInputs inputs;
+    std::optional<NativeWorldShaderConstants> producer;
+};
+thread_local std::uint64_t drawSerial = 0;
+thread_local DrawConstants currentDrawConstants;
+} // namespace
 
 namespace {
 // The pass's layers as the constant producer reads them.
@@ -210,10 +229,10 @@ bool AuthoredWorldPass::ProjectsClouds(std::uint32_t usage) const {
 bool AuthoredWorldPass::LoadConstants(const NativeAuthoredValueRequest &request, const NativeWorldShaderInputs &draw,
         NativeAuthoredWords *destination, std::size_t count) const {
     if (!HasCurrentPass() || request.parameter) return false;
-    if (!drawConstants_) drawConstants_ = std::make_unique<DrawConstants>();
-    DrawConstants &cached = *drawConstants_;
-    if (cached.draw != drawSerial_ || drawSerial_ == 0u) {
-        cached.draw = drawSerial_;
+    DrawConstants &cached = currentDrawConstants;
+    if (cached.pass != this || cached.draw != drawSerial || drawSerial == 0u) {
+        cached.pass = this;
+        cached.draw = drawSerial;
         cached.producer.reset();
         cached.inputs = draw;
         cached.valid = AddLayers(*shader_, pass_, cached.inputs);
@@ -258,7 +277,7 @@ bool AuthoredWorldPass::DrawElements(const Draw &draw, std::string *error) {
     }
     auto owner = material_.Enter();
     // A new draw: its constants are built afresh.
-    ++drawSerial_;
+    ++drawSerial;
     static const bool traceShaders = std::getenv("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr;
     if (traceShaders && draw.streams)
         for (std::size_t index = 0; index < draw.streamCount; ++index) {
@@ -288,8 +307,8 @@ bool AuthoredWorldPass::DrawElements(const Draw &draw, std::string *error) {
     if (!program) return false;
     auto geometry = geometry_->Bind(draw.streams, draw.streamCount, draw.indices, error);
     if (!geometry) return false;
-    gpu_->Main().Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-    gpu_->Main().DrawIndexed(draw.count, static_cast<std::uint32_t>(draw.indexByteOffset / sizeof(std::uint32_t)),
+    AuthoredTarget(*gpu_).Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    AuthoredTarget(*gpu_).DrawIndexed(draw.count, static_cast<std::uint32_t>(draw.indexByteOffset / sizeof(std::uint32_t)),
                              draw.vertexOffset);
     return true;
 }
