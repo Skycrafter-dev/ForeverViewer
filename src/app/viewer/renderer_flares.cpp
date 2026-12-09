@@ -728,6 +728,11 @@ bool Renderer::DrawFlareQuad(vk::DrawState &ds, const FrameContext &context, std
     NativeMainRasterScope raster(ds, true, context.width, context.height);
     const bool drawn = flarePass_->DrawElements(draw, &diagnostic);
     if (!drawn) std::fprintf(stderr, "Flare draw failed: %s\n", diagnostic.c_str());
+    static bool tracedFlare = false;
+    if (drawn && !tracedFlare && CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr) {
+        tracedFlare = true;
+        std::fprintf(stderr, "flare drawn through the game's programs\n");
+    }
     // The hand-written flare program is current again for the next.
     ds.UseProgram(vehicleFlareProgram_.program.get());
     ds.Vertices() = vehicleFlare_.vertexInput;
