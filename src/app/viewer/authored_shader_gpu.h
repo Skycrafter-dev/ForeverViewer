@@ -32,6 +32,9 @@ public:
     const std::shared_ptr<const Program> &CompiledProgram() const { return program_; }
     std::optional<NativeAuthoredRegisters> ResolveRegisters(const CPlugShaderPass &pass, unsigned stage,
             const NativeAuthoredValueProvider &provider, std::string *error);
+    // The bindings ResolveRegisters reads (late samplers resolved to their
+    // layers once it ran).
+    const NativeAuthoredBindings &BindingState() const { return bindingState_; }
 
 private:
     AuthoredShaderSource source_;

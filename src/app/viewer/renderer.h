@@ -128,6 +128,8 @@ class FrameScheduler;
 class InstancePoses;
 struct InstanceRecording;
 struct WorldPacket;
+struct GameSlotEntries;
+struct GameSlotEntry;
 struct WorldDynamicValues;
 struct SceneFxOutput;
 struct FrameContext;
@@ -757,6 +759,16 @@ private:
     bool EvaluateInstanceDynamics(const FrameContext &frame, const WorldPacket &packet, WorldDynamicValues &out);
     template <typename Target>
     void ApplyInstanceDynamics(Target &ds, const WorldDynamicValues &values) const;
+    template <typename Target>
+    void ApplyGameDynamics(Target &ds, const WorldDynamicValues &values, const GameSlotEntry &game,
+                           std::size_t draw) const;
+    // A game program instance's per-frame built-ins (GameSlotEntry's record
+    // form dynamics), each draw's in turn into `out` (false: one could not
+    // be made).
+    bool GameDynamicWords(const GameSlotEntry &entry,
+                          const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
+                          const FrameContext &frame, std::size_t instanceIndex, const glm::mat4 &model, bool capture,
+                          std::vector<std::uint32_t> &out);
     bool DrawNeedsFrameThread(const FrameContext &frame,
                               const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
     std::uint32_t NextWindowOrdinal(std::uint64_t key);
@@ -1862,10 +1874,16 @@ private:
             std::array<std::array<std::uint32_t, 4>, 4> words{};
         };
         std::vector<Entry> entries;
+        // Its kept batched draws, by pass (see GameSlotAdd).
+        std::shared_ptr<GameSlotEntries> slots;
         std::atomic_flag busy = ATOMIC_FLAG_INIT;
         GameStaticValues() = default;
         GameStaticValues(const GameStaticValues &) {}
-        GameStaticValues &operator=(const GameStaticValues &) { entries.clear(); return *this; }
+        GameStaticValues &operator=(const GameStaticValues &) {
+            entries.clear();
+            slots.reset();
+            return *this;
+        }
         struct Lock {
             GameStaticValues &values;
             explicit Lock(GameStaticValues &owner) : values(owner) {
@@ -1904,6 +1922,8 @@ private:
         vk::RingSpan spritePositions{}, spriteColors{}, spriteUvs{};
         TextureUnitBindings *units = nullptr;
         std::uint64_t splitStart = 0u;
+        // Its draws may go in the draw state's batch (the fast path's).
+        bool batchable = false;
     };
     // The trace's view of what kept a draw from the game's programs.
     struct GameDrawTrace {
@@ -1915,10 +1935,21 @@ private:
     std::array<float, 4> GameClipPlane(const GameDrawSetup &setup, const FrameContext &frame) const;
     bool DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, const FrameContext &frame, bool drawn,
                        GameDrawTrace *trace);
-    bool DrawGamePrepass(const GameDrawSetup &setup, vk::DrawState &ds, const FrameContext &frame);
+    bool DrawGamePrepass(const GameDrawSetup &setup, const FrameContext &frame);
     bool DrawGameInstanceFast(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
                               vk::DrawState &ds, const FrameContext &frame, std::size_t instanceIndex,
                               const glm::mat4 &model);
+    // The visual's pose in the view (`coordinates`: GameDrawSetup's
+    // visualCoordinates).
+    std::array<float, 12> GameVisualModelView(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
+                                              std::size_t instanceIndex, const glm::mat4 &model, const glm::mat4 &view,
+                                              int coordinates, const FrameContext &frame) const;
+    // Draws an instance's kept batched draws of this pass again (false:
+    // a per-frame value could not be made; nothing drew).
+    bool ReplayGameSlots(const struct GameSlotEntry &entry,
+                         const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
+                         const FrameContext &frame, std::size_t instanceIndex, const glm::mat4 &model, bool capture,
+                         bool verify = false);
 #endif
     // DrawInstance's samplers (draw/instance_draw.cpp).
     void SetInstanceSamplers(vk::DrawState &ds, const FrameContext &frame, TextureUnitBindings &units,

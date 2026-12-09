@@ -1,4 +1,5 @@
 #include "app/viewer/game_programs.h"
+#include "app/viewer/game_batch.h"
 #include "app/viewer/draw/instance_recording.h"
 #include "app/viewer/draw/world_vertex_layout.h"
 #include "app/viewer/draw_profile.h"
@@ -66,9 +67,14 @@ struct PacketCaptureScope {
 InstanceRecording::~InstanceRecording() {
     // FOREVERVIEWER_PACKET_STATS: the replayed and captured instances of
     // every 120th frame.
-    static std::uint64_t frames = 0u;
-    if (PacketStats() && frames++ % 120u == 0u) {
-        std::fprintf(stderr, "packets: replayed %zu captured %zu\n", packetsReplayed.load(), packetsCaptured.load());
+    static std::atomic<std::uint64_t> frames{0u}, replayed{0u}, captured{0u};
+    if (PacketStats()) {
+        replayed += packetsReplayed.load();
+        captured += packetsCaptured.load();
+        if (frames++ % 400u == 0u)
+            std::fprintf(stderr, "packets: replayed %llu captured %llu\n",
+                         static_cast<unsigned long long>(replayed.exchange(0)),
+                         static_cast<unsigned long long>(captured.exchange(0)));
     }
 }
 
@@ -87,6 +93,20 @@ bool Renderer::EvaluateInstanceDynamics(const FrameContext &frame, const WorldPa
     const int visualCoordinates = hot.visualCoordinates;
     const std::uint32_t requirements = hot.requirements;
     out.set = set;
+    if ((set & V::GameRegisters) != 0u) {
+        // (A packed object's member: drawn as captured only when its list
+        // chose the same; else captured again.)
+        if (in.game && in.game->packedGroup >= 0) {
+            const auto group = static_cast<std::size_t>(in.game->packedGroup);
+            if (group >= packedDraws_.whole.size()) return false;
+            const bool whole = packedDraws_.whole[group] == packedDraws_.list && packedDraws_.leader[group] == instanceIndex;
+            if (whole != in.game->packedWhole) return false;
+            if (whole) packedDraws_.drawn[group].store(packedDraws_.list, std::memory_order_relaxed);
+        }
+        const bool capture = frame.pass.water.capture != nullptr && frame.pass.water.viewProjection != nullptr;
+        if (!in.game || !GameDynamicWords(*in.game, instance, frame, instanceIndex, hot.model, capture, out.gameWords))
+            return false;
+    }
     const auto copyMatrix = [](const glm::mat4 &matrix, std::array<float, 16> &to) {
         std::memcpy(to.data(), glm::value_ptr(matrix), sizeof(float) * 16u);
     };
@@ -291,6 +311,25 @@ void Renderer::ApplyInstanceDynamics(Target &ds, const WorldDynamicValues &value
 template void Renderer::ApplyInstanceDynamics(vk::DrawState &, const WorldDynamicValues &) const;
 template void Renderer::ApplyInstanceDynamics(vk::RecordWriter &, const WorldDynamicValues &) const;
 
+// A game program draw's per-frame built-ins (GameRegisters), the `draw`th
+// of the instance's.
+template <typename Target>
+void Renderer::ApplyGameDynamics(Target &ds, const WorldDynamicValues &values, const GameSlotEntry &game,
+                                 std::size_t draw) const {
+    if (draw >= game.adds.size()) return;
+    std::size_t first = 0u;
+    for (std::size_t index = 0; index < draw; ++index)
+        for (const auto &dynamic : game.adds[index].dynamics) first += 4u * dynamic.count;
+    for (const auto &dynamic : game.adds[draw].dynamics) {
+        const auto *words = reinterpret_cast<const float *>(values.gameWords.data() + first + dynamic.unit);
+        ds.SetFloats(dynamic.uniform, words, 4u, dynamic.count, dynamic.element);
+    }
+}
+template void Renderer::ApplyGameDynamics(vk::DrawState &, const WorldDynamicValues &, const GameSlotEntry &,
+                                          std::size_t) const;
+template void Renderer::ApplyGameDynamics(vk::RecordWriter &, const WorldDynamicValues &, const GameSlotEntry &,
+                                          std::size_t) const;
+
 bool Renderer::DrawNeedsFrameThread(const FrameContext &frame, const sandbox::PhysicsSandboxRenderInstance &instance) const {
 static const bool vehicleDrawsOnFrameThread =
         std::getenv("FOREVERVIEWER_VEHICLE_DRAWS_ON_FRAME_THREAD") != nullptr;
@@ -407,12 +446,35 @@ void Renderer::CapturePacket(const FrameContext &frame, WorldPacket &packet,
     CountResidentPacketChange(packet);
     thread_local InstanceDynamics inputs;
     inputs = InstanceDynamics{};
+    // The game's programs' draws note their per-frame built-ins (record
+    // form; see GameSlotRecorder).
+    GameSlotRecorder game;
+    game.records = true;
+    GameSlotRecorder *const previousRecorder = GameSlotRecording();
     {
         PacketCaptureScope captureScope{ds};
         dynamicsCapture = &inputs;
+        GameSlotRecording() = GameRecordForm() ? &game : nullptr;
         ds.Capture(&packet.draws);
         DrawInstance(instance, ds, frame);
         ds.CaptureEnd();
+        GameSlotRecording() = previousRecorder;
+    }
+    if (!game.adds.empty() || game.uncacheable) {
+        // (Every draw of the instance must be one of them.)
+        std::size_t draws = 0u;
+        for (const auto &draw : packet.draws) draws += draw.end ? 0u : 1u;
+        if (game.uncacheable || !game.posed || draws != game.adds.size()) {
+            inputs.uncacheable = true;
+        } else {
+            auto entry = std::make_shared<GameSlotEntry>(std::move(game.pose));
+            entry->adds = std::move(game.adds);
+            entry->timed = std::move(game.timed);
+            inputs.game = std::move(entry);
+            // (Only its own values: the world program's, written where that
+            // program keeps them, would land in the game's programs' values.)
+            inputs.set = WorldDynamicValues::GameRegisters;
+        }
     }
     if ((inputs.set & WorldDynamicValues::SubVisual) != 0u) {
         // (Every draw of the instance must be of the animation.)
@@ -496,9 +558,12 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
         main.Batch(InstanceRecording::WorldBatching());
         std::optional<NativeWorldResources::Scope> engine;
         if (nativeWorldResources_) engine.emplace(nativeWorldResources_->Enter());
-        for (const auto *instance : instances) {
-            beforeEach(main, *instance);
-            DrawInstance(*instance, main, frame);
+        {
+            const GameBatchScope batchScope(main);
+            for (const auto *instance : instances) {
+                beforeEach(main, *instance);
+                DrawInstance(*instance, main, frame);
+            }
         }
         main.Batch(false);
         BindStreams(main, false);
@@ -581,6 +646,7 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
         std::optional<NativeWorldResources::Scope> engine;
         if (nativeWorldResources_) engine.emplace(nativeWorldResources_->Enter());
         std::size_t replayed = 0u, captured = 0u;
+        std::optional<GameBatchScope> batchScope(std::in_place, ds);
         for (std::size_t draw = chunk.first; draw < chunk.last; ++draw) {
             const auto &instance = *instances[draw];
             beforeEach(ds, instance);
@@ -606,13 +672,18 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
                                 (values.set & WorldDynamicValues::ViewProjection) != 0u
                                         ? values.viewProjection.data() : nullptr);
                     }
+                    FlushGameBatch(ds);
+                    std::size_t gameDraw = 0u;
                     for (const auto &captureDraw : packet->draws) {
                         if (captureDraw.end) {
                             ds.ReplayEnd(captureDraw);
                             continue;
                         }
                         ds.Replay(captureDraw, [&](vk::DrawState &state) {
-                            ApplyInstanceDynamics(state, values);
+                            if ((values.set & WorldDynamicValues::GameRegisters) != 0u)
+                                ApplyGameDynamics(state, values, *packet->inputs->game, gameDraw++);
+                            else
+                                ApplyInstanceDynamics(state, values);
                             ApplyWorldCullBounds(state, replayCull, worldProgram_.program.get());
                         }, (values.set & WorldDynamicValues::SubVisual) != 0u ? values.subVisualOffset : 0);
                     }
@@ -630,6 +701,7 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
             CapturePacket(frame, *packet, instance, ds);
             ++captured;
         }
+        batchScope.reset();
         if (InstanceRecording::PacketStats()) {
             frame.recording.packetsReplayed.fetch_add(replayed, std::memory_order_relaxed);
             frame.recording.packetsCaptured.fetch_add(captured, std::memory_order_relaxed);
@@ -652,9 +724,12 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
             main.CullInto(cullPass != nullptr ? &gpu_->Culling() : nullptr, cullPass, cullView);
             std::optional<NativeWorldResources::Scope> engine;
             if (nativeWorldResources_) engine.emplace(nativeWorldResources_->Enter());
-            for (std::size_t draw = chunk.first; draw < chunk.last; ++draw) {
-                beforeEach(main, *instances[draw]);
-                DrawInstance(*instances[draw], main, frame);
+            {
+                const GameBatchScope batchScope(main);
+                for (std::size_t draw = chunk.first; draw < chunk.last; ++draw) {
+                    beforeEach(main, *instances[draw]);
+                    DrawInstance(*instances[draw], main, frame);
+                }
             }
             main.Batch(false);
             main.CullInto(nullptr, nullptr);

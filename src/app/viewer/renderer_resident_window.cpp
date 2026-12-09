@@ -1123,7 +1123,10 @@ inline void Renderer::ResidentInstanceDynamics(ResidentWindowRun &win, std::size
         const auto &run = recording.runs[recorded.run];
         const std::size_t recordAt = run.records + static_cast<std::size_t>(recorded.index) * run.recordBytes;
         vk::RecordWriter writer(captureDraw.state->program->Resident()->RecordCopies(), data + recordAt);
-        ApplyInstanceDynamics(writer, values);
+        if ((values.set & V::GameRegisters) != 0u)
+            ApplyGameDynamics(writer, values, *packet.inputs->game, draw - 1u - win.resident.firstDraw[index]);
+        else
+            ApplyInstanceDynamics(writer, values);
         window.Touch(slot, recordAt, run.recordBytes);
         // The values the same for a run's instances, in its
         // constant block: written by the first instance drawn
@@ -1778,6 +1781,7 @@ void Renderer::RecordResidentRanges(ResidentWindowRun &win) {
                     std::byte *const data = window.Data(slot);
                     const auto &recording = window.Recording(slot);
                     std::uint32_t draw = win.resident.firstDraw[index];
+                    std::size_t gameDraw = 0u;
                     for (const auto &captureDraw : packet.draws) {
                         if (captureDraw.end) continue;
                         const auto &recorded = recording.draws[draw++];
@@ -1785,7 +1789,10 @@ void Renderer::RecordResidentRanges(ResidentWindowRun &win) {
                         vk::RecordWriter writer(captureDraw.state->program->Resident()->RecordCopies(),
                                                 data + run.records +
                                                         static_cast<std::size_t>(recorded.index) * run.recordBytes);
-                        ApplyInstanceDynamics(writer, values);
+                        if ((values.set & WorldDynamicValues::GameRegisters) != 0u)
+                            ApplyGameDynamics(writer, values, *packet.inputs->game, gameDraw++);
+                        else
+                            ApplyInstanceDynamics(writer, values);
                     }
                 }
             });

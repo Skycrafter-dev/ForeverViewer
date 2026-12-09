@@ -42,6 +42,9 @@ public:
         NativeAuthoredValueProvider value;
         std::function<std::optional<AuthoredShaderTextureBinding>(const NativeAuthoredSampler &)> texture;
         AuthoredShaderAlphaTest alphaTest;
+        // May go in its draw state's batch (see GameBatch): its list
+        // flushes the batch before anything else draws.
+        bool batchable = false;
     };
     bool DrawElements(const Draw &draw, std::string *error);
     const CompiledAuthoredShaderPair &Shaders() const { return pipeline_->Shaders(); }

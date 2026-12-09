@@ -185,6 +185,9 @@ public:
                     std::uint32_t element = 0u);
     // A texture whose view or sampler the caller made.
     void SetTextureView(const Constant &slot, VkImageView view, VkSampler sampler, std::uint32_t element = 0u);
+    // The bindless table's index of a texture with a sampling (0: the
+    // table's unbound entry of `kind`).
+    std::uint32_t BindlessIndex(TextureId texture, const SamplerDesc *sampling, std::uint8_t kind);
     // While set, value and texture sets of `program` do nothing (the
     // caller's draw will take another program); null ends it.
     void SuppressValues(const Program *program) { suppressed_ = program; }
@@ -964,6 +967,16 @@ public:
         scratch_ = {};
     }
     // --- buffers
+    // A buffer's device address (0 without buffer device addresses).
+    VkDeviceAddress BufferAddress(VkBuffer buffer);
+    // The table of the buffers programs read by address (a storage buffer
+    // of uvec4: address low, high, size low, high; entry 0 is none): its
+    // entries live while their buffers may be read, so that reads checked
+    // against them stay inside live memory. A buffer's index (0: none; not
+    // one of CreateBuffer's, or no buffer device addresses).
+    std::uint32_t BufferTableIndex(VkBuffer buffer);
+    VkBuffer BufferTable() const { return bufferTable_.Handle(); }
+    VkDeviceSize BufferTableBytes() const { return bufferTable_.Size(); }
     BufferId CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, MemoryUse use = MemoryUse::Device,
                           const void *initial = nullptr);
     void DestroyBuffer(BufferId buffer);
@@ -1113,6 +1126,14 @@ private:
     std::mutex textureIndexMutex_;
     std::atomic<std::uint64_t> resourceGeneration_{0u};
     Buffer dummy_;
+    // The buffer table (see BufferTableIndex).
+    Buffer bufferTable_;
+    std::unordered_map<VkBuffer, std::uint32_t> bufferTableIndices_;
+    std::vector<std::uint32_t> freeTableIndices_;
+    std::uint32_t nextTableIndex_ = 1u;
+    std::shared_mutex bufferTableMutex_;
+    void AddToBufferTable(VkBuffer buffer, VkDeviceSize size);
+    void RemoveFromBufferTable(VkBuffer buffer);
     UploadStats uploadStats_;
     // Staging for work recorded outside frames (Device::Batch): bytes
     // copied into a shared upload buffer, kept by the batch until it ran.

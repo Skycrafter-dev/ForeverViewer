@@ -1105,9 +1105,10 @@ private:
                     if (output && stage.language != EShLangFragment) {
                         const std::string &layout = declaration->layout;
                         const std::size_t equals = layout.find('=', layout.find("location"));
-                        varyings_.emplace(declarator.name,
-                                          VaryingSlot{static_cast<std::uint32_t>(std::stoi(layout.substr(equals + 1u))),
-                                                      0u});
+                        const auto at = static_cast<std::uint32_t>(std::stoi(layout.substr(equals + 1u)));
+                        varyings_.emplace(declarator.name, VaryingSlot{at, 0u});
+                        // (Later varyings and the draw's index go past it.)
+                        nextVarying_ = std::max(nextVarying_, at + size);
                     }
                     if (stage.language == EShLangFragment && output) {
                         fragmentOutputs_ = std::max(fragmentOutputs_, nextOutput + 1u);

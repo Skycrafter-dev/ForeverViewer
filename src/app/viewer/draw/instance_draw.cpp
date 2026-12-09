@@ -1,5 +1,6 @@
 #include "app/viewer/game_programs.h"
 #include "app/viewer/lighting/headlights.h"
+#include "app/viewer/game_batch.h"
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
 #include "app/viewer/authored_shader_pipeline.h"
 #endif
@@ -794,9 +795,10 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         dynamics->model = model;
         // The game's programs bind their own constants and streams per draw.
         static const bool gamePrograms = GamePrograms();
+        // (Record form: their draws note their own values, see CapturePacket.)
         dynamics->uncacheable = dynamics->uncacheable || instance.dynamicVehicle || instance.dynamicCloud ||
                 instance.funcTreeAnimation.has_value() ||
-                (gamePrograms && ((instance.materialIndex < materials_.authoredWorld.size() &&
+                (gamePrograms && !GameRecordForm() && ((instance.materialIndex < materials_.authoredWorld.size() &&
                                    materials_.authoredWorld[instance.materialIndex]) ||
                                   (instance.materialIndex < materials_.authoredFixed.size() &&
                                    materials_.authoredFixed[instance.materialIndex])));
@@ -827,6 +829,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         }
         return;
     }
+    // (A draw of the whole setup draws after the batch's.)
+    FlushGameBatch(ds);
     if (traceFast) {
         static std::atomic<std::uint64_t> slow{0};
         if (++slow % 50000u == 0u)
@@ -2627,7 +2631,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     // GeomToFaceNormalInC (deferred_.stdGpuMode), the _Alpha01 variant for an
     // alpha-tested draw, with its alpha image.
     if (deferred_.stdGpuMode != 0u && deferred_.prepassActive && !sourceMesh.sprite) {
-        DrawGamePrepass(gameSetup, ds, frame);
+        DrawGamePrepass(gameSetup, frame);
         return;
     }
 #endif
@@ -2962,7 +2966,7 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
             frame.pass.water.stencilMask || frame.diagnostics.instanceIds ||
             frame.diagnostics.instanceInfo != nullptr || frame.diagnostics.materialDebug != nullptr ||
             instance.dynamicVehicle || instance.dynamicCloud || instance.funcTreeAnimation.has_value() ||
-            dynamicsCapture != nullptr)
+            (dynamicsCapture != nullptr && !GameRecordForm()))
         return false;
     if (materialIndex >= materials_.authoredWorld.size() || !materials_.authoredWorld[materialIndex] ||
             materials_.authoredFixed[materialIndex])
@@ -2977,6 +2981,96 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
     const auto &sourceMesh = scene_->meshes[instance.meshIndex];
     if (sourceMesh.sprite) return false;
     const Mesh &mesh = geometry_.meshes[instance.meshIndex];
+
+    // The draws kept from an earlier frame of this pass (see GameSlotAdd):
+    // drawn again with this frame's per-frame values. Not of a packed
+    // object's member (the list decides which member draws it) nor of a
+    // receiver the headlight reaches.
+    static const bool noKept = CACHED_GETENV("FOREVERVIEWER_GAME_NO_KEPT") != nullptr;
+    // (Record form: DrawState batches the draws; packets keep them.)
+    const bool batchable = GameBatching() && !GameRecordForm() && GameBatchScope::Active(ds);
+    GameStaticValues *kept = batchable && !noKept && instanceIndex < gameStaticValues_.size() &&
+            !(instanceIndex < packedDraws_.instanceGroup.size() && packedDraws_.instanceGroup[instanceIndex] >= 0) &&
+            !(!prepass && frameHeadlight_ && frame.pass.mainSceneColor &&
+              materials_.authoredWorldProjector[materialIndex][0] && HeadlightReaches(*frameHeadlight_, instance))
+            ? &gameStaticValues_[instanceIndex] : nullptr;
+    std::uint64_t passKey = 0u;
+    const std::uint64_t generation = gpu_->ResourceGeneration();
+    if (kept != nullptr) {
+        passKey = 0xcbf29ce484222325ull;
+        const auto mix = [&](std::uint64_t word) { passKey = (passKey ^ word) * 0x100000001b3ull; };
+        const vk::DrawState::Saved base = ds.Save();
+        // (The base state but what each draw sets itself: its program, vertex
+        // input, cull and depth bias.)
+        vk::PipelineDesc desc = base.desc;
+        desc.specialized = {};
+        desc.source = nullptr;
+        desc.program = 0u;
+        desc.cullMode = desc.frontFace = desc.depthBias = 0u;
+        desc.vertexBindingCount = desc.vertexAttributeCount = 0u;
+        desc.vertexStrides = {};
+        desc.attributes = {};
+        desc.instanceBindings = 0u;
+        desc.topology = 0u;
+        for (const std::uint64_t word : {static_cast<std::uint64_t>(prepass), static_cast<std::uint64_t>(deferred_.stdGpuMode),
+                 static_cast<std::uint64_t>(frame.pass.mainSceneColor), reinterpret_cast<std::uint64_t>(frame.pass.water.capture),
+                 static_cast<std::uint64_t>(frame.pass.water.reflection), static_cast<std::uint64_t>(frame.pass.water.mirrored),
+                 static_cast<std::uint64_t>(frame.pass.water.topOrigin), static_cast<std::uint64_t>(frame.fog.enabled),
+                 static_cast<std::uint64_t>(frame.fog.worldEnabled), static_cast<std::uint64_t>(deferred_.maskReady),
+                 vk::PipelineDescHash{}(desc)}) {
+            mix(word);
+        }
+        for (const float value : base.viewport) {
+            std::uint32_t word;
+            std::memcpy(&word, &value, sizeof word);
+            mix(word);
+        }
+        bool replayed = false, found = false;
+        {
+            GameStaticValues::Lock lock(*kept);
+            if (kept->slots) {
+                for (const auto &entry : kept->slots->entries) {
+                    if (entry.passKey != passKey) continue;
+                    found = entry.never;
+                    if (!entry.never && entry.generation == generation) {
+                        static const bool traceReplay = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_TIMES") != nullptr;
+                        const std::uint64_t start = traceReplay ? DrawSplitNow() : 0u;
+                        replayed = ReplayGameSlots(entry, instance, frame, instanceIndex, model, capture);
+                        if (traceReplay && replayed) {
+                            static std::atomic<std::uint64_t> ns{0}, count{0};
+                            ns += DrawSplitNow() - start;
+                            if (++count % 20000u == 0u)
+                                std::fprintf(stderr, "game-times per replay: %.2f us (%zu adds)\n", ns.exchange(0) / 20000e3,
+                                             entry.adds.size());
+                        }
+                    }
+                    if (CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_KEPT") != nullptr) {
+                        static std::atomic<std::uint64_t> why[4]{};
+                        ++why[entry.never ? 0 : entry.generation != generation ? 1 : replayed ? 2 : 3];
+                        if ((why[0] + why[1] + why[2] + why[3]) % 100000u == 0u)
+                            std::fprintf(stderr, "game-kept lookups never %llu generation %llu replayed %llu stale %llu entries %zu\n",
+                                         static_cast<unsigned long long>(why[0].exchange(0)),
+                                         static_cast<unsigned long long>(why[1].exchange(0)),
+                                         static_cast<unsigned long long>(why[2].exchange(0)),
+                                         static_cast<unsigned long long>(why[3].exchange(0)), kept->slots->entries.size());
+                    }
+                    break;
+                }
+            }
+        }
+        static const bool traceKept = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_KEPT") != nullptr;
+        if (traceKept) {
+            static std::atomic<std::uint64_t> counts[3]{};
+            ++counts[replayed ? 0 : found ? 1 : 2];
+            if ((counts[0] + counts[1] + counts[2]) % 100000u == 0u)
+                std::fprintf(stderr, "game-kept replayed %llu failed %llu missing %llu\n",
+                             static_cast<unsigned long long>(counts[0].exchange(0)),
+                             static_cast<unsigned long long>(counts[1].exchange(0)),
+                             static_cast<unsigned long long>(counts[2].exchange(0)));
+        }
+        if (replayed) return true;
+        if (found) kept = nullptr;  // (Drawn whole in this pass.)
+    }
 
     GameDrawSetup setup;
     setup.instance = &instance;
@@ -3048,18 +3142,8 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
     setup.nativeRaster = true;
     setup.instanceNativeProjection = capture ? &frame.pass.water.capture->nativeProjection : &frame.camera.nativeProjection;
     setup.instanceView = capture ? *frame.pass.water.view : frame.camera.view;
-    const auto viewPose = NativeVisualViewPose(setup.instanceView);
-    setup.visualModelView = setup.visualCoordinates == 2 ? viewPose
-            : setup.visualCoordinates == 3 ? NativeVisualTransform::Compose(*worldPacked_.positionFrames[instanceIndex], viewPose)
-            : frame.poses.ModelView(instance, model, viewPose);
-    if (instance.staticVisionCorpus && instance.highMipVisualPose &&
-            instance.renderLayer == sandbox::PhysicsSandboxRenderLayer::World && setup.visualCoordinates == 1) {
-        const auto &pose = *instance.highMipVisualPose;
-        setup.visualModelView = NativeVisualTransform::Compose(NativeVisualWorldPose(ToMatrix(pose.parentTransform)), viewPose);
-        for (const auto &local : pose.localTransforms)
-            setup.visualModelView = NativeVisualTransform::Compose(NativeVisualWorldPose(ToMatrix(local)),
-                                                                   setup.visualModelView);
-    }
+    setup.visualModelView = GameVisualModelView(instance, instanceIndex, model, setup.instanceView,
+                                                setup.visualCoordinates, frame);
     setup.modelViewProjection = NativeVisualClipMatrix(*setup.instanceNativeProjection, setup.visualModelView,
                                                        setup.projectionRequirements);
     setup.instanceReceivesShadows = !(!captureLighting.shadows || !options_.worldShadowMapsEnabled ||
@@ -3079,18 +3163,381 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
     setup.nativeDrawFog = frame.fog.enabled && frame.fog.worldEnabled &&
             NativeWorldShaderFogEnabled(setup.projectionRequirements);
     setup.colorPassCamera = true;
+    setup.batchable = batchable;
+    // A packet's capture (record form): what its poses and inputs are made
+    // from. Not of a packed object's member (the list decides which member
+    // draws it) nor of a receiver a headlight may reach.
+    if (GameSlotRecorder *recorder = GameSlotRecording(); recorder != nullptr && recorder->records) {
+        recorder->posed = true;
+        recorder->pose.visualCoordinates = setup.visualCoordinates;
+        recorder->pose.cloudWorld = setup.cloudWorld;
+        recorder->pose.projectionRequirements = setup.projectionRequirements;
+        recorder->pose.hasPreLightMapping = setup.hasPreLightMapping;
+        recorder->pose.preLightMapping = setup.preLightMapping;
+        recorder->pose.cameraBitmap = std::any_of(instanceMaterial.bitmaps.begin(), instanceMaterial.bitmaps.end(),
+                [](const auto &bitmap) { return bitmap.renderClassId == TMNF_CLASS_CPlugBitmapRenderCamera; });
+        // (A packed object's member: its list's choice, made again each list,
+        // must be the same when it draws again; ahead of the frames that
+        // draw it, it is not known.)
+        recorder->pose.packedGroup = instanceIndex < packedDraws_.instanceGroup.size()
+                ? packedDraws_.instanceGroup[instanceIndex] : -1;
+        recorder->pose.packedWhole = false;
+        if (recorder->pose.packedGroup >= 0 && captureAnyLevel) {
+            recorder->uncacheable = true;
+            recorder->reasons |= 4096u;
+        }
+        if (!prepass && frameHeadlight_ && materials_.authoredWorldProjector[materialIndex][0]) {
+            recorder->uncacheable = true;
+            recorder->reasons |= 8192u;
+        }
+    }
     const int rasterWidth = capture ? frame.pass.water.width : frame.width;
     const int rasterHeight = capture ? frame.pass.water.height : frame.height;
     TextureUnitBindings &units = TextureUnitBindings::Begin();
     setup.units = &units;
     bool drawn = false;
+    GameSlotRecorder recorder;
+    if (kept != nullptr) GameSlotRecording() = &recorder;
     {
         const NativeMainRasterScope nativeRasterScope(ds, true, rasterWidth, rasterHeight,
                                                       capture && frame.pass.water.topOrigin);
-        drawn = prepass ? DrawGamePrepass(setup, ds, frame) : DrawGameWorld(setup, ds, frame, false, nullptr);
+        drawn = prepass ? DrawGamePrepass(setup, frame) : DrawGameWorld(setup, ds, frame, false, nullptr);
+    }
+    GameSlotRecording() = nullptr;
+    static const bool traceKept = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_KEPT") != nullptr;
+    if (traceKept && kept != nullptr) {
+        static std::atomic<std::uint64_t> counts[4]{};
+        ++counts[!drawn ? 0 : recorder.uncacheable ? 1 : recorder.adds.empty() ? 2 : 3];
+        static std::atomic<std::uint64_t> reasons[10]{};
+        for (unsigned bit = 0; bit < 10; ++bit)
+            if (recorder.reasons >> bit & 1u) ++reasons[bit];
+        if ((counts[0] + counts[1] + counts[2] + counts[3]) % 2000u == 0u)
+            std::fprintf(stderr, "game-kept reasons projector %llu own %llu animated %llu value %llu time %llu "
+                         "unbatched %llu bank %llu unkept %llu late %llu nopass %llu\n",
+                         static_cast<unsigned long long>(reasons[0].exchange(0)), static_cast<unsigned long long>(reasons[1].exchange(0)),
+                         static_cast<unsigned long long>(reasons[2].exchange(0)), static_cast<unsigned long long>(reasons[3].exchange(0)),
+                         static_cast<unsigned long long>(reasons[4].exchange(0)), static_cast<unsigned long long>(reasons[5].exchange(0)),
+                         static_cast<unsigned long long>(reasons[6].exchange(0)),
+                         static_cast<unsigned long long>(reasons[7].exchange(0)),
+                         static_cast<unsigned long long>(reasons[8].exchange(0)),
+                         static_cast<unsigned long long>(reasons[9].exchange(0)));
+        if ((counts[0] + counts[1] + counts[2] + counts[3]) % 2000u == 0u)
+            std::fprintf(stderr, "game-kept records: undrawn %llu uncacheable %llu empty %llu kept %llu\n",
+                         static_cast<unsigned long long>(counts[0].exchange(0)),
+                         static_cast<unsigned long long>(counts[1].exchange(0)),
+                         static_cast<unsigned long long>(counts[2].exchange(0)),
+                         static_cast<unsigned long long>(counts[3].exchange(0)));
+    }
+    // Kept for the next frames when every draw went in a batch (made
+    // again while its values change, up to a few times).
+    if (kept != nullptr && drawn) {
+        GameSlotEntry entry;
+        entry.passKey = passKey;
+        entry.generation = generation;
+        entry.never = recorder.uncacheable || recorder.adds.empty();
+        entry.adds = std::move(recorder.adds);
+        entry.timed = std::move(recorder.timed);
+        entry.visualCoordinates = setup.visualCoordinates;
+        entry.cloudWorld = setup.cloudWorld;
+        entry.projectionRequirements = setup.projectionRequirements;
+        entry.hasPreLightMapping = setup.hasPreLightMapping;
+        entry.preLightMapping = setup.preLightMapping;
+        entry.cameraBitmap = std::any_of(instanceMaterial.bitmaps.begin(), instanceMaterial.bitmaps.end(),
+                [](const auto &bitmap) { return bitmap.renderClassId == TMNF_CLASS_CPlugBitmapRenderCamera; });
+        GameStaticValues::Lock lock(*kept);
+        if (!kept->slots) kept->slots = std::make_shared<GameSlotEntries>();
+        auto &entries = kept->slots->entries;
+        const auto same = std::find_if(entries.begin(), entries.end(),
+                                       [&](const GameSlotEntry &known) { return known.passKey == passKey; });
+        static const bool verifyKept = CACHED_GETENV("FOREVERVIEWER_GAME_KEPT_VERIFY") != nullptr;
+        if (verifyKept && !entry.never) ReplayGameSlots(entry, instance, frame, instanceIndex, model, capture, true);
+        if (same != entries.end()) {
+            entry.changes = same->changes + (same->generation == generation ? 1u : 0u);
+            if (entry.changes > 4u) {
+                entry.never = true;
+                entry.adds.clear();
+                entry.timed.clear();
+            }
+            *same = std::move(entry);
+        } else {
+            entries.push_back(std::move(entry));
+        }
     }
     if (nativeStartRoadBorder || nativeWorldState != nullptr) ds.PolygonOffsetEnable(false);
     return drawn;
+}
+#endif
+
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+std::array<float, 12> Renderer::GameVisualModelView(const sandbox::PhysicsSandboxRenderInstance &instance,
+                                                    std::size_t instanceIndex, const glm::mat4 &model,
+                                                    const glm::mat4 &view, int coordinates,
+                                                    const FrameContext &frame) const {
+    const auto viewPose = NativeVisualViewPose(view);
+    std::array<float, 12> modelView = coordinates == 2 ? viewPose
+            : coordinates == 3 ? NativeVisualTransform::Compose(*worldPacked_.positionFrames[instanceIndex], viewPose)
+            : frame.poses.ModelView(instance, model, viewPose);
+    if (instance.staticVisionCorpus && instance.highMipVisualPose &&
+            instance.renderLayer == sandbox::PhysicsSandboxRenderLayer::World && coordinates == 1) {
+        const auto &pose = *instance.highMipVisualPose;
+        modelView = NativeVisualTransform::Compose(NativeVisualWorldPose(ToMatrix(pose.parentTransform)), viewPose);
+        for (const auto &local : pose.localTransforms)
+            modelView = NativeVisualTransform::Compose(NativeVisualWorldPose(ToMatrix(local)), modelView);
+    }
+    return modelView;
+}
+
+bool Renderer::ReplayGameSlots(const GameSlotEntry &entry, const sandbox::PhysicsSandboxRenderInstance &instance,
+                               const FrameContext &frame, std::size_t instanceIndex, const glm::mat4 &model,
+                               bool capture, bool verify) {
+    static const bool trace = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_KEPT") != nullptr;
+    // (Layers whose values changed since: made again.)
+    for (const auto &timed : entry.timed) {
+        if (!timed.pass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, nullptr) ||
+                timed.pass->LayersVersion() != timed.version) {
+            if (trace) {
+                static std::atomic<int> shown{0};
+                if (shown++ < 10) std::fprintf(stderr, "game-kept stale layers %llu -> %llu\n",
+                        static_cast<unsigned long long>(timed.version),
+                        static_cast<unsigned long long>(timed.pass->LayersVersion()));
+            }
+            return false;
+        }
+    }
+    const auto &material = scene_->materials[instance.materialIndex];
+    const auto &sourceMesh = scene_->meshes[instance.meshIndex];
+    const glm::mat4 &view = capture ? *frame.pass.water.view : frame.camera.view;
+    // The inputs of the frame, pass and requirements (GameDrawInputs'),
+    // made once on this thread; the instance's own set below.
+    thread_local NativeWorldShaderInputs inputs;
+    thread_local std::uint64_t inputsKey = ~std::uint64_t(0);
+    std::uint64_t key = 0xcbf29ce484222325ull;
+    for (const std::uint64_t word : {frame.spriteFrame, reinterpret_cast<std::uint64_t>(&frame),
+             reinterpret_cast<std::uint64_t>(capture ? frame.pass.water.capture : nullptr),
+             reinterpret_cast<std::uint64_t>(frame.pass.water.cameraPosition),
+             static_cast<std::uint64_t>(entry.projectionRequirements), static_cast<std::uint64_t>(entry.cameraBitmap)})
+        key = (key ^ word) * 0x100000001b3ull;
+    if (key != inputsKey) {
+        static const std::vector<LightCandidate> noLights;
+        GameDrawSetup setup;
+        setup.instance = &instance;
+        setup.instanceIndex = instanceIndex;
+        setup.material = &material;
+        setup.sourceMesh = &sourceMesh;
+        setup.mesh = &geometry_.meshes[instance.meshIndex];
+        setup.corpusLights = &noLights;
+        setup.projectionRequirements = entry.projectionRequirements;
+        setup.instanceNativeProjection = capture ? &frame.pass.water.capture->nativeProjection
+                                                 : &frame.camera.nativeProjection;
+        // (With the sun: some texture projections read it.)
+        inputs = GameDrawInputs(setup, frame, false);
+        inputsKey = key;
+    }
+    inputs.world = entry.cloudWorld;
+    inputs.modelView = GameVisualModelView(instance, instanceIndex, model, view, entry.visualCoordinates, frame);
+    NativeWorldShaderInputs::Bounds box;
+    for (int axis = 0; axis < 3; ++axis) {
+        const float low = (&sourceMesh.boundsMin.x)[axis], high = (&sourceMesh.boundsMax.x)[axis];
+        box.center[axis] = 0.5f * (low + high);
+        box.halfExtent[axis] = 0.5f * (high - low);
+    }
+    inputs.bounds = box;
+    if (entry.hasPreLightMapping) {
+        const auto &mapping = entry.preLightMapping;
+        inputs.lightGen = std::array<float, 8>{mapping[0], 0.0f, 0.0f, mapping[2], 0.0f, -mapping[1], 0.0f,
+                                               1.0f - mapping[3]};
+    } else {
+        inputs.lightGen.reset();
+    }
+    const NativeWorldShaderConstants producer(inputs);
+    const auto &registry = NativeAuthoredBuiltinRegistry();
+    vk::DrawState &target = AuthoredTarget(*gpu_);
+    GameBatch &batch = GameBatch::For(target);
+    // (A mask receiver's inputs: the mask added while its values are made.)
+    const auto plainShadow = inputs.shadows[0];
+    const auto plainKeeper = inputs.keeperFlags;
+    const auto plainTarget = inputs.renderTargetSize;
+    std::size_t appended = 0u;
+    bool made = true;
+    thread_local std::vector<std::uint32_t> verifyWords;
+    for (const GameSlotAdd &add : entry.adds) {
+        std::uint32_t *words = nullptr;
+        if (verify) {
+            verifyWords.assign(add.words.size(), 0u);
+            words = verifyWords.data();
+        } else {
+            words = batch.Append(target, *add.state, true, *add.program, add.indices, add.count, add.firstIndex,
+                                 add.vertexOffset);
+            ++appended;
+        }
+        std::memcpy(words, add.words.data(), add.words.size() * sizeof(std::uint32_t));
+        if (add.complete == 1u) {
+            inputs.shadows[0] = NativeWorldShaderInputs::Shadow{0x8000u, {}};
+            inputs.keeperFlags = plainKeeper | 0x400000u;
+            inputs.renderTargetSize = add.maskSize;
+        }
+        if (add.layers) AuthoredWorldPass::NewDrawValues();
+        static const bool keepLayers = CACHED_GETENV("FOREVERVIEWER_GAME_KEPT_NO_LAYERS") != nullptr;
+        for (const auto &dynamic : add.dynamics) {
+            if (keepLayers && dynamic.layer) continue;
+            NativeAuthoredValueRequest request;
+            request.bank = dynamic.bank;
+            request.usage = dynamic.usage;
+            request.definition = dynamic.definition;
+            request.name = registry[dynamic.definition].name;
+            auto *destination = reinterpret_cast<NativeAuthoredWords *>(words + dynamic.unit * 4u);
+            // (The clouds' shadow layer: from the material's cloud UVs, as
+            // DrawGameWorld makes it.)
+            const auto &cloudUv = materials_.cloudUvCaches[instance.materialIndex].Value();
+            if (dynamic.definition == 152u && dynamic.count == 2u && cloudUv && add.layers->ProjectsClouds(dynamic.usage)) {
+                const auto rows = NativeProjectedCloudUvRows(entry.cloudWorld, *cloudUv);
+                std::memcpy(destination, rows.data(), sizeof rows);
+                continue;
+            }
+            if (dynamic.layer ? !add.layers->LoadConstants(request, inputs, destination, dynamic.count)
+                              : !producer(request, destination, dynamic.count)) {
+                if (trace) {
+                    static std::atomic<int> shown{0};
+                    if (shown++ < 10) std::fprintf(stderr, "game-kept value failed definition %u usage %u count %u complete %u\n",
+                            dynamic.definition, dynamic.usage, dynamic.count, add.complete);
+                }
+                made = false;
+                break;
+            }
+        }
+        if (add.complete == 1u) {
+            inputs.shadows[0] = plainShadow;
+            inputs.keeperFlags = plainKeeper;
+            inputs.renderTargetSize = plainTarget;
+        }
+        if (verify && made) {
+            for (const auto &dynamic : add.dynamics) {
+                const std::size_t first = dynamic.unit * 4u, last = first + dynamic.count * 4u;
+                if (std::equal(words + first, words + last, add.words.begin() + first)) continue;
+                static std::atomic<int> shown{0};
+                if (shown++ > 40) continue;
+                std::fprintf(stderr, "game-kept verify instance %zu definition %u usage %u layer %d:", instanceIndex,
+                             dynamic.definition, dynamic.usage, dynamic.layer ? 1 : 0);
+                for (std::size_t word = first; word < last; ++word) {
+                    float recorded, made;
+                    std::memcpy(&recorded, &add.words[word], 4);
+                    std::memcpy(&made, &words[word], 4);
+                    std::fprintf(stderr, " %g/%g", recorded, made);
+                }
+                std::fprintf(stderr, "\n");
+            }
+        }
+        if (!made) break;
+    }
+    // (Nothing draws when a value could not be made.)
+    if (!made)
+        while (appended-- > 0u) batch.DropLast();
+    return made;
+}
+bool Renderer::GameDynamicWords(const GameSlotEntry &entry, const sandbox::PhysicsSandboxRenderInstance &instance,
+                                const FrameContext &frame, std::size_t instanceIndex, const glm::mat4 &model,
+                                bool capture, std::vector<std::uint32_t> &out) {
+    // (Layers whose other values changed since: captured again.)
+    for (const auto &timed : entry.timed) {
+        if (!timed.pass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, nullptr) ||
+                timed.pass->LayersVersion() != timed.version)
+            return false;
+    }
+    const auto &material = scene_->materials[instance.materialIndex];
+    const auto &sourceMesh = scene_->meshes[instance.meshIndex];
+    const glm::mat4 &view = capture ? *frame.pass.water.view : frame.camera.view;
+    // The inputs of the frame, pass and requirements (GameDrawInputs'),
+    // made once on this thread; the instance's own set below.
+    thread_local NativeWorldShaderInputs inputs;
+    thread_local std::uint64_t inputsKey = ~std::uint64_t(0);
+    std::uint64_t key = 0xcbf29ce484222325ull;
+    for (const std::uint64_t word : {frame.spriteFrame, reinterpret_cast<std::uint64_t>(&frame),
+             reinterpret_cast<std::uint64_t>(capture ? frame.pass.water.capture : nullptr),
+             reinterpret_cast<std::uint64_t>(frame.pass.water.cameraPosition),
+             static_cast<std::uint64_t>(entry.projectionRequirements), static_cast<std::uint64_t>(entry.cameraBitmap)})
+        key = (key ^ word) * 0x100000001b3ull;
+    if (key != inputsKey) {
+        static const std::vector<LightCandidate> noLights;
+        GameDrawSetup setup;
+        setup.instance = &instance;
+        setup.instanceIndex = instanceIndex;
+        setup.material = &material;
+        setup.sourceMesh = &sourceMesh;
+        setup.mesh = &geometry_.meshes[instance.meshIndex];
+        setup.corpusLights = &noLights;
+        setup.projectionRequirements = entry.projectionRequirements;
+        setup.instanceNativeProjection = capture ? &frame.pass.water.capture->nativeProjection
+                                                 : &frame.camera.nativeProjection;
+        // (With the sun: some texture projections read it.)
+        inputs = GameDrawInputs(setup, frame, false);
+        inputsKey = key;
+    }
+    inputs.world = entry.cloudWorld;
+    inputs.modelView = GameVisualModelView(instance, instanceIndex, model, view, entry.visualCoordinates, frame);
+    NativeWorldShaderInputs::Bounds box;
+    for (int axis = 0; axis < 3; ++axis) {
+        const float low = (&sourceMesh.boundsMin.x)[axis], high = (&sourceMesh.boundsMax.x)[axis];
+        box.center[axis] = 0.5f * (low + high);
+        box.halfExtent[axis] = 0.5f * (high - low);
+    }
+    inputs.bounds = box;
+    if (entry.hasPreLightMapping) {
+        const auto &mapping = entry.preLightMapping;
+        inputs.lightGen = std::array<float, 8>{mapping[0], 0.0f, 0.0f, mapping[2], 0.0f, -mapping[1], 0.0f,
+                                               1.0f - mapping[3]};
+    } else {
+        inputs.lightGen.reset();
+    }
+    const NativeWorldShaderConstants producer(inputs);
+    const auto &registry = NativeAuthoredBuiltinRegistry();
+    const auto plainShadow = inputs.shadows[0];
+    const auto plainKeeper = inputs.keeperFlags;
+    const auto plainTarget = inputs.renderTargetSize;
+    std::size_t total = 0u;
+    for (const GameSlotAdd &add : entry.adds)
+        for (const auto &dynamic : add.dynamics) total += 4u * dynamic.count;
+    out.resize(total);
+    std::size_t base = 0u;
+    const auto &cloudUv = materials_.cloudUvCaches[instance.materialIndex].Value();
+    for (const GameSlotAdd &add : entry.adds) {
+        if (add.complete == 1u) {
+            inputs.shadows[0] = NativeWorldShaderInputs::Shadow{0x8000u, {}};
+            inputs.keeperFlags = plainKeeper | 0x400000u;
+            inputs.renderTargetSize = add.maskSize;
+        }
+        if (add.layers) AuthoredWorldPass::NewDrawValues();
+        bool made = true;
+        std::size_t words = 0u;
+        for (const auto &dynamic : add.dynamics) {
+            NativeAuthoredValueRequest request;
+            request.bank = dynamic.bank;
+            request.usage = dynamic.usage;
+            request.definition = dynamic.definition;
+            request.name = registry[dynamic.definition].name;
+            auto *destination = reinterpret_cast<NativeAuthoredWords *>(out.data() + base + dynamic.unit);
+            words = std::max<std::size_t>(words, dynamic.unit + 4u * dynamic.count);
+            // (The clouds' shadow layer: from the material's cloud UVs, as
+            // DrawGameWorld makes it.)
+            if (dynamic.definition == 152u && dynamic.count == 2u && cloudUv && add.layers->ProjectsClouds(dynamic.usage)) {
+                const auto rows = NativeProjectedCloudUvRows(entry.cloudWorld, *cloudUv);
+                std::memcpy(destination, rows.data(), sizeof rows);
+                continue;
+            }
+            if (dynamic.layer ? !add.layers->LoadConstants(request, inputs, destination, dynamic.count)
+                              : !producer(request, destination, dynamic.count)) {
+                made = false;
+                break;
+            }
+        }
+        if (add.complete == 1u) {
+            inputs.shadows[0] = plainShadow;
+            inputs.keeperFlags = plainKeeper;
+            inputs.renderTargetSize = plainTarget;
+        }
+        if (!made) return false;
+        base += words;
+    }
+    return true;
 }
 #endif
 
@@ -3115,13 +3562,7 @@ bool GameBuiltinStatic(const NativeAuthoredValueRequest &request) {
 // fixed register: from the inputs without lights.
 bool GameBuiltinFast(const NativeAuthoredValueRequest &request) {
     if (request.parameter != nullptr || !request.sampler.empty()) return false;
-    switch (request.definition) {
-    case 0: case 4: case 7: case 9: case 35: case 36: case 112: case 118: case 119: case 137: case 140: case 164:
-    case 165: case 173: case 174: case 175: case 176: case 177: case 200:
-        return true;
-    default:
-        return false;
-    }
+    return GameBuiltinPerFrame(request.definition);
 }
 }  // namespace
 
@@ -3156,7 +3597,18 @@ std::uint64_t Renderer::GameStaticValues::Key(const void *pass, bool packed, con
 // The deferred pre-pass through the game's programs: GeomToDepth or
 // GeomToFaceNormalInC (deferred_.stdGpuMode), the _Alpha01 variant for an
 // alpha-tested draw, with its alpha image. (True: the pre-pass took it.)
-bool Renderer::DrawGamePrepass(const GameDrawSetup &setup, vk::DrawState &ds, const FrameContext &frame) {
+bool Renderer::DrawGamePrepass(const GameDrawSetup &setup, const FrameContext &frame) {
+    static const bool traceTimes = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_TIMES") != nullptr;
+    static std::atomic<std::uint64_t> prepassNs{0}, prepassDraws{0};
+    struct PrepassTime {
+        bool on; std::uint64_t start;
+        ~PrepassTime() {
+            if (!on) return;
+            prepassNs += DrawSplitNow() - start;
+            if (++prepassDraws % 20000u == 0u)
+                std::fprintf(stderr, "game-times per pre-pass draw: %.2f us\n", prepassNs.exchange(0) / 20000e3);
+        }
+    } prepassTime{traceTimes, traceTimes ? DrawSplitNow() : 0u};
     const auto &instance = *setup.instance;
     const std::size_t instanceIndex = setup.instanceIndex;
     const Mesh &mesh = *setup.mesh;
@@ -3194,6 +3646,7 @@ bool Renderer::DrawGamePrepass(const GameDrawSetup &setup, vk::DrawState &ds, co
             if (alphaTexture == 0u) return true;
         }
         AuthoredStdGpuPass::Draw draw;
+        draw.batchable = setup.batchable;
         draw.streams = streams.data();
         draw.streamCount = streams.size();
         draw.indices = gpu_->Handle(mesh.indexBuffer);
@@ -3206,6 +3659,9 @@ bool Renderer::DrawGamePrepass(const GameDrawSetup &setup, vk::DrawState &ds, co
             packedGroup = ClaimPackedGroup(instanceIndex, visualCoordinates, &skip);
             if (skip) return true;
         }
+        if (packedGroup != nullptr)
+            if (GameSlotRecorder *recorder = GameSlotRecording(); recorder != nullptr && recorder->records)
+                recorder->pose.packedWhole = true;
         if (packedGroup != nullptr) {
             streams[0].offset = worldPacked_.positionOffsets[packedGroup->members.front()] * 3u * sizeof(float);
             streams[1].buffer = gpu_->Handle(packedDraws_.vertexBuffer);
@@ -3214,8 +3670,17 @@ bool Renderer::DrawGamePrepass(const GameDrawSetup &setup, vk::DrawState &ds, co
             draw.indexByteOffset = static_cast<std::size_t>(packedGroup->firstIndex) * sizeof(std::uint32_t);
             draw.count = packedGroup->indexCount;
         }
+        // Batched (or in record form), a shared mesh reads its indices from
+        // the shared array (the same values), so that draws of other meshes
+        // go in its run.
+        if ((draw.batchable || GameRecordForm()) && packedGroup == nullptr && mesh.shared &&
+                geometry_.sharedIndexBuffer != 0u) {
+            draw.indices = gpu_->Handle(geometry_.sharedIndexBuffer);
+            draw.indexByteOffset = static_cast<std::size_t>(mesh.sharedFirstIndex) * sizeof(std::uint32_t);
+        }
         const auto reference = static_cast<std::uint32_t>(std::lround(alphaTest.reference * 255.0f));
-        NativeWorldShaderInputs prepassInputs = nativeDrawInputs();
+        // (Its programs read no light.)
+        NativeWorldShaderInputs prepassInputs = GameDrawInputs(setup, frame, true);
         prepassInputs.frustum = frame.camera.frustum;
         prepassInputs.alphaReference = reference;
         const NativeWorldShaderConstants prepassConstants(prepassInputs);
@@ -3583,6 +4048,20 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
         // vertices, tweened toward the next (POSITION1) by constant 136.
         const auto [frameVertex, frameWeight] = MeshDrawFrame(mesh, instance.materialIndex, true,
                                                               frame.times.subVisualTimeSeconds);
+        // (Kept draws: none of a headlight's receiver, an own-map receiver or
+        // an animated mesh; a mask receiver's inputs add the mask.)
+        if (GameSlotRecorder *recorder = GameSlotRecording()) {
+            if (projector != nullptr || ownReceiver || frameVertex != 0 || frameWeight != 0.0f || !genericBindings) {
+                recorder->uncacheable = true;
+                recorder->reasons |= (projector != nullptr ? 1u : 0u) | (ownReceiver ? 2u : 0u) |
+                        (frameVertex != 0 || frameWeight != 0.0f ? 4u : 0u);
+            }
+            recorder->complete = receiverVariant ? 1u : 0u;
+            if (receiverVariant) {
+                const auto &mask = gpu_->ImageOf(deferred_.shadowTextures[0]);
+                recorder->maskSize = {mask.Width(), mask.Height()};
+            }
+        }
         NativeWorldFixedState fixedState;
         // The packed object this draws, if any (set below; its light-map
         // coordinates come pre-placed).
@@ -3741,6 +4220,9 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
                 packedGroup = ClaimPackedGroup(instanceIndex, visualCoordinates, &skip);
                 if (skip) return true;  // (another member draws it)
             }
+        if (packedGroup != nullptr)
+            if (GameSlotRecorder *recorder = GameSlotRecording(); recorder != nullptr && recorder->records)
+                recorder->pose.packedWhole = true;
         }
         if (packedGroup != nullptr) {
             const VkBuffer merged = gpu_->Handle(packedDraws_.vertexBuffer);
@@ -3780,6 +4262,7 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
         // The pass being drawn (a shader of several passes draws each).
         const AuthoredWorldPass *drawingPass = activePass.get();
         AuthoredWorldPass::Draw draw;
+        draw.batchable = setup.batchable;
         draw.streams = allStreams.data(); draw.streamCount = streamCount;
         draw.indices = gpu_->Handle(mesh.indexBuffer); draw.count = mesh.indexCount;
         if (spritePositions.buffer == VK_NULL_HANDLE) draw.vertexOffset = frameVertex;
@@ -3788,6 +4271,14 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
             draw.indexByteOffset = static_cast<std::size_t>(packedGroup->firstIndex) * sizeof(std::uint32_t);
             draw.count = packedGroup->indexCount;
             draw.vertexOffset = 0;
+        }
+        // Batched (or in record form), a shared mesh reads its indices from
+        // the shared array (the same values: its streams stay its own), so
+        // that draws of other meshes go in its run.
+        if ((draw.batchable || GameRecordForm()) && packedGroup == nullptr && mesh.shared &&
+                geometry_.sharedIndexBuffer != 0u && spritePositions.buffer == VK_NULL_HANDLE) {
+            draw.indices = gpu_->Handle(geometry_.sharedIndexBuffer);
+            draw.indexByteOffset = static_cast<std::size_t>(mesh.sharedFirstIndex) * sizeof(std::uint32_t);
         }
         // Sprites drawn in the order their sort put them (back to front).
         if (authoredSprite && ds.Vertices().indexBuffer != VK_NULL_HANDLE &&
@@ -3917,7 +4408,13 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
             const std::uint64_t staticKey = staticBuiltin ? GameStaticValues::Key(drawingPass, packedGroup != nullptr,
                                                                                  request) : 0u;
             if (staticBuiltin && staticValues->Find(staticKey, words, count)) return true;
-            if (GameBuiltinFast(request) && fastValue(request, words, count)) return true;
+            if (GameBuiltinFast(request)) {
+                if (fastValue(request, words, count)) return true;
+                if (GameSlotRecorder *recorder = GameSlotRecording()) {
+                    recorder->uncacheable = true;
+                    recorder->reasons |= 8u;
+                }
+            }
             if (drawingPass->LoadConstants(request, inputsFor(), words, count)) {
                 if (staticBuiltin) staticValues->Store(staticKey, words, count);
                 return true;
@@ -4121,16 +4618,33 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
             draw.alphaTest.reference = static_cast<std::uint32_t>(std::lround(state.alpha.reference * 255.0f));
             return true;
         };
+        if (GameSlotRecorder *recorder = GameSlotRecording()) {
+            // (Their layers' versions once brought to this time.)
+            const auto timed = [&](const std::shared_ptr<AuthoredWorldPass> &pass) {
+                if (!pass->TimeDriven()) return;
+                if (!pass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, nullptr)) {
+                    recorder->uncacheable = true;
+                    recorder->reasons |= 16u;
+                }
+                recorder->timed.push_back({pass, pass->LayersVersion()});
+            };
+            timed(activePass);
+            for (const auto &extra : extraPasses) timed(extra);
+        }
+        GameSlotRecorder *const slotRecorder = GameSlotRecording();
+        if (slotRecorder != nullptr) slotRecorder->pass = activePass;
         authoredDrawn = (extraPasses.empty() || passState(0u)) &&
                 activePass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, &diagnostic) &&
                 activePass->DrawElements(draw, &diagnostic);
         for (std::size_t extra = 0u; authoredDrawn && extra < extraPasses.size(); ++extra) {
             drawingPass = extraPasses[extra].get();
+            if (slotRecorder != nullptr) slotRecorder->pass = extraPasses[extra];
             if (!passState(extra + 1u) || !extraPasses[extra]->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, &diagnostic) ||
                     !extraPasses[extra]->DrawElements(draw, &diagnostic))
                 std::fprintf(stderr, "World pass %zu of %s not drawn: %s\n", extra + 1u, instanceMaterial.sourcePath.c_str(),
                              diagnostic.c_str());
         }
+        if (slotRecorder != nullptr) slotRecorder->pass.reset();
         if (!extraPasses.empty()) {
             ds.Pipeline() = keptPipeline;
             ds.CullFace(keptCullFace);

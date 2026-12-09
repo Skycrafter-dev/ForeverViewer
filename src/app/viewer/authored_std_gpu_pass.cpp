@@ -1,7 +1,11 @@
 #include "app/viewer/authored_shader_pipeline.h"
 #include "app/viewer/authored_std_gpu_pass.h"
+#include "app/viewer/game_batch.h"
 #include "app/viewer/native_world_resources.h"
 
+#include <atomic>
+#include <optional>
+#include <cstdio>
 #include <stdexcept>
 
 namespace foreverviewer {
@@ -47,7 +51,7 @@ std::unique_ptr<AuthoredStdGpuPass> AuthoredStdGpuPass::CreateFromText(vk::Gpu &
                 throw std::runtime_error("Generated pixel program: " + diagnostic);
         }
         result->pipeline_ = AuthoredShaderPipeline::Create(gpu, result->vertex_->CompiledProgram()->stage,
-                result->pixel_->CompiledProgram()->stage, error);
+                result->pixel_->CompiledProgram()->stage, error, true);
         if (!result->pipeline_) return {};
         result->geometry_ = AuthoredShaderGeometry::Create(gpu, result->pipeline_->Shaders().vertex, error);
         if (!result->geometry_) return {};
@@ -76,14 +80,45 @@ bool AuthoredStdGpuPass::DrawElements(const Draw &draw, std::string *error) {
     vertex.value = pixel.value = draw.value;
     pixel.alphaTest = draw.alphaTest;
     pixel.texture = draw.texture;
+    // In a batch when draws batch (else the batch draws first).
+    if (draw.batchable && GameBatching() && !pipeline_->Pulled()) {
+        std::string batchError;
+        if (pipeline_->AddBatched(vertex_->CompiledProgram()->bindings, vertex, pixel_->CompiledProgram()->bindings,
+                                  pixel, draw.streams, draw.streamCount, draw.indices, draw.count,
+                                  static_cast<std::uint32_t>(draw.indexByteOffset / sizeof(std::uint32_t)),
+                                  draw.vertexOffset, &batchError))
+            return true;
+        static std::atomic<int> reported{0};
+        if (!batchError.empty() && reported++ < 8) std::fprintf(stderr, "game-batch draw refused: %s\n", batchError.c_str());
+        FlushGameBatch(AuthoredTarget(*gpu_));
+    }
+    // (A kept draw must be a batched one; a packet's record-form draws note
+    // themselves in BindNative.)
+    if (GameSlotRecorder *recorder = GameSlotRecording(); recorder != nullptr && !recorder->records) {
+        recorder->uncacheable = true;
+        recorder->reasons |= 32u;
+    }
     auto program = pipeline_->BindNative(vertex_->CompiledProgram()->bindings, vertex,
             pixel_->CompiledProgram()->bindings, pixel, error);
     if (!program) return false;
-    auto geometry = geometry_->Bind(draw.streams, draw.streamCount, draw.indices, error);
-    if (!geometry) return false;
+    // (Pulled streams: the vertex input as it was is taken back after, as
+    // the geometry scope does.)
+    std::unique_ptr<AuthoredGeometryScope> geometry;
+    std::optional<vk::VertexInputState> previousVertices;
+    if (pipeline_->Pulled()) {
+        previousVertices = AuthoredTarget(*gpu_).Vertices();
+        if (!pipeline_->SetPulledStreams(draw.streams, draw.streamCount, draw.indices, error)) {
+            AuthoredTarget(*gpu_).Vertices() = *previousVertices;
+            return false;
+        }
+    } else {
+        geometry = geometry_->Bind(draw.streams, draw.streamCount, draw.indices, error);
+        if (!geometry) return false;
+    }
     AuthoredTarget(*gpu_).Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     AuthoredTarget(*gpu_).DrawIndexed(draw.count, static_cast<std::uint32_t>(draw.indexByteOffset / sizeof(std::uint32_t)),
                              draw.vertexOffset);
+    if (previousVertices) AuthoredTarget(*gpu_).Vertices() = *previousVertices;
     return true;
 }
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "app/viewer/authored_shader_geometry.h"
+
 #include "app/viewer/authored_shader_compiler.h"
 #include "app/viewer/native_authored_bindings.h"
 #include "app/vk/gpu.h"
@@ -66,6 +68,11 @@ struct NativeAuthoredStageResources {
 // The draw state the authored passes bind and draw into on this thread: the
 // one an AuthoredTargetScope names (a worker's), else the GPU's main state.
 vk::DrawState &AuthoredTarget(vk::Gpu &gpu);
+// Whether the game's programs take their record form: banks as uniforms and
+// vertex inputs pulled from their streams, so that their draws batch,
+// capture and record as the world program's (experimental: opt-in
+// FOREVERVIEWER_GAME_RECORDS=1).
+bool GameRecordForm();
 // Held while a pass's shader functions update its layers (passes draw from
 // several threads and may share their shader).
 std::mutex &AuthoredUvMutex();
@@ -93,13 +100,16 @@ private:
 
 class AuthoredShaderPipeline {
 public:
+    // `recordForm`: in record form when the game's programs take it (see
+    // GameRecordForm; its draws must then set their streams with
+    // SetPulledStreams).
     static std::unique_ptr<AuthoredShaderPipeline> Create(vk::Gpu &gpu,
-            CompiledAuthoredShaderPair shaders, std::string *error);
+            CompiledAuthoredShaderPair shaders, std::string *error, bool recordForm = false);
     static std::unique_ptr<AuthoredShaderPipeline> Create(vk::Gpu &gpu,
             const CompiledAuthoredShaderStage &vertex, const CompiledAuthoredShaderStage &pixel,
-            std::string *error);
+            std::string *error, bool recordForm = false);
     static std::unique_ptr<AuthoredShaderPipeline> Create(vk::Gpu &gpu,
-            const CPlugShaderPass &pass, std::string *error);
+            const CPlugShaderPass &pass, std::string *error, bool recordForm = false);
     ~AuthoredShaderPipeline();
     AuthoredShaderPipeline(const AuthoredShaderPipeline &) = delete;
     AuthoredShaderPipeline &operator=(const AuthoredShaderPipeline &) = delete;
@@ -119,7 +129,34 @@ public:
             const CPlugShaderPass &pass, const NativeAuthoredStageResources &vertex,
             const NativeAuthoredStageResources &pixel, std::string *error);
 
+    // The draw BindNative and DrawIndexed would make, added to the batch of
+    // the draw's state (see GameBatch). False when the pair has no batched
+    // program (the caller then draws it so).
+    bool AddBatched(const NativeAuthoredBindings &vertexBindings, const NativeAuthoredStageResources &vertex,
+                    const NativeAuthoredBindings &pixelBindings, const NativeAuthoredStageResources &pixel,
+                    const AuthoredVertexStream *streams, std::size_t streamCount, VkBuffer indices,
+                    std::uint32_t count, std::uint32_t firstIndex, std::int32_t vertexOffset, std::string *error);
+    // The same with the pass's owned values (as BindNative of a pass).
+    bool AddBatched(const CPlugShaderPass &pass, const NativeAuthoredStageResources &vertex,
+                    const NativeAuthoredStageResources &pixel, const AuthoredVertexStream *streams,
+                    std::size_t streamCount, VkBuffer indices, std::uint32_t count, std::uint32_t firstIndex,
+                    std::int32_t vertexOffset, std::string *error);
+
+    // Whether the pair is in record form (see GameRecordForm): its draws
+    // then set their streams with SetPulledStreams (no vertex attributes,
+    // the index buffer bound) instead of binding them.
+    bool Pulled() const;
+    bool SetPulledStreams(const AuthoredVertexStream *streams, std::size_t streamCount, VkBuffer indices,
+                          std::string *error);
+
 private:
+    bool AddBatchedResolved(const std::array<const NativeAuthoredBindings *, 2> &layouts,
+                            const std::array<const NativeAuthoredStageResources *, 2> &resources,
+                            const std::function<std::optional<NativeAuthoredRegisters>(unsigned)> &resolve,
+                            const AuthoredVertexStream *streams, std::size_t streamCount, VkBuffer indices,
+                            std::uint32_t count, std::uint32_t firstIndex, std::int32_t vertexOffset,
+                            std::string *error,
+                            const std::array<const NativeAuthoredBindings *, 2> *resolvedLoads = nullptr);
     friend class AuthoredShaderDrawScope;
     struct State;
     explicit AuthoredShaderPipeline(std::shared_ptr<State> state);
@@ -127,7 +164,10 @@ private:
             const std::array<const NativeAuthoredBindings *, 2> &layouts,
             const std::array<const NativeAuthoredStageResources *, 2> &resources,
             const std::function<std::optional<NativeAuthoredRegisters>(unsigned)> &resolve,
-            std::string *error);
+            std::string *error, const std::array<const NativeAuthoredBindings *, 2> *resolvedLoads = nullptr);
+    // A record-form draw's per-frame built-ins, for the recorder capturing
+    // it (see GameSlotRecording).
+    void RecordDynamics(const std::array<const NativeAuthoredBindings *, 2> &loads, struct GameSlotRecorder &recorder);
     std::shared_ptr<State> state_;
 };
 

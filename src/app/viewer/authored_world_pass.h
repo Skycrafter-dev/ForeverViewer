@@ -53,8 +53,17 @@ public:
         // Added to each index (an animated mesh's current frame).
         std::int32_t vertexOffset = 0;
         AuthoredShaderAlphaTest alphaTest;
+        // May go in its draw state's batch (see GameBatch).
+        bool batchable = false;
     };
     bool DrawElements(const Draw &draw, std::string *error);
+    // Whether its layers' values follow the time (a shader function), and
+    // the version of those values (changing when an update changed them).
+    bool TimeDriven() const;
+    std::uint64_t LayersVersion() const { return layersVersion_.load(std::memory_order_acquire); }
+    // Starts a new draw's values on this thread (LoadConstants then makes
+    // its producer afresh from the inputs it is given).
+    static void NewDrawValues();
     // Only time-driven UV functions are admitted here. Bitmap-copy functions
     // and external input controllers require their own retained producers.
     bool UpdateUvFunctions(std::uint32_t selectedAdapterTimeMs, std::string *error);
@@ -97,6 +106,10 @@ private:
     // The time + 1 the layers were last brought to (0: none), read without
     // the lock.
     std::atomic<std::uint64_t> uvCurrent_{0u};
+    // Counts the changes of the layers' values UpdateUvFunctions made (and
+    // their hash then).
+    std::atomic<std::uint64_t> layersVersion_{0u};
+    std::uint64_t layersHash_ = 0u;
 };
 
 } // namespace foreverviewer

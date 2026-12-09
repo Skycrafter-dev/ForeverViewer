@@ -1,14 +1,18 @@
 #include "app/viewer/authored_shader_pipeline.h"
 #include "app/vk/load_profile.h"
 #include "app/viewer/authored_shader_gpu.h"
+#include "app/viewer/game_batch.h"
+#include "app/viewer/authored_stream_pull.h"
 #include "engine/rendering/plug_shader.h"
 
 #include <algorithm>
+#include <mutex>
 #include <cstdio>
 #include <chrono>
 #include <atomic>
 #include <cstdlib>
 #include <regex>
+#include <set>
 #include <string>
 #include <vector>
 #include <cstring>
@@ -108,8 +112,21 @@ struct AuthoredShaderPipeline::State {
     std::array<std::vector<Block>, 2> blocks;
     std::array<std::vector<Sampler>, 2> samplers;
     std::array<vk::Constant, 3> alphaUniforms{};
+    // The pair rewritten for batched draws (made at the first, once).
+    std::unique_ptr<GameBatchProgram> batch;
+    bool batchTried = false;
+    std::mutex batchMutex;
     vk::Constant fogEnabled{}, fogColor{}, zeroAlpha{}, clipPlane{}, dsySign{};
     bool bound = false;
+    // The record form (see GameRecordForm): banks as uniforms, the vertex
+    // inputs pulled from their streams (whose uniforms these are).
+    bool pulled = false;
+    int tableBinding = -1;
+    struct Stream {
+        PulledVertexInput input;
+        vk::Constant slot;
+    };
+    std::vector<Stream> streams;
 };
 
 namespace {
@@ -159,19 +176,19 @@ const CompiledAuthoredShaderPair &AuthoredShaderPipeline::Shaders() const {
 
 std::unique_ptr<AuthoredShaderPipeline> AuthoredShaderPipeline::Create(vk::Gpu &gpu,
         const CompiledAuthoredShaderStage &vertex, const CompiledAuthoredShaderStage &pixel,
-        std::string *error) {
+        std::string *error, bool recordForm) {
     auto linked = LinkAuthoredShaderStages(vertex, pixel, error);
-    return linked ? Create(gpu, std::move(*linked), error) : nullptr;
+    return linked ? Create(gpu, std::move(*linked), error, recordForm) : nullptr;
 }
 
 std::unique_ptr<AuthoredShaderPipeline> AuthoredShaderPipeline::Create(vk::Gpu &gpu,
-        const CPlugShaderPass &pass, std::string *error) {
+        const CPlugShaderPass &pass, std::string *error, bool recordForm) {
     if (error) error->clear();
     try {
         const auto translateStart = LoadProfile::Clock::now();
         const auto vertex = ProgramFromPass(pass, 0), pixel = ProgramFromPass(pass, 1);
         LoadProfile::Add("authored/translate", LoadProfile::Since(translateStart));
-        auto result = Create(gpu, vertex->stage, pixel->stage, error);
+        auto result = Create(gpu, vertex->stage, pixel->stage, error, recordForm);
         if (result) result->state_->sources = {vertex, pixel};
         return result;
     } catch (const std::exception &failure) {
@@ -181,7 +198,7 @@ std::unique_ptr<AuthoredShaderPipeline> AuthoredShaderPipeline::Create(vk::Gpu &
 }
 
 std::unique_ptr<AuthoredShaderPipeline> AuthoredShaderPipeline::Create(vk::Gpu &gpu,
-        CompiledAuthoredShaderPair shaders, std::string *error) {
+        CompiledAuthoredShaderPair shaders, std::string *error, bool recordForm) {
     if (error) error->clear();
     try {
         Require(shaders.vertex.stage == AuthoredShaderStage::Vertex && shaders.pixel.stage == AuthoredShaderStage::Pixel,
@@ -191,15 +208,56 @@ std::unique_ptr<AuthoredShaderPipeline> AuthoredShaderPipeline::Create(vk::Gpu &
         state->shaders = std::move(shaders);
         vk::ProgramSources sources;
         sources.name = "authored shader";
-        // FOREVERVIEWER_GAME_BANK_UNIFORMS=1 (experimental): the banks as
-        // constant-block uniforms (see BankUniforms); else storage blocks
-        // streamed per draw (cheaper while each draw writes its own).
-        static const bool bankUniforms = std::getenv("FOREVERVIEWER_GAME_BANK_UNIFORMS") != nullptr;
-        sources.vertex = bankUniforms ? BankUniforms(state->shaders.vertex.glsl, nullptr) : state->shaders.vertex.glsl;
-        sources.fragment = bankUniforms ? BankUniforms(state->shaders.pixel.glsl, nullptr) : state->shaders.pixel.glsl;
+        // The record form (GameRecordForm): the banks as constant-block
+        // uniforms (see BankUniforms) and the vertex inputs pulled from their
+        // streams, so that a draw's values are constant words like any (in its
+        // record, batched, captured and replayed with the draw); else storage
+        // blocks streamed per draw and vertex attributes.
+        std::vector<PulledVertexInput> pulled;
+        state->pulled = recordForm && GameRecordForm() && gpu.GetDevice().Capabilities().bufferDeviceAddress;
+        sources.vertex = state->pulled ? PullVertexInputs(BankUniforms(state->shaders.vertex.glsl, nullptr),
+                                                          state->shaders.vertex, &pulled)
+                                       : state->shaders.vertex.glsl;
+        sources.fragment = state->pulled ? BankUniforms(state->shaders.pixel.glsl, nullptr) : state->shaders.pixel.glsl;
+        sources.vertex = GuardLoops(sources.vertex);
+        sources.fragment = GuardLoops(sources.fragment);
+        // (Record form: every value is the draw's own, in its record, also in
+        // windows recorded once: the resident variant's instanced uniforms.)
+        if (state->pulled) {
+            static const std::regex uniform(R"(\buniform\s+(?:(?:lowp|mediump|highp)\s+)?\w+\s+(\w+)\s*(?:\[[^\]]*\])?\s*;)");
+            std::set<std::string> names;
+            for (const std::string *text : {&sources.vertex, &sources.fragment})
+                for (std::sregex_iterator it(text->begin(), text->end(), uniform), end; it != end; ++it)
+                    names.insert((*it)[1].str());
+            sources.residentInstanced.assign(names.begin(), names.end());
+        }
+        // FOREVERVIEWER_AUTHORED_GLSL_DUMP=DIR (diagnostic): each pair's text
+        // before the Vulkan rewrite, as DIR/NNNN.vert / NNNN.frag.
+        if (const char *directory = std::getenv("FOREVERVIEWER_AUTHORED_GLSL_DUMP")) {
+            static std::atomic<unsigned> dumped{0};
+            const unsigned index = dumped++;
+            char name[32];
+            for (int stage = 0; stage < 2; ++stage) {
+                std::snprintf(name, sizeof name, "/%04u.%s", index, stage ? "frag" : "vert");
+                if (FILE *out = std::fopen((std::string(directory) + name).c_str(), "wb")) {
+                    const std::string &text = stage ? sources.fragment : sources.vertex;
+                    std::fwrite(text.data(), 1, text.size(), out);
+                    std::fclose(out);
+                }
+            }
+        }
         std::string message;
         state->program = vk::Program::Build(gpu.GetDevice(), sources, &message);
         if (!state->program) throw std::runtime_error(message);
+        for (auto &input : pulled) {
+            const vk::Constant &slot = state->program->Uniform(input.uniform);
+            if (slot.Valid()) state->streams.push_back({std::move(input), slot});
+        }
+        if (state->pulled) {
+            state->tableBinding = state->program->BlockBinding(VertexFetchTableBlock);
+            Require(state->streams.empty() || (state->tableBinding >= 0 && gpu.BufferTable() != VK_NULL_HANDLE),
+                    "Pulled program without its buffer table");
+        }
         for (unsigned index = 0; index < 2; ++index) {
             const auto &source = index ? state->shaders.pixel : state->shaders.vertex;
             state->blocks[index].reserve(source.uniformBlocks.size());
@@ -322,10 +380,13 @@ std::unique_ptr<AuthoredShaderDrawScope> AuthoredShaderPipeline::BindNative(
         const std::array<const NativeAuthoredBindings *, 2> layouts{
                 &state_->sources[0]->bindings, &state_->sources[1]->bindings};
         const std::array<const NativeAuthoredStageResources *, 2> resources{&vertex, &pixel};
+        const std::array<const NativeAuthoredBindings *, 2> resolvedLoads{
+                &static_cast<AuthoredShaderGpu *>(pass.FileGpu(0))->BindingState(),
+                &static_cast<AuthoredShaderGpu *>(pass.FileGpu(1))->BindingState()};
         return BindNativeResolved(layouts, resources, [&](unsigned stage) {
             auto *gpu = static_cast<AuthoredShaderGpu *>(pass.FileGpu(stage));
             return gpu->ResolveRegisters(pass, stage, resources[stage]->value, error);
-        }, error);
+        }, error, &resolvedLoads);
     } catch (const std::exception &failure) {
         if (error) *error = failure.what();
         return nullptr;
@@ -350,7 +411,7 @@ std::unique_ptr<AuthoredShaderDrawScope> AuthoredShaderPipeline::BindNativeResol
         const std::array<const NativeAuthoredBindings *, 2> &layouts,
         const std::array<const NativeAuthoredStageResources *, 2> &resources,
         const std::function<std::optional<NativeAuthoredRegisters>(unsigned)> &resolve,
-        std::string *error) {
+        std::string *error, const std::array<const NativeAuthoredBindings *, 2> *resolvedLoads) {
     if (error) error->clear();
     try {
         static const bool traceTimes = std::getenv("FOREVERVIEWER_TRACE_GAME_TIMES") != nullptr;
@@ -390,11 +451,280 @@ std::unique_ptr<AuthoredShaderDrawScope> AuthoredShaderPipeline::BindNativeResol
         }
         // Bind uploads immediately and owns no pointers to these CPU vectors.
         if (traceTimes) resolved = now();
-        return Bind(bindings[0], bindings[1], error);
+        auto scope = Bind(bindings[0], bindings[1], error);
+        if (scope) {
+            if (GameSlotRecorder *recorder = GameSlotRecording(); recorder != nullptr && recorder->records) {
+                if (state_->pulled) RecordDynamics(resolvedLoads ? *resolvedLoads : layouts, *recorder);
+                else recorder->uncacheable = true;
+            }
+        }
+        return scope;
     } catch (const std::exception &failure) {
         if (error) *error = failure.what();
         return {};
     }
+}
+
+void AuthoredShaderPipeline::RecordDynamics(const std::array<const NativeAuthoredBindings *, 2> &loads,
+                                            GameSlotRecorder &recorder) {
+    GameSlotAdd add;
+    add.layers = recorder.pass;
+    add.complete = recorder.complete;
+    add.maskSize = recorder.maskSize;
+    const auto &registry = NativeAuthoredBuiltinRegistry();
+    std::uint32_t words = 0u;
+    const auto dynamic = [&](unsigned stage, const NativeAuthoredLoad &load, AuthoredConstantBank bank) {
+        if (!load.builtin) return;
+        const bool layer = GameBuiltinReadsLayers(load.definition);
+        if (GameBuiltinUnkept(load.definition) || (layer && (load.lateSampler || !recorder.pass))) {
+            recorder.uncacheable = true;
+            recorder.reasons |= GameBuiltinUnkept(load.definition) ? 128u : load.lateSampler ? 256u : 512u;
+            return;
+        }
+        if (load.lateSampler || !(layer || GameBuiltinPerFrame(load.definition))) return;
+        const std::uint32_t registers = registry[load.definition].registers;
+        for (const auto &block : state_->blocks[stage]) {
+            if (block.layout.bank != bank) continue;
+            // (A bank left a storage block, or registers past the uniform:
+            // not kept / not read.)
+            if (block.binding >= 0) {
+                recorder.uncacheable = true;
+                recorder.reasons |= 1024u;
+                return;
+            }
+            if (load.slot >= block.registers) return;
+            const std::uint32_t taken = std::min(registers, block.registers - load.slot);
+            if (taken != registers) {
+                recorder.uncacheable = true;
+                recorder.reasons |= 2048u;
+            }
+            GameSlotAdd::Dynamic value;
+            value.unit = words;
+            value.usage = load.usage;
+            value.count = static_cast<std::uint16_t>(taken);
+            value.definition = static_cast<std::uint16_t>(load.definition);
+            value.bank = bank;
+            value.layer = layer;
+            value.uniform = block.slot;
+            value.element = load.slot;
+            add.dynamics.push_back(value);
+            words += 4u * taken;
+            return;
+        }
+    };
+    for (unsigned stage = 0; stage < 2; ++stage) {
+        for (unsigned bank = 0; bank < loads[stage]->loads.size(); ++bank)
+            for (const auto &load : loads[stage]->loads[bank]) dynamic(stage, load, static_cast<AuthoredConstantBank>(bank));
+        for (const auto &load : loads[stage]->fixed)
+            if (load.definition < registry.size()) dynamic(stage, load, registry[load.definition].bank);
+    }
+    recorder.adds.push_back(std::move(add));
+}
+
+bool AuthoredShaderPipeline::AddBatched(
+        const NativeAuthoredBindings &vertexBindings, const NativeAuthoredStageResources &vertex,
+        const NativeAuthoredBindings &pixelBindings, const NativeAuthoredStageResources &pixel,
+        const AuthoredVertexStream *streams, std::size_t streamCount, VkBuffer indices,
+        std::uint32_t count, std::uint32_t firstIndex, std::int32_t vertexOffset, std::string *error) {
+    const std::array<const NativeAuthoredBindings *, 2> layouts{&vertexBindings, &pixelBindings};
+    const std::array<const NativeAuthoredStageResources *, 2> resources{&vertex, &pixel};
+    return AddBatchedResolved(layouts, resources, [&](unsigned stage) {
+        const auto &resource = *resources[stage];
+        return resource.passFx
+                ? ResolveNativeAuthoredRegisters(*layouts[stage], *resource.passFx, resource.value, error)
+                : ResolveNativeAuthoredRegisters(*layouts[stage], resource.value, error);
+    }, streams, streamCount, indices, count, firstIndex, vertexOffset, error);
+}
+
+bool AuthoredShaderPipeline::AddBatched(
+        const CPlugShaderPass &pass, const NativeAuthoredStageResources &vertex,
+        const NativeAuthoredStageResources &pixel, const AuthoredVertexStream *streams, std::size_t streamCount,
+        VkBuffer indices, std::uint32_t count, std::uint32_t firstIndex, std::int32_t vertexOffset,
+        std::string *error) {
+    if (ProgramFromPass(pass, 0) != state_->sources[0] || ProgramFromPass(pass, 1) != state_->sources[1]) {
+        if (error) *error = "Stale authored GPU program pair";
+        return false;
+    }
+    const std::array<const NativeAuthoredBindings *, 2> layouts{
+            &state_->sources[0]->bindings, &state_->sources[1]->bindings};
+    const std::array<const NativeAuthoredStageResources *, 2> resources{&vertex, &pixel};
+    // (The loads as the pass's GPU stages resolve them: late samplers named.)
+    const std::array<const NativeAuthoredBindings *, 2> resolvedLoads{
+            &static_cast<AuthoredShaderGpu *>(pass.FileGpu(0))->BindingState(),
+            &static_cast<AuthoredShaderGpu *>(pass.FileGpu(1))->BindingState()};
+    return AddBatchedResolved(layouts, resources, [&](unsigned stage) {
+        auto *gpu = static_cast<AuthoredShaderGpu *>(pass.FileGpu(stage));
+        return gpu->ResolveRegisters(pass, stage, resources[stage]->value, error);
+    }, streams, streamCount, indices, count, firstIndex, vertexOffset, error, &resolvedLoads);
+}
+
+bool AuthoredShaderPipeline::AddBatchedResolved(
+        const std::array<const NativeAuthoredBindings *, 2> &layouts,
+        const std::array<const NativeAuthoredStageResources *, 2> &resources,
+        const std::function<std::optional<NativeAuthoredRegisters>(unsigned)> &resolve,
+        const AuthoredVertexStream *streams, std::size_t streamCount, VkBuffer indices,
+        std::uint32_t count, std::uint32_t firstIndex, std::int32_t vertexOffset, std::string *error,
+        const std::array<const NativeAuthoredBindings *, 2> *resolvedLoads) {
+    if (error) error->clear();
+    {
+        std::lock_guard<std::mutex> lock(state_->batchMutex);
+        if (!state_->batchTried) {
+            state_->batchTried = true;
+            std::string message;
+            state_->batch = GameBatchProgram::Create(*state_->gpu, state_->shaders, &message);
+            if (!state_->batch && std::getenv("FOREVERVIEWER_TRACE_GAME_BATCH") != nullptr)
+                std::fprintf(stderr, "game-batch unavailable: %s\n", message.c_str());
+        }
+    }
+    const GameBatchProgram *batch = state_->batch.get();
+    if (batch == nullptr) return false;
+    try {
+        const NativeAuthoredStageResources &pixel = *resources[1];
+        std::array<std::optional<NativeAuthoredRegisters>, 2> values;
+        for (unsigned stage = 0; stage < 2; ++stage) {
+            values[stage] = resolve(stage);
+            if (!values[stage]) return false;
+        }
+        thread_local std::vector<std::uint32_t> words;
+        words.assign(static_cast<std::size_t>(batch->SlotUnits()) * 4u, 0u);
+        for (const auto &bank : batch->Banks()) {
+            const auto &registers = *values[bank.stage];
+            const NativeAuthoredWords *source = bank.bank == AuthoredConstantBank::Float ? registers.floating.data()
+                    : bank.bank == AuthoredConstantBank::Integer ? registers.integer.data() : registers.boolean.data();
+            const std::size_t available = bank.bank == AuthoredConstantBank::Float ? registers.floating.size()
+                    : bank.bank == AuthoredConstantBank::Integer ? registers.integer.size() : registers.boolean.size();
+            Require(bank.registers <= available, "Batched bank exceeds its registers");
+            std::memcpy(words.data() + bank.first * 4u, source, bank.registers * sizeof(NativeAuthoredWords));
+        }
+        vk::DrawState &target = AuthoredTarget(*state_->gpu);
+        for (const auto &sampler : batch->Samplers()) {
+            const auto &reflected = layouts[sampler.stage]->samplers;
+            const auto found = std::find_if(reflected.begin(), reflected.end(),
+                    [&](const auto &candidate) { return candidate.slot == sampler.slot; });
+            Require(found != reflected.end(), "Batched sampler without reflection");
+            auto texture = resources[sampler.stage]->texture ? resources[sampler.stage]->texture(*found)
+                                                             : std::optional<AuthoredShaderTextureBinding>{};
+            if (!texture) throw std::runtime_error("Unresolved native sampler: " + found->name);
+            Require(state_->gpu->IsTexture(texture->texture), "Uninitialized shader texture");
+            words[sampler.word] = target.BindlessIndex(texture->texture, texture->sampler ? &*texture->sampler : nullptr,
+                                                       sampler.kind);
+        }
+        const AuthoredShaderAlphaTest &alpha = pixel.alphaTest;
+        std::uint32_t *unit = words.data() + batch->AlphaUnit() * 4u;
+        unit[0] = alpha.compare;
+        unit[1] = alpha.reference;
+        unit[2] = alpha.precision;
+        unit[3] = alpha.zeroAlpha ? 1u : 0u;
+        unit = words.data() + batch->FogUnit() * 4u;
+        unit[0] = alpha.fog ? 1u : 0u;
+        std::memcpy(unit + 1, alpha.fogColor.data(), 3u * sizeof(float));
+        std::memcpy(words.data() + batch->ClipUnit() * 4u, alpha.clipPlane.data(), 4u * sizeof(float));
+        for (const auto &attribute : batch->Attributes()) {
+            const AuthoredVertexStream *stream = nullptr;
+            for (std::size_t i = 0; i < streamCount; ++i)
+                if (streams[i].declaration == attribute.declaration) stream = streams + i;
+            Require(stream != nullptr && stream->buffer != VK_NULL_HANDLE, "Missing batched vertex stream");
+            Require(stream->type <= EPlugVDclType_UByte4 || stream->type == EPlugVDclType_Short4N ||
+                            (stream->type == EPlugVDclType_Dec3N && (attribute.usedMask & 8u) == 0u),
+                    "Unsupported batched vertex format");
+            const auto pulled = PulledStream(state_->gpu->BufferTableIndex(stream->buffer), stream->offset,
+                                             stream->stride, stream->type, attribute.usedMask);
+            Require(pulled.has_value(), "Unpullable batched stream");
+            std::memcpy(words.data() + attribute.unit * 4u, pulled->data(), sizeof *pulled);
+        }
+        const vk::DrawState::Saved state = target.Save();
+        GameBatch::For(target).Add(target, state, false, *batch, indices, words.data(), count, firstIndex, vertexOffset);
+        if (GameSlotRecorder *recorder = GameSlotRecording()) {
+            GameSlotAdd add;
+            add.program = batch;
+            add.state = InternGameState(state);
+            add.indices = indices;
+            add.count = count;
+            add.firstIndex = firstIndex;
+            add.vertexOffset = vertexOffset;
+            add.words = words;
+            add.complete = recorder->complete;
+            add.maskSize = recorder->maskSize;
+            const auto &registry = NativeAuthoredBuiltinRegistry();
+            add.layers = recorder->pass;
+            const auto dynamic = [&](unsigned stage, const NativeAuthoredLoad &load, AuthoredConstantBank bank) {
+                if (!load.builtin) return;
+                const bool layer = GameBuiltinReadsLayers(load.definition);
+                if (GameBuiltinUnkept(load.definition) || (layer && (load.lateSampler || !recorder->pass))) {
+                    recorder->uncacheable = true;
+                    recorder->reasons |= GameBuiltinUnkept(load.definition) ? 128u : load.lateSampler ? 256u : 512u;
+                    return;
+                }
+                if (load.lateSampler || !(layer || GameBuiltinPerFrame(load.definition))) return;
+                const std::uint32_t registers = registry[load.definition].registers;
+                for (const auto &kept : batch->Banks()) {
+                    if (kept.stage != stage || kept.bank != bank) continue;
+                    // (Registers past the bank's end: the program reads none.)
+                    if (load.slot >= kept.registers) return;
+                    const std::uint32_t taken = std::min(registers, kept.registers - load.slot);
+                    add.dynamics.push_back({kept.first + load.slot, load.usage, static_cast<std::uint16_t>(taken),
+                                            static_cast<std::uint16_t>(load.definition), bank, layer});
+                    if (taken != registers) {
+                        recorder->uncacheable = true;
+                        recorder->reasons |= 64u;
+                    }
+                    return;
+                }
+            };
+            for (unsigned stage = 0; stage < 2; ++stage) {
+                const NativeAuthoredBindings &loads = resolvedLoads ? *(*resolvedLoads)[stage] : *layouts[stage];
+                for (unsigned bank = 0; bank < loads.loads.size(); ++bank)
+                    for (const auto &load : loads.loads[bank])
+                        dynamic(stage, load, static_cast<AuthoredConstantBank>(bank));
+                for (const auto &load : loads.fixed)
+                    if (load.definition < registry.size()) dynamic(stage, load, registry[load.definition].bank);
+            }
+            recorder->adds.push_back(std::move(add));
+        }
+        return true;
+    } catch (const std::exception &failure) {
+        if (error) *error = failure.what();
+        return false;
+    }
+}
+
+bool AuthoredShaderPipeline::Pulled() const { return state_->pulled; }
+
+bool AuthoredShaderPipeline::SetPulledStreams(const AuthoredVertexStream *streams, std::size_t streamCount,
+                                              VkBuffer indices, std::string *error) {
+    if (error) error->clear();
+    vk::DrawState &target = AuthoredTarget(*state_->gpu);
+    for (const auto &pulled : state_->streams) {
+        const AuthoredVertexStream *stream = nullptr;
+        for (std::size_t i = 0; i < streamCount; ++i)
+            if (streams[i].declaration == pulled.input.declaration) stream = streams + i;
+        if (stream == nullptr || stream->buffer == VK_NULL_HANDLE) {
+            if (error) *error = "Missing vertex stream";
+            return false;
+        }
+        // (By its buffer's table entry: reads stay inside it.)
+        const auto words = PulledStream(state_->gpu->BufferTableIndex(stream->buffer), stream->offset,
+                                        stream->stride, stream->type, pulled.input.usedMask);
+        if (!words) {
+            if (error) *error = "Unpullable vertex stream";
+            return false;
+        }
+        target.Set(pulled.slot, static_cast<int>((*words)[0]), static_cast<int>((*words)[1]),
+                   static_cast<int>((*words)[2]), static_cast<int>((*words)[3]));
+    }
+    if (state_->tableBinding >= 0)
+        target.StorageBuffer(static_cast<std::uint32_t>(state_->tableBinding), state_->gpu->BufferTable(), 0u,
+                             state_->gpu->BufferTableBytes());
+    vk::VertexInputState &vertices = target.Vertices();
+    vertices.Clear();
+    vertices.indexBuffer = indices;
+    vertices.indexType = VK_INDEX_TYPE_UINT32;
+    return true;
+}
+
+bool GameRecordForm() {
+    static const bool enabled = std::getenv("FOREVERVIEWER_GAME_RECORDS") != nullptr;
+    return enabled;
 }
 
 } // namespace foreverviewer

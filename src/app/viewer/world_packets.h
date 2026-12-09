@@ -19,6 +19,8 @@
 
 namespace foreverviewer {
 
+struct GameSlotEntry;
+
 // The values an instance's draws take from the camera, the time and the
 // pass, by kind (set).
 struct WorldDynamicValues {
@@ -29,6 +31,9 @@ struct WorldDynamicValues {
         WaterEye = 1u << 12, TunnelEye = 1u << 13, Specular = 1u << 14, CloudLightOccProjection = 1u << 15,
         WaterReflectionProjection = 1u << 16, WaterRefractionProjection = 1u << 17,
         WaterScreenProjection = 1u << 18, SubVisual = 1u << 19, TreeMipAlpha = 1u << 20,
+        // The game's programs' built-ins that follow the camera and the time
+        // (InstanceDynamics::game): gameWords, each draw's in turn.
+        GameRegisters = 1u << 21,
     };
     std::uint32_t set = 0u;
     std::array<float, 16> viewProjection{}, visualProjection{}, vdepViewProjection{}, cloudLightOccProjection{};
@@ -48,6 +53,7 @@ struct WorldDynamicValues {
     std::int32_t subVisualOffset = 0;
     // A tree's alpha from its mip selector's depth this frame.
     float treeMipAlpha = 1.0f;
+    std::vector<std::uint32_t> gameWords;
 };
 
 // The inputs of those values, noted while an instance's draws are captured.
@@ -80,6 +86,9 @@ struct InstanceDynamics {
     bool nativeCloudLightOcc = false;
     std::array<float, 12> cloudLightOccWorld{};
     const forevervalidator::experimental::PhysicsSandboxMaterialBitmap *screenBitmap = nullptr;
+    // Draws of the game's programs (GameRegisters): their per-frame
+    // built-ins and what the instance's poses are made from.
+    std::shared_ptr<const GameSlotEntry> game;
     // GPU culling: the draws' bounds at capture, whether their clip is the
     // visual projection, else the view projection and model it composes.
     WorldCullBounds cull;

@@ -1,0 +1,230 @@
+#pragma once
+
+// Draws of the game's programs gathered as multi-draws. A program pair is
+// rewritten to read each draw's registers, texture indices, alpha test,
+// fog, clip plane and vertex streams from a slot of a storage buffer (the
+// slot of its instance index), so that consecutive draws of one program in
+// one pipeline state go as one indirect multi-draw.
+
+#include "app/viewer/authored_shader_compiler.h"
+#include "app/viewer/authored_shader_geometry.h"
+#include "app/viewer/authored_shader_pipeline.h"
+#include "app/vk/gpu.h"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace foreverviewer {
+
+class GameBatchProgram {
+public:
+    // `vertexInputs`: the vertex program's inputs (their locations and
+    // declarations), as AuthoredShaderGeometry routes them.
+    static std::unique_ptr<GameBatchProgram> Create(vk::Gpu &gpu, const CompiledAuthoredShaderPair &shaders,
+                                                    std::string *error);
+    ~GameBatchProgram();
+
+    const vk::Program *Program() const { return program_.get(); }
+    // A slot's size, in 16-byte units.
+    std::uint32_t SlotUnits() const { return slotUnits_; }
+
+    struct Bank {
+        unsigned stage = 0;
+        AuthoredConstantBank bank = AuthoredConstantBank::Float;
+        std::uint32_t first = 0, registers = 0;
+    };
+    struct Sampler {
+        unsigned stage = 1;
+        std::uint32_t slot = 0;   // the reflected slot (AuthoredShaderSampler::slot)
+        std::uint32_t word = 0;   // its index's word in the slot
+        std::uint8_t kind = 0;    // vk bindless kind (0 2D, 1 cube, 2 3D)
+    };
+    struct Attribute {
+        std::uint32_t location = 0;
+        EPlugVDcl declaration = EPlugVDcl_Position;
+        std::uint32_t unit = 0;
+        std::uint32_t usedMask = 0;
+    };
+    const std::vector<Bank> &Banks() const { return banks_; }
+    const std::vector<Sampler> &Samplers() const { return samplers_; }
+    const std::vector<Attribute> &Attributes() const { return attributes_; }
+    // Units: alpha test and zero alpha (compare, reference, precision,
+    // zero), fog (enabled, colour), clip plane.
+    std::uint32_t AlphaUnit() const { return alphaUnit_; }
+    std::uint32_t FogUnit() const { return fogUnit_; }
+    std::uint32_t ClipUnit() const { return clipUnit_; }
+    // The frame values the program still reads as uniforms.
+    const vk::Constant &DsySign() const { return dsySign_; }
+    int SlotBinding() const { return slotBinding_; }
+    // The buffer table's block (see VertexFetchFunction; -1: none).
+    int TableBinding() const { return tableBinding_; }
+    VkBuffer Table() const { return table_; }
+    VkDeviceSize TableBytes() const { return tableBytes_; }
+
+private:
+    GameBatchProgram() = default;
+    std::unique_ptr<vk::Program> program_;
+    std::uint32_t slotUnits_ = 0, alphaUnit_ = 0, fogUnit_ = 0, clipUnit_ = 0;
+    std::vector<Bank> banks_;
+    std::vector<Sampler> samplers_;
+    std::vector<Attribute> attributes_;
+    vk::Constant dsySign_{};
+    int slotBinding_ = -1, tableBinding_ = -1;
+    VkBuffer table_ = VK_NULL_HANDLE;
+    VkDeviceSize tableBytes_ = 0u;
+};
+
+// A draw state's pending run of batched draws (one per thread and state).
+class GameBatch {
+public:
+    // The batch that draws through `ds` on this thread.
+    static GameBatch &For(vk::DrawState &ds);
+    // Appends a draw (its slot's words and command) in the state `state`
+    // (`interned`: one of InternGameState's, else copied); a draw of
+    // another run draws the pending one first.
+    void Add(vk::DrawState &ds, const vk::DrawState::Saved &state, bool interned, const GameBatchProgram &program,
+             VkBuffer indices,
+             const std::uint32_t *slotWords, std::uint32_t indexCount, std::uint32_t firstIndex,
+             std::int32_t vertexOffset);
+    // Appends a draw as Add does, its slot's words left to the caller (at
+    // the pointer returned, until the next append); DropLast takes the last
+    // one back.
+    std::uint32_t *Append(vk::DrawState &ds, const vk::DrawState::Saved &state, bool interned,
+                          const GameBatchProgram &program, VkBuffer indices, std::uint32_t indexCount,
+                          std::uint32_t firstIndex, std::int32_t vertexOffset);
+    void DropLast();
+    // Draws the pending run, if any.
+    void Flush(vk::DrawState &ds);
+    bool Empty() const { return commands_.empty(); }
+
+private:
+    const GameBatchProgram *program_ = nullptr;
+    VkBuffer indices_ = VK_NULL_HANDLE;
+    const vk::DrawState::Saved *state_ = nullptr;
+    vk::DrawState::Saved owned_{};
+    std::vector<std::uint32_t> slots_;
+    std::vector<VkDrawIndexedIndirectCommand> commands_;
+};
+
+// Built-ins that follow the camera or the time (and read no light, layer
+// or fixed register): what a kept draw makes again each frame.
+bool GameBuiltinPerFrame(std::uint32_t definition);
+// Built-ins made from a pass's layers (their transforms follow the time,
+// some texture projections the camera): made again each frame too.
+bool GameBuiltinReadsLayers(std::uint32_t definition);
+// Built-ins kept draws cannot make again (the clouds' light occlusion):
+// their draws are not kept.
+bool GameBuiltinUnkept(std::uint32_t definition);
+
+// A batched draw kept to draw again in later frames (see GameSlotRecorder):
+// its slot words but for its per-frame built-ins (made again).
+struct GameSlotAdd {
+    const GameBatchProgram *program = nullptr;
+    const vk::DrawState::Saved *state = nullptr;
+    VkBuffer indices = VK_NULL_HANDLE;
+    std::uint32_t count = 0u, firstIndex = 0u;
+    std::int32_t vertexOffset = 0;
+    // (Its texture indices hold while no resource is destroyed: see
+    // GameSlotEntry::generation.)
+    std::vector<std::uint32_t> words;
+    struct Dynamic {
+        std::uint32_t unit = 0u, usage = 0u;
+        std::uint16_t count = 0u, definition = 0u;
+        AuthoredConstantBank bank = AuthoredConstantBank::Float;
+        // Made from the pass's layers (see GameBuiltinReadsLayers).
+        bool layer = false;
+        // Record form: the bank's uniform and the register's element in it
+        // (`unit` then counts the words before this value in the draw's).
+        vk::Constant uniform{};
+        std::uint32_t element = 0u;
+    };
+    std::vector<Dynamic> dynamics;
+    // The pass whose layers its layer built-ins read (null: none).
+    std::shared_ptr<class AuthoredWorldPass> layers;
+    // What the draw's inputs add (see DrawGameWorld's completeInputs):
+    // 1 the shadow mask receiver's (with the mask's size).
+    std::uint8_t complete = 0u;
+    std::array<std::uint32_t, 2> maskSize{};
+};
+
+// While set (on this thread), the batched draws made are also kept here;
+// `uncacheable` when something drawn cannot be drawn again so.
+class AuthoredWorldPass;
+// A pass whose layers follow the time, and their version (see
+// AuthoredWorldPass::LayersVersion) the draws were made with.
+struct GameSlotTimed {
+    std::shared_ptr<AuthoredWorldPass> pass;
+    std::uint64_t version = 0u;
+};
+// An instance's kept draws of one pass: the pass (its key), the resources
+// they were made with (Gpu::ResourceGeneration) and what its pose and
+// inputs are made from.
+struct GameSlotEntry {
+    std::uint64_t passKey = 0u, generation = 0u;
+    std::vector<GameSlotAdd> adds;
+    std::vector<GameSlotTimed> timed;
+    // Times its timed passes' values changed (made again each time); past
+    // a few, the instance draws whole in this pass (`never`).
+    std::uint32_t changes = 0u;
+    bool never = false;
+    int visualCoordinates = 0;
+    std::array<float, 12> cloudWorld{};
+    std::uint32_t projectionRequirements = 0u;
+    bool hasPreLightMapping = false, cameraBitmap = false;
+    // A packed object's member (its group, -1: none): whether it drew the
+    // group whole (as its list's first member) or itself.
+    std::int32_t packedGroup = -1;
+    bool packedWhole = false;
+    std::array<float, 4> preLightMapping{};
+};
+struct GameSlotRecorder {
+    // Record form: draws bound (BindNative) rather than batched, kept for
+    // packets (their per-frame values only).
+    bool records = false;
+    std::vector<GameSlotAdd> adds;
+    std::vector<GameSlotTimed> timed;
+    // The pass drawing (whose layers its draws read).
+    std::shared_ptr<AuthoredWorldPass> pass;
+    // Record form: what the instance's poses and inputs are made from (its
+    // adds and timed passes are the recorder's), once DrawGameInstanceFast
+    // set it (`posed`).
+    GameSlotEntry pose;
+    bool posed = false;
+    bool uncacheable = false;
+    // (Why, for the trace: a bit per cause.)
+    std::uint32_t reasons = 0u;
+    std::uint8_t complete = 0u;
+    std::array<std::uint32_t, 2> maskSize{};
+};
+GameSlotRecorder *&GameSlotRecording();
+
+struct GameSlotEntries {
+    std::vector<GameSlotEntry> entries;
+};
+// One copy of each draw state kept draws use.
+const vk::DrawState::Saved *InternGameState(const vk::DrawState::Saved &state);
+
+// Flushes `ds`'s batch, if it has one (before anything else draws).
+void FlushGameBatch(vk::DrawState &ds);
+// While one lives (on this thread), draws through `ds` may batch: it draws
+// the batch at its end. Elsewhere every draw goes alone.
+class GameBatchScope {
+public:
+    explicit GameBatchScope(vk::DrawState &ds);
+    ~GameBatchScope();
+    GameBatchScope(const GameBatchScope &) = delete;
+    GameBatchScope &operator=(const GameBatchScope &) = delete;
+    static bool Active(const vk::DrawState &ds);
+
+private:
+    vk::DrawState &ds_;
+    const vk::DrawState *previous_;
+};
+// Whether the game's programs' draws go in batches (FOREVERVIEWER_GAME_NO_BATCH: not).
+bool GameBatching();
+
+}  // namespace foreverviewer

@@ -1,11 +1,13 @@
 #include "app/viewer/authored_shader_pipeline.h"
 #include "app/viewer/authored_world_pass.h"
+#include "app/viewer/game_batch.h"
 #include "app/vk/load_profile.h"
 #include "app/viewer/native_shader_pass_samplers.h"
 #include "app/viewer/native_world_shader_constants.h"
 #include "engine/resources/plug_file_gpu.h"
 
 #include <atomic>
+#include <optional>
 #include <chrono>
 #include <cstring>
 #include <unordered_map>
@@ -66,7 +68,7 @@ std::unique_ptr<AuthoredWorldPass> AuthoredWorldPass::Create(vk::Gpu &gpu,
                 }
             }
         }
-        result->pipeline_ = AuthoredShaderPipeline::Create(gpu, *result->pass_, error);
+        result->pipeline_ = AuthoredShaderPipeline::Create(gpu, *result->pass_, error, true);
         if (!result->pipeline_) return {};
         const auto offset = NativeShaderPassSamplerOffset(*shader, result->pass_, {}, error);
         if (!offset) return {};
@@ -135,6 +137,14 @@ bool AuthoredWorldPass::HasCurrentPass() const {
     return offset && *offset == contract_.precedingSamplers;
 }
 
+namespace {
+bool AddLayers(CPlugShader &shader, const CPlugShaderPass *pass, NativeWorldShaderInputs &inputs);
+}  // namespace
+
+bool AuthoredWorldPass::TimeDriven() const {
+    return shader_.Get() != nullptr && shader_->GetFuncShader() != nullptr;
+}
+
 bool AuthoredWorldPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *error) {
     if (error) error->clear();
     // (Already at this time: the layers are current.)
@@ -164,6 +174,33 @@ bool AuthoredWorldPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *err
         function->ComputeFromTime(timeMs, *shader_, cache);
         functionCache_.reset(cache);
         uvTime_ = timeMs;
+        // (The layers' values: a new version when they changed.)
+        NativeWorldShaderInputs made;
+        std::uint64_t hash = 0xcbf29ce484222325ull;
+        const auto mix = [&](const void *bytes, std::size_t size) {
+            for (std::size_t i = 0; i < size; ++i)
+                hash = (hash ^ static_cast<const unsigned char *>(bytes)[i]) * 0x100000001b3ull;
+        };
+        if (AddLayers(*shader_, pass_, made)) {
+            for (const auto &sampler : made.samplers) {
+                mix(&sampler.uvState, sizeof sampler.uvState);
+                mix(&sampler.flags, sizeof sampler.flags);
+                // (Not the transforms: the layer built-ins kept draws make
+                // again each frame read them, see GameBuiltinReadsLayers.)
+                mix(&sampler.bitmapFlags, sizeof sampler.bitmapFlags);
+                if (sampler.plane) {
+                    mix(&sampler.plane->kind, sizeof sampler.plane->kind);
+                    mix(&sampler.plane->flags, sizeof sampler.plane->flags);
+                }
+            }
+        } else {
+            // (No layers: LoadConstants makes none either.)
+            hash = layersHash_;
+        }
+        if (hash != layersHash_) {
+            layersHash_ = hash;
+            layersVersion_.fetch_add(1u, std::memory_order_acq_rel);
+        }
         uvCurrent_.store(static_cast<std::uint64_t>(timeMs) + 1u, std::memory_order_release);
         return true;
     } catch (const std::exception &failure) {
@@ -240,6 +277,8 @@ bool AuthoredWorldPass::ProjectsClouds(std::uint32_t usage) const {
     const auto *address = shader_->GetBitmapAdrToRenderFromId(layer);
     return address && (address->UvState() & 0xffu) == 12u;
 }
+
+void AuthoredWorldPass::NewDrawValues() { ++drawSerial; }
 
 bool AuthoredWorldPass::LoadConstants(const NativeAuthoredValueRequest &request, NativeWorldShaderInputs &draw,
         NativeAuthoredWords *destination, std::size_t count) const {
@@ -340,15 +379,44 @@ bool AuthoredWorldPass::DrawElements(const Draw &draw, std::string *error) {
     static std::atomic<std::uint64_t> bindNs{0}, geometryNs{0}, drawNs{0}, draws{0};
     const auto now = [] { return static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()); };
     const std::uint64_t t0 = traceTimes ? now() : 0u;
+    if (draw.batchable && GameBatching() && !pipeline_->Pulled()) {
+        std::string batchError;
+        if (pipeline_->AddBatched(*pass_, vertex, pixel, draw.streams, draw.streamCount, draw.indices, draw.count,
+                                  static_cast<std::uint32_t>(draw.indexByteOffset / sizeof(std::uint32_t)),
+                                  draw.vertexOffset, &batchError))
+            return true;
+        static std::atomic<int> reported{0};
+        if (!batchError.empty() && reported++ < 8) std::fprintf(stderr, "game-batch draw refused: %s\n", batchError.c_str());
+        FlushGameBatch(AuthoredTarget(*gpu_));
+    }
+    // (A kept draw must be a batched one; a packet's record-form draws note
+    // themselves in BindNative.)
+    if (GameSlotRecorder *recorder = GameSlotRecording(); recorder != nullptr && !recorder->records) {
+        recorder->uncacheable = true;
+        recorder->reasons |= 32u;
+    }
     auto program = pipeline_->BindNative(*pass_, vertex, pixel, error);
     if (!program) return false;
     const std::uint64_t t1 = traceTimes ? now() : 0u;
-    auto geometry = geometry_->Bind(draw.streams, draw.streamCount, draw.indices, error);
-    if (!geometry) return false;
+    // (Pulled streams: the vertex input as it was is taken back after, as
+    // the geometry scope does.)
+    std::unique_ptr<AuthoredGeometryScope> geometry;
+    std::optional<vk::VertexInputState> previousVertices;
+    if (pipeline_->Pulled()) {
+        previousVertices = AuthoredTarget(*gpu_).Vertices();
+        if (!pipeline_->SetPulledStreams(draw.streams, draw.streamCount, draw.indices, error)) {
+            AuthoredTarget(*gpu_).Vertices() = *previousVertices;
+            return false;
+        }
+    } else {
+        geometry = geometry_->Bind(draw.streams, draw.streamCount, draw.indices, error);
+        if (!geometry) return false;
+    }
     const std::uint64_t t2 = traceTimes ? now() : 0u;
     AuthoredTarget(*gpu_).Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     AuthoredTarget(*gpu_).DrawIndexed(draw.count, static_cast<std::uint32_t>(draw.indexByteOffset / sizeof(std::uint32_t)),
                              draw.vertexOffset);
+    if (previousVertices) AuthoredTarget(*gpu_).Vertices() = *previousVertices;
     if (traceTimes) {
         const std::uint64_t t3 = now();
         bindNs += t1 - t0; geometryNs += t2 - t1; drawNs += t3 - t2;

@@ -369,6 +369,10 @@ std::uint32_t DrawState::TextureIndex(TextureId id, const SamplerDesc *sampling)
     return index;
 }
 
+std::uint32_t DrawState::BindlessIndex(TextureId texture, const SamplerDesc *sampling, std::uint8_t kind) {
+    return texture == 0u ? gpu_.context_.UnboundIndex(kind) : TextureIndex(texture, sampling);
+}
+
 void DrawState::SetTexture(const Constant &slot, TextureId texture, std::uint32_t element) {
     if (suppressed_ != nullptr && program_ == suppressed_) return;
     const std::int32_t index = static_cast<std::int32_t>(
@@ -2422,6 +2426,49 @@ Gpu::Gpu(Context &context) : context_(context), main_(*this), snapshot_(*this), 
     dummy_ = Buffer(context.Memory(), 4096u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUse::Upload);
     std::memset(dummy_.Mapped(), 0, 4096u);
     dummy_.Flush();
+    if (context.GetDevice().Capabilities().bufferDeviceAddress) {
+        constexpr VkDeviceSize TableEntries = 1u << 16u;
+        bufferTable_ = Buffer(context.Memory(), TableEntries * 16u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUse::Upload);
+        std::memset(bufferTable_.Mapped(), 0, TableEntries * 16u);
+        bufferTable_.Flush();
+    }
+}
+
+std::uint32_t Gpu::BufferTableIndex(VkBuffer buffer) {
+    std::shared_lock lock(bufferTableMutex_);
+    const auto found = bufferTableIndices_.find(buffer);
+    return found != bufferTableIndices_.end() ? found->second : 0u;
+}
+
+void Gpu::AddToBufferTable(VkBuffer buffer, VkDeviceSize size) {
+    if (!bufferTable_ || buffer == VK_NULL_HANDLE) return;
+    const VkDeviceAddress address = BufferAddress(buffer);
+    if (address == 0u) return;
+    std::unique_lock lock(bufferTableMutex_);
+    std::uint32_t index = 0u;
+    if (!freeTableIndices_.empty()) {
+        index = freeTableIndices_.back();
+        freeTableIndices_.pop_back();
+    } else if (nextTableIndex_ < bufferTable_.Size() / 16u) {
+        index = nextTableIndex_++;
+    } else {
+        return;  // (Full: the buffer is read no way but its own.)
+    }
+    const std::array<std::uint32_t, 4> entry{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u),
+                                             static_cast<std::uint32_t>(size), static_cast<std::uint32_t>(size >> 32u)};
+    std::memcpy(bufferTable_.Mapped() + 16u * index, entry.data(), 16u);
+    bufferTable_.Flush(16u * index, 16u);
+    bufferTableIndices_[buffer] = index;
+}
+
+void Gpu::RemoveFromBufferTable(VkBuffer buffer) {
+    std::unique_lock lock(bufferTableMutex_);
+    const auto found = bufferTableIndices_.find(buffer);
+    if (found == bufferTableIndices_.end()) return;
+    std::memset(bufferTable_.Mapped() + 16u * found->second, 0, 16u);
+    bufferTable_.Flush(16u * found->second, 16u);
+    freeTableIndices_.push_back(found->second);
+    bufferTableIndices_.erase(found);
 }
 
 Gpu::~Gpu() {
@@ -2865,9 +2912,20 @@ std::vector<std::byte> Gpu::Read(Image &image, std::uint32_t level, std::uint32_
     return bytes;
 }
 
+VkDeviceAddress Gpu::BufferAddress(VkBuffer buffer) {
+    if (buffer == VK_NULL_HANDLE || !GetDevice().Capabilities().bufferDeviceAddress) return 0u;
+    VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    info.buffer = buffer;
+    return vkGetBufferDeviceAddress(GetDevice().Handle(), &info);
+}
+
 BufferId Gpu::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, MemoryUse use, const void *initial) {
     auto buffer = std::make_unique<GpuBuffer>();
     buffer->usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    // (Every buffer can be read by address: batched draws pull their vertex
+    // streams so.)
+    if (GetDevice().Capabilities().bufferDeviceAddress)
+        buffer->usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     buffer->use = use;
     buffer->buffer = Buffer(context_.Memory(), std::max<VkDeviceSize>(size, 16u), buffer->usage, use);
     BufferId id = 0u;
@@ -2879,6 +2937,7 @@ BufferId Gpu::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, MemoryUs
         id = static_cast<BufferId>(buffers_.size());
         buffers_.push_back(std::move(buffer));
     }
+    AddToBufferTable(buffers_[id]->buffer.Handle(), buffers_[id]->buffer.Size());
     if (initial != nullptr && size != 0u) UpdateBuffer(id, 0u, initial, size);
     return id;
 }
@@ -2890,7 +2949,9 @@ void Gpu::DestroyBuffer(BufferId id) {
     context_.GetDevice().Keep(buffer);
     main_.ForgetBuffer(buffer->buffer.Handle());
     for (const auto &worker : workers_) worker->ForgetBuffer(buffer->buffer.Handle());
-    context_.Retire([buffer] {});
+    // (Its table entry lives while the GPU may still read it.)
+    const VkBuffer handle = buffer->buffer.Handle();
+    context_.Retire([this, buffer, handle] { RemoveFromBufferTable(handle); });
     freeBuffers_.push_back(id);
 }
 
