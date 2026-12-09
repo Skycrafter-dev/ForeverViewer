@@ -706,6 +706,9 @@ void Renderer::BuildPackedDrawGroups() {
     std::size_t prelightBytes = 0u;
     std::size_t members = 0u;
     std::array<std::size_t, 6> rejected{};
+    // Light-mapped objects left out: by light-map coordinate channel 0-2 (no
+    // own channel), and for a missing placement.
+    std::array<std::size_t, 4> lightRejected{};
     std::size_t packedMembers = 0u, sameSource = 0u;
     for (const auto &packed : packedGroups) {
         packedMembers += packed.sourceInstanceIndices.size();
@@ -732,6 +735,15 @@ void Renderer::BuildPackedDrawGroups() {
         const bool lightMapped = material < materials_.hasPreLightGen.size() && materials_.hasPreLightGen[material];
         const std::uint32_t lightUvIndex = lightMapped && material < materials_.preLightUvIndices.size()
                 ? static_cast<std::uint32_t>(std::max(0, materials_.preLightUvIndices[material])) : 0u;
+        // The light-map coordinates replace their channel in the merged
+        // vertices: channel 0 only when no other bitmap reads it (the
+        // others' coordinates generated from the position, as the grass's).
+        const bool lightChannelOwn = !lightMapped || lightUvIndex != 0u ||
+                std::none_of(scene_->materials[material].bitmaps.begin(), scene_->materials[material].bitmaps.end(),
+                        [](const auto &bitmap) {
+                            return bitmap.samplerName != "PreLightGen" && bitmap.textureCoordinateIndex.value_or(0u) == 0u &&
+                                    bitmap.generatedUv.value_or(0u) == 0u;
+                        });
         for (std::size_t i = 0; i < sources.size() && ok; ++i) {
             const auto index = sources[i];
             if (index >= scene_->instances.size()) { ok = false; break; }
@@ -744,9 +756,11 @@ void Renderer::BuildPackedDrawGroups() {
             // coordinates: on a channel of its own, placed.
             if (lightMapped && instance.meshIndex < scene_->meshes.size()) {
                 const auto &channels = scene_->meshes[instance.meshIndex];
-                const bool hasChannel = lightUvIndex == 1u ? channels.hasUv1 : lightUvIndex == 2u && channels.hasUv2;
-                if (!hasChannel || index >= preLightMappings_.size() || !(preLightMappings_[index][0] > 0.0f) ||
-                        !(preLightMappings_[index][1] > 0.0f)) { ++rejected[4]; ok = false; break; }
+                const bool hasChannel = lightUvIndex == 0u ? lightChannelOwn
+                        : lightUvIndex == 1u ? channels.hasUv1 : lightUvIndex == 2u && channels.hasUv2;
+                if (!hasChannel) { ++lightRejected[lightUvIndex < 3u ? lightUvIndex : 3u]; ok = false; break; }
+                if (index >= preLightMappings_.size() || !(preLightMappings_[index][0] > 0.0f) ||
+                        !(preLightMappings_[index][1] > 0.0f)) { ++lightRejected[3]; ok = false; break; }
             }
             if ( instance.dynamicVehicle || instance.dynamicCloud ||
                     instance.funcTreeAnimation || instance.meshIndex >= geometry_.meshes.size()) { ok = false; break; }
@@ -788,7 +802,7 @@ void Renderer::BuildPackedDrawGroups() {
             if (lightMapped) {
                 const auto &m = preLightMappings_[index];
                 for (const auto &vertex : source.vertices) {
-                    const auto &uv = lightUvIndex == 1u ? vertex.uv1 : vertex.uv2;
+                    const auto &uv = lightUvIndex == 0u ? vertex.uv0 : lightUvIndex == 1u ? vertex.uv1 : vertex.uv2;
                     lightUvs.push_back({m[0] * uv.x + m[2], m[1] * uv.y + m[3]});
                 }
             }
@@ -841,9 +855,11 @@ void Renderer::BuildPackedDrawGroups() {
     });
     if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
         std::fprintf(stderr, "packed draws: %zu groups of %zu instances (%zu packed objects, %zu instances), %u vertices;"
-                     " rejected material %zu kind %zu color %zu positions %zu prelight %zu single %zu; members %zu, same source %zu\n",
+                     " rejected material %zu kind %zu color %zu positions %zu prelight %zu single %zu light-uv %zu/%zu/%zu placement %zu;"
+                     " members %zu, same source %zu\n",
                      packedDraws_.groups.size(), members, packedGroups.size(), scene_->instances.size(), vertexCount,
-                     rejected[0], rejected[1], rejected[2], rejected[3], rejected[4], rejected[5], packedMembers, sameSource);
+                     rejected[0], rejected[1], rejected[2], rejected[3], rejected[4], rejected[5], lightRejected[0], lightRejected[1],
+                     lightRejected[2], lightRejected[3], packedMembers, sameSource);
 }
 
 Renderer::PackedDrawGroups::Group *Renderer::ClaimPackedGroup(std::size_t instanceIndex, int coordinates, bool *skip) {

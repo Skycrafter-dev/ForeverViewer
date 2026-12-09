@@ -73,6 +73,7 @@
 #include <glm/gtc/type_ptr.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -671,8 +672,19 @@ void Renderer::SetInstanceSamplers(vk::DrawState &ds, const FrameContext &frame,
 // Draws one scene instance with its material into the current pass, through
 // the draw state of the thread recording it (the frame's pass state says
 // which pass and view).
+namespace {
+// FOREVERVIEWER_TRACE_DRAW_SPLIT (diagnostic): time spent in DrawInstance
+// before the game's programs' branch, and in it, summed over all threads.
+std::atomic<std::uint64_t> drawSplitBefore{0}, drawSplitAuthored{0}, drawSplitCount{0};
+inline std::uint64_t DrawSplitNow() {
+    return static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+}
+}  // namespace
+
 void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instance, vk::DrawState &ds,
                             const FrameContext &frame) {
+    static const bool traceSplit = std::getenv("FOREVERVIEWER_TRACE_DRAW_SPLIT") != nullptr;
+    const std::uint64_t splitStart = traceSplit ? DrawSplitNow() : 0u;
     const auto setUniform1i = [&](const vk::Constant &slot, std::int32_t value) { ds.Set(slot, value); };
     // The texture units' bindings (see TextureUnitBindings).
     TextureUnitBindings &units = TextureUnitBindings::Begin();
@@ -2826,6 +2838,20 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             (!sourceMesh.sprite || authoredSprite) && (!instance.dynamicVehicle || authoredVehicle) &&
             (!instance.dynamicCloud || authoredSprite) && !GameProgramsExclude("world") &&
             !GameProgramsSkipMaterial(instanceMaterial.sourcePath)) {
+        const std::uint64_t splitBranch = traceSplit ? DrawSplitNow() : 0u;
+        struct SplitEnd {
+            bool on; std::uint64_t start, branch;
+            ~SplitEnd() {
+                if (!on) return;
+                const auto now = DrawSplitNow();
+                drawSplitBefore += branch - start;
+                drawSplitAuthored += now - branch;
+                if (++drawSplitCount % 20000u == 0u)
+                    std::fprintf(stderr, "draw-split draws=%llu before=%.3f ms authored=%.3f ms (per 20000)\n",
+                            static_cast<unsigned long long>(drawSplitCount.load()), drawSplitBefore.exchange(0) / 1e6,
+                            drawSplitAuthored.exchange(0) / 1e6);
+            }
+        } splitEnd{traceSplit, splitStart, splitBranch};
         const VkBuffer vertices = gpu_->Handle(mesh.vertexBuffer);
         std::array<AuthoredVertexStream, 6> streams{{
             {EPlugVDcl_Position, EPlugVDclType_Float3, vertices, sizeof(GpuVertex), offsetof(GpuVertex, position)},
@@ -3075,7 +3101,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 }
             }
             if (packedGroup->lightUvOffset != std::numeric_limits<std::size_t>::max() && hasPreLightMapping) {
-                const auto declaration = packedGroup->lightUvIndex == 1u ? EPlugVDcl_TexCoord1 : EPlugVDcl_TexCoord2;
+                const auto declaration = packedGroup->lightUvIndex == 0u ? EPlugVDcl_TexCoord0
+                        : packedGroup->lightUvIndex == 1u ? EPlugVDcl_TexCoord1 : EPlugVDcl_TexCoord2;
                 for (std::size_t index = 0u; index < streamCount; ++index) {
                     auto &stream = allStreams[index];
                     if (stream.declaration != declaration) continue;
