@@ -445,13 +445,27 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
     // detail (those outside the view draw unseen, as in the game's merged
     // visual).
     const std::uint64_t packedList = ++packedDraws_.list;
-    if (!packedDraws_.groups.empty()) {
+    // Only in the passes whose draws merge them: the scene's colour pass
+    // (a material with its game programs' pass) and the depth pre-pass.
+    const bool prepassMerges = deferred_.prepassActive && deferred_.stdGpuMode != 0u;
+    const bool colourMerges = frame.pass.mainSceneColor && !deferred_.prepassActive && !frame.pass.water.fogPass &&
+            !headlightPassActive_ && frame.pass.water.capture == nullptr;
+    if (!packedDraws_.groups.empty() && (prepassMerges || colourMerges)) {
         for (const auto *instance : instances) {
             const auto index = static_cast<std::size_t>(instance - scene_->instances.data());
             if (index >= packedDraws_.instanceGroup.size() || packedDraws_.instanceGroup[index] < 0) continue;
             const auto group = static_cast<std::size_t>(packedDraws_.instanceGroup[index]);
             if (packedDraws_.counted[group] == packedList) continue;
             packedDraws_.counted[group] = packedList;
+            packedDraws_.leader[group] = static_cast<std::uint32_t>(index);
+            if (colourMerges) {
+                const auto material = instance->materialIndex;
+                const bool pass = material < materials_.authoredWorld.size() && materials_.authoredWorld[material];
+                const bool prelit = material < materials_.authoredWorldPrelit.size() && materials_.authoredWorldPrelit[material];
+                if (!pass || (prelit && (packedDraws_.groups[group].prelightOffset == std::numeric_limits<std::size_t>::max() ||
+                                         packedDraws_.prelightBuffer == 0u)))
+                    continue;
+            }
             bool whole = true;
             for (const auto member : packedDraws_.groups[group].members)
                 if (!frame.visibility.DrawEligible(scene_->instances[member])) {

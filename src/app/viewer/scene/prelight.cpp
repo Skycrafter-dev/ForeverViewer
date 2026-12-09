@@ -817,6 +817,7 @@ void Renderer::BuildPackedDrawGroups() {
         packedDraws_.groups.push_back(std::move(group));
     }
     packedDraws_.whole.assign(packedDraws_.groups.size(), 0u);
+    packedDraws_.leader.assign(packedDraws_.groups.size(), 0u);
     packedDraws_.counted.assign(packedDraws_.groups.size(), 0u);
     packedDraws_.count.assign(packedDraws_.groups.size(), 0u);
     packedDraws_.drawn = std::make_unique<std::atomic<std::uint64_t>[]>(packedDraws_.groups.size());
@@ -870,6 +871,11 @@ Renderer::PackedDrawGroups::Group *Renderer::ClaimPackedGroup(std::size_t instan
     const auto group = static_cast<std::size_t>(packedDraws_.instanceGroup[instanceIndex]);
     const std::uint64_t list = packedDraws_.list;
     if (packedDraws_.whole[group] != list) return nullptr;
+    // The list's first member draws it (the others' turn skips).
+    if (packedDraws_.leader[group] != instanceIndex) {
+        *skip = true;
+        return nullptr;
+    }
     std::uint64_t last = packedDraws_.drawn[group].load(std::memory_order_relaxed);
     if (last == list || !packedDraws_.drawn[group].compare_exchange_strong(last, list)) {
         *skip = true;

@@ -735,11 +735,11 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     if (frame.diagnostics.instanceInclude != nullptr && !ListedIndex(frame.diagnostics.instanceInclude, instanceIndex)) {
         return;
     }
-    // A member of a packed object another member drew in this list.
-    if (instanceIndex < packedDraws_.instanceGroup.size() && packedDraws_.instanceGroup[instanceIndex] >= 0 &&
-            packedDraws_.drawn[static_cast<std::size_t>(packedDraws_.instanceGroup[instanceIndex])].load(
-                    std::memory_order_relaxed) == packedDraws_.list)
-        return;
+    // A member of a packed object another member draws in this list.
+    if (instanceIndex < packedDraws_.instanceGroup.size() && packedDraws_.instanceGroup[instanceIndex] >= 0) {
+        const auto group = static_cast<std::size_t>(packedDraws_.instanceGroup[instanceIndex]);
+        if (packedDraws_.whole[group] == packedDraws_.list && packedDraws_.leader[group] != instanceIndex) return;
+    }
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
     // The game's programs bind and draw into this draw's state (a worker's).
     AuthoredTargetScope authoredTarget(ds);

@@ -1615,6 +1615,8 @@ private:
         // outside the list, leave the members to draw alone), and the
         // count behind it.
         std::vector<std::uint64_t> whole, counted;
+        // Per group, the member that draws it in the list (its first there).
+        std::vector<std::uint32_t> leader;
         std::vector<std::uint32_t> count;
         std::uint32_t vertexBuffer = 0u, indexBuffer = 0u, prelightBuffer = 0u, lightUvBuffer = 0u;
         // Bumped per drawn list: a group draws once in each.
