@@ -122,7 +122,11 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
             options_.worldShadowMapsEnabled && mood_.directionalLightCastsShadows && !lowSunWithoutWorldShadows_;
     const bool deferredOcclusion = deferredShadows && options_.particleViewportShadowQuality >= 5u &&
             mood_.ambientSettings.lightMapPackPath.empty();
-    const bool deferredMask = deferredShadows && GamePrograms() && options_.particleViewportShadowQuality >= 4u;
+    // (Not in a light-map pack's RGB context, Sunset and Night: its
+    // permutations have no shadow stage.)
+    const bool deferredMask = deferredShadows && GamePrograms() && !GameProgramsExclude("mask") &&
+            options_.particleViewportShadowQuality >= 4u &&
+            !(mood_.vehicleRgbLightFromMap && !mood_.ambientSettings.lightMapPackPath.empty());
     if (deferredOcclusion || deferredMask) {
         // The main window's instances from their own recordings.
         const auto drawMainWindow = [&] {

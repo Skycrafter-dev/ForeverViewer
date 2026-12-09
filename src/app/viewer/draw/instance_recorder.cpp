@@ -440,21 +440,25 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
                                   std::size_t minimumChunkDraws) {
     const std::size_t minimumChunk = minimumChunkDraws != 0u ? minimumChunkDraws : InstanceRecording::MinimumChunkDraws;
     vk::DrawState &main = MainState();
-    // A packed object draws once per list (see PackedDrawGroups), when all
-    // its members draw in it.
+    // A packed object draws once per list (see PackedDrawGroups), when one
+    // of its members draws in it and all are at their active level of
+    // detail (those outside the view draw unseen, as in the game's merged
+    // visual).
     const std::uint64_t packedList = ++packedDraws_.list;
     if (!packedDraws_.groups.empty()) {
         for (const auto *instance : instances) {
             const auto index = static_cast<std::size_t>(instance - scene_->instances.data());
             if (index >= packedDraws_.instanceGroup.size() || packedDraws_.instanceGroup[index] < 0) continue;
-            if (!frame.visibility.DrawEligible(*instance)) continue;
             const auto group = static_cast<std::size_t>(packedDraws_.instanceGroup[index]);
-            if (packedDraws_.counted[group] != packedList) {
-                packedDraws_.counted[group] = packedList;
-                packedDraws_.count[group] = 0u;
-            }
-            if (++packedDraws_.count[group] == packedDraws_.groups[group].members.size())
-                packedDraws_.whole[group] = packedList;
+            if (packedDraws_.counted[group] == packedList) continue;
+            packedDraws_.counted[group] = packedList;
+            bool whole = true;
+            for (const auto member : packedDraws_.groups[group].members)
+                if (!frame.visibility.DrawEligible(scene_->instances[member])) {
+                    whole = false;
+                    break;
+                }
+            if (whole) packedDraws_.whole[group] = packedList;
         }
     }
     if (frame.profile != nullptr && InstanceRecording::InstanceStats()) {

@@ -2900,15 +2900,22 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         const auto &shadowVariant = materials_.authoredWorldShadow[instance.materialIndex];
         const auto &ownShadowVariant = materials_.authoredWorldOwnShadowPass[instance.materialIndex];
         const bool ownShadowMaterial = materials_.authoredWorldOwnShadow[instance.materialIndex];
+        // A mood lit by a light-map pack in its RGB context (Sunset, Night)
+        // takes the permutations without the shadow stage: the light map
+        // holds the shadows.
+        const bool rgbLightMapContext = mood_.vehicleRgbLightFromMap &&
+                !mood_.ambientSettings.lightMapPackPath.empty();
         const bool receiverVariant = genericBindings && shadowVariant && frame.pass.mainSceneColor &&
+                !rgbLightMapContext &&
                 !ownShadowMaterial && instanceReceivesShadows && deferred_.maskReady &&
                 deferred_.shadowTextures[0] != 0u;
         // The receivers on a map of their own (the shader's keeper keeps no
         // shared mask, every receiver in a capture, and every receiver on a
         // mood without the image-space mask, lit by a light-map pack): the
         // base cascade.
-        const bool ownReceiver = genericBindings && ownShadowVariant && instanceReceivesShadows &&
-                (ownShadowMaterial || !frame.pass.mainSceneColor || !deferred_.maskReady) &&
+        const bool ownReceiver = genericBindings && ownShadowVariant && instanceReceivesShadows && !rgbLightMapContext &&
+                (ownShadowMaterial || !frame.pass.mainSceneColor ||
+                 (!deferred_.maskReady && !GameProgramsExclude("ownfallback"))) &&
                 shadow_.depthTextures[0] != 0u;
         const std::shared_ptr<AuthoredWorldPass> &activePass = receiverVariant ? shadowVariant
                 : ownReceiver ? ownShadowVariant : retained;
