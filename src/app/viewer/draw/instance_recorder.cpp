@@ -448,8 +448,12 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
     // Only in the passes whose draws merge them: the scene's colour pass
     // (a material with its game programs' pass) and the depth pre-pass.
     const bool prepassMerges = deferred_.prepassActive && deferred_.stdGpuMode != 0u;
-    const bool colourMerges = frame.pass.mainSceneColor && !deferred_.prepassActive && !frame.pass.water.fogPass &&
-            !headlightPassActive_ && frame.pass.water.capture == nullptr;
+    // (And the captures' colour passes: a member the capture omits keeps
+    // its group from drawing whole.)
+    const bool captureMerges = frame.pass.water.capture != nullptr && !frame.pass.water.stencilMask &&
+            !frame.pass.water.fogPass && !deferred_.prepassActive && !headlightPassActive_;
+    const bool colourMerges = (frame.pass.mainSceneColor && !deferred_.prepassActive && !frame.pass.water.fogPass &&
+            !headlightPassActive_ && frame.pass.water.capture == nullptr) || captureMerges;
     if (!packedDraws_.groups.empty() && (prepassMerges || colourMerges)) {
         for (const auto *instance : instances) {
             const auto index = static_cast<std::size_t>(instance - scene_->instances.data());
@@ -468,7 +472,8 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
             }
             bool whole = true;
             for (const auto member : packedDraws_.groups[group].members)
-                if (!frame.visibility.DrawEligible(scene_->instances[member])) {
+                if (!frame.visibility.DrawEligible(scene_->instances[member]) ||
+                        (captureMerges && CaptureOmits(scene_->instances[member], frame.pass.water, nullptr))) {
                     whole = false;
                     break;
                 }

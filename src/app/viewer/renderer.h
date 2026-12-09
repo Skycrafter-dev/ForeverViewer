@@ -91,6 +91,8 @@ class AuthoredWorldPass;
 class AuthoredStdGpuPass;
 class AuthoredFixedPass;
 class TextureUnitBindings;
+class NativeWorldFixedState;
+struct NativeWorldShaderInputs;
 class NativeTexturePost;
 class NativeWaterStencil;
 class NativeWaterTargets;
@@ -1848,6 +1850,47 @@ private:
         std::vector<bool> ambientOcclusion;
     };
     MaterialTables materials_;
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    // What a draw through the game's programs reads of its instance, mesh,
+    // material and pass (DrawInstance fills it).
+    struct GameDrawSetup {
+        const forevervalidator::experimental::PhysicsSandboxRenderInstance *instance = nullptr;
+        std::size_t instanceIndex = 0u;
+        const forevervalidator::experimental::PhysicsSandboxRenderMaterial *material = nullptr;
+        const forevervalidator::experimental::PhysicsSandboxRenderMesh *sourceMesh = nullptr;
+        const Mesh *mesh = nullptr;
+        NativeWorldAlphaState alphaTest{};
+        bool authoredSprite = false, authoredVehicle = false, debugInstance = false, colorPassCamera = false,
+             nativeRaster = false, nativeUnitVectorCompression = false, instanceReceivesShadows = false,
+             useVehicleSkin = false, zeroOutputAlpha = false, nativeDrawFog = false, hasPreLightMapping = false;
+        int visualCoordinates = 0;
+        int nativeDiffuseIndex = -1;
+        const std::optional<std::array<float, 6u>> *cloudUv = nullptr;
+        std::array<float, 12> cloudWorld{}, visualModelView{};
+        const std::array<float, 16> *instanceNativeProjection = nullptr;
+        glm::mat4 instanceView{1.0f}, modelViewProjection{1.0f};
+        std::uint32_t projectionRequirements = 0u;
+        MaterialTables::TextureIndices textures{};
+        std::array<float, 4> preLightMapping{};
+        const std::vector<LightCandidate> *corpusLights = nullptr;
+        vk::RingSpan spritePositions{}, spriteColors{}, spriteUvs{};
+        TextureUnitBindings *units = nullptr;
+        std::uint64_t splitStart = 0u;
+    };
+    // The trace's view of what kept a draw from the game's programs.
+    struct GameDrawTrace {
+        bool retained = false, prelightReady = false, shadowReady = false;
+    };
+    NativeWorldShaderInputs GameDrawInputs(const GameDrawSetup &setup, const FrameContext &frame) const;
+    void GameFixedState(const GameDrawSetup &setup, const FrameContext &frame, NativeWorldFixedState &fixedState) const;
+    std::array<float, 4> GameClipPlane(const GameDrawSetup &setup, const FrameContext &frame) const;
+    bool DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, const FrameContext &frame, bool drawn,
+                       GameDrawTrace *trace);
+    bool DrawGamePrepass(const GameDrawSetup &setup, vk::DrawState &ds, const FrameContext &frame);
+    bool DrawGameInstanceFast(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
+                              vk::DrawState &ds, const FrameContext &frame, std::size_t instanceIndex,
+                              const glm::mat4 &model);
+#endif
     // DrawInstance's samplers (draw/instance_draw.cpp).
     void SetInstanceSamplers(vk::DrawState &ds, const FrameContext &frame, TextureUnitBindings &units,
                              const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
