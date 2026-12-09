@@ -255,6 +255,7 @@ void DrawState::SetUnsigned(const Constant &slot, std::uint32_t x, std::uint32_t
 
 void DrawState::SetFloats(const Constant &slot, const float *values, std::uint32_t components,
                           std::uint32_t count, std::uint32_t firstElement) {
+    if (suppressed_ != nullptr && program_ == suppressed_) return;
     if (!slot.Valid()) return;
     // A float written to an int or bool uniform, as glUniform1f can't; the
     // renderer always matches types, so this only guards bools set as 0/1.
@@ -277,6 +278,7 @@ void DrawState::SetFloats(const Constant &slot, const float *values, std::uint32
 
 void DrawState::SetInts(const Constant &slot, const std::int32_t *values, std::uint32_t components,
                         std::uint32_t count, std::uint32_t firstElement) {
+    if (suppressed_ != nullptr && program_ == suppressed_) return;
     if (!slot.Valid()) return;
     const bool boolean = slot.type == ConstantType::Bool;
     for (std::uint32_t element = 0u; element < count; ++element) {
@@ -305,18 +307,21 @@ void DrawState::WriteMatrix(std::byte *at, const float *values, std::uint32_t si
 }
 
 void DrawState::SetMatrix4(const Constant &slot, const float *values, std::uint32_t count, bool transpose) {
+    if (suppressed_ != nullptr && program_ == suppressed_) return;
     for (std::uint32_t element = 0u; element < count; ++element) {
         if (std::byte *at = Slot(slot, element)) WriteMatrix(at, values + element * 16u, 4u, transpose);
     }
 }
 
 void DrawState::SetMatrix3(const Constant &slot, const float *values, std::uint32_t count, bool transpose) {
+    if (suppressed_ != nullptr && program_ == suppressed_) return;
     for (std::uint32_t element = 0u; element < count; ++element) {
         if (std::byte *at = Slot(slot, element)) WriteMatrix(at, values + element * 9u, 3u, transpose);
     }
 }
 
 void DrawState::SetMatrix2(const Constant &slot, const float *values, std::uint32_t count, bool transpose) {
+    if (suppressed_ != nullptr && program_ == suppressed_) return;
     for (std::uint32_t element = 0u; element < count; ++element) {
         if (std::byte *at = Slot(slot, element)) WriteMatrix(at, values + element * 4u, 2u, transpose);
     }
@@ -365,6 +370,7 @@ std::uint32_t DrawState::TextureIndex(TextureId id, const SamplerDesc *sampling)
 }
 
 void DrawState::SetTexture(const Constant &slot, TextureId texture, std::uint32_t element) {
+    if (suppressed_ != nullptr && program_ == suppressed_) return;
     const std::int32_t index = static_cast<std::int32_t>(
             texture == 0u ? gpu_.context_.UnboundIndex(slot.textureKind) : TextureIndex(texture, nullptr));
     SetInts(slot, &index, 1u, 1u, element);
@@ -372,6 +378,7 @@ void DrawState::SetTexture(const Constant &slot, TextureId texture, std::uint32_
 
 void DrawState::SetTexture(const Constant &slot, TextureId texture, const SamplerDesc &sampling,
                            std::uint32_t element) {
+    if (suppressed_ != nullptr && program_ == suppressed_) return;
     const std::int32_t index = static_cast<std::int32_t>(
             texture == 0u ? gpu_.context_.UnboundIndex(slot.textureKind) : TextureIndex(texture, &sampling));
     SetInts(slot, &index, 1u, 1u, element);

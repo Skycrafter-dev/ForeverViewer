@@ -185,6 +185,10 @@ public:
                     std::uint32_t element = 0u);
     // A texture whose view or sampler the caller made.
     void SetTextureView(const Constant &slot, VkImageView view, VkSampler sampler, std::uint32_t element = 0u);
+    // While set, value and texture sets of `program` do nothing (the
+    // caller's draw will take another program); null ends it.
+    void SuppressValues(const Program *program) { suppressed_ = program; }
+    const Program *SuppressedValues() const { return suppressed_; }
 
     // Fixed-function state (the pipeline parts the renderer controls).
     PipelineDesc &Pipeline() { return desc_; }
@@ -544,6 +548,7 @@ public:
     std::unordered_map<const Program *, UploadRows> &RowCounts() { return uploadRows_; }
 
 private:
+    const Program *suppressed_ = nullptr;
     friend class Gpu;
     struct ProgramValues {
         std::vector<std::byte> bytes;

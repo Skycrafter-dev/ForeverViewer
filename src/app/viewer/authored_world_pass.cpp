@@ -134,6 +134,8 @@ bool AuthoredWorldPass::HasCurrentPass() const {
 
 bool AuthoredWorldPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *error) {
     if (error) error->clear();
+    // (Already at this time: the layers are current.)
+    if (uvCurrent_.load(std::memory_order_acquire) == static_cast<std::uint64_t>(timeMs) + 1u) return true;
     if (!HasCurrentPass()) {
         if (error) *error = "Retained world pass has been removed or replaced";
         return false;
@@ -150,12 +152,16 @@ bool AuthoredWorldPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *err
         functionCache_.reset();
         function_ = function;
     }
-    if (!function) return true;
+    if (!function) {
+        uvCurrent_.store(static_cast<std::uint64_t>(timeMs) + 1u, std::memory_order_release);
+        return true;
+    }
     auto *cache = functionCache_.release();
     try {
         function->ComputeFromTime(timeMs, *shader_, cache);
         functionCache_.reset(cache);
         uvTime_ = timeMs;
+        uvCurrent_.store(static_cast<std::uint64_t>(timeMs) + 1u, std::memory_order_release);
         return true;
     } catch (const std::exception &failure) {
         functionCache_.reset(cache);
@@ -228,14 +234,14 @@ bool AuthoredWorldPass::ProjectsClouds(std::uint32_t usage) const {
 
 bool AuthoredWorldPass::LoadConstants(const NativeAuthoredValueRequest &request, const NativeWorldShaderInputs &draw,
         NativeAuthoredWords *destination, std::size_t count) const {
-    if (!HasCurrentPass() || request.parameter) return false;
+    if (request.parameter) return false;
     DrawConstants &cached = currentDrawConstants;
     if (cached.pass != this || cached.draw != drawSerial || drawSerial == 0u) {
         cached.pass = this;
         cached.draw = drawSerial;
         cached.producer.reset();
         cached.inputs = draw;
-        cached.valid = AddLayers(*shader_, pass_, cached.inputs);
+        cached.valid = HasCurrentPass() && AddLayers(*shader_, pass_, cached.inputs);
         if (cached.valid) {
             if (const auto *generic = dynamic_cast<const CPlugShaderGeneric *>(shader_.Get())) {
                 const auto &material = generic->Material();

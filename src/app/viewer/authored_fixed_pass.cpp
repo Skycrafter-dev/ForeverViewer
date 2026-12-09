@@ -98,6 +98,7 @@ AuthoredFixedPass::~AuthoredFixedPass() = default;
 
 bool AuthoredFixedPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *error) {
     if (error) error->clear();
+    if (uvCurrent_.load(std::memory_order_acquire) == static_cast<std::uint64_t>(timeMs) + 1u) return true;
     auto owner = material_.Enter();
     std::lock_guard<std::mutex> lock(AuthoredUvMutex());
     auto *function = shader_->GetFuncShader();
@@ -110,12 +111,16 @@ bool AuthoredFixedPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *err
         functionCache_.reset();
         function_ = function;
     }
-    if (!function) return true;
+    if (!function) {
+        uvCurrent_.store(static_cast<std::uint64_t>(timeMs) + 1u, std::memory_order_release);
+        return true;
+    }
     auto *cache = functionCache_.release();
     try {
         function->ComputeFromTime(timeMs, *shader_, cache);
         functionCache_.reset(cache);
         uvTime_ = timeMs;
+        uvCurrent_.store(static_cast<std::uint64_t>(timeMs) + 1u, std::memory_order_release);
         return true;
     } catch (const std::exception &failure) {
         functionCache_.reset(cache);

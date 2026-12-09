@@ -975,7 +975,7 @@ private:
                                       const forevervalidator::experimental::PhysicsSandboxCarState &car,
                                       const GhostCarPose &ghost);
     void DrawInstance(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
-                      vk::DrawState &ds, const FrameContext &frame);
+                      vk::DrawState &ds, const FrameContext &frame, bool predictGame = true);
     void SetInstanceSkyTransforms(vk::DrawState &ds, const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
                                   InstanceDynamics *dynamics, int materialMode);
     NativeCaptureLighting SetInstanceLights(vk::DrawState &ds,

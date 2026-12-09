@@ -6,6 +6,7 @@
 #include "app/viewer/native_world_shader_constants.h"
 #include "engine/core/func_shader.h"
 #include "engine/rendering/plug_shader_fixed_pixel.h"
+#include <atomic>
 #include <unordered_map>
 class CPlugBitmapAddress;
 class CPlugShaderGeneric;
@@ -76,5 +77,6 @@ private:
     CMwNodRef<CFuncShader> function_;
     std::unique_ptr<CFuncShader::CCache> functionCache_;
     std::uint32_t uvTime_ = UINT32_MAX;
+    std::atomic<std::uint64_t> uvCurrent_{0u};
 };
 } // namespace foreverviewer

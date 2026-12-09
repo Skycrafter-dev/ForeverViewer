@@ -6,6 +6,7 @@
 #include "app/viewer/native_world_resources.h"
 #include "app/viewer/native_world_shader_constants.h"
 #include "engine/core/func_shader.h"
+#include <atomic>
 #include <mutex>
 
 class CPlugBitmapAddress;
@@ -92,6 +93,9 @@ private:
     // UpdateUvFunctions' last time: passes draw from several threads, the
     // first draw at a new time updates the layers.
     std::uint32_t uvTime_ = UINT32_MAX;
+    // The time + 1 the layers were last brought to (0: none), read without
+    // the lock.
+    std::atomic<std::uint64_t> uvCurrent_{0u};
 };
 
 } // namespace foreverviewer

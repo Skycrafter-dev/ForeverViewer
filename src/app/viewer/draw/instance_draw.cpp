@@ -682,7 +682,7 @@ inline std::uint64_t DrawSplitNow() {
 }  // namespace
 
 void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instance, vk::DrawState &ds,
-                            const FrameContext &frame) {
+                            const FrameContext &frame, bool predictGame) {
     static const bool traceSplit = std::getenv("FOREVERVIEWER_TRACE_DRAW_SPLIT") != nullptr;
     const std::uint64_t splitStart = traceSplit ? DrawSplitNow() : 0u;
     const auto setUniform1i = [&](const vk::Constant &slot, std::int32_t value) { ds.Set(slot, value); };
@@ -743,6 +743,26 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
     // The game's programs bind and draw into this draw's state (a worker's).
     AuthoredTargetScope authoredTarget(ds);
+    // A draw that will take the game's programs: the world program's value
+    // and texture sets below do nothing (the rest of its state stays). Should
+    // it not take them after all, it draws again without (see the end).
+    static const bool predictGamePrograms = GamePrograms() && !GameProgramsExclude("predict");
+    struct ValueSkip {
+        vk::DrawState &ds;
+        ~ValueSkip() { ds.SuppressValues(nullptr); }
+    } valueSkip{ds};
+    // (The scene's color pass and the water captures draw the world
+    // program's pass, the pre-pass its depth programs.)
+    const bool predictedPass = (frame.pass.mainSceneColor || frame.pass.water.capture != nullptr ||
+                                (deferred_.prepassActive && deferred_.stdGpuMode != 0u)) &&
+            (!deferred_.prepassActive || deferred_.stdGpuMode != 0u);
+    if (predictGame && predictGamePrograms && predictedPass &&
+            !frame.pass.water.fogPass && !headlightPassActive_ && !instance.dynamicVehicle && !instance.dynamicCloud &&
+            !frame.diagnostics.instanceIds &&
+            ((deferred_.prepassActive && deferred_.stdGpuMode != 0u) ||
+             (instance.materialIndex < materials_.authoredWorld.size() && materials_.authoredWorld[instance.materialIndex])) &&
+            instance.meshIndex < scene_->meshes.size() && !scene_->meshes[instance.meshIndex].sprite)
+        ds.SuppressValues(worldProgram_.program.get());
 #endif
     if (frame.diagnostics.instanceExclude != nullptr && ListedIndex(frame.diagnostics.instanceExclude, instanceIndex)) {
         return;
@@ -3486,6 +3506,18 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         units.Bind(false, index >= 0 ? textures_[index].name : 0u);
         units.BindSampler(0u, materials_.waterFogAlphaSamplers[instance.materialIndex]);
     }
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    // Predicted for the game's programs, it did not take them: again, with
+    // the world program's values.
+    if (!authoredDrawn && ds.SuppressedValues() != nullptr) {
+        ds.SuppressValues(nullptr);
+        static std::atomic<std::uint64_t> mispredicted{0};
+        if (CACHED_GETENV("FOREVERVIEWER_TRACE_DRAW_SPLIT") != nullptr && ++mispredicted % 1000u == 0u)
+            std::fprintf(stderr, "draw-predict missed %llu\n", static_cast<unsigned long long>(mispredicted.load()));
+        DrawInstance(instance, ds, frame, false);
+        return;
+    }
+#endif
     if (frame.profile != nullptr && &ds == &MainState()) frame.profile->Count("draws");
     // FOREVERVIEWER_TRACE_DRAW_PATH (diagnostic): every draw left to the
     // hand-written modes, with what kept it from the game's programs.
