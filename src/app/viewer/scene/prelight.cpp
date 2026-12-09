@@ -1,4 +1,5 @@
 #include "app/viewer/game_programs.h"
+#include <map>
 #include "app/viewer/draw/world_vertex_layout.h"
 #include "app/viewer/installed_user_content.h"
 #include "app/viewer/lighting/local_lights.h"
@@ -822,6 +823,28 @@ void Renderer::BuildPackedDrawGroups() {
     packedDraws_.count.assign(packedDraws_.groups.size(), 0u);
     packedDraws_.drawn = std::make_unique<std::atomic<std::uint64_t>[]>(packedDraws_.groups.size());
     for (std::size_t i = 0; i < packedDraws_.groups.size(); ++i) packedDraws_.drawn[i].store(0u);
+    // FOREVERVIEWER_TRACE_UNPACKED (diagnostic): the materials of the
+    // instances in no packed object, by count.
+    if (CACHED_GETENV("FOREVERVIEWER_TRACE_UNPACKED") != nullptr) {
+        std::vector<bool> packedInstance(scene_->instances.size(), false);
+        for (const auto &packed : packedGroups)
+            for (const auto index : packed.sourceInstanceIndices)
+                if (index < packedInstance.size()) packedInstance[index] = true;
+        std::map<std::string, std::size_t> counts;
+        for (std::size_t index = 0; index < scene_->instances.size(); ++index) {
+            const auto &instance = scene_->instances[index];
+            if (packedInstance[index] || instance.materialIndex >= scene_->materials.size()) continue;
+            const auto &mesh = scene_->meshes[instance.meshIndex];
+            ++counts[scene_->materials[instance.materialIndex].sourcePath + (mesh.sprite ? " [sprite]" : "") +
+                     (instance.dynamicVehicle ? " [vehicle]" : "") + (instance.vpackerRegisteredObject ? " [registered]" : "") +
+                     (instance.staticVisionCorpus ? " [corpus]" : "")];
+        }
+        std::vector<std::pair<std::size_t, std::string>> sorted;
+        for (const auto &[name, count] : counts) sorted.emplace_back(count, name);
+        std::sort(sorted.rbegin(), sorted.rend());
+        for (std::size_t i = 0; i < sorted.size() && i < 25; ++i)
+            std::fprintf(stderr, "unpacked %zu %s\n", sorted[i].first, sorted[i].second.c_str());
+    }
     if (packedDraws_.groups.empty()) {
         if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
             std::fprintf(stderr, "packed draws: none of %zu packed objects; rejected material %zu kind %zu color %zu"
