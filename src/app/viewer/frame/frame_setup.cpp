@@ -312,12 +312,13 @@ void Renderer::UpdateDrawFacts() {
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
             // (The game's programs draw on any thread: see AuthoredTarget.
             // The older PreLight and TSelfI passes keep to the frame thread.)
-            if ((!GamePrograms() && ((index < materials_.authoredWorld.size() && materials_.authoredWorld[index]) ||
-                                     (index < materials_.authoredFixed.size() && materials_.authoredFixed[index]))) ||
-                (index < materials_.authoredPreLight.size() && materials_.authoredPreLight[index]) ||
-                (index < materials_.authoredTSelfI.size() && materials_.authoredTSelfI[index])) {
-                needsGl |= 2u;
-            }
+            const bool gamePass = (index < materials_.authoredWorld.size() && materials_.authoredWorld[index]) ||
+                    (index < materials_.authoredFixed.size() && materials_.authoredFixed[index]);
+            const bool olderPass = (index < materials_.authoredPreLight.size() && materials_.authoredPreLight[index]) ||
+                    (index < materials_.authoredTSelfI.size() && materials_.authoredTSelfI[index]);
+            // (With the game's programs, the older passes draw only for a
+            // material without one of its passes.)
+            if (GamePrograms() ? olderPass && !gamePass : gamePass || olderPass) needsGl |= 2u;
 #endif
             materials_.drawsOnFrameThread[index] = needsGl;
         }

@@ -145,10 +145,14 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
         ds.ClearDepthStencil(true, 1.0f);
         ds.ColorMask(true, true, true, true, 0u);
         drawStdGpu(1u);
-        gpu_->SetTarget(TextureTarget(*gpu_, deferred_.normalTexture, deferred_.depthStencil));
-        ds.Viewport(0.0f, 0.0f, static_cast<float>(frame.width), static_cast<float>(frame.height));
-        ds.ClearColor(127.0f / 255.0f, 127.0f / 255.0f, 0.0f, 0.0f, 0u);
-        drawStdGpu(2u);
+        // The face normals feed the occlusion alone: without it the game
+        // draws the depth pass only.
+        if (occlusionPass) {
+            gpu_->SetTarget(TextureTarget(*gpu_, deferred_.normalTexture, deferred_.depthStencil));
+            ds.Viewport(0.0f, 0.0f, static_cast<float>(frame.width), static_cast<float>(frame.height));
+            ds.ClearColor(127.0f / 255.0f, 127.0f / 255.0f, 0.0f, 0.0f, 0u);
+            drawStdGpu(2u);
+        }
     } else {
     // (Native draws the two in turn; one pass with both targets writes
     // the same values.)
@@ -182,7 +186,7 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
         ds.Draw(3u);
     };
     flipInto(deferred_.depthTopTexture, deferred_.depthTexture);
-    flipInto(deferred_.normalTopTexture, deferred_.normalTexture);
+    if (occlusionPass) flipInto(deferred_.normalTopTexture, deferred_.normalTexture);
     // DeferredShadowPssm, OccZCmp and BlurHV_Depth into the light mask.
     {
         const auto W = static_cast<std::uint32_t>(frame.width), H = static_cast<std::uint32_t>(frame.height);
