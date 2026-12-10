@@ -418,6 +418,7 @@ if(FOREVERVIEWER_BUILD_RENDERER)
         src/app/viewer/render_diagnostics.cpp
         src/app/viewer/draw/instance_draw.cpp
         src/app/viewer/draw/renderer_game_window.cpp
+        src/app/viewer/draw/game_values_gpu.cpp
         src/app/viewer/draw/instance_classification.cpp
         src/app/viewer/frame/frame_setup.cpp
         src/app/viewer/draw/world_frame_uniforms.cpp

@@ -131,6 +131,7 @@ struct WorldPacket;
 struct GameSlotEntries;
 struct GameSlotEntry;
 struct GameSlotRecorder;
+class GameValuesGpu;
 struct GameWindow;
 struct WorldDynamicValues;
 struct SceneFxOutput;
@@ -1979,6 +1980,11 @@ private:
     std::array<float, 12> GameVisualModelView(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
                                               std::size_t instanceIndex, const glm::mat4 &model, const glm::mat4 &view,
                                               int coordinates, const FrameContext &frame) const;
+    // The static poses GameVisualModelView composes the view with, innermost
+    // last (false: a visual whose poses change, see GameVisualModelView).
+    bool GameVisualChain(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
+                         std::size_t instanceIndex, const glm::mat4 &model, int coordinates,
+                         std::vector<std::array<float, 12>> &chain) const;
     std::uint64_t GamePassKey(vk::DrawState &ds, const FrameContext &frame, bool prepass, std::size_t instanceIndex) const;
     int ReplayKeptGame(GameStaticValues &kept, std::uint64_t passKey,
                        const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
@@ -1987,10 +1993,30 @@ private:
                               vk::DrawState &ds, const FrameContext &frame, std::size_t instanceIndex);
     // An instance's kept draws' per-frame built-ins, each add's into the
     // words `wordsFor` gives it (false: one could not be made).
+    // The values a game window's draw gives the GPU (GameValuesGpu): the
+    // window's views and projections by requirement, the draw's poses and
+    // its slot words' place in their arena.
+    struct GameValuesEmit {
+        GameValuesGpu *gpu = nullptr;
+        // Per requirement (`requirements`): its view and projection.
+        const std::uint32_t *requirements = nullptr, *views = nullptr, *projections = nullptr;
+        // Per requirement: its GbxZBufferScale (140) entry; per requirement
+        // and mask size (`maskSizes`): its mask entries.
+        const std::uint32_t *constants = nullptr, *masks = nullptr;
+        const std::array<std::uint32_t, 2> *maskSizes = nullptr;
+        std::size_t count = 0u, maskCount = 0u;
+        // The draw's cloud UV entry (~0u: none; its poses then hold its
+        // generated rows after its chain).
+        std::uint32_t cloud = ~0u;
+        VkDeviceAddress poses = 0u;
+        std::uint32_t chain = 0u;
+        const std::byte *arenaData = nullptr;
+        VkDeviceAddress arenaAddress = 0u;
+    };
     bool ComputeKeptValues(const struct GameSlotEntry &entry,
                            const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
                            const FrameContext &frame, std::size_t instanceIndex, const glm::mat4 &model, bool capture,
-                           FunctionRef<std::uint32_t *(std::size_t)> wordsFor);
+                           FunctionRef<std::uint32_t *(std::size_t)> wordsFor, const GameValuesEmit *emit = nullptr);
     // Draws an instance's kept batched draws of this pass again (false:
     // a per-frame value could not be made; nothing drew).
     bool ReplayGameSlots(const struct GameSlotEntry &entry,
@@ -2436,6 +2462,8 @@ private:
         void operator()(TimedUpdates *updates) const;
     };
     std::unique_ptr<TimedUpdates, TimedUpdatesDeleter> timedUpdates_;
+    // The game windows' per-frame values made by the GPU (see GameValuesGpu).
+    std::unique_ptr<GameValuesGpu> gameValues_;
     // Counts game window draws (their least recently used is replaced).
     std::uint64_t gameWindowUses_ = 0u;
     void NoteTimedPasses(const GameWindow &window);
@@ -2443,6 +2471,10 @@ private:
     void FinishTimedUpdates();
     // (FOREVERVIEWER_TRACE_DRAW_LISTS, once a frame.)
     void ReportDrawListSites();
+    void ReportGameValueCounts();
+    // Before a pass that draws game windows: their values' dispatch
+    // (GameValuesGpu::Reserve), when no pass is open.
+    void ReserveGameValues();
     // Instances per slice of the parallel visibility tests.
     static constexpr std::size_t VisibleChunk = 2048u;
     using InstanceTest = FunctionRef<bool(const forevervalidator::experimental::PhysicsSandboxRenderInstance &)>;

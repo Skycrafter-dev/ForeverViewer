@@ -34,6 +34,9 @@ public:
     // The pipeline for `body` (compiled once per name). Throws when the
     // shader does not compile.
     VkPipeline Get(const char *name, const char *body);
+    // The pipeline for a whole compute source of its own (the same bindings
+    // and push constants; no header added).
+    VkPipeline GetSource(const char *name, const std::string &source);
     // Records the kernel over `buffers` (bindings 0..2, VK_NULL_HANDLE for
     // none), then a barrier making its writes visible to later kernels and
     // transfers.

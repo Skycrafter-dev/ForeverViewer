@@ -125,6 +125,7 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
             deferred_.prepassActive = false;
         };
         gpu_->SetTarget(TextureTarget(*gpu_, deferred_.depthTexture, deferred_.depthStencil));
+        ReserveGameValues();
         ds.Viewport(0.0f, 0.0f, static_cast<float>(frame.width), static_cast<float>(frame.height));
         ds.ClearColor(1.0f, 1.0f, 1.0f, 1.0f, 0u);
         ds.ClearDepthStencil(true, 1.0f);

@@ -25,6 +25,7 @@ namespace sandbox = forevervalidator::experimental;
 void Renderer::RecordVdepCapture(vk::DrawState &ds, const FrameContext &frame, ResidentWindowFrame &residentFrame,
                                  bool disableVdepCulling) {
     gpu_->SetTarget(TextureTarget(*gpu_, vdep_.colorTexture, vdep_.depthTexture));
+    ReserveGameValues();
     ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(vdep_.targetWidth), static_cast<float>(vdep_.targetHeight));
     ds.UseProgram(worldProgram_.program.get());
     ds.Set(worldProgram_.inverseViewportSlot, 1.0f / static_cast<float>(vdep_.targetWidth), 1.0f / static_cast<float>(vdep_.targetHeight));

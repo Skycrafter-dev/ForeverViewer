@@ -169,9 +169,8 @@ inline std::array<std::array<float, 4u>, 2u> NativeTerrainUvRows(
              {result[3], result[4], result[5], result[10]}}};
 }
 
-inline std::array<std::array<float, 4u>, 2u> NativeProjectedCloudUvRows(
-        const std::array<float, 12u> &localToWorldRows,
-        const std::array<float, 6u> &xy) {
+// The clouds' generated rows of a visual (before the cloud UV transform).
+inline std::array<float, 12u> NativeCloudUvGenerated(const std::array<float, 12u> &localToWorldRows) {
     // CDx9ShaderKeeper::StaticCreate (0096aa20) normalizes (0,-1,1)
     // and (2,1,-1), storing each square root and reciprocal as a float.
     const float inverseSqrt2 = 1.0f / std::sqrt(2.0f);
@@ -180,10 +179,16 @@ inline std::array<std::array<float, 4u>, 2u> NativeProjectedCloudUvRows(
             0.0f, -inverseSqrt2, inverseSqrt2,
             inverseSqrt6 + inverseSqrt6, inverseSqrt6, -inverseSqrt6,
             0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    return NativeShaderUvCompose(localToWorldRows, basis);
+}
+
+inline std::array<std::array<float, 4u>, 2u> NativeProjectedCloudUvRows(
+        const std::array<float, 12u> &localToWorldRows,
+        const std::array<float, 6u> &xy) {
     const std::array<float, 12u> transform{
             xy[0], xy[1], 0.0f, xy[2], xy[3], 0.0f,
             0.0f, 0.0f, 1.0f, xy[4], xy[5], 0.0f};
-    const auto generated = NativeShaderUvCompose(localToWorldRows, basis);
+    const auto generated = NativeCloudUvGenerated(localToWorldRows);
     // The second operation is in-place Mult (008e2970). Its translation
     // tail (0045bc76..0045bca4) also groups Y+X before Z, as Compose does.
     const auto result = NativeShaderUvCompose(generated, transform);

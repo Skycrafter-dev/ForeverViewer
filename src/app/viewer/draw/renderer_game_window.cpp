@@ -5,6 +5,14 @@
 
 #include "app/viewer/game_batch.h"
 #include "app/viewer/authored_world_pass.h"
+#include "app/viewer/draw/game_values_gpu.h"
+#include "engine/core/native_float.h"
+#include "app/viewer/native_authored_bindings.h"
+#include "app/viewer/native_world_shader_constants.h"
+#include "app/viewer/native_shader_uv.h"
+#include "app/viewer/renderer_mesh.h"
+#include "app/viewer/native_visual_projection.h"
+#include "engine/rendering/native_shader_transform.h"
 #include "app/viewer/native_authored_bindings.h"
 #include "app/viewer/draw/instance_recording.h"
 #include "app/viewer/lighting/headlights.h"
@@ -231,6 +239,74 @@ bool Renderer::BuildGameWindow(ResidentWindowRun &win, GameWindow &window, const
         std::fprintf(stderr, "game-window values (%zu instances): %zu draws, %zu values\n", win.master.size(), draws, values);
         for (const auto &[name, count] : made) std::fprintf(stderr, "  %6zu %s\n", count, name.c_str());
     }
+    // The kept draws' poses for the GPU's values (GameValuesGpu): each
+    // draw's inverse world pose, then the poses its model-view composes the
+    // view with; and the projections' requirements (an instance of each).
+    window.requirements.clear();
+    window.requirementInstance.clear();
+    window.cloudMaterials.clear();
+    window.maskSizes.clear();
+    window.posesAddress = 0u;
+    if (gpu_->GetDevice().Capabilities().bufferDeviceAddress) {
+        std::vector<float> poses;
+        std::vector<std::array<float, 12>> chain;
+        for (std::size_t index = 0u; index < window.instances.size(); ++index) {
+            for (GameWindow::Variant &held : window.instances[index].variants) {
+                held.posesOffset = ~0u;
+                held.chain = 0u;
+                held.fromModel = false;
+                held.cloudSlot = ~0u;
+                if (held.state != GameWindow::Kept) continue;
+                const auto &instance = *win.master[index];
+                const auto instanceIndex = static_cast<std::size_t>(&instance - scene_->instances.data());
+                if (!GameVisualChain(instance, instanceIndex, frame.poses.Model(instance), held.entry->visualCoordinates,
+                                     chain))
+                    continue;
+                held.posesOffset = static_cast<std::uint32_t>(poses.size());
+                held.chain = static_cast<std::uint32_t>(chain.size());
+                held.fromModel = held.entry->visualCoordinates == 1 &&
+                        !(instanceIndex < visualChains_.size() && visualChains_.size() == scene_->instances.size() &&
+                          !visualChains_[instanceIndex].empty());
+                const auto inverse = NativeShaderTransform::Inverse(held.entry->cloudWorld);
+                poses.insert(poses.end(), inverse.begin(), inverse.end());
+                for (const auto &pose : chain) poses.insert(poses.end(), pose.begin(), pose.end());
+                bool clouds = false;
+                for (const GameSlotAdd &add : held.entry->adds) {
+                    for (const auto &dynamic : add.dynamics)
+                        clouds = clouds || (dynamic.definition == 152u && dynamic.layer && add.fixed == nullptr);
+                    if (add.complete == 1u && std::find(window.maskSizes.begin(), window.maskSizes.end(), add.maskSize) ==
+                            window.maskSizes.end())
+                        window.maskSizes.push_back(add.maskSize);
+                }
+                if (clouds) {
+                    const auto generated = NativeCloudUvGenerated(held.entry->cloudWorld);
+                    poses.insert(poses.end(), generated.begin(), generated.end());
+                    const auto material = static_cast<std::uint32_t>(instance.materialIndex);
+                    auto found = std::find(window.cloudMaterials.begin(), window.cloudMaterials.end(), material);
+                    if (found == window.cloudMaterials.end())
+                        found = window.cloudMaterials.insert(window.cloudMaterials.end(), material);
+                    held.cloudSlot = static_cast<std::uint32_t>(found - window.cloudMaterials.begin());
+                }
+                const std::uint32_t requirement = held.entry->projectionRequirements;
+                if (std::find(window.requirements.begin(), window.requirements.end(), requirement) ==
+                        window.requirements.end()) {
+                    window.requirements.push_back(requirement);
+                    window.requirementInstance.push_back(static_cast<std::uint32_t>(index));
+                }
+            }
+        }
+        if (window.poses) {
+            auto held = std::shared_ptr<vk::Arena>(std::move(window.poses));
+            gpu_->Vulkan().Retire([held] {});
+        }
+        if (!poses.empty()) {
+            window.poses = std::make_unique<vk::Arena>(gpu_->Vulkan(), poses.size() * sizeof(float));
+            std::memcpy(window.poses->Data(), poses.data(), poses.size() * sizeof(float));
+            window.poses->Flush();
+            window.posesAddress = gpu_->BufferAddress(window.poses->Handle());
+        }
+        window.posesHost = std::move(poses);
+    }
     // The passes whose layers move with time (brought to the frame's time
     // before the values are made).
     window.timed.clear();
@@ -269,6 +345,7 @@ bool Renderer::BuildGameWindow(ResidentWindowRun &win, GameWindow &window, const
             gpu_->Vulkan().Retire([held] {});
         }
         slot.arena = std::make_unique<vk::Arena>(gpu_->Vulkan(), bytes + LogBytes);
+        slot.address = gpu_->BufferAddress(slot.arena->Handle());
         slot.drawnFrame = ~std::uint64_t(0);
         slot.slotOffsets.assign(window.runs.size(), 0u);
         slot.commandOffsets.assign(window.runs.size(), 0u);
@@ -625,6 +702,104 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
     for (AuthoredWorldPass *pass : window.timed) (void)pass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, nullptr);
     phase(7);
     std::byte *const data = slot.arena->Data();
+    // The camera's values made by the GPU: this frame's view and projection
+    // of each requirement (as ComputeKeptValues makes its inputs).
+    GameValuesEmit emitBase;
+    // (A dispatch reserved here when none is live: it ends the pass begun.)
+    bool gpuValues = false;
+    if (gameValues_ && window.posesAddress != 0u && slot.address != 0u) {
+        const bool live = gameValues_->Live();
+        if (!live && TraceGameWindows() && gpu_->CurrentPass() != nullptr && gpu_->Vulkan().Current()->OnSlotLane() == false)
+            std::fprintf(stderr, "game-values: reserved inside a pass (ended)\n");
+        gpuValues = live || gameValues_->Reserve();
+    }
+    if (gpuValues) {
+        window.frameViews.assign(window.requirements.size(), ~0u);
+        window.frameProjections.assign(window.requirements.size(), ~0u);
+        window.frameConstants.assign(window.requirements.size(), ~0u);
+        window.frameMasks.assign(window.requirements.size() * window.maskSizes.size(), ~0u);
+        const glm::mat4 &view = capture ? *frame.pass.water.view : frame.camera.view;
+        const auto viewPose = NativeVisualViewPose(view);
+        static const std::vector<LightCandidate> noLights;
+        for (std::size_t at = 0u; at < window.requirements.size(); ++at) {
+            const auto &instance = *win.master[window.requirementInstance[at]];
+            GameDrawSetup setup;
+            setup.instance = &instance;
+            setup.instanceIndex = static_cast<std::size_t>(&instance - scene_->instances.data());
+            setup.material = &scene_->materials[instance.materialIndex];
+            setup.sourceMesh = &scene_->meshes[instance.meshIndex];
+            setup.mesh = &geometry_.meshes[instance.meshIndex];
+            setup.corpusLights = &noLights;
+            setup.projectionRequirements = window.requirements[at];
+            setup.instanceNativeProjection = capture ? &frame.pass.water.capture->nativeProjection
+                    : frame.pass.vdepCapture ? &frame.nativeVdepProjection : &frame.camera.nativeProjection;
+            const NativeWorldShaderInputs inputs = GameDrawInputs(setup, frame, false);
+            if (inputs.fog.enabled && inputs.fog.mode != 3u) continue;
+            GameValuesGpu::View made;
+            made.pose = viewPose;
+            made.eye = inputs.eye;
+            made.fogMode = inputs.fog.enabled ? 2u : 0u;
+            made.fogA = inputs.fog.inverseSpan;
+            made.fogB = inputs.fog.end;
+            window.frameViews[at] = gameValues_->AddView(made);
+            std::array<float, 16> projection{};
+            std::copy(inputs.projection.begin(), inputs.projection.end(), projection.begin());
+            window.frameProjections[at] = gameValues_->AddMatrix(projection);
+            // GbxZBufferScale (140): the same for each draw.
+            {
+                const NativeWorldShaderConstants producer(inputs);
+                NativeAuthoredValueRequest request;
+                request.bank = AuthoredConstantBank::Float;
+                request.definition = 140u;
+                request.name = NativeAuthoredBuiltinRegistry()[140u].name;
+                std::array<NativeAuthoredWords, 1> value{};
+                if (producer(request, value.data(), 1u)) {
+                    std::array<float, 16> entry{};
+                    std::memcpy(entry.data(), value.data(), sizeof value);
+                    window.frameConstants[at] = gameValues_->AddMatrix(entry);
+                }
+            }
+            // The masks: the projection the mask reads (the screen's, else
+            // the camera's), then its rows' scales.
+            for (std::size_t mask = 0u; mask < window.maskSizes.size(); ++mask) {
+                const auto &size = window.maskSizes[mask];
+                if (size[0] == 0u || size[1] == 0u) continue;
+                std::array<float, 16> screen = projection;
+                if (inputs.screenProjection) std::copy(inputs.screenProjection->begin(), inputs.screenProjection->end(),
+                                                       screen.begin());
+                std::array<float, 16> scales{};
+                for (std::size_t row = 0; row < 2; ++row) {
+                    const double count = size[row] <= 0x7fffffffu ? static_cast<double>(size[row])
+                            : NativeFloat::Add(static_cast<double>(size[row]) - 4294967296.0, 4294967296.0);
+                    scales[row] = static_cast<float>(NativeFloat::Add(NativeFloat::Divide(1.0, count), 1.0));
+                }
+                const std::uint32_t first = gameValues_->AddMatrix(screen);
+                const std::uint32_t second = gameValues_->AddMatrix(scales);
+                if (first != ~0u && second == first + 1u)
+                    window.frameMasks[at * window.maskSizes.size() + mask] = first;
+            }
+        }
+        // The clouds' UV transforms (by material).
+        window.frameClouds.assign(window.cloudMaterials.size(), ~0u);
+        for (std::size_t at = 0u; at < window.cloudMaterials.size(); ++at) {
+            const auto &cloudUv = materials_.cloudUvCaches[window.cloudMaterials[at]].Value();
+            if (!cloudUv) continue;
+            std::array<float, 16> entry{};
+            std::copy(cloudUv->begin(), cloudUv->end(), entry.begin());
+            window.frameClouds[at] = gameValues_->AddMatrix(entry);
+        }
+        emitBase.gpu = gameValues_.get();
+        emitBase.requirements = window.requirements.data();
+        emitBase.views = window.frameViews.data();
+        emitBase.projections = window.frameProjections.data();
+        emitBase.count = window.requirements.size();
+        emitBase.constants = window.frameConstants.data();
+        emitBase.masks = window.frameMasks.data();
+        emitBase.maskSizes = window.maskSizes.data();
+        emitBase.maskCount = window.maskSizes.size();
+        emitBase.arenaData = data;
+        emitBase.arenaAddress = slot.address;
+    }
     std::vector<std::uint8_t> &made = window.made;
     made.assign(drawn.size(), 0u);
     static std::atomic<std::uint64_t> valuesNs{0}, valuesCount{0};
@@ -647,15 +822,28 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
             const auto instanceIndex = static_cast<std::size_t>(&instance - scene_->instances.data());
             const GameWindow::Variant &held = window.instances[index].variants[window.variant[at]];
             const glm::mat4 model = frame.poses.Model(instance);
+            GameValuesEmit emit = emitBase;
+            bool emitting = gpuValues && held.posesOffset != ~0u;
+            if (emitting && held.fromModel) {
+                const auto world = NativeVisualWorldPose(model);
+                emitting = std::memcmp(world.data(), window.posesHost.data() + held.posesOffset + 12u,
+                                       sizeof world) == 0;
+            }
+            if (emitting) {
+                emit.poses = window.posesAddress + static_cast<VkDeviceAddress>(held.posesOffset) * sizeof(float);
+                emit.chain = held.chain;
+                emit.cloud = held.cloudSlot != ~0u ? window.frameClouds[held.cloudSlot] : ~0u;
+            }
             made[at] = ComputeKeptValues(*held.entry, instance, frame, instanceIndex, model, capture,
                                          [&](std::size_t add) -> std::uint32_t * {
                 const GameWindow::Draw &draw = window.draws[held.firstDraw + add];
                 const GameWindow::Run &run = window.runs[draw.run];
                 return reinterpret_cast<std::uint32_t *>(data + slot.slotOffsets[draw.run] +
                         static_cast<std::size_t>(draw.index) * run.program->SlotUnits() * 16u);
-            }) ? 1u : 0u;
+            }, emitting ? &emit : nullptr) ? 1u : 0u;
         }
     });
+    if (gpuValues) gameValues_->Publish();
     phase(4);
     if (phase.on && valuesCount.load() > 200000u) {
         std::fprintf(stderr, "game-window values: %.3f us per instance (CPU)\n",

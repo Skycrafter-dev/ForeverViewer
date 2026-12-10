@@ -246,6 +246,15 @@ struct GameWindow {
         std::uint32_t firstDraw = 0u, draws = 0u;
         State state = Missing;
         bool wanted = false;  // (in GameWindow::wanted)
+        // Its poses for the GPU's values (GameWindow::poses, in floats; ~0u:
+        // none), and its chain's length.
+        std::uint32_t posesOffset = ~0u, chain = 0u;
+        // Whether its chain is its model's world pose (checked each frame
+        // against GameWindow::posesHost).
+        bool fromModel = false;
+        // Its material's place in GameWindow::cloudMaterials (~0u: none;
+        // its poses then end with its cloud generated rows).
+        std::uint32_t cloudSlot = ~0u;
         std::shared_ptr<const GameSlotEntry> entry;
     };
     // Its draws alone, and (a packed object's member) as the one that
@@ -271,6 +280,7 @@ struct GameWindow {
         std::unique_ptr<vk::Arena> arena;
         std::vector<VkDeviceSize> slotOffsets, commandOffsets;
         VkDeviceSize regionOffset = 0u;
+        VkDeviceAddress address = 0u;  // (the arena's)
         vk::CommandLog log;
         bool recorded = false;
         std::uint64_t linked = ~std::uint64_t(0), drawnFrame = ~std::uint64_t(0);
@@ -279,6 +289,22 @@ struct GameWindow {
     std::vector<Draw> draws;
     std::vector<Run> runs;
     VkDeviceSize regionBytes = 0u;  // (its runs' slots)
+    // Its kept draws' poses for the GPU's values (each: the inverse world
+    // pose, then the chain), and the requirements of their projections (one
+    // instance of each).
+    std::unique_ptr<vk::Arena> poses;
+    std::vector<float> posesHost;
+    VkDeviceAddress posesAddress = 0u;
+    std::vector<std::uint32_t> requirements;
+    std::vector<std::uint32_t> requirementInstance;
+    // The materials of its draws' cloud rows; the mask sizes of its mask
+    // receivers.
+    std::vector<std::uint32_t> cloudMaterials;
+    std::vector<std::array<std::uint32_t, 2>> maskSizes;
+    // This frame's entries: views, projections and constants (by
+    // requirement), masks (by requirement, then mask size), clouds (by
+    // material).
+    std::vector<std::uint32_t> frameViews, frameProjections, frameConstants, frameMasks, frameClouds;
     std::array<FrameSlot, vk::FramesInFlight> slots;
     // What it was built for, and when; whether built.
     std::uint64_t masterVersion = ~std::uint64_t(0), generation = ~std::uint64_t(0), startKey = 0u;

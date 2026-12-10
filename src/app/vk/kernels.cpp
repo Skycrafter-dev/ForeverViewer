@@ -69,16 +69,20 @@ Kernels::~Kernels() {
 }
 
 VkPipeline Kernels::Get(const char *name, const char *body) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    const auto found = pipelines_.find(name);
-    if (found != pipelines_.end()) return found->second;
     if (!device_.Capabilities().byteStorage) {
         throw std::runtime_error("Texture kernels need 8-bit storage buffer access");
     }
+    return GetSource(name, std::string(Header) + body);
+}
+
+VkPipeline Kernels::GetSource(const char *name, const std::string &source) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = pipelines_.find(name);
+    if (found != pipelines_.end()) return found->second;
     const auto start = std::chrono::steady_clock::now();
     std::vector<std::uint32_t> spirv;
     std::string error;
-    if (!CompileComputeGlsl(std::string(Header) + body, &spirv, &error)) {
+    if (!CompileComputeGlsl(source, &spirv, &error)) {
         throw std::runtime_error(std::string("Kernel ") + name + " does not compile: " + error);
     }
     VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};

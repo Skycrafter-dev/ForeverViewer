@@ -448,6 +448,7 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
         multisampleTarget.depth = &gpu_->ImageOf(multisample.depth);
         gpu_->SetTarget(multisampleTarget);
     }
+    ReserveGameValues();
     ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(waterCaptureWidth), static_cast<float>(waterCaptureHeight));
     // The capture's batched world draws are culled on the GPU too.
     if (context.worldGpuCulling && gpu_->CurrentPass() == nullptr) gpu_->CullNextPass();

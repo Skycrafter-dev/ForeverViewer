@@ -354,6 +354,7 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
         ds.Viewport(0.0f, 0.0f, static_cast<float>(ShadowSize), static_cast<float>(ShadowSize));
     }
     gpu_->SetTarget(TextureTarget(*gpu_, targets_.sceneColorTexture, targets_.sceneDepthTexture));
+    ReserveGameValues();
     // The scene pass culls its batched world draws on the GPU (recorded
     // before the pass begins, so only when it has not begun yet).
     if (frame.worldGpuCulling && gpu_->CurrentPass() == nullptr) gpu_->CullNextPass();

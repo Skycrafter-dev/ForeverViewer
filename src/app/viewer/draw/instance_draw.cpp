@@ -65,6 +65,7 @@
 #include "app/viewer/authored_prelight.h"
 #include "app/viewer/authored_tselfi.h"
 #include "app/viewer/authored_world_pass.h"
+#include "app/viewer/draw/game_values_gpu.h"
 #include "app/viewer/authored_std_gpu_pass.h"
 #include "app/viewer/native_world_fixed_state.h"
 #include "app/viewer/authored_fixed_pass.h"
@@ -2918,6 +2919,29 @@ std::array<float, 12> Renderer::GameVisualModelView(const sandbox::PhysicsSandbo
     return modelView;
 }
 
+bool Renderer::GameVisualChain(const sandbox::PhysicsSandboxRenderInstance &instance, std::size_t instanceIndex,
+                               const glm::mat4 &model, int coordinates,
+                               std::vector<std::array<float, 12>> &chain) const {
+    chain.clear();
+    if (coordinates == 1 && instanceIndex < visualChains_.size() && visualChains_.size() == scene_->instances.size() &&
+            &scene_->instances[instanceIndex] == &instance && !visualChains_[instanceIndex].empty()) {
+        chain = visualChains_[instanceIndex];
+        return true;
+    }
+    if (coordinates == 2) return true;
+    if (coordinates == 3) {
+        if (instanceIndex >= worldPacked_.positionFrames.size() || !worldPacked_.positionFrames[instanceIndex]) return false;
+        chain.push_back(*worldPacked_.positionFrames[instanceIndex]);
+        return true;
+    }
+    if (coordinates != 1 || instance.dynamicCloud || instance.dynamicVehicle) return false;
+    if (instance.staticVisionCorpus && instance.highMipVisualPose &&
+            instance.renderLayer == sandbox::PhysicsSandboxRenderLayer::World)
+        return false;
+    chain.push_back(NativeVisualWorldPose(model));
+    return true;
+}
+
 bool Renderer::ReplayGameSlots(const GameSlotEntry &entry, const sandbox::PhysicsSandboxRenderInstance &instance,
                                const FrameContext &frame, std::size_t instanceIndex, const glm::mat4 &model,
                                bool capture, bool verify) {
@@ -2980,10 +3004,39 @@ bool Renderer::ReplayGameSlots(const GameSlotEntry &entry, const sandbox::Physic
     return made;
 }
 
+namespace {
+
+// FOREVERVIEWER_TRACE_GAME_VALUES: the kept draws' values by definition,
+// made on the GPU and on the CPU (reported every 100 frames).
+struct GameValueCounts {
+    std::array<std::atomic<std::uint32_t>, 512> gpu{}, cpu{};
+};
+GameValueCounts &ValueCounts() {
+    static GameValueCounts counts;
+    return counts;
+}
+
+}  // namespace
+
+void Renderer::ReportGameValueCounts() {
+    static const bool trace = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_VALUES") != nullptr;
+    static std::uint32_t frames = 0u;
+    if (!trace || ++frames % 100u != 0u) return;
+    auto &counts = ValueCounts();
+    std::fprintf(stderr, "game-values per frame (definition gpu cpu):");
+    for (std::size_t definition = 0; definition < counts.gpu.size(); ++definition) {
+        const std::uint32_t gpu = counts.gpu[definition].exchange(0u), cpu = counts.cpu[definition].exchange(0u);
+        if (gpu + cpu != 0u) std::fprintf(stderr, " %zu:%u/%u", definition, gpu / 100u, cpu / 100u);
+    }
+    std::fprintf(stderr, "\n");
+}
+
 bool Renderer::ComputeKeptValues(const GameSlotEntry &entry, const sandbox::PhysicsSandboxRenderInstance &instance,
                                  const FrameContext &frame, std::size_t instanceIndex, const glm::mat4 &model,
-                                 bool capture, FunctionRef<std::uint32_t *(std::size_t)> wordsFor) {
+                                 bool capture, FunctionRef<std::uint32_t *(std::size_t)> wordsFor,
+                                 const GameValuesEmit *emit) {
     static const bool trace = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_KEPT") != nullptr;
+    static const bool traceValues = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_VALUES") != nullptr;
     // (Layers whose values changed since: made again.)
     for (const auto &timed : entry.timed) {
         if (!timed.pass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, nullptr) ||
@@ -2996,6 +3049,112 @@ bool Renderer::ComputeKeptValues(const GameSlotEntry &entry, const sandbox::Phys
             }
             return false;
         }
+    }
+    // The camera's values the GPU makes (GameValuesEmit): their tasks first;
+    // the others made here (none left: done).
+    thread_local std::vector<std::uint32_t *> addWords;
+    thread_local std::vector<std::uint8_t> onGpu;
+    const bool emitting = emit != nullptr && emit->gpu != nullptr && emit->poses != 0u;
+    if (emitting) {
+        std::size_t total = 0u;
+        for (const auto &add : entry.adds) total += add.dynamics.size();
+        addWords.assign(entry.adds.size(), nullptr);
+        onGpu.assign(total, 0u);
+        std::uint32_t view = ~0u, projection = ~0u, constant = ~0u;
+        std::size_t requirement = emit->count;
+        for (std::size_t at = 0u; at < emit->count; ++at)
+            if (emit->requirements[at] == entry.projectionRequirements) {
+                view = emit->views[at];
+                projection = emit->projections[at];
+                constant = emit->constants[at];
+                requirement = at;
+            }
+        thread_local std::vector<GameValuesGpu::Task> pending;
+        thread_local std::vector<std::uint32_t> pendingFlat;
+        pending.clear();
+        pendingFlat.clear();
+        std::size_t flat = 0u, left = 0u;
+        for (std::size_t index = 0; index < entry.adds.size(); ++index) {
+            const GameSlotAdd &add = entry.adds[index];
+            std::uint32_t *const words = addWords[index] = wordsFor(index);
+            for (const auto &dynamic : add.dynamics) {
+                std::uint32_t *const at = words + dynamic.unit * 4u;
+                GameValuesGpu::Task task;
+                task.destination = emit->arenaAddress + static_cast<VkDeviceAddress>(
+                        reinterpret_cast<const std::byte *>(at) - emit->arenaData);
+                task.poses = emit->poses;
+                task.chain = emit->chain;
+                task.view = view;
+                task.matrix = projection;
+                bool done = false, queued = false;
+                if (view != ~0u && dynamic.bank == AuthoredConstantBank::Float && dynamic.layer) {
+                    // The clouds' rows (from the draw's generated rows).
+                    if (dynamic.definition == 152u && dynamic.count == 2u && add.fixed == nullptr && emit->cloud != ~0u &&
+                            add.layers != nullptr && add.layers->ProjectsClouds(dynamic.usage)) {
+                        task.kind = GameValuesGpu::Cloud;
+                        task.matrix = emit->cloud;
+                        queued = true;
+                    }
+                } else if (view != ~0u && dynamic.bank == AuthoredConstantBank::Float) {
+                    const bool shadowMatrix = (dynamic.definition == 118u || dynamic.definition == 119u) &&
+                            dynamic.count == 4u && dynamic.usage < 4u;
+                    if (dynamic.definition == 0u && dynamic.count == 4u && projection != ~0u && add.fixed == nullptr) {
+                        task.kind = GameValuesGpu::Project;
+                        queued = true;
+                    } else if (dynamic.definition == 35u && dynamic.count == 1u) {
+                        task.kind = GameValuesGpu::Eye;
+                        queued = true;
+                    } else if (dynamic.definition == 137u && dynamic.count == 1u) {
+                        task.kind = GameValuesGpu::Fog;
+                        queued = true;
+                    } else if (dynamic.definition == 7u && dynamic.count == 1u) {
+                        task.kind = GameValuesGpu::Row;
+                        queued = true;
+                    } else if (dynamic.definition == 140u && dynamic.count == 1u && constant != ~0u) {
+                        task.kind = GameValuesGpu::Copy;
+                        task.chain = 1u;
+                        task.matrix = constant;
+                        queued = true;
+                    } else if (shadowMatrix && add.complete == 1u && dynamic.usage == 0u) {
+                        // (The mask receiver's mask: its projection and size.)
+                        std::uint32_t mask = ~0u;
+                        for (std::size_t size = 0u; size < emit->maskCount && requirement < emit->count; ++size)
+                            if (emit->maskSizes[size] == add.maskSize) mask = emit->masks[requirement * emit->maskCount + size];
+                        if (mask != ~0u) {
+                            task.kind = GameValuesGpu::Mask;
+                            task.matrix = mask;
+                            queued = true;
+                        }
+                    } else if (shadowMatrix) {
+                        // (No shadow map in the kept draws' inputs: identity rows.)
+                        const float rows[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+                        std::memcpy(at, rows, sizeof rows);
+                        done = true;
+                    }
+                }
+                if (queued) {
+                    pending.push_back(task);
+                    pendingFlat.push_back(static_cast<std::uint32_t>(flat));
+                    done = true;
+                }
+                onGpu[flat++] = done ? 1u : 0u;
+                if (traceValues && dynamic.definition < 512u) ValueCounts().gpu[dynamic.definition] += done ? 1u : 0u;
+                if (traceValues && !done && (dynamic.definition == 118u || dynamic.definition == 140u)) {
+                    static std::atomic<int> shown{0};
+                    if (shown++ < 6)
+                        std::fprintf(stderr, "game-values cpu: definition %u count %u usage %u layer %d complete %u "
+                                     "mask %ux%u view %u constant %u\n", dynamic.definition, dynamic.count, dynamic.usage,
+                                     dynamic.layer ? 1 : 0, add.complete, add.maskSize[0], add.maskSize[1], view, constant);
+                }
+                left += done ? 0u : 1u;
+            }
+        }
+        // (All of them, else none: then made here.)
+        if (!emit->gpu->AddTasks(pending.data(), static_cast<std::uint32_t>(pending.size()))) {
+            for (const std::uint32_t at : pendingFlat) onGpu[at] = 0u;
+            left += pending.size();
+        }
+        if (left == 0u) return true;
     }
     const auto &material = scene_->materials[instance.materialIndex];
     const auto &sourceMesh = scene_->meshes[instance.meshIndex];
@@ -3049,9 +3208,10 @@ bool Renderer::ComputeKeptValues(const GameSlotEntry &entry, const sandbox::Phys
     const auto plainKeeper = inputs.keeperFlags;
     const auto plainTarget = inputs.renderTargetSize;
     const auto &cloudUv = materials_.cloudUvCaches[instance.materialIndex].Value();
+    std::size_t flat = 0u;
     for (std::size_t index = 0; index < entry.adds.size(); ++index) {
         const GameSlotAdd &add = entry.adds[index];
-        std::uint32_t *words = wordsFor(index);
+        std::uint32_t *words = emitting ? addWords[index] : wordsFor(index);
         if (add.complete == 1u) {
             inputs.shadows[0] = NativeWorldShaderInputs::Shadow{0x8000u, {}};
             inputs.keeperFlags = plainKeeper | 0x400000u;
@@ -3060,6 +3220,8 @@ bool Renderer::ComputeKeptValues(const GameSlotEntry &entry, const sandbox::Phys
         if (add.layers) AuthoredWorldPass::NewDrawValues();
         bool made = true;
         for (const auto &dynamic : add.dynamics) {
+            if (emitting && onGpu[flat++] != 0u) continue;
+            if (traceValues && dynamic.definition < 512u) ++ValueCounts().cpu[dynamic.definition];
             NativeAuthoredValueRequest request;
             request.bank = dynamic.bank;
             request.usage = dynamic.usage;

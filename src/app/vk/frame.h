@@ -441,6 +441,10 @@ public:
     // Counts the frame's commands submitted before it ends (Context::Flush):
     // commands recorded before a change run then, before any recorded since.
     std::uint64_t PartsSubmitted() const { return partsSubmitted_; }
+    // Its submissions so far (parts, kicks).
+    std::uint32_t Submissions() const { return submissions_; }
+    // Whether the calling thread records into a slot of this frame.
+    bool OnSlotLane() const { return RecordingSlot() != nullptr; }
     // The primary command buffer, for work outside passes (the calling
     // thread's slot's while it records into one, see EnterSlot).
     VkCommandBuffer Commands();

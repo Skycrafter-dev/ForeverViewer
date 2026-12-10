@@ -1,4 +1,5 @@
 #include "app/viewer/renderer.h"
+#include "app/viewer/draw/game_values_gpu.h"
 
 #include "app/viewer/cloud_composition.h"
 #include "app/viewer/draw/material_helpers.h"
@@ -873,6 +874,9 @@ void Renderer::Draw(
     const RenderDiagnostics &diagnostics = RenderDiagnostics::Get();
     if (!host_.external) gpu_->BeginFrame();
     const OwnFrame ownFrame{host_.external ? nullptr : this};
+    // The game windows' values the GPU makes (see ReserveGameValues).
+    if (!gameValues_ && gpu_->GetDevice().Capabilities().bufferDeviceAddress)
+        gameValues_ = std::make_unique<GameValuesGpu>(*gpu_);
     const bool fullQuality = FullQuality();
     if (pendingLightMapBake_) {
         lightMap_.bakeJob = std::make_unique<LightMapBakeJob>(std::move(*pendingLightMapBake_));
@@ -1250,7 +1254,9 @@ void Renderer::Draw(
     if (profile != nullptr) profile->Mark("scenefx");
     DrawFinalComposite(ds, frame, sceneFx);
     FinishTimedUpdates();
+    if (gameValues_) gameValues_->Finish();
     ReportDrawListSites();
+    ReportGameValueCounts();
     if (profile != nullptr) profile->Mark("composite+hud");
     if (profile != nullptr) profile->EndFrame();
 }
@@ -1795,8 +1801,13 @@ void Renderer::PumpLightMapBake() {
     }
 }
 
+void Renderer::ReserveGameValues() {
+    if (gameValues_ && gpu_->CurrentPass() == nullptr) (void)gameValues_->Reserve();
+}
+
 void Renderer::DestroyGpuResources() {
     timedUpdates_.reset();
+    gameValues_.reset();
     pendingLightMapBake_.reset();
     lightMap_.bakeJob.reset();
     geometry_.deferredClassicDynamicVertices.clear();
