@@ -124,6 +124,7 @@ void Renderer::PrepareMainViewCulling(MainViewCulling &culling, const FrameConte
     // Each instance's result, once tested (0 untested, 1 kept, 2 rejected);
     // workers test the main opaque list (drawVisibleAfter).
     culling.worldRejection = std::vector<std::atomic<std::uint8_t>>(scene_->instances.size());
+    culling.opaqueVisible = std::vector<std::atomic<std::uint8_t>>(scene_->instances.size());
 }
 
 // A valid high-MIP branch rejected by the camera (RenderTree's test of

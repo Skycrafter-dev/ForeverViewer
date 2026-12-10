@@ -42,6 +42,9 @@ struct MainViewCulling {
     std::vector<std::atomic<std::uint8_t>> branchKnown;
     // Each instance's result, once tested (0 untested, 1 kept, 2 rejected).
     std::vector<std::atomic<std::uint8_t>> worldRejection;
+    // The main opaque test's result per instance, once made (0 untested,
+    // 1 visible, 2 not): the pre-pass windows and the main window share it.
+    std::vector<std::atomic<std::uint8_t>> opaqueVisible;
 };
 
 }  // namespace foreverviewer

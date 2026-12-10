@@ -1986,6 +1986,7 @@ private:
                          std::size_t instanceIndex, const glm::mat4 &model, int coordinates,
                          std::vector<std::array<float, 12>> &chain) const;
     std::uint64_t GamePassKey(vk::DrawState &ds, const FrameContext &frame, bool prepass, std::size_t instanceIndex) const;
+    std::array<std::array<float, 4>, 4> OwnShadowRows(const std::array<float, 12> &cloudWorld) const;
     int ReplayKeptGame(GameStaticValues &kept, std::uint64_t passKey,
                        const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
                        const FrameContext &frame, std::size_t instanceIndex, const glm::mat4 &model, bool capture);

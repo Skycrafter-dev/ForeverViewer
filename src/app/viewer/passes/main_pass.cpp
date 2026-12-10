@@ -98,8 +98,19 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
     const auto mainOpaqueVisible = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
         // CellCullAndRenderObjects and RenderTree reject geometry before
         // RenderVisual selects +406, +415 or +424. Opaque is not exempt.
-        return !MainWorldGeometryRejected(mainCulling, frame, instance) &&
-                !OutsideSceneFrustum(frame, &instance, mainCulling.disableScene, !mainCulling.disableFence);
+        const auto test = [&] {
+            return !MainWorldGeometryRejected(mainCulling, frame, instance) &&
+                    !OutsideSceneFrustum(frame, &instance, mainCulling.disableScene, !mainCulling.disableFence);
+        };
+        const auto index = static_cast<std::size_t>(&instance - scene_->instances.data());
+        if (index >= mainCulling.opaqueVisible.size()) return test();
+        std::atomic<std::uint8_t> &known = mainCulling.opaqueVisible[index];
+        std::uint8_t value = known.load(std::memory_order_relaxed);
+        if (value == 0u) {
+            value = test() ? 1u : 2u;
+            known.store(value, std::memory_order_relaxed);
+        }
+        return value == 1u;
     };
     const auto mainOpaqueVisibleButBox = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
         // Fences' boxes are deformed with the eye: their test stays here.

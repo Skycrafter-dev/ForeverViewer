@@ -85,6 +85,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <string_view>
 
@@ -2731,6 +2732,16 @@ void Renderer::KeepGameDraws(GameStaticValues &keptValues, std::uint64_t passKey
         if (verifyKept && !entry.never) ReplayGameSlots(entry, instance, frame, instanceIndex, model, capture, true);
         if (same != entries.end()) {
             entry.changes = same->changes + (same->generation == generation ? 1u : 0u);
+            static const bool trace = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_KEPT") != nullptr;
+            if (trace && entry.changes == 5u) {
+                static std::atomic<int> shown{0};
+                if (shown++ < 12)
+                    std::fprintf(stderr, "game-kept never instance %zu material %u shader %s packed %d whole %d->%d "
+                                 "capture %d prepass %d vdep %d\n", instanceIndex, instance.materialIndex,
+                                 instanceMaterial.shaderPath.c_str(), entry.packedGroup, same->packedWhole ? 1 : 0,
+                                 entry.packedWhole ? 1 : 0, capture ? 1 : 0, deferred_.prepassActive ? 1 : 0,
+                                 frame.pass.vdepCapture ? 1 : 0);
+            }
             if (entry.changes > 4u) {
                 entry.never = true;
                 entry.adds.clear();
@@ -2813,6 +2824,24 @@ int Renderer::ReplayKeptGame(GameStaticValues &kept, std::uint64_t passKey,
             for (const auto &entry : kept.slots->entries) {
                 if (entry.passKey != passKey) continue;
                 found = entry.never;
+                if (traceKept && entry.never) {
+                    static std::mutex mutex;
+                    static std::map<std::string, std::uint64_t> byShader;
+                    static std::uint64_t hits = 0u;
+                    std::lock_guard<std::mutex> hold(mutex);
+                    ++byShader[scene_->materials[instance.materialIndex].shaderPath + (capture ? " capture" : "") +
+                               (frame.pass.vdepCapture ? " vdep" : "") + (deferred_.prepassActive ? " prepass" : "") +
+                               (frame.pass.mainSceneColor ? " main" : "") + (entry.adds.empty() ? " empty" : "")];
+                    if (++hits % 50000u == 0u) {
+                        std::vector<std::pair<std::uint64_t, std::string>> top;
+                        for (const auto &[name, count] : byShader) top.emplace_back(count, name);
+                        std::sort(top.rbegin(), top.rend());
+                        for (std::size_t at = 0; at < std::min<std::size_t>(top.size(), 8u); ++at)
+                            std::fprintf(stderr, "game-kept never-hit %llu %s\n",
+                                         static_cast<unsigned long long>(top[at].first), top[at].second.c_str());
+                        byShader.clear();
+                    }
+                }
                 if (!entry.never && entry.generation == generation) {
                     const std::uint64_t start = traceReplay ? DrawSplitNow() : 0u;
                     replayed = ReplayGameSlots(entry, instance, frame, instanceIndex, model, capture);
@@ -2919,6 +2948,21 @@ std::array<float, 12> Renderer::GameVisualModelView(const sandbox::PhysicsSandbo
     return modelView;
 }
 
+// GbxVisualPw01Shadow0 of an own-map receiver: visual to the base
+// cascade's [0, 1] map coordinates (rows as the camera's).
+std::array<std::array<float, 4>, 4> Renderer::OwnShadowRows(const std::array<float, 12> &cloudWorld) const {
+    glm::mat4 visualToWorld(1.0f);
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) visualToWorld[column][row] = cloudWorld[row * 3 + column];
+        visualToWorld[3][row] = cloudWorld[9 + row];
+    }
+    const glm::mat4 projection = shadow_.baseTextureProjection * visualToWorld;
+    std::array<std::array<float, 4>, 4> rows;
+    for (std::size_t row = 0; row < 4; ++row)
+        for (std::size_t column = 0; column < 4; ++column) rows[row][column] = projection[column][row];
+    return rows;
+}
+
 bool Renderer::GameVisualChain(const sandbox::PhysicsSandboxRenderInstance &instance, std::size_t instanceIndex,
                                const glm::mat4 &model, int coordinates,
                                std::vector<std::array<float, 12>> &chain) const {
@@ -2952,7 +2996,14 @@ bool Renderer::ReplayGameSlots(const GameSlotEntry &entry, const sandbox::Physic
         const auto group = static_cast<std::size_t>(entry.packedGroup);
         if (group >= packedDraws_.whole.size()) return false;
         const bool whole = packedDraws_.whole[group] == packedDraws_.list && packedDraws_.leader[group] == instanceIndex;
-        if (whole != entry.packedWhole) return false;
+        if (whole != entry.packedWhole) {
+            static const bool trace = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_KEPT") != nullptr;
+            static std::atomic<std::uint64_t> mismatches{0};
+            if (trace && ++mismatches % 20000u == 0u)
+                std::fprintf(stderr, "game-kept packed choice differs %llu (kept whole %d)\n",
+                             static_cast<unsigned long long>(mismatches.load()), entry.packedWhole ? 1 : 0);
+            return false;
+        }
         claimGroup = whole;
     }
     vk::DrawState &target = AuthoredTarget(*gpu_);
@@ -3115,6 +3166,11 @@ bool Renderer::ComputeKeptValues(const GameSlotEntry &entry, const sandbox::Phys
                         task.chain = 1u;
                         task.matrix = constant;
                         queued = true;
+                    } else if (shadowMatrix && add.complete == 2u && dynamic.usage == 0u) {
+                        // (An own-map receiver's: its map's, made here.)
+                        const auto rows = OwnShadowRows(entry.cloudWorld);
+                        std::memcpy(at, rows.data(), sizeof rows);
+                        done = true;
                     } else if (shadowMatrix && add.complete == 1u && dynamic.usage == 0u) {
                         // (The mask receiver's mask: its projection and size.)
                         std::uint32_t mask = ~0u;
@@ -3216,6 +3272,8 @@ bool Renderer::ComputeKeptValues(const GameSlotEntry &entry, const sandbox::Phys
             inputs.shadows[0] = NativeWorldShaderInputs::Shadow{0x8000u, {}};
             inputs.keeperFlags = plainKeeper | 0x400000u;
             inputs.renderTargetSize = add.maskSize;
+        } else if (add.complete == 2u) {
+            inputs.shadows[0] = NativeWorldShaderInputs::Shadow{0u, {}};
         }
         if (add.layers) AuthoredWorldPass::NewDrawValues();
         bool made = true;
@@ -3250,6 +3308,14 @@ bool Renderer::ComputeKeptValues(const GameSlotEntry &entry, const sandbox::Phys
                 }
                 continue;
             }
+            // (An own-map receiver's shadow matrix: its map's, as DrawGameWorld
+            // makes it.)
+            if (add.complete == 2u && dynamic.definition == 118u && dynamic.usage == 0u && dynamic.count == 4u &&
+                    !dynamic.layer) {
+                const auto rows = OwnShadowRows(entry.cloudWorld);
+                std::memcpy(destination, rows.data(), sizeof rows);
+                continue;
+            }
             // (The clouds' shadow layer: from the material's cloud UVs, as
             // DrawGameWorld makes it.)
             if (dynamic.definition == 152u && dynamic.count == 2u && cloudUv && add.layers->ProjectsClouds(dynamic.usage)) {
@@ -3268,7 +3334,7 @@ bool Renderer::ComputeKeptValues(const GameSlotEntry &entry, const sandbox::Phys
                 break;
             }
         }
-        if (add.complete == 1u) {
+        if (add.complete != 0u) {
             inputs.shadows[0] = plainShadow;
             inputs.keeperFlags = plainKeeper;
             inputs.renderTargetSize = plainTarget;
@@ -3347,6 +3413,8 @@ bool Renderer::GameDynamicWords(const GameSlotEntry &entry, const sandbox::Physi
             inputs.shadows[0] = NativeWorldShaderInputs::Shadow{0x8000u, {}};
             inputs.keeperFlags = plainKeeper | 0x400000u;
             inputs.renderTargetSize = add.maskSize;
+        } else if (add.complete == 2u) {
+            inputs.shadows[0] = NativeWorldShaderInputs::Shadow{0u, {}};
         }
         if (add.layers) AuthoredWorldPass::NewDrawValues();
         bool made = true;
@@ -3359,6 +3427,14 @@ bool Renderer::GameDynamicWords(const GameSlotEntry &entry, const sandbox::Physi
             request.name = registry[dynamic.definition].name;
             auto *destination = reinterpret_cast<NativeAuthoredWords *>(out.data() + base + dynamic.unit);
             words = std::max<std::size_t>(words, dynamic.unit + 4u * dynamic.count);
+            // (An own-map receiver's shadow matrix: its map's, as DrawGameWorld
+            // makes it.)
+            if (add.complete == 2u && dynamic.definition == 118u && dynamic.usage == 0u && dynamic.count == 4u &&
+                    !dynamic.layer) {
+                const auto rows = OwnShadowRows(entry.cloudWorld);
+                std::memcpy(destination, rows.data(), sizeof rows);
+                continue;
+            }
             // (The clouds' shadow layer: from the material's cloud UVs, as
             // DrawGameWorld makes it.)
             if (dynamic.definition == 152u && dynamic.count == 2u && cloudUv && add.layers->ProjectsClouds(dynamic.usage)) {
@@ -3372,7 +3448,7 @@ bool Renderer::GameDynamicWords(const GameSlotEntry &entry, const sandbox::Physi
                 break;
             }
         }
-        if (add.complete == 1u) {
+        if (add.complete != 0u) {
             inputs.shadows[0] = plainShadow;
             inputs.keeperFlags = plainKeeper;
             inputs.renderTargetSize = plainTarget;
@@ -3889,15 +3965,15 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
         // vertices, tweened toward the next (POSITION1) by constant 136.
         const auto [frameVertex, frameWeight] = MeshDrawFrame(mesh, instance.materialIndex, true,
                                                               frame.times.subVisualTimeSeconds);
-        // (Kept draws: none of a headlight's receiver, an own-map receiver or
-        // an animated mesh; a mask receiver's inputs add the mask.)
+        // (Kept draws: none of a headlight's receiver or an animated mesh; a
+        // mask receiver's inputs add the mask, an own-map receiver's its map.)
         if (GameSlotRecorder *recorder = GameSlotRecording()) {
-            if (projector != nullptr || ownReceiver || frameVertex != 0 || frameWeight != 0.0f || !genericBindings) {
+            if (projector != nullptr || frameVertex != 0 || frameWeight != 0.0f || !genericBindings) {
                 recorder->uncacheable = true;
-                recorder->reasons |= (projector != nullptr ? 1u : 0u) | (ownReceiver ? 2u : 0u) |
+                recorder->reasons |= (projector != nullptr ? 1u : 0u) |
                         (frameVertex != 0 || frameWeight != 0.0f ? 4u : 0u);
             }
-            recorder->complete = receiverVariant ? 1u : 0u;
+            recorder->complete = receiverVariant ? 1u : ownReceiver ? 2u : 0u;
             if (receiverVariant) {
                 const auto &mask = gpu_->ImageOf(deferred_.shadowTextures[0]);
                 recorder->maskSize = {mask.Width(), mask.Height()};
@@ -3952,18 +4028,7 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
                 ? &gameStaticValues_[instanceIndex] : nullptr;
         // GbxVisualPw01Shadow0 of an own-map receiver: visual to the base
         // cascade's [0, 1] map coordinates (rows as the camera's).
-        const auto ownShadowRows = [&] {
-            glm::mat4 visualToWorld(1.0f);
-            for (int row = 0; row < 3; ++row) {
-                for (int column = 0; column < 3; ++column) visualToWorld[column][row] = cloudWorld[row * 3 + column];
-                visualToWorld[3][row] = cloudWorld[9 + row];
-            }
-            const glm::mat4 projection = shadow_.baseTextureProjection * visualToWorld;
-            std::array<std::array<float, 4>, 4> rows;
-            for (std::size_t row = 0; row < 4; ++row)
-                for (std::size_t column = 0; column < 4; ++column) rows[row][column] = projection[column][row];
-            return rows;
-        };
+        const auto ownShadowRows = [&] { return OwnShadowRows(cloudWorld); };
         // The car's own constants: GbxVPositionTo01LightFromMap (0xbf), the
         // LightFromMap scales (0xc3, 0xc4), the hemisphere's basis and atlas
         // rect (0xa8, 0xa9) and the dirt (0xc5, 0xc6).
