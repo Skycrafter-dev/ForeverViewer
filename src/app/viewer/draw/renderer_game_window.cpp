@@ -415,7 +415,7 @@ bool Renderer::BuildGameWindow(ResidentWindowRun &win, GameWindow &window, const
         region += std::max<VkDeviceSize>(run.slotBytes, 16u);
         bytes += run.draws * sizeof(VkDrawIndexedIndirectCommand) + 16u;
     }
-    bytes += region + alignment;
+    bytes += region + alignment + window.runs.size() * sizeof(std::uint32_t) + 16u;
     window.regionBytes = std::max<VkDeviceSize>(region, 16u);
     for (auto &slot : window.slots) {
         // (New arenas: the GPU may still read the old ones, retired.)
@@ -431,6 +431,12 @@ bool Renderer::BuildGameWindow(ResidentWindowRun &win, GameWindow &window, const
         const vk::RingSpan slots = slot.arena->Allocate(window.regionBytes, alignment);
         if (slot.arena->Full() || slots.data == nullptr) return false;
         slot.regionOffset = slots.offset;
+        const vk::RingSpan counts = slot.arena->Allocate(window.runs.size() * sizeof(std::uint32_t), 16u);
+        if (slot.arena->Full() || counts.data == nullptr) return false;
+        slot.countsOffset = counts.offset;
+        RetireGameWindowCommands(slot.kept, slot.keptEpoch);
+        slot.kept = VK_NULL_HANDLE;
+        slot.keptKey = 0u;
         for (std::size_t index = 0u; index < window.runs.size(); ++index) {
             const GameWindow::Run &run = window.runs[index];
             const vk::RingSpan commands = slot.arena->Allocate(run.draws * sizeof(VkDrawIndexedIndirectCommand), 16u);
@@ -557,6 +563,9 @@ bool Renderer::RecordGameWindowLog(ResidentWindowRun &win, GameWindow &window, s
     }
     slot.arena->Flush();
     slot.recorded = true;
+    RetireGameWindowCommands(slot.kept, slot.keptEpoch);
+    slot.kept = VK_NULL_HANDLE;
+    slot.keptKey = 0u;
     slot.linked = gpu_->Vulkan().GetPipelines().Generation();
     return true;
 }
@@ -980,7 +989,6 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
             const auto &instance = *win.master[index];
             const auto instanceIndex = static_cast<std::size_t>(&instance - scene_->instances.data());
             const GameWindow::Variant &held = window.instances[index].variants[window.variant[at]];
-            const glm::mat4 model = frame.poses.Model(instance);
             // (Its values all made from the slot's kept tasks.)
             if (staticValues && held.gpuValues && !(held.timed && window.timedChanged) &&
                     window.frameReady[held.requirement] != 0u &&
@@ -988,6 +996,7 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
                 made[at] = 1u;
                 continue;
             }
+            const glm::mat4 model = frame.poses.Model(instance);
             GameValuesEmit emit = emitBase;
             bool emitting = gpuValues && held.posesOffset != ~0u;
             if (emitting && held.fromModel) {
@@ -1032,6 +1041,7 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
             commands[window.counts[which.run]++] = run.commands[which.index];
         }
     }
+    std::memcpy(data + slot.countsOffset, window.counts.data(), window.counts.size() * sizeof(std::uint32_t));
     slot.arena->Flush();
     // The others, in the master's order.
     lists_.drawFrameLists.visibleInstances.clear();
@@ -1046,18 +1056,55 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
     win.main.RecordInto(nullptr);
     vk::Pass &pass = gpu_->EnsurePass();
     const std::size_t logDraws = slot.log.draws.size();
-    constexpr std::size_t SliceDraws = 512u;
-    const std::size_t slices = std::max<std::size_t>(1u, std::min<std::size_t>(
-            (logDraws + SliceDraws - 1u) / SliceDraws, Renderer::RecordingThreads()));
-    const std::vector<vk::Recorder *> segments = pass.Segments(static_cast<std::uint32_t>(slices));
-    const std::size_t perSlice = (logDraws + slices - 1u) / slices;
-    frame.scheduler.Chunks(slices, 1u, [&](std::size_t, std::size_t first, std::size_t last) {
-        for (std::size_t at = first; at < last; ++at) {
-            const std::size_t begin = std::min(logDraws, at * perSlice), end = std::min(logDraws, (at + 1u) * perSlice);
-            if (begin < end) segments[at]->Replay(slot.log, begin, end, window.counts.data() + begin);
-            segments[at]->Finish();
+    // Its log's commands kept for this pass (formats, texture table): their
+    // draws read the runs' counts, so they are recorded once.
+    std::uint64_t keptKey = 0xcbf29ce484222325ull;
+    {
+        vk::PipelineDesc formats{};
+        pass.Describe(&formats);
+        for (const std::uint64_t word : {static_cast<std::uint64_t>(vk::PipelineDescHash{}(formats)),
+                 reinterpret_cast<std::uint64_t>(gpu_->Vulkan().Textures().Set()),
+                 reinterpret_cast<std::uint64_t>(slot.arena.get()), static_cast<std::uint64_t>(logDraws)})
+            keptKey = (keptKey ^ word) * 0x100000001b3ull;
+        keptKey |= 1u;
+    }
+    if (slot.kept == VK_NULL_HANDLE || slot.keptKey != keptKey) {
+        RetireGameWindowCommands(slot.kept, slot.keptEpoch);
+        slot.kept = VK_NULL_HANDLE;
+        vk::Device &device = gpu_->GetDevice();
+        if (gameWindowPool_ == VK_NULL_HANDLE) {
+            VkCommandPoolCreateInfo info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+            info.queueFamilyIndex = device.QueueFamily();
+            vk::Check(vkCreateCommandPool(device.Handle(), &info, nullptr, &gameWindowPool_), "Create game window pool");
         }
-    });
+        VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocate.commandPool = gameWindowPool_;
+        allocate.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+        allocate.commandBufferCount = 1u;
+        vk::Check(vkAllocateCommandBuffers(device.Handle(), &allocate, &slot.kept), "Allocate game window commands");
+        VkCommandBufferInheritanceRenderingInfoKHR rendering{};
+        pass.Inheritance(&rendering);
+        VkCommandBufferInheritanceInfo inheritance{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+        inheritance.pNext = &rendering;
+        inheritance.occlusionQueryEnable = device.Capabilities().inheritedQueries;
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+        begin.pInheritanceInfo = &inheritance;
+        vk::Check(vkBeginCommandBuffer(slot.kept, &begin), "Begin game window commands");
+        vk::Recorder recorder;
+        recorder.BeginPersistent(gpu_->Vulkan(), slot.kept);
+        std::vector<std::uint32_t> most(logDraws);
+        std::vector<VkDeviceSize> countOffsets(logDraws);
+        for (std::size_t run = 0u; run < logDraws; ++run) {
+            most[run] = std::max<std::uint32_t>(window.runs[run].draws, 1u);
+            countOffsets[run] = slot.countsOffset + run * sizeof(std::uint32_t);
+        }
+        recorder.Replay(slot.log, 0u, logDraws, most.data(), slot.arena->Handle(), countOffsets.data());
+        vk::Check(vkEndCommandBuffer(slot.kept), "End game window commands");
+        slot.keptKey = keptKey;
+        slot.keptEpoch = gameWindowPoolEpoch_;
+    }
+    pass.Execute(slot.kept);
     if (TraceGameWindows()) {
         static std::atomic<std::uint64_t> frames{0};
         if (++frames % 100u == 0u) {
@@ -1163,6 +1210,14 @@ void Renderer::StartTimedUpdates() {
 
 void Renderer::FinishTimedUpdates() {
     if (timedUpdates_) timedUpdates_->Wait();
+}
+
+void Renderer::RetireGameWindowCommands(VkCommandBuffer commands, std::uint64_t epoch) {
+    // (One of a pool since destroyed: freed with it.)
+    if (commands == VK_NULL_HANDLE || epoch != gameWindowPoolEpoch_ || gameWindowPool_ == VK_NULL_HANDLE) return;
+    const VkDevice device = gpu_->GetDevice().Handle();
+    const VkCommandPool pool = gameWindowPool_;
+    gpu_->Vulkan().Retire([device, pool, commands] { vkFreeCommandBuffers(device, pool, 1u, &commands); });
 }
 
 }  // namespace foreverviewer

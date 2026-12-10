@@ -2470,6 +2470,10 @@ private:
     std::unique_ptr<TimedUpdates, TimedUpdatesDeleter> timedUpdates_;
     // The game windows' per-frame values made by the GPU (see GameValuesGpu).
     std::unique_ptr<GameValuesGpu> gameValues_;
+    // The game windows' kept commands' pool (frame thread).
+    VkCommandPool gameWindowPool_ = VK_NULL_HANDLE;
+    std::uint64_t gameWindowPoolEpoch_ = 1u;  // (a kept command buffer's pool, by its epoch)
+    void RetireGameWindowCommands(VkCommandBuffer commands, std::uint64_t epoch);
     // Counts game window draws (their least recently used is replaced).
     std::uint64_t gameWindowUses_ = 0u;
     void NoteTimedPasses(const GameWindow &window);

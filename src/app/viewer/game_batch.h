@@ -296,6 +296,12 @@ struct GameWindow {
         std::uint32_t taskCount = 0u;
         vk::CommandLog log;
         bool recorded = false;
+        // Its runs' draw counts (written each frame) and the commands of its
+        // log kept for the pass it draws in (recorded once: their draws read
+        // the counts), for `keptKey` (0: none).
+        VkDeviceSize countsOffset = 0u;
+        VkCommandBuffer kept = VK_NULL_HANDLE;
+        std::uint64_t keptKey = 0u, keptEpoch = 0u;
         std::uint64_t linked = ~std::uint64_t(0), drawnFrame = ~std::uint64_t(0);
     };
     std::vector<Instance> instances;  // by master index (draws 0: not in the window)

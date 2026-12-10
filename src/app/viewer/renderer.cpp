@@ -1808,6 +1808,12 @@ void Renderer::ReserveGameValues() {
 void Renderer::DestroyGpuResources() {
     timedUpdates_.reset();
     gameValues_.reset();
+    // (The windows' kept commands: freed with their pool.)
+    if (gameWindowPool_ != VK_NULL_HANDLE) {
+        vkDestroyCommandPool(gpu_->GetDevice().Handle(), gameWindowPool_, nullptr);
+        gameWindowPool_ = VK_NULL_HANDLE;
+        ++gameWindowPoolEpoch_;
+    }
     pendingLightMapBake_.reset();
     lightMap_.bakeJob.reset();
     geometry_.deferredClassicDynamicVertices.clear();
