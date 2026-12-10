@@ -428,6 +428,7 @@ struct PhysicsSandboxMaterialBitmap {
     std::optional<std::uint32_t> lightFromMapMinimumAtlasGrid;
     std::optional<std::uint32_t> lightFromMapMaximumAtlasGrid;
     std::optional<std::array<float, 2u>> lightFromMapObjectYRange;
+    std::optional<std::array<std::uint16_t, 4u>> lightFromMapVisibleFilters;
     std::optional<std::array<float, 2u>> lightFromMapRgbRange;
     std::optional<std::array<float, 2u>> lightFromMapAmbientDiffuseRange;
     std::optional<std::array<float, 2u>> lightFromMapDynamicRange;

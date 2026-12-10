@@ -1573,7 +1573,7 @@ private:
         // The light-from-map candidates' (lightFromMapCandidates_, for the key
         // they were made for).
         OpaqueCells cells;
-        std::array<std::uintptr_t, 5> cellsKey{};
+        std::array<std::uintptr_t, 6> cellsKey{};
         std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> candidateList;
         std::vector<std::uint32_t> tested;
         // The instances light-from-map rendering may draw (see
@@ -1581,11 +1581,14 @@ private:
         std::vector<std::uint32_t> candidates;
         // Per candidate, whether this capture's column misses it.
         std::vector<std::uint32_t> inColumn;
-        std::array<std::uintptr_t, 5> candidatesKey{};
+        std::array<std::uintptr_t, 6> candidatesKey{};
         // The scene's LightFromMap atlas grid and object height range, and the
         // scene they were found for.
         std::uint32_t atlasGrid = 2u;
         std::array<float, 2u> objectYRange{0.05f, 5.0f};
+        // Its bitmap's visible filters: the items' (tested, selected)
+        // categories, then the shaders'.
+        std::array<std::uint16_t, 4u> visibleFilters{0x0338u, 0u, 0x1338u, 0x1000u};
         std::uint64_t parametersScene = 0u;
         vk::VertexInputState mipVertexInput;
         std::uint32_t mipTexture = 0u;

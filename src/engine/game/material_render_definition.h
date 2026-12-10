@@ -55,6 +55,9 @@ struct MaterialRenderLightFromMapDefinition {
     std::array<float, 2u> rgbRange{0.0f, 1.0f};
     std::array<float, 2u> ambientDiffuseRange{0.0f, 1.0f};
     std::array<float, 2u> dynamicRange{0.0f, 1.0f};
+    // CPlugBitmapRender's visible filters (chunk 0x09086003): the items' and
+    // the shaders' (tested, selected) categories the capture draws.
+    std::array<std::uint16_t, 4u> visibleFilters{824u, 0u, 824u, 0u};
 };
 
 struct MaterialRenderWaterDefinition {

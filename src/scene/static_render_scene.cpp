@@ -1392,6 +1392,8 @@ private:
                             bitmap.lightFromMap->maximumAtlasGrid;
                     outputBitmap.lightFromMapObjectYRange =
                             bitmap.lightFromMap->objectYRange;
+                    outputBitmap.lightFromMapVisibleFilters =
+                            bitmap.lightFromMap->visibleFilters;
                     outputBitmap.lightFromMapRgbRange =
                             bitmap.lightFromMap->rgbRange;
                     outputBitmap.lightFromMapAmbientDiffuseRange =

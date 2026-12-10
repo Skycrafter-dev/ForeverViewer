@@ -70,16 +70,19 @@ void Renderer::UpdateLightFromMapParameters(bool printParameters) {
     if (lightFromMap_.parametersScene == lists_.sceneGeneration && !printParameters) return;
     lightFromMap_.atlasGrid = 2u;
     lightFromMap_.objectYRange = {0.05f, 5.0f};
+    lightFromMap_.visibleFilters = {0x0338u, 0u, 0x1338u, 0x1000u};
     lightFromMap_.parametersScene = lists_.sceneGeneration;
     for (const auto &material : scene_->materials) {
         for (const auto &bitmap : material.bitmaps) {
             if (bitmap.renderClassId != TMNF_CLASS_CPlugBitmapRenderLightFromMap) continue;
             lightFromMap_.atlasGrid = std::max(bitmap.lightFromMapMinimumAtlasGrid.value_or(2u), 1u);
             lightFromMap_.objectYRange = bitmap.lightFromMapObjectYRange.value_or(lightFromMap_.objectYRange);
+            lightFromMap_.visibleFilters = bitmap.lightFromMapVisibleFilters.value_or(lightFromMap_.visibleFilters);
             if (printParameters) {
-                std::fprintf(stderr, "LightFromMap draw parameters grid=%u objectY=%g,%g source=%s\n",
-                             lightFromMap_.atlasGrid, lightFromMap_.objectYRange[0], lightFromMap_.objectYRange[1],
-                             bitmap.sourcePath.c_str());
+                std::fprintf(stderr, "LightFromMap draw parameters grid=%u objectY=%g,%g filters=%04x,%04x,%04x,%04x "
+                             "source=%s\n", lightFromMap_.atlasGrid, lightFromMap_.objectYRange[0],
+                             lightFromMap_.objectYRange[1], lightFromMap_.visibleFilters[0], lightFromMap_.visibleFilters[1],
+                             lightFromMap_.visibleFilters[2], lightFromMap_.visibleFilters[3], bitmap.sourcePath.c_str());
             }
         }
     }
@@ -204,17 +207,15 @@ void Renderer::RenderLightFromMap(vk::DrawState &ds, DrawProfile *const profile,
     // The native D3D9 generator and race viewport both keep LESSEQUAL.
     ds.DepthCompare(VK_COMPARE_OP_LESS_OR_EQUAL);
     // CPlugBitmapRender chunk 0x09086003 archives two
-    // SPlugVisibleFilters as four Nat16 values held in u32 fields. The
-    // primary item filter is (tested=0x0338, selected=0), while the
-    // secondary shader filter is (tested=0x1338, selected=0x1000).
-    // CHmsViewport::RenderItem applies the primary filter here. Do not
+    // SPlugVisibleFilters as four Nat16 values held in u32 fields: the
+    // item filter (tested, selected), then the shader filter (the car's
+    // bitmap's own: Stadium's are (0x0338, 0) and (0x1338, 0x1000)).
+    // CHmsViewport::RenderItem applies the item filter here. Do not
     // reinterpret the adjacent tested value as its selected mask.
-    constexpr std::uint32_t LightFromMapTestedCategories = 0x0338u;
-    constexpr std::uint32_t LightFromMapSelectedCategories = 0u;
-    constexpr std::uint32_t LightFromMapTestedShaderCategories =
-            0x1338u;
-    constexpr std::uint32_t LightFromMapSelectedShaderCategories =
-            0x1000u;
+    const std::uint32_t LightFromMapTestedCategories = lightFromMap_.visibleFilters[0];
+    const std::uint32_t LightFromMapSelectedCategories = lightFromMap_.visibleFilters[1];
+    const std::uint32_t LightFromMapTestedShaderCategories = lightFromMap_.visibleFilters[2];
+    const std::uint32_t LightFromMapSelectedShaderCategories = lightFromMap_.visibleFilters[3];
     const bool lightFromMapCullingDisabled =
             CACHED_GETENV("FOREVERVIEWER_NO_LIGHT_FROM_MAP_CULLING") != nullptr;
     static bool reportedLightFromMapCandidates = false;
@@ -226,9 +227,13 @@ void Renderer::RenderLightFromMap(vk::DrawState &ds, DrawProfile *const profile,
     // The instances that may draw whatever the frame (those the tests
     // below keep but for visibility and mip level), found once per
     // scene and lighting.
-    const std::array<std::uintptr_t, 5> lightFromMapKey{
+    const std::array<std::uintptr_t, 6> lightFromMapKey{
             reinterpret_cast<std::uintptr_t>(scene_.get()), scene_->instances.size(), lightMap_.texture,
-            reinterpret_cast<std::uintptr_t>(preLightMappings_.data()), textures_.size()};
+            reinterpret_cast<std::uintptr_t>(preLightMappings_.data()), textures_.size(),
+            static_cast<std::uintptr_t>(lightFromMap_.visibleFilters[0]) |
+                    static_cast<std::uintptr_t>(lightFromMap_.visibleFilters[1]) << 16u |
+                    static_cast<std::uintptr_t>(lightFromMap_.visibleFilters[2]) << 32u |
+                    static_cast<std::uintptr_t>(lightFromMap_.visibleFilters[3]) << 48u};
     if (lightFromMapKey != lightFromMap_.candidatesKey) {
         lightFromMap_.candidates.clear();
         for (std::size_t instanceIndex = 0u; instanceIndex < scene_->instances.size(); ++instanceIndex) {

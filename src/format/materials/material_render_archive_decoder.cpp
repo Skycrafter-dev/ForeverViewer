@@ -608,7 +608,9 @@ bool ParseCPlugBitmapRenderLightFromMap(
             }
             break;
         case CPlugBitmapRenderChunkShorts03:
-            if (!cursor.Skip(8u)) return false;
+            for (auto &filter : result.visibleFilters) {
+                if (!cursor.ReadU16(&filter)) return false;
+            }
             break;
         case CPlugBitmapRenderChunkSkip08:
             if (!ReadSizedBlock(cursor, 8u)) return false;
