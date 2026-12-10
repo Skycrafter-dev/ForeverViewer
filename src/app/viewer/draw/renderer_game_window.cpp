@@ -50,6 +50,55 @@ constexpr VkDeviceSize LogBytes = 1u << 20u;
 
 }  // namespace
 
+namespace {
+
+// A kept draw's value the GPU makes from the slots' kept tasks (as
+// ComputeKeptValues' tasks), or one the same each frame (identity: the
+// shadow rows of a draw without a shadow map); false: made on the CPU.
+bool StaticGameValue(const GameSlotAdd &add, const GameSlotAdd::Dynamic &dynamic, const GameWindow::Variant &held,
+                     const GameWindow &window, GameValuesGpu::StaticTask &task, bool &identity) {
+    identity = false;
+    task.chain = held.chain;
+    task.requirement = held.requirement;
+    task.selector = 0u;
+    if (dynamic.bank != AuthoredConstantBank::Float || held.requirement == ~0u) return false;
+    if (dynamic.layer) {
+        if (dynamic.definition != 152u || dynamic.count != 2u || add.fixed != nullptr || !dynamic.clouds ||
+                held.cloudSlot == ~0u)
+            return false;
+        task.kind = GameValuesGpu::Cloud;
+        task.selector = held.cloudSlot;
+        return true;
+    }
+    switch (dynamic.definition) {
+    case 0u:
+        if (dynamic.count != 4u || add.fixed != nullptr) return false;
+        task.kind = GameValuesGpu::Project;
+        return true;
+    case 35u: task.kind = GameValuesGpu::Eye; return dynamic.count == 1u;
+    case 137u: task.kind = GameValuesGpu::Fog; return dynamic.count == 1u;
+    case 7u: task.kind = GameValuesGpu::Row; return dynamic.count == 1u;
+    case 140u: task.kind = GameValuesGpu::Copy; return dynamic.count == 1u;
+    case 118u:
+    case 119u: {
+        if (dynamic.count != 4u || dynamic.usage >= 4u) return false;
+        if (dynamic.usage == 0u && add.complete == 2u) return false;
+        if (dynamic.usage == 0u && add.complete == 1u) {
+            const auto found = std::find(window.maskSizes.begin(), window.maskSizes.end(), add.maskSize);
+            if (found == window.maskSizes.end() || add.maskSize[0] == 0u || add.maskSize[1] == 0u) return false;
+            task.kind = GameValuesGpu::Mask;
+            task.selector = static_cast<std::uint32_t>(found - window.maskSizes.begin());
+            return true;
+        }
+        identity = true;
+        return true;
+    }
+    default: return false;
+    }
+}
+
+}  // namespace
+
 bool Renderer::BuildGameWindow(ResidentWindowRun &win, GameWindow &window, const vk::DrawState::Saved &start,
                                bool prepass, bool unordered, bool extend) {
     const FrameContext &frame = win.context;
@@ -247,6 +296,8 @@ bool Renderer::BuildGameWindow(ResidentWindowRun &win, GameWindow &window, const
     window.cloudMaterials.clear();
     window.maskSizes.clear();
     window.posesAddress = 0u;
+    std::map<std::array<std::uint32_t, 4>, std::uint32_t> blocked;
+    std::array<std::uint32_t, 4> gpuHeld{};
     if (gpu_->GetDevice().Capabilities().bufferDeviceAddress) {
         std::vector<float> poses;
         std::vector<std::array<float, 12>> chain;
@@ -256,6 +307,8 @@ bool Renderer::BuildGameWindow(ResidentWindowRun &win, GameWindow &window, const
                 held.chain = 0u;
                 held.fromModel = false;
                 held.cloudSlot = ~0u;
+                held.gpuValues = false;
+                held.requirement = ~0u;
                 if (held.state != GameWindow::Kept) continue;
                 const auto &instance = *win.master[index];
                 const auto instanceIndex = static_cast<std::size_t>(&instance - scene_->instances.data());
@@ -288,11 +341,29 @@ bool Renderer::BuildGameWindow(ResidentWindowRun &win, GameWindow &window, const
                     held.cloudSlot = static_cast<std::uint32_t>(found - window.cloudMaterials.begin());
                 }
                 const std::uint32_t requirement = held.entry->projectionRequirements;
-                if (std::find(window.requirements.begin(), window.requirements.end(), requirement) ==
-                        window.requirements.end()) {
-                    window.requirements.push_back(requirement);
+                auto known = std::find(window.requirements.begin(), window.requirements.end(), requirement);
+                if (known == window.requirements.end()) {
+                    known = window.requirements.insert(window.requirements.end(), requirement);
                     window.requirementInstance.push_back(static_cast<std::uint32_t>(index));
                 }
+                held.requirement = static_cast<std::uint32_t>(known - window.requirements.begin());
+                // (Its values all the GPU's: none from time-driven layers or
+                // a model that may move.)
+                held.timed = !held.entry->timed.empty();
+                held.gpuValues = !held.fromModel;
+                for (const GameSlotTimed &timed : held.entry->timed)
+                    held.gpuValues = held.gpuValues && timed.pass->LayersVersion() == timed.version;
+                for (const GameSlotAdd &add : held.entry->adds)
+                    for (const auto &dynamic : add.dynamics) {
+                        GameValuesGpu::StaticTask task;
+                        bool identity = false;
+                        const bool gpu = StaticGameValue(add, dynamic, held, window, task, identity);
+                        if (!gpu && held.gpuValues && TraceGameWindows())
+                            ++blocked[{dynamic.definition, dynamic.layer ? 1u : 0u, add.complete,
+                                       add.fixed != nullptr ? 1u : 0u}];
+                        held.gpuValues = held.gpuValues && gpu;
+                    }
+                if (TraceGameWindows()) ++gpuHeld[held.gpuValues ? 0 : held.fromModel ? 2 : held.timed ? 3 : 1];
             }
         }
         if (window.poses) {
@@ -307,6 +378,12 @@ bool Renderer::BuildGameWindow(ResidentWindowRun &win, GameWindow &window, const
         }
         window.posesHost = std::move(poses);
     }
+    if (TraceGameWindows()) {
+        std::fprintf(stderr, "game-window values kept on GPU %u, CPU: values %u model %u timed %u; blocking (definition "
+                     "layer complete fixed: draws):", gpuHeld[0], gpuHeld[1], gpuHeld[2], gpuHeld[3]);
+        for (const auto &[key, count] : blocked) std::fprintf(stderr, " %u/%u/%u/%u:%u", key[0], key[1], key[2], key[3], count);
+        std::fprintf(stderr, "\n");
+    }
     // The passes whose layers move with time (brought to the frame's time
     // before the values are made).
     window.timed.clear();
@@ -316,6 +393,8 @@ bool Renderer::BuildGameWindow(ResidentWindowRun &win, GameWindow &window, const
                 for (const GameSlotTimed &timed : held.entry->timed) window.timed.push_back(timed.pass.get());
     std::sort(window.timed.begin(), window.timed.end());
     window.timed.erase(std::unique(window.timed.begin(), window.timed.end()), window.timed.end());
+    window.timedVersions.clear();
+    for (AuthoredWorldPass *pass : window.timed) window.timedVersions.push_back(pass->LayersVersion());
     NoteTimedPasses(window);
     // The arenas: the runs' slots in one region (bound once: a run's draws
     // find their slots by their first instance, counted from the region's
@@ -371,6 +450,52 @@ bool Renderer::BuildGameWindow(ResidentWindowRun &win, GameWindow &window, const
                 std::memcpy(into, add.words.data(),
                             std::min<std::size_t>(add.words.size(), run.program->SlotUnits() * 4u) * sizeof(std::uint32_t));
             }
+        // The kept tasks of the draws whose values the GPU makes (identity
+        // shadow rows: in their static words).
+        std::vector<GameValuesGpu::StaticTask> tasks;
+        for (std::size_t index = 0u; index < window.instances.size(); ++index)
+            for (const GameWindow::Variant &held : window.instances[index].variants)
+            for (std::uint32_t at = 0u; held.state == GameWindow::Kept && held.gpuValues && at < held.draws; ++at) {
+                const GameWindow::Draw &draw = window.draws[held.firstDraw + at];
+                const GameWindow::Run &run = window.runs[draw.run];
+                const GameSlotAdd &add = held.entry->adds[at];
+                const VkDeviceSize base = slot.slotOffsets[draw.run] +
+                        static_cast<VkDeviceSize>(draw.index) * run.program->SlotUnits() * 16u;
+                for (const auto &dynamic : add.dynamics) {
+                    GameValuesGpu::StaticTask task;
+                    bool identity = false;
+                    (void)StaticGameValue(add, dynamic, held, window, task, identity);
+                    if (identity) {
+                        const float rows[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+                        std::memcpy(slot.arena->Data() + base + dynamic.unit * 16u, rows, sizeof rows);
+                        continue;
+                    }
+                    task.destination = slot.address + base + dynamic.unit * 16u;
+                    task.poses = window.posesAddress + static_cast<VkDeviceAddress>(held.posesOffset) * sizeof(float);
+                    tasks.push_back(task);
+                }
+            }
+        if (slot.tasks) {
+            auto held = std::shared_ptr<vk::Arena>(std::move(slot.tasks));
+            gpu_->Vulkan().Retire([held] {});
+        }
+        slot.taskCount = 0u;
+        slot.tasksAddress = 0u;
+        if (!tasks.empty() && window.posesAddress != 0u && slot.address != 0u) {
+            slot.tasks = std::make_unique<vk::Arena>(gpu_->Vulkan(), tasks.size() * 32u);
+            auto *words = reinterpret_cast<std::uint32_t *>(slot.tasks->Data());
+            for (std::size_t at = 0u; at < tasks.size(); ++at) {
+                std::memcpy(words + at * 8u, &tasks[at].destination, 8u);
+                std::memcpy(words + at * 8u + 2u, &tasks[at].poses, 8u);
+                words[at * 8u + 4u] = tasks[at].kind;
+                words[at * 8u + 5u] = tasks[at].chain;
+                words[at * 8u + 6u] = tasks[at].requirement;
+                words[at * 8u + 7u] = tasks[at].selector;
+            }
+            slot.tasks->Flush();
+            slot.tasksAddress = gpu_->BufferAddress(slot.tasks->Handle());
+            slot.taskCount = static_cast<std::uint32_t>(tasks.size());
+        }
         slot.arena->Flush();
     }
     window.counts.assign(window.runs.size(), 0u);
@@ -615,7 +740,7 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
             window.visible.push_back(win.master[index]);
         }
     phase(1);
-    ChoosePackedDraws(frame, window.visible);
+    ChooseWindowPackedDraws(frame, win, window);
     phase(2);
     // Which the window draws: eligible, kept (alone, or as the member that
     // draws its object whole), not reached by the headlight (in slices on
@@ -699,12 +824,19 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
     // Their per-frame values, into this slot's words (in slices on the
     // workers); those whose values could not be made, the usual way.
     // (Once each here: the values' slices then find them current.)
-    for (AuthoredWorldPass *pass : window.timed) (void)pass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, nullptr);
+    window.timedChanged = false;
+    for (std::size_t at = 0u; at < window.timed.size(); ++at) {
+        AuthoredWorldPass *pass = window.timed[at];
+        const bool current = pass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, nullptr);
+        if (!current || at >= window.timedVersions.size() || pass->LayersVersion() != window.timedVersions[at])
+            window.timedChanged = true;
+    }
     phase(7);
     std::byte *const data = slot.arena->Data();
     // The camera's values made by the GPU: this frame's view and projection
     // of each requirement (as ComputeKeptValues makes its inputs).
     GameValuesEmit emitBase;
+    bool staticValues = false;
     // (A dispatch reserved here when none is live: it ends the pass begun.)
     bool gpuValues = false;
     if (gameValues_ && window.posesAddress != 0u && slot.address != 0u) {
@@ -797,6 +929,33 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
         emitBase.masks = window.frameMasks.data();
         emitBase.maskSizes = window.maskSizes.data();
         emitBase.maskCount = window.maskSizes.size();
+        // The slots' kept tasks: this frame's table (per requirement its
+        // view, projection, constant and masks; then the clouds).
+        const std::size_t stride = 3u + window.maskSizes.size();
+        std::vector<std::uint32_t> &table = window.frameTable;
+        table.assign(2u + window.requirements.size() * stride + window.cloudMaterials.size(), ~0u);
+        table[0] = static_cast<std::uint32_t>(stride);
+        table[1] = static_cast<std::uint32_t>(window.requirements.size() * stride);
+        window.frameReady.assign(window.requirements.size(), 0u);
+        for (std::size_t at = 0u; at < window.requirements.size(); ++at) {
+            std::uint32_t *entry = table.data() + 2u + at * stride;
+            entry[0] = window.frameViews[at];
+            entry[1] = window.frameProjections[at];
+            entry[2] = window.frameConstants[at];
+            bool ready = entry[0] != ~0u && entry[1] != ~0u && entry[2] != ~0u;
+            for (std::size_t mask = 0u; mask < window.maskSizes.size(); ++mask) {
+                entry[3u + mask] = window.frameMasks[at * window.maskSizes.size() + mask];
+                const auto &size = window.maskSizes[mask];
+                ready = ready && (entry[3u + mask] != ~0u || size[0] == 0u || size[1] == 0u);
+            }
+            window.frameReady[at] = ready ? 1u : 0u;
+        }
+        std::copy(window.frameClouds.begin(), window.frameClouds.end(),
+                  table.begin() + 2 + static_cast<std::ptrdiff_t>(window.requirements.size() * stride));
+        if (slot.taskCount != 0u) {
+            const std::uint32_t word = gameValues_->AddWords(table.data(), static_cast<std::uint32_t>(table.size()));
+            staticValues = word != ~0u && gameValues_->AddJob(slot.tasksAddress, slot.taskCount, word);
+        }
         emitBase.arenaData = data;
         emitBase.arenaAddress = slot.address;
     }
@@ -822,6 +981,13 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
             const auto instanceIndex = static_cast<std::size_t>(&instance - scene_->instances.data());
             const GameWindow::Variant &held = window.instances[index].variants[window.variant[at]];
             const glm::mat4 model = frame.poses.Model(instance);
+            // (Its values all made from the slot's kept tasks.)
+            if (staticValues && held.gpuValues && !(held.timed && window.timedChanged) &&
+                    window.frameReady[held.requirement] != 0u &&
+                    (held.cloudSlot == ~0u || window.frameClouds[held.cloudSlot] != ~0u)) {
+                made[at] = 1u;
+                continue;
+            }
             GameValuesEmit emit = emitBase;
             bool emitting = gpuValues && held.posesOffset != ~0u;
             if (emitting && held.fromModel) {

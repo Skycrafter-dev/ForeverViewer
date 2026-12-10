@@ -43,8 +43,19 @@ public:
     void Run(VkCommandBuffer commands, VkPipeline pipeline, std::initializer_list<VkBuffer> buffers,
              const void *push, std::uint32_t pushBytes, std::uint32_t groupsX, std::uint32_t groupsY = 1u,
              std::uint32_t groupsZ = 1u);
+    // As Run, with the group counts read from `arguments` at `offset`
+    // (VkDispatchIndirectCommand) when the commands run.
+    void RunIndirect(VkCommandBuffer commands, VkPipeline pipeline, std::initializer_list<VkBuffer> buffers,
+                     const void *push, std::uint32_t pushBytes, VkBuffer arguments, VkDeviceSize offset);
 
     static constexpr std::uint32_t MaxPushBytes = 128u;
+
+private:
+    void Bind(VkCommandBuffer commands, VkPipeline pipeline, std::initializer_list<VkBuffer> buffers,
+              const void *push, std::uint32_t pushBytes);
+    void Barrier(VkCommandBuffer commands);
+
+public:
     static constexpr std::uint32_t Bindings = 3u;
 
 private:

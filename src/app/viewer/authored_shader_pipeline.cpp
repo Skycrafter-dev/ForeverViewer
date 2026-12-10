@@ -1,4 +1,5 @@
 #include "app/viewer/authored_shader_pipeline.h"
+#include "app/viewer/authored_world_pass.h"
 #include "app/vk/load_profile.h"
 #include "app/viewer/authored_shader_gpu.h"
 #include "app/viewer/game_batch.h"
@@ -505,6 +506,8 @@ void AuthoredShaderPipeline::RecordDynamics(const std::array<const NativeAuthore
             value.definition = static_cast<std::uint16_t>(load.definition);
             value.bank = bank;
             value.layer = layer;
+            value.clouds = layer && load.definition == 152u && recorder.pass != nullptr &&
+                    recorder.pass->ProjectsClouds(load.usage);
             value.uniform = block.slot;
             value.element = load.slot;
             add.dynamics.push_back(value);
@@ -670,6 +673,8 @@ bool AuthoredShaderPipeline::AddBatchedResolved(
                     const std::uint32_t taken = std::min(registers, kept.registers - load.slot);
                     add.dynamics.push_back({kept.first + load.slot, load.usage, static_cast<std::uint16_t>(taken),
                                             static_cast<std::uint16_t>(load.definition), bank, layer});
+                    add.dynamics.back().clouds = layer && load.definition == 152u && recorder->pass != nullptr &&
+                            recorder->pass->ProjectsClouds(load.usage);
                     if (taken != registers) {
                         recorder->uncacheable = true;
                         recorder->reasons |= 64u;

@@ -3141,7 +3141,7 @@ bool Renderer::ComputeKeptValues(const GameSlotEntry &entry, const sandbox::Phys
                 if (view != ~0u && dynamic.bank == AuthoredConstantBank::Float && dynamic.layer) {
                     // The clouds' rows (from the draw's generated rows).
                     if (dynamic.definition == 152u && dynamic.count == 2u && add.fixed == nullptr && emit->cloud != ~0u &&
-                            add.layers != nullptr && add.layers->ProjectsClouds(dynamic.usage)) {
+                            dynamic.clouds) {
                         task.kind = GameValuesGpu::Cloud;
                         task.matrix = emit->cloud;
                         queued = true;
@@ -3318,7 +3318,7 @@ bool Renderer::ComputeKeptValues(const GameSlotEntry &entry, const sandbox::Phys
             }
             // (The clouds' shadow layer: from the material's cloud UVs, as
             // DrawGameWorld makes it.)
-            if (dynamic.definition == 152u && dynamic.count == 2u && cloudUv && add.layers->ProjectsClouds(dynamic.usage)) {
+            if (dynamic.definition == 152u && dynamic.count == 2u && cloudUv && dynamic.clouds) {
                 const auto rows = NativeProjectedCloudUvRows(entry.cloudWorld, *cloudUv);
                 std::memcpy(destination, rows.data(), sizeof rows);
                 continue;
@@ -3437,7 +3437,7 @@ bool Renderer::GameDynamicWords(const GameSlotEntry &entry, const sandbox::Physi
             }
             // (The clouds' shadow layer: from the material's cloud UVs, as
             // DrawGameWorld makes it.)
-            if (dynamic.definition == 152u && dynamic.count == 2u && cloudUv && add.layers->ProjectsClouds(dynamic.usage)) {
+            if (dynamic.definition == 152u && dynamic.count == 2u && cloudUv && dynamic.clouds) {
                 const auto rows = NativeProjectedCloudUvRows(entry.cloudWorld, *cloudUv);
                 std::memcpy(destination, rows.data(), sizeof rows);
                 continue;

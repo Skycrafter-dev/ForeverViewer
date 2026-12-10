@@ -159,6 +159,9 @@ struct GameSlotAdd {
         AuthoredConstantBank bank = AuthoredConstantBank::Float;
         // Made from the pass's layers (see GameBuiltinReadsLayers).
         bool layer = false;
+        // The clouds' shadow layer (AuthoredWorldPass::ProjectsClouds when
+        // kept; its resources' generation keeps it so).
+        bool clouds = false;
         // Record form: the bank's uniform and the register's element in it
         // (`unit` then counts the words before this value in the draw's).
         vk::Constant uniform{};
@@ -255,6 +258,11 @@ struct GameWindow {
         // Its material's place in GameWindow::cloudMaterials (~0u: none;
         // its poses then end with its cloud generated rows).
         std::uint32_t cloudSlot = ~0u;
+        // Its values all made by the GPU from the slots' kept tasks (when its
+        // requirement's and cloud's entries are this frame's), and its
+        // requirement's place in GameWindow::requirements.
+        bool gpuValues = false, timed = false;
+        std::uint32_t requirement = ~0u;
         std::shared_ptr<const GameSlotEntry> entry;
     };
     // Its draws alone, and (a packed object's member) as the one that
@@ -281,6 +289,11 @@ struct GameWindow {
         std::vector<VkDeviceSize> slotOffsets, commandOffsets;
         VkDeviceSize regionOffset = 0u;
         VkDeviceAddress address = 0u;  // (the arena's)
+        // The kept tasks of its draws whose values the GPU makes
+        // (GameValuesGpu::StaticTask each).
+        std::unique_ptr<vk::Arena> tasks;
+        VkDeviceAddress tasksAddress = 0u;
+        std::uint32_t taskCount = 0u;
         vk::CommandLog log;
         bool recorded = false;
         std::uint64_t linked = ~std::uint64_t(0), drawnFrame = ~std::uint64_t(0);
@@ -301,10 +314,19 @@ struct GameWindow {
     // receivers.
     std::vector<std::uint32_t> cloudMaterials;
     std::vector<std::array<std::uint32_t, 2>> maskSizes;
+    // The packed objects with members in its master list: each group, its
+    // members' master indices (in order) from packedFirst[at] to
+    // packedFirst[at + 1]; made for packedVersion.
+    std::vector<std::uint32_t> packedGroups, packedFirst, packedMembers;
+    std::uint64_t packedVersion = ~std::uint64_t(0);
     // This frame's entries: views, projections and constants (by
     // requirement), masks (by requirement, then mask size), clouds (by
     // material).
     std::vector<std::uint32_t> frameViews, frameProjections, frameConstants, frameMasks, frameClouds;
+    // This frame's table of the slots' kept tasks, and whether each
+    // requirement's entries are all made.
+    std::vector<std::uint32_t> frameTable;
+    std::vector<std::uint8_t> frameReady;
     std::array<FrameSlot, vk::FramesInFlight> slots;
     // What it was built for, and when; whether built.
     std::uint64_t masterVersion = ~std::uint64_t(0), generation = ~std::uint64_t(0), startKey = 0u;
@@ -318,6 +340,10 @@ struct GameWindow {
     std::vector<std::uint32_t> wanted;
     // The passes of its kept draws whose layers move with time.
     std::vector<AuthoredWorldPass *> timed;
+    // Their layers' versions when built; whether one changed this frame
+    // (its draws' values then made on the CPU, which finds them stale).
+    std::vector<std::uint64_t> timedVersions;
+    bool timedChanged = false;
     // This frame: per run its visible draws, per master index whether the
     // window draws it.
     std::vector<std::uint32_t> counts;

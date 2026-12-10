@@ -85,6 +85,21 @@ public:
     std::uint32_t AddMatrix(const std::array<float, 16> &matrix);
     // Any thread: false when the frame holds no more.
     bool AddTasks(const Task *tasks, std::uint32_t count);
+    // A window's tasks kept in its own buffer (StaticTask each), read
+    // through a table of this frame's entries (AddWords: per requirement
+    // its view, projection, constant and masks, after `stride` and the
+    // clouds' place; then the clouds' entries): the frame thread, while
+    // live. False when the dispatch holds no more.
+    struct StaticTask {
+        VkDeviceAddress destination = 0u;
+        VkDeviceAddress poses = 0u;
+        // Kind; chain; the requirement; for a mask, its size's place, for
+        // a cloud, its material's.
+        std::uint32_t kind = 0u, chain = 0u, requirement = 0u, selector = 0u;
+    };
+    bool AddJob(VkDeviceAddress tasks, std::uint32_t count, std::uint32_t tableWord);
+    // The frame thread: words for this frame's table (~0u: no room).
+    std::uint32_t AddWords(const std::uint32_t *words, std::uint32_t count);
     // The frame thread, once the tasks given are all in (before anything is
     // submitted): the live dispatch's count.
     void Publish();
@@ -101,7 +116,7 @@ private:
     std::uint64_t reservedFrame_ = ~std::uint64_t(0);
     std::uint32_t reservedSubmissions_ = 0u;
     // The frame's dispatches so far; the live one's first task.
-    std::uint32_t reservations_ = 0u, first_ = 0u;
+    std::uint32_t reservations_ = 0u, first_ = 0u, jobs_ = 0u, jobGroups_ = 0u;
     bool live_ = false;
     std::atomic<std::uint32_t> taskCount_{0u};
     std::uint32_t viewCount_ = 0u, matrixCount_ = 0u;

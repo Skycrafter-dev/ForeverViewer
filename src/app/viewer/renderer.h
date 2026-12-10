@@ -1987,6 +1987,8 @@ private:
                          std::vector<std::array<float, 12>> &chain) const;
     std::uint64_t GamePassKey(vk::DrawState &ds, const FrameContext &frame, bool prepass, std::size_t instanceIndex) const;
     std::array<std::array<float, 4>, 4> OwnShadowRows(const std::array<float, 12> &cloudWorld) const;
+    // The passes whose draws merge packed objects (see ChoosePackedDraws).
+    void PackedMerges(const FrameContext &frame, bool &prepassMerges, bool &colourMerges, bool &captureMerges) const;
     int ReplayKeptGame(GameStaticValues &kept, std::uint64_t passKey,
                        const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
                        const FrameContext &frame, std::size_t instanceIndex, const glm::mat4 &model, bool capture);
@@ -2449,6 +2451,9 @@ private:
 
     struct ResidentWindowFrame;
     struct ResidentWindowRun;
+    // The packed objects' choice for a game window's visible instances (as
+    // ChoosePackedDraws over them, each group on the workers).
+    void ChooseWindowPackedDraws(const FrameContext &frame, ResidentWindowRun &win, GameWindow &window);
     // A resident window drawn by its game window (renderer_game_window.cpp):
     // false when it does not apply (the window then draws the usual way).
     bool DrawGameWindow(ResidentWindowRun &win);

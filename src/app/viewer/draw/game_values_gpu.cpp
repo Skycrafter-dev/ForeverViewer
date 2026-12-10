@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <string>
 
 namespace foreverviewer {
 
@@ -13,9 +14,14 @@ namespace {
 // Room per frame: tasks, views and matrices.
 constexpr std::uint32_t MaxTasks = 1u << 17u;
 constexpr std::uint32_t TaskWords = 8u;
-// The dispatches' headers (first task, count), before the tasks.
+// The dispatches' headers (first task, count), their jobs (each: the
+// indirect dispatch's group counts, then per job its tasks' address, count
+// and table word), then the tasks.
 constexpr std::uint32_t MaxReservations = 32u;
-constexpr std::uint32_t HeaderWords = MaxReservations * 2u;
+constexpr std::uint32_t MaxJobs = 16u;
+constexpr std::uint32_t JobsWord = MaxReservations * 2u;
+constexpr std::uint32_t JobStride = 4u + MaxJobs * 4u;
+constexpr std::uint32_t HeaderWords = JobsWord + MaxReservations * JobStride;
 constexpr std::uint32_t MaxViews = 1024u;
 constexpr std::uint32_t ViewWords = 20u;
 constexpr std::uint32_t MaxMatrices = 16384u;
@@ -30,7 +36,7 @@ const char *const Source = R"glsl(#version 460
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0, std430) readonly buffer Tasks { uint words[]; } tasks;
 layout(set = 0, binding = 2, std430) readonly buffer Table { uint words[]; } table;
-layout(push_constant) uniform Push { uint matrices; uint reservation; } push;
+layout(push_constant) uniform Push { uint matrices; uint reservation; uint mode; } push;
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Poses { float v[]; };
 
@@ -52,15 +58,8 @@ void Compose(in float l[12], inout float p[12]) {
     p = r;
 }
 
-void main() {
-    const uint id = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
-    if (id >= tasks.words[push.reservation * 2u + 1u]) return;
-    const uint at = 64u + (tasks.words[push.reservation * 2u] + id) * 8u;
-    if (tasks.words[at + 4u] > 6u) return;
-    Words destination = Words(uvec2(tasks.words[at], tasks.words[at + 1u]));
-    Poses poses = Poses(uvec2(tasks.words[at + 2u], tasks.words[at + 3u]));
-    const uint kind = tasks.words[at + 4u], chain = tasks.words[at + 5u];
-    const uint view = tasks.words[at + 6u] * 20u, matrix = push.matrices + tasks.words[at + 7u] * 16u;
+// A task: `view` and `matrix` the table words of its view and entry.
+void Run(Words destination, Poses poses, uint kind, uint chain, uint view, uint matrix) {
     if (kind == 1u) {
         // The eye through the inverse world pose (Transform, translated).
         const float e0 = T(view + 12u), e1 = T(view + 13u), e2 = T(view + 14u);
@@ -162,6 +161,44 @@ void main() {
         destination.v[12u + column] = projected[12u + column];
     }
 }
+
+const uint TaskBase = HEADER_WORDS;
+const uint JobsWord = JOBS_WORD;
+const uint JobStride = JOB_STRIDE;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer StaticWords { uint w[]; };
+
+void main() {
+    if (push.mode == 0u) {
+        const uint id = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
+        if (id >= tasks.words[push.reservation * 2u + 1u]) return;
+        const uint at = TaskBase + (tasks.words[push.reservation * 2u] + id) * 8u;
+        if (tasks.words[at + 4u] > 6u) return;
+        Run(Words(uvec2(tasks.words[at], tasks.words[at + 1u])), Poses(uvec2(tasks.words[at + 2u], tasks.words[at + 3u])),
+            tasks.words[at + 4u], tasks.words[at + 5u], tasks.words[at + 6u] * 20u,
+            push.matrices + tasks.words[at + 7u] * 16u);
+        return;
+    }
+    // A window's kept tasks through its table.
+    const uint job = JobsWord + push.reservation * JobStride + 4u + gl_WorkGroupID.y * 4u;
+    const uint id = gl_GlobalInvocationID.x;
+    if (id >= tasks.words[job + 2u]) return;
+    StaticWords list = StaticWords(uvec2(tasks.words[job], tasks.words[job + 1u]));
+    const uint tw = tasks.words[job + 3u];
+    const uint at = id * 8u;
+    const uint kind = list.w[at + 4u], chain = list.w[at + 5u];
+    const uint requirement = list.w[at + 6u], selector = list.w[at + 7u];
+    const uint stride = table.words[tw];
+    const uint entry = tw + 2u + requirement * stride;
+    const uint view = table.words[entry];
+    uint matrix = ~0u;
+    if (kind == 0u) matrix = table.words[entry + 1u];
+    else if (kind == 4u) matrix = table.words[entry + 2u];
+    else if (kind == 5u) matrix = table.words[entry + 3u + selector];
+    else if (kind == 6u) matrix = table.words[tw + 2u + table.words[tw + 1u] + selector];
+    if (view == ~0u || ((kind == 0u || kind >= 4u) && matrix == ~0u)) return;
+    Run(Words(uvec2(list.w[at], list.w[at + 1u])), Poses(uvec2(list.w[at + 2u], list.w[at + 3u])), kind,
+        kind == 4u ? 1u : chain, view * 20u, push.matrices + (matrix == ~0u ? 0u : matrix) * 16u);
+}
 )glsl";
 
 }  // namespace
@@ -189,7 +226,17 @@ bool GameValuesGpu::Reserve() {
     }
     live_ = false;
     if (reservations_ >= MaxReservations) return false;
-    if (pipeline_ == VK_NULL_HANDLE) pipeline_ = gpu_.GetKernels().GetSource("game-values", Source);
+    if (pipeline_ == VK_NULL_HANDLE) {
+        std::string source = Source;
+        const auto put = [&](const char *name, std::uint32_t value) {
+            const std::size_t at = source.find(name);
+            source.replace(at, std::strlen(name), std::to_string(value) + "u");
+        };
+        put("HEADER_WORDS", HeaderWords);
+        put("JOBS_WORD", JobsWord);
+        put("JOB_STRIDE", JobStride);
+        pipeline_ = gpu_.GetKernels().GetSource("game-values", source);
+    }
     const std::uint32_t reservation = reservations_++;
     first_ = taskCount_.load(std::memory_order_relaxed);
     auto *header = reinterpret_cast<std::uint32_t *>(slots_[slot_].tasks->Data()) + reservation * 2u;
@@ -202,9 +249,21 @@ bool GameValuesGpu::Reserve() {
     vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &before, 0u, nullptr, 0u, nullptr);
-    const std::uint32_t push[2] = {MatricesWord, reservation};
+    const std::uint32_t push[3] = {MatricesWord, reservation, 0u};
     gpu_.GetKernels().Run(commands, pipeline_, {slots_[slot_].tasks->Handle(), VK_NULL_HANDLE, slots_[slot_].table->Handle()},
                           push, sizeof push, MaxTasks / 64u);
+    // The windows' kept tasks (AddJob): as many groups as their longest
+    // list, a row per job, written before the commands are submitted.
+    auto *jobs = reinterpret_cast<std::uint32_t *>(slots_[slot_].tasks->Data()) + JobsWord + reservation * JobStride;
+    jobs[0] = 0u;
+    jobs[1] = 0u;
+    jobs[2] = 1u;
+    jobs_ = jobGroups_ = 0u;
+    const std::uint32_t jobPush[3] = {MatricesWord, reservation, 1u};
+    gpu_.GetKernels().RunIndirect(commands, pipeline_,
+                                  {slots_[slot_].tasks->Handle(), VK_NULL_HANDLE, slots_[slot_].table->Handle()}, jobPush,
+                                  sizeof jobPush, slots_[slot_].tasks->Handle(),
+                                  static_cast<VkDeviceSize>(JobsWord + reservation * JobStride) * 4u);
     // The draws read what it wrote (slot words: storage, both stages).
     VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     after.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -268,6 +327,31 @@ bool GameValuesGpu::AddTasks(const Task *tasks, std::uint32_t count) {
         done += batch;
     }
     return true;
+}
+
+bool GameValuesGpu::AddJob(VkDeviceAddress tasks, std::uint32_t count, std::uint32_t tableWord) {
+    if (!Live() || jobs_ >= MaxJobs || count == 0u) return false;
+    auto *jobs = reinterpret_cast<std::uint32_t *>(slots_[slot_].tasks->Data()) + JobsWord +
+            (reservations_ - 1u) * JobStride;
+    std::uint32_t *job = jobs + 4u + jobs_ * 4u;
+    std::memcpy(job, &tasks, 8u);
+    job[2] = count;
+    job[3] = tableWord;
+    ++jobs_;
+    jobGroups_ = std::max(jobGroups_, (count + 63u) / 64u);
+    // (Stores only: the mapped memory is written, never read back.)
+    jobs[0] = jobGroups_;
+    jobs[1] = jobs_;
+    return true;
+}
+
+std::uint32_t GameValuesGpu::AddWords(const std::uint32_t *words, std::uint32_t count) {
+    const std::uint32_t entries = (count + 15u) / 16u;
+    if (entries == 0u || matrixCount_ + entries > MaxMatrices) return ~0u;
+    const std::uint32_t word = MatricesWord + matrixCount_ * 16u;
+    std::memcpy(reinterpret_cast<std::uint32_t *>(slots_[slot_].table->Data()) + word, words, count * 4u);
+    matrixCount_ += entries;
+    return word;
 }
 
 void GameValuesGpu::Publish() {

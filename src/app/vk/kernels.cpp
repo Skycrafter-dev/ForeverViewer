@@ -108,9 +108,8 @@ VkPipeline Kernels::GetSource(const char *name, const std::string &source) {
     return pipeline;
 }
 
-void Kernels::Run(VkCommandBuffer commands, VkPipeline pipeline, std::initializer_list<VkBuffer> buffers,
-                  const void *push, std::uint32_t pushBytes, std::uint32_t groupsX, std::uint32_t groupsY,
-                  std::uint32_t groupsZ) {
+void Kernels::Bind(VkCommandBuffer commands, VkPipeline pipeline, std::initializer_list<VkBuffer> buffers,
+                   const void *push, std::uint32_t pushBytes) {
     vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     std::array<VkDescriptorBufferInfo, Bindings> infos{};
     std::array<VkWriteDescriptorSet, Bindings> writes{};
@@ -135,6 +134,28 @@ void Kernels::Run(VkCommandBuffer commands, VkPipeline pipeline, std::initialize
     if (pushBytes != 0u) {
         vkCmdPushConstants(commands, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0u, pushBytes, push);
     }
+}
+
+void Kernels::Barrier(VkCommandBuffer commands) {
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 1u, &barrier, 0u,
+                         nullptr, 0u, nullptr);
+}
+
+void Kernels::RunIndirect(VkCommandBuffer commands, VkPipeline pipeline, std::initializer_list<VkBuffer> buffers,
+                          const void *push, std::uint32_t pushBytes, VkBuffer arguments, VkDeviceSize offset) {
+    Bind(commands, pipeline, buffers, push, pushBytes);
+    vkCmdDispatchIndirect(commands, arguments, offset);
+    Barrier(commands);
+}
+
+void Kernels::Run(VkCommandBuffer commands, VkPipeline pipeline, std::initializer_list<VkBuffer> buffers,
+                  const void *push, std::uint32_t pushBytes, std::uint32_t groupsX, std::uint32_t groupsY,
+                  std::uint32_t groupsZ) {
+    Bind(commands, pipeline, buffers, push, pushBytes);
     // One row of groups holds at most the device's limit: larger counts
     // become rows (kernels index with LinearId and bound themselves).
     const std::uint32_t limit = std::max(device_.Properties().limits.maxComputeWorkGroupCount[0], 1u);
@@ -143,12 +164,7 @@ void Kernels::Run(VkCommandBuffer commands, VkPipeline pipeline, std::initialize
         groupsX = limit;
     }
     vkCmdDispatch(commands, groupsX, groupsY, groupsZ);
-    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-    vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 1u, &barrier, 0u,
-                         nullptr, 0u, nullptr);
+    Barrier(commands);
 }
 
 }  // namespace foreverviewer::vk

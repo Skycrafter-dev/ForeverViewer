@@ -1,4 +1,5 @@
 #include "app/viewer/game_batch.h"
+#include "app/viewer/renderer_resident_window.h"
 #include "app/viewer/authored_stream_pull.h"
 #include "app/viewer/draw/instance_recording.h"
 #include "app/viewer/draw/world_vertex_layout.h"
@@ -87,18 +88,84 @@ void Renderer::BindStreams(vk::DrawState &state, bool bind) {
                         bind ? gpu_->Handle(worldPacked_.positionBuffer) : VkBuffer{VK_NULL_HANDLE});
 }
 
+void Renderer::PackedMerges(const FrameContext &frame, bool &prepassMerges, bool &colourMerges,
+                            bool &captureMerges) const {
+    // Only in the passes whose draws merge them: the scene's colour pass
+    // (a material with its game programs' pass) and the depth pre-pass.
+    prepassMerges = deferred_.prepassActive && deferred_.stdGpuMode != 0u;
+    // (And the captures' colour passes: a member the capture omits keeps
+    // its group from drawing whole.)
+    captureMerges = frame.pass.water.capture != nullptr && !frame.pass.water.stencilMask &&
+            !frame.pass.water.fogPass && !deferred_.prepassActive && !headlightPassActive_;
+    colourMerges = (frame.pass.mainSceneColor && !deferred_.prepassActive && !frame.pass.water.fogPass &&
+            !headlightPassActive_ && frame.pass.water.capture == nullptr) || captureMerges;
+}
+
+void Renderer::ChooseWindowPackedDraws(const FrameContext &frame, ResidentWindowRun &win, GameWindow &window) {
+    const std::uint64_t packedList = ++packedDraws_.list;
+    bool prepassMerges = false, colourMerges = false, captureMerges = false;
+    PackedMerges(frame, prepassMerges, colourMerges, captureMerges);
+    if (packedDraws_.groups.empty() || !(prepassMerges || colourMerges)) return;
+    // Its groups' members in its master list's order, made once a list.
+    if (window.packedVersion != win.masterVersion || window.packedFirst.empty()) {
+        window.packedVersion = win.masterVersion;
+        std::vector<std::vector<std::uint32_t>> members(packedDraws_.groups.size());
+        window.packedGroups.clear();
+        for (std::size_t index = 0u; index < win.master.size(); ++index) {
+            const auto scene = static_cast<std::size_t>(win.master[index] - scene_->instances.data());
+            if (scene >= packedDraws_.instanceGroup.size() || packedDraws_.instanceGroup[scene] < 0) continue;
+            const auto group = static_cast<std::size_t>(packedDraws_.instanceGroup[scene]);
+            if (members[group].empty()) window.packedGroups.push_back(static_cast<std::uint32_t>(group));
+            members[group].push_back(static_cast<std::uint32_t>(index));
+        }
+        window.packedFirst.assign(1u, 0u);
+        window.packedMembers.clear();
+        for (const std::uint32_t group : window.packedGroups) {
+            window.packedMembers.insert(window.packedMembers.end(), members[group].begin(), members[group].end());
+            window.packedFirst.push_back(static_cast<std::uint32_t>(window.packedMembers.size()));
+        }
+    }
+    // Each group's leader (its first visible member in the list), then
+    // whether it draws whole: each group reads its members and writes its
+    // own entries.
+    frame.scheduler.Chunks(window.packedGroups.size(), 64u, [&](std::size_t, std::size_t first, std::size_t last) {
+        for (std::size_t at = first; at < last; ++at) {
+            const std::uint32_t group = window.packedGroups[at];
+            std::uint32_t leader = ~0u;
+            for (std::uint32_t member = window.packedFirst[at]; member < window.packedFirst[at + 1u]; ++member)
+                if (ResidentExactKept(win, window.packedMembers[member]) != 0u) {
+                    leader = window.packedMembers[member];
+                    break;
+                }
+            if (leader == ~0u) continue;
+            const auto *instance = win.master[leader];
+            packedDraws_.counted[group] = packedList;
+            packedDraws_.leader[group] = static_cast<std::uint32_t>(instance - scene_->instances.data());
+            if (colourMerges) {
+                const auto material = instance->materialIndex;
+                const bool pass = material < materials_.authoredWorld.size() && materials_.authoredWorld[material];
+                const bool prelit = material < materials_.authoredWorldPrelit.size() && materials_.authoredWorldPrelit[material];
+                if (!pass || (prelit && (packedDraws_.groups[group].prelightOffset == std::numeric_limits<std::size_t>::max() ||
+                                         packedDraws_.prelightBuffer == 0u)))
+                    continue;
+            }
+            bool whole = true;
+            for (const auto member : packedDraws_.groups[group].members)
+                if (!frame.visibility.DrawEligible(scene_->instances[member]) ||
+                        (captureMerges && CaptureOmits(scene_->instances[member], frame.pass.water, nullptr))) {
+                    whole = false;
+                    break;
+                }
+            if (whole) packedDraws_.whole[group] = packedList;
+        }
+    });
+}
+
 void Renderer::ChoosePackedDraws(const FrameContext &frame,
                                  const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &instances) {
     const std::uint64_t packedList = ++packedDraws_.list;
-    // Only in the passes whose draws merge them: the scene's colour pass
-    // (a material with its game programs' pass) and the depth pre-pass.
-    const bool prepassMerges = deferred_.prepassActive && deferred_.stdGpuMode != 0u;
-    // (And the captures' colour passes: a member the capture omits keeps
-    // its group from drawing whole.)
-    const bool captureMerges = frame.pass.water.capture != nullptr && !frame.pass.water.stencilMask &&
-            !frame.pass.water.fogPass && !deferred_.prepassActive && !headlightPassActive_;
-    const bool colourMerges = (frame.pass.mainSceneColor && !deferred_.prepassActive && !frame.pass.water.fogPass &&
-            !headlightPassActive_ && frame.pass.water.capture == nullptr) || captureMerges;
+    bool prepassMerges = false, colourMerges = false, captureMerges = false;
+    PackedMerges(frame, prepassMerges, colourMerges, captureMerges);
     if (!packedDraws_.groups.empty() && (prepassMerges || colourMerges)) {
         // Each group's leader (its first member in the list), then whether
         // it draws whole, on the workers (each group's test reads its
