@@ -89,19 +89,6 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
         resident_.deferredMasterSource = resident_.mainOpaqueVersion;
         ++resident_.deferredMasterVersion;
     }
-    const auto drawPrepass = [&](const vk::DrawState::DepthOnlyRule &rule) {
-        // (Authored native draws take the world program here: the rule
-        // forces its pre-pass outputs.)
-        deferred_.prepassActive = true;
-        gpu_->DepthOnly(&rule);
-        drawMainWindow(-1);
-        DrawInstances(frame, vehiclePrepass);
-        frame.pass.nativeWorld = true;
-        DrawInstances(frame, nativeOpaque);
-        frame.pass.nativeWorld = false;
-        gpu_->DepthOnly(nullptr);
-        deferred_.prepassActive = false;
-    };
     // The game's pre-pass programs, made once: GeomToDepth (vertex 3, pixel
     // GeomToDepth[_Alpha01]) and GeomToFaceNormalInC (vertex 7, pixel
     // GeomToFaceNormalInC[_Alpha01]), as 0099aa80 pairs them.
@@ -120,6 +107,8 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
             if (!deferred_.stdGpu[index]) std::fprintf(stderr, "Pre-pass program %zu unavailable: %s\n", index, error.c_str());
         }
     }
+    // (Without the game's pre-pass programs the frame has no pre-pass:
+    // their failure was said where they were made.)
     if (std::all_of(deferred_.stdGpu.begin(), deferred_.stdGpu.end(), [](const auto &pass) { return pass != nullptr; })) {
         // As the game draws them: GeomToDepth into the linear depth, then
         // GeomToFaceNormalInC into the face normals over the same depth.
@@ -149,23 +138,6 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
             ds.ClearColor(127.0f / 255.0f, 127.0f / 255.0f, 0.0f, 0.0f, 0u);
             drawStdGpu(2u);
         }
-    } else {
-    // (Native draws the two in turn; one pass with both targets writes
-    // the same values.)
-    vk::PassTarget prepassTarget = TextureTarget(*gpu_, deferred_.depthTexture, deferred_.depthStencil);
-    prepassTarget.colors[1] = &gpu_->ImageOf(deferred_.normalTexture);
-    prepassTarget.colorCount = 2u;
-    gpu_->SetTarget(prepassTarget);
-    // The window's commands written by the GPU, before its pass.
-    if (gpu_->CurrentPass() == nullptr && gpu_->GetDevice().Capabilities().bufferDeviceAddress) {
-        if (!resident_.deferredCommands) resident_.deferredCommands = std::make_unique<vk::ResidentCommands>(*gpu_);
-        resident_.deferredCommands->Reserve();
-    }
-    ds.Viewport(0.0f, 0.0f, static_cast<float>(frame.width), static_cast<float>(frame.height));
-    ds.ClearColor(1.0f, 1.0f, 1.0f, 1.0f, 0u);
-    ds.ClearColor(127.0f / 255.0f, 127.0f / 255.0f, 0.0f, 0.0f, 1u);
-    ds.ClearDepthStencil(true, 1.0f);
-    drawPrepass(deferred_.depthRule);
     }
     // The native chain keeps its targets top row first: copy the two.
     const auto flipInto = [&](vk::TextureId destination, vk::TextureId source) {

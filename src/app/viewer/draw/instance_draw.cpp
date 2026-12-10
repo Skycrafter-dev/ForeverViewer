@@ -455,47 +455,12 @@ NativeCaptureLighting Renderer::SetInstanceLights(vk::DrawState &ds, const sandb
             ? NativePlanarCaptureLighting(captureLightingFlags,
                     NativeTextureCaptureLighting(captureLightingFlags, 1u, 1u))
             : NativeCaptureLighting{1u, 1u};
-    ds.Set(worldProgram_.localLightCountSlot,
-                static_cast<std::int32_t>(captureLighting.projectors && !instance.funcTreeAnimation ? lightCount : 0u));
     if (selected != nullptr) {
         selected->clear();
         if (captureLighting.projectors && !instance.funcTreeAnimation)
             selected->assign(lightCandidates.begin(), lightCandidates.begin() + static_cast<std::ptrdiff_t>(lightCount));
     }
-    if (lightCount != 0u) {
-        ds.SetFloats(worldProgram_.localLightColorInvRadius2Slot, glm::value_ptr(lightColors[0]), 4u, static_cast<std::int32_t>(lightCount));
-        ds.SetFloats(worldProgram_.localLightPositionInvCosRangeSlot, glm::value_ptr(lightPositions[0]), 4u, static_cast<std::int32_t>(lightCount));
-        ds.SetFloats(worldProgram_.localLightDirectionCosOuterSlot, glm::value_ptr(lightDirections[0]), 4u, static_cast<std::int32_t>(lightCount));
-        ds.SetInts(worldProgram_.localLightIsSpotSlot, lightIsSpot.data(), 1u, static_cast<std::int32_t>(lightCount));
-        ds.SetFloats(worldProgram_.localLightFalloffSlot, lightFalloffs.data(), 1u, static_cast<std::int32_t>(lightCount));
-    }
     return captureLighting;
-}
-
-// The sky's cloud range and its gradient (or animated cloud) uv transform.
-void Renderer::SetInstanceSkyTransforms(vk::DrawState &ds, const sandbox::PhysicsSandboxRenderInstance &instance,
-                                          InstanceDynamics *dynamics, int materialMode) {
-    ds.SetFloats(worldProgram_.skyCloudsMinSlot, mood_.skyCloudsMin, 3u, 1);
-    ds.SetFloats(worldProgram_.skyCloudsMaxSlot, mood_.skyCloudsMax, 3u, 1);
-    std::array<float, 6u> skyTransform = materialMode == 43
-            ? materials_.skyCloudTransforms[instance.materialIndex]
-            : materials_.skyGradientTransforms[instance.materialIndex];
-    if (materialMode == 43) {
-        if (const auto &function = materials_.skyCloudFunctions[instance.materialIndex]) {
-            if (const auto xy = NativeShaderUvType4Transform(function->base, function->velocity,
-                        function->scale, NativeShaderUvTimePhase(shaderFunctionAdapterTimeMs_, function->period),
-                        function->signalFlags)) {
-                skyTransform = *xy;
-                if (dynamics != nullptr) dynamics->uncacheable = true;
-            }
-        }
-    }
-    const std::array<float, 3u> skyGradientU{
-            skyTransform[0], skyTransform[2], skyTransform[4]};
-    const std::array<float, 3u> skyGradientV{
-            skyTransform[1], skyTransform[3], skyTransform[5]};
-    ds.SetFloats(worldProgram_.skyGradientUSlot, skyGradientU.data(), 3u, 1);
-    ds.SetFloats(worldProgram_.skyGradientVSlot, skyGradientV.data(), 3u, 1);
 }
 
 // The units' samplers as the material's sampler bindings and the display's
@@ -537,13 +502,6 @@ void Renderer::SetInstanceSamplers(vk::DrawState &ds, const FrameContext &frame,
     // Mode 4's first two texture roles are Advert and Mask, not the
     // Diffuse and Normal roles used by the world specular family.
     const bool screenMaterial = materialMode == 4;
-    ds.Set(worldProgram_.worldTextureAnisotropicSlot, worldSamples(screenMaterial ? "Advert" : "Diffuse",
-                             textures.diffuse,
-                             options_.anisotropicSampleCount) > 1.0f, worldSamples(screenMaterial ? "Mask" : "Normal",
-                             screenMaterial ? textures.mask
-                                            : textures.normal,
-                             options_.anisotropicSampleCount) > 1.0f, worldSamples("Specular", textures.specular,
-                             options_.anisotropicSampleCount) > 1.0f);
     // Sampling this draw gives a material texture on a unit: its own,
     // changed for the draw only.
     const auto textureSamplingAt = [&](std::uint32_t unit, std::int32_t index) -> vk::SamplerDesc * {
@@ -695,40 +653,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     // The race program's draws of this instance, for GPU culling: its
     // clip matrix and box (flags 0: never culled).
     WorldCullBounds cull;
-    const auto drawMesh = [&](const Mesh &mesh, bool allowAnimation) {
-        auto [baseVertex, weight] = MeshDrawFrame(mesh, instance.materialIndex, allowAnimation,
-                                                  frame.times.subVisualTimeSeconds);
-        // Animated sub-visuals change their frame with time: their draws
-        // are replayed at the frame's (SubVisual), when every draw of the
-        // instance is of one such animation.
-        if (dynamicsCapture != nullptr && allowAnimation && mesh.subVisualCount > 1u &&
-            mesh.subVisualVertexCount > 0u && instance.materialIndex < materials_.modes.size() &&
-            materials_.modes[instance.materialIndex] == 37) {
-            const auto timing = StadiumWarpFlagAnimationTiming(scene_->materials[instance.materialIndex].sourcePath);
-            auto &sub = dynamicsCapture->subVisual;
-            const std::uint32_t subVisualFrame = static_cast<std::uint32_t>(baseVertex) / mesh.subVisualVertexCount;
-            if ((dynamicsCapture->set & WorldDynamicValues::SubVisual) == 0u) {
-                sub = {timing.initialPhase, timing.period, mesh.subVisualCount, mesh.subVisualVertexCount,
-                       subVisualFrame, 0u};
-                dynamicsCapture->set |= WorldDynamicValues::SubVisual;
-            } else if (sub.initialPhase != timing.initialPhase || sub.period != timing.period ||
-                       sub.frames != mesh.subVisualCount || sub.vertices != mesh.subVisualVertexCount ||
-                       sub.capturedFrame != subVisualFrame) {
-                dynamicsCapture->uncacheable = true;
-            }
-            ++sub.draws;
-        }
-        ds.Set(worldProgram_.subVisualWeightSlot, weight);
-        units.Apply(ds, worldSamplerUnits_);
-        ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-        ApplyWorldCullBounds(ds, cull, worldProgram_.program.get());
-        if (sharedGeometry) {
-            ds.DrawIndexed(mesh.indexCount, mesh.sharedFirstIndex,
-                           baseVertex + static_cast<std::int32_t>(mesh.sharedFirstVertex));
-        } else {
-            ds.DrawIndexed(mesh.indexCount, 0u, baseVertex);
-        }
-    };
     bool waterMaskReplacement = false;
     if (CaptureOmits(instance, frame.pass.water, &waterMaskReplacement)) return;
     const std::size_t instanceIndex = static_cast<std::size_t>(
@@ -784,9 +708,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     if (instance.dynamicVehicle) {
         const auto vehicleSunDirection = NativeVehicleShaderSunDirection(
                 {mood_.sunDirection[0], mood_.sunDirection[1], mood_.sunDirection[2]});
-        ds.SetFloats(worldProgram_.sunDirectionSlot, vehicleSunDirection.data(), 3u, 1);
     } else {
-        ds.SetFloats(worldProgram_.sunDirectionSlot, mood_.sunDirection, 3u, 1);
     }
     const glm::mat4 model = frame.poses.Model(instance);
     InstanceDynamics *const dynamics = dynamicsCapture;
@@ -993,7 +915,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     const auto nativeDiffuseIndex = materials_.nativeDiffuseTextureIndices[instance.materialIndex];
     const bool nativeDiffuseRows = frame.pass.mainSceneColor && materialMode == 39 && nativeDiffuseIndex >= 0;
     if (nativeDiffuseRows) textures.diffuse = nativeDiffuseIndex;
-    setUniform1i(worldProgram_.nativeDiffuseRowsSlot, nativeDiffuseRows);
     if (nativeDiffuseRows && CACHED_GETENV("FOREVERVIEWER_TRACE_NATIVE_DDS") != nullptr) {
         std::fprintf(stderr, "native-dds-draw instance=%zu material=%u texture=%d\n",
                 instanceIndex, instance.materialIndex, textures.diffuse);
@@ -1010,8 +931,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             ? vdepViewportOrigin[1] : nativeStartRoadBorder
             ? 1.0f
             : materialViewportOrigin.y;
-    ds.Set(worldProgram_.viewportOriginXScaleSlot, viewportOriginXScale);
-    ds.Set(worldProgram_.viewportOriginYScaleSlot, viewportOriginYScale);
     const bool usesGeneratedLightMap = lightMap_.texture != 0u &&
             materials_.hasPreLightGen[instance.materialIndex];
     const std::array<float, 4> defaultPreLightMapping{
@@ -1293,7 +1212,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     const bool nativeAmbientOcclusion = facts.ambientOcclusion;
     const bool nativeWarpLighting = !nativeAmbientOcclusion &&
             facts.authoredLighting;
-    ds.Set(worldProgram_.grassLightingScaleSlot, NativeGrassLightingScale(materialMode, nativeWarpLighting));
     const bool nativeStartLogo = facts.startLogo;
     const bool nativeRoadGrid = facts.roadGrid;
     const bool nativeRoadMain = facts.roadMain;
@@ -1408,11 +1326,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             -cloudBoundsMinimum * cloudBoundsScale;
     // Only the sprite (63) and cloud (60) shaders read the box.
     if (materialMode == 60 || materialMode == 63) {
-        ds.SetFloats(worldProgram_.cloudBBoxScaleSlot, glm::value_ptr(cloudBoundsScale), 3u, 1);
-        ds.SetFloats(worldProgram_.cloudBBoxOffsetSlot, glm::value_ptr(cloudBoundsOffset), 3u, 1);
     }
     const glm::mat4 spriteModel = packedLowQualitySprite ? glm::mat4(1.0f) : model;
-    ds.SetMatrix4(worldProgram_.modelSlot, glm::value_ptr(spriteModel), 1, false);
     const auto &cloudUv =
             materials_.cloudUvCaches[instance.materialIndex].Value();
     // The game's car programs read the scene camera (cF40..43), not the
@@ -1435,8 +1350,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     const auto projectionRequirements = materials_.preparedShaderRequirements[instance.materialIndex].value_or(
             projectionMaterial.effectiveShaderRequirementFlags.value_or(
                     projectionMaterial.shaderRequirementFlags));
-    setUniform1i(worldProgram_.ignoreUserClipPlanesSlot,
-            NativeShaderProjection::IgnoresUserClipPlanes(projectionRequirements));
     const bool hasPackedPosition = worldPacked_.positionBuffer != 0u &&
             instanceIndex < worldPacked_.positionOffsets.size() &&
             worldPacked_.positionOffsets[instanceIndex] != NativePackedWorldPositions::Missing &&
@@ -1448,7 +1361,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     const bool nativeUnitVectorCompression = mesh.nativeUnitVectorBuffer != 0u &&
             !instance.dynamicVehicle && !instance.dynamicCloud &&
             (instanceIndex >= worldPacked_.instances.size() || !worldPacked_.instances[instanceIndex]);
-    setUniform1i(worldProgram_.nativeUnitVectorCompressionSlot, nativeUnitVectorCompression);
     const bool hasPackedWorldPosition = hasPackedPosition && !hasPackedFramePosition;
     // (Every material the game's programs draw is drawn in visual space.)
     const bool programmable = materials_.usesVisualProjection[instance.materialIndex] ||
@@ -1458,9 +1370,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                                  materials_.authoredFixed[instance.materialIndex])));
     const bool preparedSprite = mesh.spritePositionStream &&
             !instance.dynamicVehicle && (materialMode == 60 || materialMode == 63 || materialMode == 64);
-    setUniform1i(worldProgram_.spritePreparedSlot, preparedSprite);
     const bool nativeCloudLightOcc = materialMode == 60 && preparedSprite && frame.cloudLightOccWorldProjection;
-    setUniform1i(worldProgram_.cloudLightOccLocalSlot, nativeCloudLightOcc);
     if (materialMode == 60 && frame.cloudLightOccWorldProjection) {
         if (dynamics != nullptr) {
             dynamics->set |= WorldDynamicValues::CloudLightOccProjection;
@@ -1474,37 +1384,21 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             std::copy(rows[0].begin(), rows[0].end(), projection.begin());
             std::copy(rows[1].begin(), rows[1].end(), projection.begin() + 4);
             std::copy(rows[2].begin(), rows[2].end(), projection.begin() + 12);
-            ds.SetMatrix4(worldProgram_.cloudLightOccProjectionSlot, projection.data(), 1, true);
-            if (CACHED_GETENV("FOREVERVIEWER_TRACE_CLOUD_PROJECTION")) {
-                std::array<float, 16> uploaded{};
-                ds.Get(worldProgram_.cloudLightOccProjectionSlot, uploaded.data(), 16u);
-                const auto word = [](float value) {
-                    std::uint32_t bits; std::memcpy(&bits, &value, sizeof bits); return bits;
-                };
-                std::fprintf(stderr, "cloud-projection %zu", instanceIndex);
-                for (const auto value : world) std::fprintf(stderr, " %08x", word(value));
-                for (const auto value : *frame.cloudLightOccWorldProjection) std::fprintf(stderr, " %08x", word(value));
-                for (unsigned row : {0u, 1u, 3u}) for (unsigned column = 0; column < 4; ++column)
-                    std::fprintf(stderr, " %08x", word(uploaded[column * 4 + row]));
-                for (unsigned row : {0u, 1u, 3u}) for (unsigned column = 0; column < 4; ++column)
-                    std::fprintf(stderr, " %08x", word(frame.legacyCloudLightOccProjection[column][row]));
-                std::fputc('\n', stderr);
-            }
         } else {
-            ds.SetMatrix4(worldProgram_.cloudLightOccProjectionSlot, glm::value_ptr(frame.legacyCloudLightOccProjection), 1, false);
         }
     }
     // The game's programs draw vehicles in their visual space too.
     const bool authoredVehicle = instance.dynamicVehicle;
+    // (A packed visual without a packed stream draws in its own visual
+    // space: the game's programs draw only in visual coordinates.)
     const int visualCoordinates = NativeVisualProjectionCoordinates(
             programmable, sourceMesh.sprite, instance.dynamicVehicle && !authoredVehicle,
-            instanceIndex < worldPacked_.instances.size() && worldPacked_.instances[instanceIndex],
+            instanceIndex < worldPacked_.instances.size() && worldPacked_.instances[instanceIndex] &&
+                    (hasPackedWorldPosition || hasPackedFramePosition),
             hasPackedWorldPosition, preparedSprite, hasPackedFramePosition);
-    setUniform1i(worldProgram_.visualProjectionCoordinatesSlot, visualCoordinates);
     const bool nativeCloudUv = cloudUv.has_value() &&
             (materialMode == 45 || materialMode == 63 || materialMode == 64 || (programmable && !sourceMesh.sprite &&
              !instance.dynamicVehicle && !instance.dynamicCloud));
-    setUniform1i(worldProgram_.useNativeCloudUvSlot, nativeCloudUv);
     // Generator 12 composes the submitted position stream's world pose,
     // not the source visual's placement after VPacker has merged it.
     const auto cloudWorld = visualCoordinates == 2 || packedLowQualitySprite ? NativeVisualWorldPose(glm::mat4(1.0f))
@@ -1512,7 +1406,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             : NativeVisualWorldPose(model);
     if (nativeCloudUv) {
         const auto rows = NativeProjectedCloudUvRows(cloudWorld, *cloudUv);
-        ds.SetFloats(worldProgram_.cloudUvRowsSlot, rows[0].data(), 4u, 2);
         if (dynamics != nullptr) {
             dynamics->set |= WorldDynamicValues::CloudUvRows;
             dynamics->cloudWorld = cloudWorld;
@@ -1524,7 +1417,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             frame.pass.vdepCapture ||
             (frame.pass.sceneBackground);
     const bool nativeRaster = nativeScenePass && visualCoordinates != 0;
-    setUniform1i(worldProgram_.nativeRasterSlot, nativeRaster);
     const auto &instanceNativeProjection = frame.pass.water.viewProjection != nullptr
             ? frame.pass.water.capture->nativeProjection
             : frame.pass.vdepCapture ? frame.nativeVdepProjection
@@ -1557,7 +1449,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     // CPlugVisualSprite stream).
     const bool authoredSprite = preparedSprite;
     const bool spriteExpand = preparedSprite && mesh.spriteShared && !packedLowQualitySprite && !authoredSprite;
-    setUniform1i(worldProgram_.spriteExpandSlot, spriteExpand);
     // A prepared sprite's corners (and colors) for this draw.
     vk::RingSpan spritePositions{};
     vk::RingSpan spriteColors{};
@@ -1575,7 +1466,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         if (spriteExpand) {
             const std::array<float, 8> spriteAxes{axes.height[0], axes.height[1], axes.height[2], 0.0f,
                                                   axes.width[0], axes.width[1], axes.width[2], 0.0f};
-            ds.SetFloats(worldProgram_.spriteAxesSlot, spriteAxes.data(), 4u, 2);
             std::array<float, 16> cornerColors{};
             if (materialMode == 64) {
                 const auto corners = NativeSpriteGeometry::LowQualityColors(axes, NativeVisualWorldPose(spriteModel));
@@ -1588,7 +1478,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                     cornerColors[vertex * 4u + 3u] = static_cast<float>(color >> 24u) / 255.0f;
                 }
             }
-            ds.SetMatrix4(worldProgram_.spriteCornerColorsSlot, cornerColors.data(), 1, false);
         }
         std::vector<NativeSpriteGeometry::Vector> positions(spriteExpand ? 0u : sourceMesh.vertices.size());
         for (std::size_t first = 0; first < positions.size(); first += 4u) {
@@ -1642,15 +1531,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         instanceViewProjection = NativeShaderOpenGlProjection(
                 instanceProjection, projectionRequirements) * instanceView;
     }
-    ds.SetMatrix4(worldProgram_.viewProjectionSlot, glm::value_ptr(instanceViewProjection), 1, false);
-    setUniform1i(worldProgram_.nativeFogEnabledSlot,
-                frame.fog.enabled && !frame.pass.vdepCapture
-                        ? true : false);
-    setUniform1i(worldProgram_.nativeWorldFogEnabledSlot,
-                frame.fog.worldEnabled &&
-                        NativeWorldShaderFogEnabled(projectionRequirements) &&
-                        !instance.dynamicCloud
-                        ? true : false);
     const glm::mat4 modelViewProjection = visualCoordinates != 0
             ? NativeVisualClipMatrix(instanceNativeProjection, visualModelView, projectionRequirements)
             : instanceViewProjection * model;
@@ -1666,7 +1546,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             std::fputc('\n', stderr);
         }
     }
-    ds.SetMatrix4(worldProgram_.visualProjectionSlot, glm::value_ptr(modelViewProjection), 1, false);
     // GPU culling: positions are uVisualProjection * local (visual
     // coordinates 1) or uViewProjection * uModel * local (0), local
     // inside the mesh's position box; packed or generated positions,
@@ -1727,20 +1606,17 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             if (dynamics != nullptr) dynamics->screenBitmap = &bitmap;
             break;
         }
-        ds.SetFloats(worldProgram_.waterScreenProjectionSlot, rows[0].data(), 4u, 3);
         if (dynamics != nullptr) dynamics->set |= WorldDynamicValues::WaterScreenProjection;
     }
     const auto fogPlane = NativeWorldFogPlane(
             {modelViewProjection[0][3], modelViewProjection[1][3],
              modelViewProjection[2][3], modelViewProjection[3][3]},
             frame.fog.start, frame.fog.end);
-    ds.SetFloats(worldProgram_.nativeFogPlaneSlot, fogPlane.data(), 4u, 1);
     const glm::vec3 instanceCameraPosition = frame.pass.water.cameraPosition != nullptr
             ? *frame.pass.water.cameraPosition
             : useVehicleCamera
             ? NativeVehicleMaterialCameraSample(frame.camera.position, &frame.vehicleCamera.position)
             : frame.camera.position;
-    ds.SetFloats(worldProgram_.cameraPositionSlot, glm::value_ptr(instanceCameraPosition), 3u, 1);
     if (dynamics != nullptr) {
         dynamics->materialMode = materialMode;
         dynamics->visualCoordinates = visualCoordinates;
@@ -1778,7 +1654,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             terrainBitmaps.begin(), terrainBitmaps.begin() + terrainLayerCount,
             [](const auto *bitmap) { return bitmap != nullptr && bitmap->generatedUv &&
                     NativeShaderUvGenerateMode(*bitmap->generatedUv) == 4u; });
-    setUniform1i(worldProgram_.nativeTerrainUvSlot, nativeTerrainUv ? static_cast<int>(terrainLayerCount) : 0);
     if (nativeTerrainUv) {
         const auto world = visualCoordinates == 2 ? NativeVisualWorldPose(glm::mat4(1.0f))
                 : visualCoordinates == 3 ? *worldPacked_.positionFrames[instanceIndex]
@@ -1796,7 +1671,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             rows[layer * 2] = pair[0];
             rows[layer * 2 + 1] = pair[1];
         }
-        ds.SetFloats(worldProgram_.terrainUvRowsSlot, rows[0].data(), 4u, 8);
         if (dynamics != nullptr) {
             dynamics->set |= WorldDynamicValues::TerrainUvRows;
             dynamics->terrainWorld = world;
@@ -1807,59 +1681,42 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     const bool nativeTunnelReflection = materialMode == 27 && visualCoordinates == 2 &&
             geometry_.tunnelPackedNormalBuffer != 0u && instanceIndex < geometry_.tunnelPackedNormalOffsets.size() &&
             geometry_.tunnelPackedNormalOffsets[instanceIndex] != NativePackedWorldPositions::Missing;
-    setUniform1i(worldProgram_.nativeTunnelReflectionSlot, nativeTunnelReflection);
     const auto &shaderPasses = scene_->materials[instance.materialIndex].shaderPasses;
     const bool nativeBayEye = NativeBayUsesVertexEye(shaderPasses, materialMode, visualCoordinates);
-    setUniform1i(worldProgram_.nativeBayEyeSlot, nativeBayEye);
     if (nativeBayEye) {
         const auto world = NativeVisualWorldPose(visualCoordinates == 2 ? glm::mat4(1.0f) : model);
         const auto context = MakeNativeWaterEyeContext(world, instanceCameraPosition);
-        ds.SetFloats(worldProgram_.bayEyeInVisualSlot, glm::value_ptr(context.eyeInVisual), 3u, 1);
         if (dynamics != nullptr) {
             dynamics->set |= WorldDynamicValues::BayEye;
             dynamics->bayWorld = world;
         }
-        ds.SetMatrix3(worldProgram_.bayVisualToWorldSlot, glm::value_ptr(context.visualToWorld), 1, false);
     }
     const bool skipFakeSpec = facts.skipFakeSpec;
-    setUniform1i(worldProgram_.skipFakeSpecTextureSlot, skipFakeSpec);
-    ds.Set(worldProgram_.worldSpecularSamplerSkipsSlot, materialMode == 5 && worldSpecularSamplerSkips[0], materialMode == 5 && worldSpecularSamplerSkips[1], materialMode == 5 && worldSpecularSamplerSkips[2], materialMode == 5 && worldSpecularSamplerSkips[3]);
     if (nativeTunnelReflection) {
         const auto world = NativeVisualWorldPose(glm::mat4(1.0f));
         const auto eye = MakeNativeWaterEyeContext(world, instanceCameraPosition).eyeInVisual;
         const auto rows = NativeReflectionUvRows(world, materials_.tunnelReflectionXy[instance.materialIndex]);
-        ds.SetFloats(worldProgram_.tunnelEyeVisualSlot, glm::value_ptr(eye), 3u, 1);
         if (dynamics != nullptr) dynamics->set |= WorldDynamicValues::TunnelEye;
-        ds.SetFloats(worldProgram_.tunnelReflectionRowsSlot, rows[0].data(), 4u, 2);
     }
     const bool nativeWaterEye = NativeWaterUsesVertexEye(materialMode, visualCoordinates) ||
             (materialMode == 55 && visualCoordinates >= 1 && visualCoordinates <= 3);
-    setUniform1i(worldProgram_.nativeWaterEyeSlot, nativeWaterEye);
     if (materialMode == 20 || materialMode == 30) {
         const auto parameters = NativeWaterParameters(
                 scene_->materials[instance.materialIndex].shaderPasses);
-        ds.SetFloats(worldProgram_.waterParametersSlot, parameters.data(), 4u, 1);
     }
     if (materialMode == 32) {
         const auto parameters = NativeBayInteriorParametersFor(
                 scene_->materials[instance.materialIndex].shaderPasses);
-        ds.SetFloats(worldProgram_.bayGridOffsetSlot, parameters.gridOffset.data(), 3u, 1);
-        ds.SetFloats(worldProgram_.bayInvGridSizeSlot, parameters.inverseGridSize.data(), 3u, 1);
-        ds.Set(worldProgram_.baySphereScaleSlot, parameters.sphereScale);
     }
     if (nativeWaterEye) {
         const auto waterWorld = visualCoordinates == 2 ? NativeVisualWorldPose(glm::mat4(1.0f))
                 : visualCoordinates == 3 ? *worldPacked_.positionFrames[instanceIndex]
                 : NativeVisualWorldPose(model);
         const auto context = MakeNativeWaterEyeContext(waterWorld, instanceCameraPosition);
-        ds.SetFloats(worldProgram_.waterEyeInVisualSlot, glm::value_ptr(context.eyeInVisual), 3u, 1);
         if (dynamics != nullptr) {
             dynamics->set |= WorldDynamicValues::WaterEye;
             dynamics->waterWorld = waterWorld;
         }
-        ds.SetMatrix3(worldProgram_.waterVisualToWorldSlot, glm::value_ptr(context.visualToWorld), 1, false);
-        ds.Set(worldProgram_.waterWorldXSlot, waterWorld[0], waterWorld[1], waterWorld[2], waterWorld[9]);
-        ds.Set(worldProgram_.waterWorldZSlot, waterWorld[6], waterWorld[7], waterWorld[8], waterWorld[11]);
     }
     const bool worldSpaceSpecular = instanceIndex < geometry_.worldIdentityPackedInstances.size() &&
             geometry_.worldIdentityPackedInstances[instanceIndex];
@@ -1868,12 +1725,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     const bool nativeSpecular = materialMode >= 13 && materialMode <= 15 &&
             (instanceIndex >= worldPacked_.instances.size() ||
              !worldPacked_.instances[instanceIndex] || worldSpaceSpecular);
-    setUniform1i(worldProgram_.nativeVertexSpecularSlot, nativeSpecular && materialMode != 14);
-    setUniform1i(worldProgram_.selfIllumCSpecLSlot, materialMode == 13 && materials_.selfIllumCSpecL[instance.materialIndex]);
-    setUniform1i(worldProgram_.projectedSpecularSlot, materialMode == 5 && materials_.projectedSpecular[instance.materialIndex]);
-    setUniform1i(worldProgram_.sunSpaceParaSphereSlot, materialMode == 41 && materials_.sunSpaceParaSphere[instance.materialIndex]);
-    setUniform1i(worldProgram_.soilWithoutOcclusionSlot, materialMode == 49 && !HasTexture(
-            materials_.occlusionTextureIndices[instance.materialIndex]));
     {
         // RenderVisual's pre-pass queues leave out a static visual whose
         // shader requires 0x100 (or a late phase), and the general queues
@@ -1885,14 +1736,9 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             baseOnly = !queue || (*queue != 0u && *queue != 3u && (instanceMaterial.shaderFlags & 0x200000u) != 0u);
         }
         // A water capture's programs sample the base shadow map alone.
-        setUniform1i(worldProgram_.shadowBaseOnlySlot, baseOnly || frame.pass.water.viewProjection != nullptr);
         // Such a visual's program reads the shadow map itself, with no
         // image-space mask: it takes no VDepAmbOcc either.
-        setUniform1i(worldProgram_.deferredOcclusionSlot, !baseOnly && deferred_.maskReady && frame.pass.mainSceneColor &&
-                !headlightPassActive_ && instance.materialIndex < materials_.ambientOcclusion.size() &&
-                materials_.ambientOcclusion[instance.materialIndex]);
     }
-    setUniform1i(worldProgram_.nativePixelSpecularSlot, nativeSpecular && materialMode == 14);
     const bool nativeNormYDiffusePrelight = materialMode == 38 &&
             NativeWorldNormYDiffusePrelightShader(instanceMaterial) &&
             (instanceIndex >= worldPacked_.instances.size() || !worldPacked_.instances[instanceIndex] ||
@@ -1908,7 +1754,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             NativeWorldTwoSidedDiffusePrelightShader(instanceMaterial) &&
             (instanceIndex >= worldPacked_.instances.size() ||
              !worldPacked_.instances[instanceIndex] || worldSpaceSpecular);
-    setUniform1i(worldProgram_.nativeTwoSidedDiffusePrelightSlot, nativeTwoSidedDiffusePrelight);
     const bool terrainMapPrelight = materialMode == 2 || materialMode == 3 ||
             (materialMode >= 49 && materialMode <= 51);
     if (nativeSpecular || nativeBaseDiffusePrelight || terrainMapPrelight || materialMode == 64) {
@@ -1916,10 +1761,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 instanceIndex, worldSpaceSpecular ? glm::mat4(1.0f) : model,
                 frame.specularLightRotation);
         const glm::vec3 eyeInVisual = NativeWorldSpecularEye(specularFrame, instanceCameraPosition);
-        setUniform1i(worldProgram_.worldSpaceSpecularSlot, worldSpaceSpecular);
-        ds.SetFloats(worldProgram_.specularEyeVisualSlot, glm::value_ptr(eyeInVisual), 3u, 1);
-        ds.SetFloats(worldProgram_.specularLightDirectionVisualSlot, glm::value_ptr(specularFrame.lightDirectionInVisual), 3u, 1);
-        ds.SetMatrix3(worldProgram_.specularVisualToLightSlot, glm::value_ptr(specularFrame.visualToLight), 1, false);
         if (dynamics != nullptr) {
             dynamics->set |= WorldDynamicValues::Specular;
             dynamics->worldSpaceSpecular = worldSpaceSpecular;
@@ -1927,19 +1768,11 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             dynamics->specularFrame = specularFrame;
         }
     }
-    ds.SetMatrix4(worldProgram_.vdepViewProjectionSlot, glm::value_ptr(frame.vdepViewProjection), 1, false);
     if (dynamics != nullptr) dynamics->set |= WorldDynamicValues::VDepViewProjection;
-    ds.SetFloats(worldProgram_.preLightScaleOffsetSlot, preLightMapping.data(), 4u, 1);
-    setUniform1i(worldProgram_.hasPreLightMappingSlot,
-                hasPreLightMapping ? true : false);
-    setUniform1i(worldProgram_.preLightUvIndexSlot, preLightUvIndex);
-    ds.SetFloats(worldProgram_.tintSlot, glm::value_ptr(tint), 4u, 1);
     const auto &genericMaterial =
             scene_->materials[instance.materialIndex];
     const auto fixedSkyColor = materialMode == 43
             ? NativeFixedSkyColor(genericMaterial) : std::nullopt;
-    setUniform1i(worldProgram_.nativeFixedSkyColorSlot, fixedSkyColor.has_value());
-    if (fixedSkyColor) ds.SetFloats(worldProgram_.fixedSkyColorSlot, fixedSkyColor->data(), 4u, 1);
     const glm::vec3 materialAmbient = genericMaterial.hasGenericMaterial
             ? glm::make_vec3(
                       genericMaterial.genericMaterialValues.data() + 7u)
@@ -1948,10 +1781,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             ? glm::make_vec3(
                       genericMaterial.genericMaterialValues.data() + 11u)
             : glm::vec3(1.0f);
-    ds.SetFloats(worldProgram_.materialAmbientColorSlot, glm::value_ptr(materialAmbient), 3u, 1);
-    ds.SetFloats(worldProgram_.materialEmissiveColorSlot, glm::value_ptr(materialEmissive), 3u, 1);
-    ds.Set(worldProgram_.materialDiffuseAlphaSlot, genericMaterial.hasGenericMaterial
-            ? genericMaterial.genericMaterialValues[6] : 1.0f);
     const bool debugInstance = frame.diagnostics.instanceIds;
     const std::uint32_t debugId = static_cast<std::uint32_t>(
             &instance - scene_->instances.data()) + 1u;
@@ -1960,14 +1789,9 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             static_cast<float>(debugId & 0xffu) / 255.0f,
             static_cast<float>((debugId >> 8u) & 0xffu) / 255.0f,
             static_cast<float>((debugId >> 16u) & 0xffu) / 255.0f);
-    setUniform1i(worldProgram_.debugInstanceSlot,
-                debugInstance ? true : false);
     // Only the instance-ID path reads the color.
     if (debugInstance) {
-        ds.SetFloats(worldProgram_.debugInstanceColorSlot, glm::value_ptr(debugColor), 3u, 1);
     }
-    setUniform1i(worldProgram_.ghostOverlaySlot, false);
-    setUniform1i(worldProgram_.headlightPassSlot, headlightPassActive_);
     // Proven world delayed routes use native automatic output alpha. Preserve
     // the existing authored/continuous-alpha path for other material modes.
     const auto effectiveShaderApplyField =
@@ -1976,11 +1800,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     const NativeAlphaState alphaTest = nativeWorldState != nullptr
             ? nativeWorldState->alpha : NativeAlphaTest(instanceMaterial,
                     textures.diffuse >= 0 || useVehicleSkin, effectiveShaderApplyField);
-    setUniform1i(worldProgram_.useAlphaSlot,
-                (transparent || alphaTest.compare != 6)
-                        ? true : false);
-    setUniform1i(worldProgram_.alphaCompareSlot, alphaTest.compare);
-    ds.Set(worldProgram_.alphaReferenceSlot, alphaTest.reference);
     if (transparent && !frame.pass.water.fogPass && nativeWorldState == nullptr) {
         const bool automaticCutout = materialMode != 60 &&
                 alphaTest.compare != 6 &&
@@ -2004,13 +1823,10 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                     0.001f * static_cast<float>(std::max(
                             frame.state.racePresentationTimeMs, 0)),
             1.0f);
-    ds.Set(worldProgram_.cloudPhaseSlot, nativeCoastRoadCloudPhase
-            ? coastRoadCloudPhase : frame.cloudPhase);
     if (dynamics != nullptr) {
         dynamics->set |= WorldDynamicValues::CloudPhase;
         dynamics->coastRoadCloudPhase = nativeCoastRoadCloudPhase;
     }
-    setUniform1i(worldProgram_.materialModeSlot, materialMode);
     if (instanceMaterial.water) {
         const auto &captures = frame.materialWaterCaptures[instance.materialIndex];
         for (unsigned slot = 0; slot < captures.size(); ++slot) {
@@ -2020,7 +1836,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             units.Bind(false, capture == nullptr ? 0u
                     : capture->standIn != 0u ? capture->standIn
                     : native ? capture->target->nativeColor : capture->target->color);
-            if (capture) ds.SetFloats(slot == 0u ? worldProgram_.waterReflectionProjectionSlot : worldProgram_.waterRefractionProjectionSlot, capture->coordinates.data(), 4u, 3);
             if (capture && dynamics != nullptr) {
                 dynamics->set |= slot == 0u ? WorldDynamicValues::WaterReflectionProjection
                                             : WorldDynamicValues::WaterRefractionProjection;
@@ -2028,25 +1843,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         }
         units.Activate(0u);
     }
-    setUniform1i(worldProgram_.vertexColorIsPrelightSlot,
-                instance.meshIndex < geometry_.meshVertexColorIsPrelight.size() &&
-                        geometry_.meshVertexColorIsPrelight[instance.meshIndex]
-                ? true : false);
-    setUniform1i(worldProgram_.nativeWarpLightingSlot,
-                nativeWarpLighting ? true : false);
-    setUniform1i(worldProgram_.nativeWarpScreenShadowSlot,
-                materialMode == 4 &&
-                        NativeWarpScreenUsesDirectionalShadow(
-                                scene_->materials[instance.materialIndex]
-                                        .sourcePath,
-                                mood_.vehicleRgbLightFromMap)
-                ? true : false);
-    setUniform1i(worldProgram_.nativeStartLogoSlot,
-                nativeStartLogo ? true : false);
-    setUniform1i(worldProgram_.nativeRoadGridSlot,
-                nativeRoadGrid ? true : false);
-    setUniform1i(worldProgram_.nativeWarpMaterialSlot,
-                nativeWarpMaterial ? true : false);
     auto materialAnimation = BaySignAnimation(
             scene_->materials[instance.materialIndex].sourcePath,
             shaderFunctionAdapterTimeMs_);
@@ -2054,7 +1850,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         materialAnimation[0] = NativeStadiumStartLightPhase(
                 frame.state.racePresentationTimeMs);
     }
-    ds.SetFloats(worldProgram_.materialAnimationSlot, materialAnimation.data(), 2u, 1);
     if (dynamics != nullptr) {
         dynamics->set |= WorldDynamicValues::MaterialAnimation;
         dynamics->signPeriod = BaySignPeriod(scene_->materials[instance.materialIndex].sourcePath);
@@ -2062,7 +1857,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     const glm::vec3 vdepEyeVisual = glm::vec3(
             instanceDerived_->InverseModel(instanceIndex, model) *
             glm::vec4(frame.camera.position, 1.0f));
-    ds.SetFloats(worldProgram_.vdepEyeVisualSlot, glm::value_ptr(vdepEyeVisual), 3u, 1);
     if (dynamics != nullptr) {
         dynamics->set |= WorldDynamicValues::SlotEye;
         dynamics->inverseModel = instanceDerived_->InverseModel(instanceIndex, model);
@@ -2070,22 +1864,9 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     if (materialMode == 63) {
         const glm::vec3 nativeSunInVisual = glm::normalize(
                 glm::inverse(glm::mat3(model)) * -frame.sunDirection);
-        ds.SetFloats(worldProgram_.spriteSunDirectionSlot, glm::value_ptr(nativeSunInVisual), 3u, 1);
     }
-    if (materialMode == 63 || materialMode == 64) {
-        ds.SetUnsigned(worldProgram_.spriteAtlasGridSlot, sourceMesh.spriteAtlasGridU, sourceMesh.spriteAtlasGridV);
-        setUniform1i(worldProgram_.spriteUseAtlasSlot,
-                     (sourceMesh.spriteFlags & 0x40u) != 0u);
-    }
-    ds.Set(worldProgram_.vdepTreeMipMaxZSlot, foreverviewer::NativeVDepMipMaximum(
-                        instance.lodFarDistance,
-                        frame.mips.projectionFactor));
     if (dynamics != nullptr) dynamics->set |= WorldDynamicValues::VDepTreeMipMaxZ;
-    setUniform1i(worldProgram_.vehicleMaterialSlot,
-                vehicleMaterial ? true : false);
     const char *materialDebug = frame.diagnostics.materialDebug;
-    setUniform1i(worldProgram_.materialDebugModeSlot, materialDebug != nullptr
-            ? std::atoi(materialDebug) : 0);
     const bool instanceReceivesShadows =
                 !captureLighting.shadows ||
                 !options_.worldShadowMapsEnabled || !mood_.directionalLightCastsShadows || lowSunWithoutWorldShadows_ ||
@@ -2096,256 +1877,19 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                                 scene_->materials[instance.materialIndex]
                                         .shaderShadowReceiverGroupMask)
                         ? false : true;
-    setUniform1i(worldProgram_.receivesShadowsSlot, instanceReceivesShadows);
     units.Activate(0u);
     if (materialMode == 9) {
         units.Bind(false, sceneTextures_.skyColorTexture);
-        setUniform1i(worldProgram_.hasTextureSlot, true);
     } else if (materialMode == 43 && sceneTextures_.skyCeilingTexture != 0u) {
         units.Bind(false, sceneTextures_.skyCeilingTexture);
-        setUniform1i(worldProgram_.hasTextureSlot, true);
     } else if (useVehicleSkin) {
         units.Bind(false, selectedVehicleSkinTexture);
-        setUniform1i(worldProgram_.hasTextureSlot, true);
-        setUniform1i(worldProgram_.hasTextureSlot, true);
     } else if (textures.diffuse >= 0 &&
         static_cast<std::size_t>(textures.diffuse) < textures_.size()) {
         bindTextureWithLodBias(textures.diffuse, primaryLodBias);
-        setUniform1i(worldProgram_.hasTextureSlot, true);
-    } else {
-        units.Bind(false, 0u);
-        setUniform1i(worldProgram_.hasTextureSlot, false);
-    }
-    setUniform1i(worldProgram_.spriteSlot, mesh.sprite ? true : false);
-    const auto bindMaterialTexture = [&](
-            std::uint32_t unit, std::int32_t index, const vk::Constant & /* sampler, on unit */,
-            const vk::Constant &presentLocation, bool allowed) {
-        units.Activate(unit);
-        const bool present = allowed && index >= 0 &&
-                static_cast<std::size_t>(index) < textures_.size() &&
-                textures_[static_cast<std::size_t>(index)].name != 0u;
-        if (present) {
-            bindTextureWithLodBias(index, 0.0f);
-        } else {
-            units.Bind(false, 0u);
-        }
-        setUniform1i(presentLocation, present ? true : false);
-    };
-    bindMaterialTexture(2u, textures.normal,
-                        worldProgram_.normalTextureSlot, worldProgram_.hasNormalTextureSlot,
-                        foreverviewer::NativeMaterialNormalTextureAllowed(
-                                materialMode, mesh.hasTangents) &&
-                                !(materialMode == 5 && worldSpecularSamplerSkips[3]));
-    bindMaterialTexture(3u, textures.specular,
-                        worldProgram_.specularTextureSlot,
-                        worldProgram_.hasSpecularTextureSlot, true);
-    units.BindSampler(3u, materials_.generatedSpecularSamplers[instance.materialIndex]);
-    bindMaterialTexture(4u, textures.selfIllum,
-                        worldProgram_.selfIllumTextureSlot,
-                        worldProgram_.hasSelfIllumTextureSlot, true);
-    units.Activate(6u);
-    const bool hasArchivedLighting =
-            HasTexture(textures.lighting) &&
-            (mesh.hasUv1 || materialMode == 1);
-    units.Bind(false,
-                  vehicleMaterial && frame.hasLightFromMap
-                     ? lightFromMap_.colorTexture
-                     : 0u);
-    if (vehicleMaterial && frame.hasLightFromMap) {
-        const auto &bitmaps = scene_->materials[instance.materialIndex].bitmaps;
-        const auto sampler = std::find_if(
-                bitmaps.begin(), bitmaps.end(), [](const auto &bitmap) {
-                    return bitmap.samplerName == "LightFromMap";
-                });
-        units.Sampling(*gpu_).minLod = static_cast<float>(NativeLightFromMapSamplerMinLod(
-                        sampler != bitmaps.end() ? sampler->archivedSamplerFlags : 0u,
-                        !mood_.vehicleRgbLightFromMap,
-                        VehicleLightFromMapAtlasSize / frame.lightFromMapAtlasGrid));
-    }
-    if (!vehicleMaterial && hasArchivedLighting) {
-        bindTextureWithLodBias(textures.lighting, 0.0f);
-    }
-    setUniform1i(worldProgram_.hasLightingTextureSlot,
-                hasArchivedLighting
-                ? true : false);
-    setUniform1i(worldProgram_.generatedLightingSlot,
-                hasGeneratedLighting &&
-                        (nativeDaySpecular || !nativeAmbientOcclusion) &&
-                        !(nativeDaySpecular && worldSpecularSamplerSkips[0])
-                        ? true : false);
-    bindMaterialTexture(7u, textures.fresnel,
-                        worldProgram_.fresnelTextureSlot,
-                        worldProgram_.hasFresnelTextureSlot, true);
-    const auto bindAuxiliaryTexture = [&](
-            std::uint32_t unit, std::int32_t index,
-            const vk::Constant & /* sampler, on unit */) {
-        units.Activate(unit);
-        if (HasTexture(index)) {
-            bindTextureWithLodBias(index, 0.0f);
-        } else {
-            units.Bind(false, 0u);
-        }
-    };
-    if (vehicleMaterial) {
-        bindMaterialTexture(9u, textures.dirt,
-                            worldProgram_.dirtTextureSlot,
-                            worldProgram_.hasDirtTextureSlot, true);
-        bindMaterialTexture(10u, textures.translucent,
-                            worldProgram_.translucentTextureSlot,
-                            worldProgram_.hasTranslucentTextureSlot, true);
-    } else {
-        bindMaterialTexture(9u, -1, worldProgram_.dirtTextureSlot,
-                            worldProgram_.hasDirtTextureSlot, false);
-        const bool bayInterior = materialMode == 32;
-        bindMaterialTexture(10u, bayInterior ? textures.translucent : -1,
-                            worldProgram_.translucentTextureSlot,
-                            worldProgram_.hasTranslucentTextureSlot, bayInterior);
-        bindAuxiliaryTexture(9u, textures.blend2,
-                             worldProgram_.blend2TextureSlot);
-        if (!bayInterior)
-            bindAuxiliaryTexture(10u, textures.blendMask,
-                                 worldProgram_.blendMaskTextureSlot);
-        if (materialMode == 43 && sceneTextures_.skyTexture != 0u) {
-            units.Activate(9u);
-            units.Bind(false, sceneTextures_.skyTexture);
-        }
-    }
-    bindAuxiliaryTexture(11u, textures.stripe,
-                         worldProgram_.stripeTextureSlot);
-    // The live VHigh PC3 permutation binds the material's packed Lighting
-    // bitmap here: RGB is the additive directional term and alpha is the
-    // authored occlusion multiplier. The separately named Occlusion map is
-    // used by lower-quality/source permutations, not f52bce95.
-    if (materialMode == 60 && cloudLightOcc_.texture != 0u) {
-        units.Activate(12u);
-        units.Bind(false, cloudLightOcc_.texture);
-    } else {
-        const bool packedGeneratedPreLight =
-                hasGeneratedLighting && lightMap_.texturePackedAd &&
-                !HasTexture(textures.preLight);
-        // The day specular program samples MapOcclusion here, also for meshes
-        // without generated light-map coordinates.
-        const std::int32_t worldLightingInputIndex =
-                materialMode == 1 && facts.grassLightMap
-                ? textures.lighting
-                : (materialMode == 5 || materialMode == 36) &&
-                        (packedGeneratedPreLight || nativeAmbientOcclusion ||
-                         nativeDaySpecular) &&
-                        !nativeWarpLighting
-                ? textures.occlusion
-                : NativeWorldLightingInputIndex(
-                          materialMode, textures.lighting,
-                          textures.occlusion);
-        bindAuxiliaryTexture(12u,
-                             worldLightingInputIndex,
-                             worldProgram_.occlusionTextureSlot);
-    }
-    units.Activate(13u);
-    const std::uint32_t selectedPreLightTexture =
-            HasTexture(textures.preLight)
-            ? textures_[static_cast<std::size_t>(
-                      textures.preLight)].name
-            : ((materialMode == 2 || materialMode == 3 ||
-                materialMode == 5 || materialMode == 36 || materialMode == 61 ||
-                materialMode == 62 ||
-                (materialMode >= 49 && materialMode <= 53))
-                       ? lightMap_.texture : 0u);
-    units.Bind(false, selectedPreLightTexture);
-    setUniform1i(
-            worldProgram_.packedPreLightSlot,
-            nativeDaySpecular || nativeAmbientOcclusion || (lightMap_.texturePackedAd &&
-                    selectedPreLightTexture == lightMap_.texture &&
-                    selectedPreLightTexture != 0u)
-                    ? true : false);
-    bindAuxiliaryTexture(14u, textures.mask,
-                         worldProgram_.maskTextureSlot);
-    units.Activate(8u);
-    // TDiffG PX2 CSpecL_Pixel binds the launcher-quality, physically
-    // rebased DefaultClouds resource. Native terrain captures expose mip
-    // 3 as a 64-square texture rather than the full VHigh mood texture.
-    const bool usesRebasedCloudTexture = vehicleMaterial ||
-            materialMode == 14;
-    const std::uint32_t selectedCloudTexture = usesRebasedCloudTexture
-            ? sceneTextures_.vehicleCloudTexture : sceneTextures_.cloudTexture;
-    units.Bind(false,
-                  hasGeneratedLighting || hasArchivedLighting ||
-                          materialMode != 0
-                  ? selectedCloudTexture : 0u);
-    setUniform1i(worldProgram_.grassLightMapSlot,
-                 materialMode == 1 && facts.grassLightMap ? 1 : 0);
-    setUniform1i(worldProgram_.skipCloudTextureSlot, NativeWorldSkipsPlainSampler(
-            scene_->materials[instance.materialIndex].shaderPasses.size(),
-            cloudFileGenKind_) ? true : false);
-    setUniform1i(worldProgram_.hasCloudTextureSlot,
-                (hasGeneratedLighting || hasArchivedLighting ||
-                 materialMode != 0) && selectedCloudTexture != 0u
-                ? true : false);
-    units.Activate(5u);
-    if (reflective && reflectionTexture == sceneTextures_.environmentTexture) {
-        // Native Bay optical samplers bind all nine levels of the
-        // 256-square cube with MAXMIPLEVEL zero (RecordSamplerStates).
-        // Retain the existing selection for other world permutations:
-        // base level 3, sampled from its copy.
-        const bool nativeBayCube = NativeBayProgramPairMatches(
-                scene_->materials[instance.materialIndex].shaderPasses,
-                materialMode);
-        const bool allLevels = vehicleMaterial || nativeBayCube || materialMode == 41 || materialMode == 42;
-        units.Bind(true, allLevels ? sceneTextures_.environmentTexture : sceneTextures_.environmentTextureFromLevel3);
-        if (materialMode == 41 || materialMode == 42) units.BindSampler(5u, materials_.environmentCubeSamplers[instance.materialIndex]);
-        if (frame.diagnostics.traceNativeWorldState && nativeBayCube) {
-            std::fprintf(stderr,
-                    "native-bay-cube instance=%zu mode=%d base-level=%d\n",
-                    instanceIndex, materialMode, allLevels ? 0 : 3);
-        }
-    } else {
-        units.Bind(true,
-                      reflective ? reflectionTexture : 0u);
-    }
-    setUniform1i(worldProgram_.hasEnvironmentTextureSlot,
-                reflective ? true : false);
-    ds.Set(worldProgram_.environmentStrengthSlot, reflectionStrength);
-    const bool hasParaSphere = HasTexture(textures.paraSphere) &&
-            textures_[static_cast<std::size_t>(
-                    textures.paraSphere)].cube;
-    units.Activate(22u);
-    units.Bind(true, hasParaSphere
-            ? textures_[static_cast<std::size_t>(
-                      textures.paraSphere)].name
-            : 0u);
-    units.Activate(15u);
-    units.Bind(true,
-                  NativeWorldUsesSoftEnvironment(materialMode)
-                          ? sceneTextures_.ambientCubeTexture : 0u);
-    const bool hasCubeInvHemi = vehicleMaterial &&
-            HasTexture(textures.cubeInvHemi) &&
-            textures_[static_cast<std::size_t>(
-                    textures.cubeInvHemi)].cube;
-    const bool hasNormalizationCube = (materialMode == 24 || materialMode == 25 || materialMode == 55) &&
-            HasTexture(textures.normalizationCube) &&
-            textures_[static_cast<std::size_t>(textures.normalizationCube)].cube;
-    units.Activate(16u);
-    units.Bind(true, hasNormalizationCube
-            ? textures_[static_cast<std::size_t>(textures.normalizationCube)].name
-            : hasCubeInvHemi
-            ? textures_[static_cast<std::size_t>(
-                      textures.cubeInvHemi)].name
-            : 0u);
-    setUniform1i(worldProgram_.hasNormalizationCubeSlot, hasNormalizationCube);
-    units.Activate(17u);
-    units.Bind(false,
-                  hasCubeInvHemi ? hemi_.specTexture : 0u);
-    setUniform1i(worldProgram_.hasHemiSpecSlot,
-                hasCubeInvHemi ? true : false);
-    units.Activate(18u);
-    if (HasTexture(textures.skyHorizon)) {
-        bindTextureWithLodBias(textures.skyHorizon, 0.0f);
     } else {
         units.Bind(false, 0u);
     }
-    units.Activate(21u);
-    units.Bind(false,
-                  materialMode == 22 ? vdep_.colorTexture : 0u);
-    SetInstanceSkyTransforms(ds, instance, dynamics, materialMode);
     SetInstanceSamplers(ds, frame, units, instance, instanceMaterial, textures, materialMode, nativeWarpLighting,
                         nativeStartLogo, nativeRoadMain, transparent);
     const auto &drawBitmaps =
@@ -2398,9 +1942,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             instanceIndex < geometry_.worldVertexPrelightOffsets.size() &&
             geometry_.worldVertexPrelightOffsets[instanceIndex] !=
                     std::numeric_limits<std::size_t>::max();
-    setUniform1i(worldProgram_.hasGeneratedPrelightSlot, hasGeneratedPrelight);
-    setUniform1i(worldProgram_.worldSpacePrelightSlot, hasGeneratedPrelight &&
-            worldPacked_.instances[instanceIndex]);
     bool useTransTreeMip = false;
     float transTreeMipAlpha = 1.0f;
     // AlpineTunnelGlowVolumePC2 writes GbxTransTreeMip.x into its COLOR0
@@ -2433,12 +1974,9 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             }
         }
     }
-    setUniform1i(worldProgram_.useTransTreeMipSlot, useTransTreeMip);
-    ds.Set(worldProgram_.transTreeMipAlphaSlot, transTreeMipAlpha);
     // An unproved/stale MIP constant must not masquerade as native alpha.
     const bool nativeDiffusePrelightReady = nativeBaseDiffusePrelight &&
             (!nativeNormYDiffusePrelight || !instanceMaterial.shaderTransTreeMipEnabled || useTransTreeMip);
-    setUniform1i(worldProgram_.nativeBaseDiffusePrelightSlot, nativeDiffusePrelightReady);
     if (frame.diagnostics.traceWorldPrelight &&
         (materialMode == 17 || materialMode == 19 || materialMode == 31 ||
          materialMode == 32 || materialMode == 38)) {
@@ -2483,7 +2021,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             streamPull[3] = 1;
         }
     }
-    ds.Set(worldProgram_.streamPullSlot, streamPull[0], streamPull[1], streamPull[2], streamPull[3]);
     if (hasGeneratedPrelight && !pullStreams) {
         input.Binding(PrelightBinding, gpu_->Handle(geometry_.worldVertexPrelightBuffer),
                       geometry_.worldVertexPrelightOffsets[instanceIndex], 4u);
@@ -2491,7 +2028,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     } else {
         input.RemoveAttribute(10u);
     }
-    setUniform1i(worldProgram_.hasPackedWorldPositionSlot, hasPackedWorldPosition);
     if (hasPackedPosition && !pullStreams) {
         input.Binding(PackedPositionBinding, gpu_->Handle(worldPacked_.positionBuffer),
                       worldPacked_.positionOffsets[instanceIndex] * 3u * sizeof(float), 3u * sizeof(float));
@@ -2539,7 +2075,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     // before them, they leave no alpha (no reflection is added on them).
     const bool zeroOutputAlpha = mood_.isNight && frame.pass.mainSceneColor && !transparent && alphaTest.compare != 6 &&
             !headlightPassActive_ && !debugInstance && !ds.BlendEnabled();
-    setUniform1i(worldProgram_.zeroOutputAlphaSlot, zeroOutputAlpha ? 1 : 0);
     // D3D9 fog after the pixel stage, as world.frag applies it.
     const bool nativeDrawFog = frame.fog.enabled && !frame.pass.vdepCapture && frame.fog.worldEnabled &&
             NativeWorldShaderFogEnabled(projectionRequirements) && !instance.dynamicCloud;
@@ -2885,8 +2420,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 NativeWaterFog::Tiled(scene_->water.has_value(), frame.waterZone.renderTileHeight),
                 materials_.preparedShaderRequirements[instance.materialIndex].value_or(
                         instanceMaterial.shaderRequirementFlags), index >= 0);
-        ds.Set(worldProgram_.waterFogHasAlphaSlot, (shader & 1u) != 0u);
-        ds.Set(worldProgram_.waterFogTiledSlot, shader >= 30u);
         units.Activate(0u);
         units.Bind(false, index >= 0 ? textures_[index].name : 0u);
         units.BindSampler(0u, materials_.waterFogAlphaSamplers[instance.materialIndex]);
@@ -2904,10 +2437,10 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     }
 #endif
     if (frame.profile != nullptr && &ds == &MainState()) frame.profile->Count("draws");
-    // FOREVERVIEWER_TRACE_DRAW_PATH (diagnostic): every draw left to the
-    // hand-written modes, with what kept it from the game's programs.
+    // FOREVERVIEWER_TRACE_DRAW_PATH (diagnostic): every draw the game's
+    // programs did not take (it draws nothing), with what kept it from them.
     if (!authoredDrawn && CACHED_GETENV("FOREVERVIEWER_TRACE_DRAW_PATH") != nullptr)
-        std::fprintf(stderr, "hand-draw instance=%zu material=%u mode=%d shader=%s main=%d prepass=%d headlight=%d waterfog=%d "
+        std::fprintf(stderr, "undrawn instance=%zu material=%u mode=%d shader=%s main=%d prepass=%d headlight=%d waterfog=%d "
                 "fixed=%d retained=%d prelitReady=%d shadowReady=%d sprite=%d vehicle=%d cloud=%d debug=%d raster=%d "
                 "capture=%d stencil=%d vdep=%d background=%d coordinates=%d\n",
                 instanceIndex, instance.materialIndex, materialMode, instanceMaterial.shaderPath.c_str(),
@@ -2916,23 +2449,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                 sourceMesh.sprite, instance.dynamicVehicle, instance.dynamicCloud, debugInstance, nativeRaster,
                 frame.pass.water.capture != nullptr, frame.pass.water.stencilMask, frame.pass.vdepCapture,
                 frame.pass.sceneBackground, visualCoordinates);
-    if (!authoredDrawn && materialMode == 8 && !frame.pass.water.fogPass) {
-        ds.Set(worldProgram_.vehicleGlassPassSlot, 1);
-        ds.BlendFunc(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO);
-        drawMesh(mesh, false);
-        ds.Set(worldProgram_.vehicleGlassPassSlot, 2);
-        ds.BlendFunc(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE);
-        drawMesh(mesh, false);
-        ds.BlendFunc(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
-        ds.Set(worldProgram_.vehicleGlassPassSlot, 1);
-    } else if (!authoredDrawn) {
-        drawMesh(mesh, materialMode == 37);
-    }
-    // Later draws of the program but this function's set these.
-    ds.Set(worldProgram_.hasPackedWorldPositionSlot, false);
-    ds.Set(worldProgram_.streamPullSlot, 0, 0, 0, 0);
-    setUniform1i(worldProgram_.nativeDiffuseRowsSlot, false);
-    if (nativeUnitVectorCompression) setUniform1i(worldProgram_.nativeUnitVectorCompressionSlot, false);
     if (materialMode == 26) {
         ds.DepthCompare(VK_COMPARE_OP_LESS);
     }

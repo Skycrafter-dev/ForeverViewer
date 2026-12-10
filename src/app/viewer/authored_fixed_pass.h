@@ -15,6 +15,10 @@ namespace foreverviewer {
 // the same generated texts.
 struct AuthoredFixedPassPrograms {
     std::unique_ptr<AuthoredShaderGpu> vertex, pixel;
+    // A pass's own vertex program over the fixed-function pixel stages
+    // (its shader's, not owned): drawn with it instead of the generated one.
+    const AuthoredShaderGpu *passVertex = nullptr;
+    const AuthoredShaderGpu &Vertex() const { return passVertex != nullptr ? *passVertex : *vertex; }
     std::unique_ptr<AuthoredShaderPipeline> pipeline;
     std::unique_ptr<AuthoredShaderGeometry> geometry;
 };

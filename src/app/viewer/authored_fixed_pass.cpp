@@ -38,7 +38,17 @@ std::unique_ptr<AuthoredFixedPass> AuthoredFixedPass::Create(vk::Gpu &gpu, const
         Require(bool(material), "Missing retained fixed-function material");
         auto scope = material.Enter();
         auto *generic = dynamic_cast<CPlugShaderGeneric *>(material.Shader());
-        Require(generic != nullptr && generic->GetPassToRenderCount() == 0u, "Not a fixed-function shader");
+        Require(generic != nullptr, "Not a fixed-function shader");
+        // (Or one pass of a vertex program over the fixed-function pixel
+        // stages: that program draws, with the generated pixel program.)
+        const AuthoredShaderGpu *passVertex = nullptr;
+        if (generic->GetPassToRenderCount() != 0u) {
+            const auto *pass = generic->GetPassToRenderCount() == 1u ? generic->GetPassToRender(0u) : nullptr;
+            passVertex = pass != nullptr && pass->FileGpu(1u) == nullptr
+                    ? dynamic_cast<const AuthoredShaderGpu *>(pass->FileGpu(0u)) : nullptr;
+            Require(passVertex != nullptr && passVertex->IsReady() && passVertex->CompiledProgram(),
+                    "Not a fixed-function shader");
+        }
         auto result = std::unique_ptr<AuthoredFixedPass>(new AuthoredFixedPass);
         result->gpu_ = &gpu;
         result->material_ = std::move(material);
@@ -59,25 +69,27 @@ std::unique_ptr<AuthoredFixedPass> AuthoredFixedPass::Create(vk::Gpu &gpu, const
             if (at != std::string::npos) result->pixelText_.replace(at, 16, "\treturn float4(1, 0, 0, 1);");
         }
         const std::string key = std::to_string(result->vertexText_.size()) + ":" + result->vertexText_ + result->pixelText_;
-        if (cache != nullptr) {
+        if (cache != nullptr && passVertex == nullptr) {
             if (const auto found = cache->find(key); found != cache->end()) result->programs_ = found->second;
         }
         if (!result->programs_) {
             auto programs = std::make_shared<Programs>();
-            programs->vertex = resources.CreateGeneratedGpu(false, result->vertexText_);
+            programs->passVertex = passVertex;
+            if (passVertex == nullptr) programs->vertex = resources.CreateGeneratedGpu(false, result->vertexText_);
             programs->pixel = resources.CreateGeneratedGpu(true, result->pixelText_);
-            Require(programs->vertex && programs->pixel, "Generated program resources");
+            Require((programs->vertex || passVertex) && programs->pixel, "Generated program resources");
             std::string compile;
-            if (!programs->vertex->Compile(1, &compile)) throw std::runtime_error("Fixed vertex program: " + compile);
+            if (passVertex == nullptr && !programs->vertex->Compile(1, &compile))
+                throw std::runtime_error("Fixed vertex program: " + compile);
             if (!programs->pixel->Compile(1, &compile)) throw std::runtime_error("Fixed pixel program: " + compile);
-            Require(programs->vertex->CompiledProgram()->bindings.samplers.empty(), "Fixed vertex program samples");
-            programs->pipeline = AuthoredShaderPipeline::Create(gpu, programs->vertex->CompiledProgram()->stage,
+            Require(programs->Vertex().CompiledProgram()->bindings.samplers.empty(), "Fixed vertex program samples");
+            programs->pipeline = AuthoredShaderPipeline::Create(gpu, programs->Vertex().CompiledProgram()->stage,
                     programs->pixel->CompiledProgram()->stage, error);
             if (!programs->pipeline) return {};
             programs->geometry = AuthoredShaderGeometry::Create(gpu, programs->pipeline->Shaders().vertex, error);
             if (!programs->geometry) return {};
             result->programs_ = programs;
-            if (cache != nullptr) cache->emplace(key, std::move(programs));
+            if (cache != nullptr && passVertex == nullptr) cache->emplace(key, std::move(programs));
         }
         // Pixel samplers: FixedStageN reads stage N's layer.
         for (const auto &sampler : result->programs_->pixel->CompiledProgram()->bindings.samplers) {
@@ -224,7 +236,7 @@ bool AuthoredFixedPass::DrawElements(const Draw &draw, std::string *error) {
         }
         return {};
     };
-    auto program = programs_->pipeline->BindNative(programs_->vertex->CompiledProgram()->bindings, vertex,
+    auto program = programs_->pipeline->BindNative(programs_->Vertex().CompiledProgram()->bindings, vertex,
             programs_->pixel->CompiledProgram()->bindings, pixel, error);
     if (!program) return false;
     auto geometry = programs_->geometry->Bind(draw.streams, draw.streamCount, draw.indices, error);

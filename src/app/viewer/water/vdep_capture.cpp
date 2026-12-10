@@ -25,11 +25,6 @@ namespace sandbox = forevervalidator::experimental;
 void Renderer::RecordVdepCapture(vk::DrawState &ds, const FrameContext &frame, ResidentWindowFrame &residentFrame,
                                  bool disableVdepCulling) {
     gpu_->SetTarget(TextureTarget(*gpu_, vdep_.colorTexture, vdep_.depthTexture));
-    // The window's commands written by the GPU, before its pass.
-    if (gpu_->CurrentPass() == nullptr && gpu_->GetDevice().Capabilities().bufferDeviceAddress) {
-        if (!resident_.vdepCommands) resident_.vdepCommands = std::make_unique<vk::ResidentCommands>(*gpu_);
-        resident_.vdepCommands->Reserve();
-    }
     ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(vdep_.targetWidth), static_cast<float>(vdep_.targetHeight));
     ds.UseProgram(worldProgram_.program.get());
     ds.Set(worldProgram_.inverseViewportSlot, 1.0f / static_cast<float>(vdep_.targetWidth), 1.0f / static_cast<float>(vdep_.targetHeight));

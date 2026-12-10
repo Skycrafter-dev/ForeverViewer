@@ -184,9 +184,7 @@ bool Renderer::BuildWorldVertexPrelight(
     // The game's programs read the stream of every object whose shader was
     // reloaded prelit (ShaderPreLit_GetCopy); the hand-written modes, theirs.
     const bool gamePrograms = true;
-    // (Mode 2 is opt-in until its stream is checked against the game's.)
-    const bool directionalPrelight = scene_->collectionPrelightMode == 2u &&
-            CACHED_GETENV("FOREVERVIEWER_AUTHORED_MODE2_PRELIGHT") != nullptr;
+    const bool directionalPrelight = scene_->collectionPrelightMode == 2u;
     if (shaderQuality < 3u || (scene_->collectionPrelightMode != 1u &&
             !(gamePrograms && directionalPrelight && NativeWorldPrelightActive(*scene_, shaderQuality, moodTime))))
         return true;
@@ -303,8 +301,8 @@ bool Renderer::BuildWorldVertexPrelight(
              materials_.modes[instance.materialIndex] != 42 &&
              materials_.modes[instance.materialIndex] != 46 &&
              materials_.modes[instance.materialIndex] != 48) ||
-            (worldPacked_.instances[index] && !packedGroup) ||
-            instanceCells[index] >= mipPacked_.worldMipRefreshCells.size())
+            (worldPacked_.instances[index] && !packedGroup && !prelitProgram) ||
+            (instanceCells[index] >= mipPacked_.worldMipRefreshCells.size() && !prelitProgram))
             { skipReason(1, index); return; }
         const auto &transform = instance.worldTransform;
         const auto &mesh = scene_->meshes[instance.meshIndex];
@@ -393,7 +391,10 @@ bool Renderer::BuildWorldVertexPrelight(
                              packedGroup->center[2], packedGroup->halfExtents[0],
                              packedGroup->halfExtents[1], packedGroup->halfExtents[2]}};
         }
-        const auto &gathered = cellLights[instanceCells[index]];
+        // (A prelit program's object without a cell of its own: no cell's
+        // gathered lights.)
+        static const NativeWorldLightGatherResult noLights{};
+        const auto &gathered = instanceCells[index] < cellLights.size() ? cellLights[instanceCells[index]] : noLights;
         const NativeWorldVertexOctree *vertexOctree = nullptr;
         bool authoredSplitTraversal = false;
         if (!packedGroup && !gathered.spots.empty()) {

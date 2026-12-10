@@ -161,6 +161,15 @@ NativeWorldResources::Material Renderer::RetainedMaterial(MaterialUpload &materi
         auto shaderMaterial = nativeWorldResources_->LoadShaderMaterial(material.shaderPath, &diagnostic);
         if (shaderMaterial && shaderMaterial.Shader()) retained = std::move(shaderMaterial);
     }
+    // A material of no shader (fixed-function, lit by the scene's ambient and
+    // directional light alone): the default generic shader the engine's
+    // fixed-function pipeline draws it with.
+    const bool defaultShader = !retained.Shader() && fixedFunction && material.shaderPath.empty() &&
+            material.shaderPasses.empty();
+    if (defaultShader) {
+        CMwNodRef<CPlugShaderGeneric> defaults(new CPlugShaderGeneric);
+        retained = nativeWorldResources_->WrapShader(*defaults);
+    }
     auto owner = retained.Enter();
     auto *shader = retained.Shader();
     if (!shader || shader->GetPassToRenderCount() != material.shaderPasses.size()) {
@@ -173,14 +182,21 @@ NativeWorldResources::Material Renderer::RetainedMaterial(MaterialUpload &materi
     };
     // A skin or a lower-quality material selection must not be replaced
     // by a similarly named unparameterized shader from the pack.
-    if (!matches(shader->fid, material.shaderPath)) return unavailable("shader selection");
+    // (A fixed-function material the scene names no shader for: the one
+    // the engine loaded for it.)
+    const bool unnamedFixed = fixedFunction && material.shaderPath.empty() && material.shaderPasses.empty();
+    if (!defaultShader && !unnamedFixed && !matches(shader->fid, material.shaderPath))
+        return unavailable("shader selection");
     for (std::size_t i = 0; i < material.shaderPasses.size(); ++i) {
         const auto *pass = shader->GetPassToRender(i);
         // (A pass whose vertex program the scene left unnamed is not checked
         // on it.)
+        // (A pixel stage the scene left unnamed: fixed-function, no program.)
+        const bool pixelMatches = material.shaderPasses[i].pixelProgram.sourcePath.empty()
+                ? pass->SourceFid(1u) == nullptr
+                : matches(pass->SourceFid(1u), material.shaderPasses[i].pixelProgram.sourcePath);
         if ((!material.shaderPasses[i].vertexProgram.sourcePath.empty() &&
-             !matches(pass->SourceFid(0u), material.shaderPasses[i].vertexProgram.sourcePath)) ||
-                !matches(pass->SourceFid(1u), material.shaderPasses[i].pixelProgram.sourcePath)) {
+             !matches(pass->SourceFid(0u), material.shaderPasses[i].vertexProgram.sourcePath)) || !pixelMatches) {
             diagnostic = "pass " + std::to_string(i) + " scene " + material.shaderPasses[i].vertexProgram.sourcePath +
                     " / " + material.shaderPasses[i].pixelProgram.sourcePath + " engine vertex " +
                     (matches(pass->SourceFid(0u), material.shaderPasses[i].vertexProgram.sourcePath) ? "same" : "differs") +
@@ -231,7 +247,10 @@ NativeWorldResources::Material Renderer::RetainedMaterial(MaterialUpload &materi
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
 void Renderer::PrepareFixedFunctionPass(MaterialUpload &materials, std::size_t materialIndex) {
     const auto &material = scene_->materials[materialIndex];
-    if (!material.shaderPasses.empty() || CACHED_GETENV("FOREVERVIEWER_NO_FIXED_FUNCTION") != nullptr) return;
+    // (No programmable pass, or one whose pixel stage is fixed-function.)
+    if (!material.shaderPasses.empty() &&
+            !(material.shaderPasses.size() == 1u && material.shaderPasses.front().pixelProgram.sourcePath.empty()))
+        return;
     if (!materials.prelitMaterials)
         materials.prelitMaterials = NativeWorldPrelitMaterials(*scene_, materials.upload.systemDisplay.shaderQuality,
                 materials.upload.decorationMood.remappedTime);

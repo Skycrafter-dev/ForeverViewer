@@ -873,21 +873,6 @@ void Renderer::Draw(
     const RenderDiagnostics &diagnostics = RenderDiagnostics::Get();
     if (!host_.external) gpu_->BeginFrame();
     const OwnFrame ownFrame{host_.external ? nullptr : this};
-    // The resident windows' trial (see ResidentChoice): this frame's way,
-    // and its time once drawn (the GPU's comes two frames later).
-    struct ResidentTiming {
-        ResidentChoice &choice;
-        vk::Gpu &gpu;
-        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-        int unwinding = std::uncaught_exceptions();
-        ~ResidentTiming() {
-            if (std::uncaught_exceptions() != unwinding) return;
-            choice.wallMs[choice.frame % 4u] =
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        }
-    };
-    ChooseResidentDrawing();
-    const ResidentTiming residentTiming{resident_.choice, *gpu_};
     const bool fullQuality = FullQuality();
     if (pendingLightMapBake_) {
         lightMap_.bakeJob = std::make_unique<LightMapBakeJob>(std::move(*pendingLightMapBake_));
@@ -1159,15 +1144,7 @@ void Renderer::Draw(
                 capabilities.drawIndirectCount && capabilities.multiDrawIndirect;
     }();
     static std::array<std::atomic<long>, 6> worldCullReasons{};
-    if (packetCache_.scene != scene_.get() || packetCache_.stamps.size() != scene_->instances.size()) {
-        packetCache_.packets.clear();
-        packetCache_.scene = scene_.get();
-        packetCache_.stamps.assign(scene_->instances.size(), 0u);
-    }
-    const bool packetsUsable = InstanceRecording::PacketsEnabled() && diagnostics.instanceInclude == nullptr && diagnostics.instanceExclude == nullptr &&
-            diagnostics.materialFilter == nullptr && diagnostics.materialDebug == nullptr && diagnostics.instanceInfo == nullptr;
-    packetCache_.packetWindowOrdinals.clear();
-    InstanceRecording recording{scheduler, packetsUsable};
+    InstanceRecording recording{scheduler};
     FrameContext frame{diagnostics, profile, width, height, spriteFrame, state, effectsState, particleEmitterState,
                        vehicleCamera, frameTimes, frameCamera,
                        vehicleCameraView,
@@ -1641,17 +1618,6 @@ void Renderer::SetVsync(bool vsync) {
 
 bool Renderer::ShouldClose() const {
     return host_.window.ShouldClose();
-}
-
-void Renderer::NoteResidentFailure(const char *what) {
-    ResidentChoice &choice = resident_.choice;
-    ++choice.failures;
-    // A few failures in a run turn the resident windows off for good.
-    constexpr int MostFailures = 3;
-    if (choice.failures == MostFailures && !choice.failed) {
-        choice.failed = true;
-        std::fprintf(stderr, "renderer: resident windows off after %d failures (last: %s)\n", MostFailures, what);
-    }
 }
 
 void Renderer::SetTitle(const std::string &title) {

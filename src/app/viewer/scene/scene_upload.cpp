@@ -418,11 +418,6 @@ bool Renderer::UploadScene(
         const std::string &avatarPath,
         std::string *error) {
     // A new scene: the resident windows' trial again.
-    resident_.choice.decided = false;
-    resident_.choice.slower = false;
-    resident_.choice.frame = 0u;
-    resident_.choice.trialStart = 0u;
-    for (auto &samples : resident_.choice.samples) samples.clear();
     if (!scene) {
         if (error != nullptr) {
             *error = "render scene is empty";

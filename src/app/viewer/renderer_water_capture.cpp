@@ -430,10 +430,6 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
             return;
         }
     }
-    // Its resident windows' commands written by the GPU, before its pass.
-    for (auto &[key, resident] : resident_.captures) {
-        if (resident->target == &target && resident->commands) resident->commands->Reserve();
-    }
     gpu_->SetTarget(target.Capture());
     waterCaptureWidth = target.width;
     waterCaptureHeight = target.height;
@@ -658,9 +654,6 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
                 std::unique_ptr<ResidentCapture> &resident = resident_.captures[key];
                 if (!resident) resident = std::make_unique<ResidentCapture>();
                 resident->target = &target;
-                if (!resident->commands && gpu_->GetDevice().Capabilities().bufferDeviceAddress) {
-                    resident->commands = std::make_unique<vk::ResidentCommands>(*gpu_);
-                }
                 std::uint64_t fixed = 0xcbf29ce484222325ull;
                 const auto fix = [&](std::uint64_t word) { fixed = (fixed ^ word) * 0x100000001b3ull; };
                 fix(capture_.cullVersion);

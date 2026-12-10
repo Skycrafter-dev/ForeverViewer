@@ -793,7 +793,6 @@ private:
                           std::vector<std::uint32_t> &out);
     bool DrawNeedsFrameThread(const FrameContext &frame,
                               const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
-    std::uint32_t NextWindowOrdinal(std::uint64_t key);
     std::vector<WorldPacket> *WindowPackets(const FrameContext &frame,
                                             const vk::DrawState &main, const void *identity = nullptr);
     void BindStreams(vk::DrawState &state, bool bind);
@@ -913,8 +912,7 @@ private:
 #endif
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
     // A material without programs, drawn with its generated programs
-    // (AuthoredFixedPass) and the layers' textures. FOREVERVIEWER_NO_FIXED_FUNCTION
-    // keeps the hand-written material modes.
+    // (AuthoredFixedPass) and the layers' textures.
     void PrepareFixedFunctionPass(MaterialUpload &materials, std::size_t materialIndex);
     // A programmable material drawn with its own programs and
     // every layer bound.
@@ -1017,8 +1015,6 @@ private:
                                       const GhostCarPose &ghost);
     void DrawInstance(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
                       vk::DrawState &ds, const FrameContext &frame, bool predictGame = true);
-    void SetInstanceSkyTransforms(vk::DrawState &ds, const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
-                                  InstanceDynamics *dynamics, int materialMode);
     NativeCaptureLighting SetInstanceLights(vk::DrawState &ds,
                                             const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
                                             const FrameContext &frame, std::size_t instanceIndex, const glm::mat4 &model,

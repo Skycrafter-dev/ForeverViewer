@@ -100,18 +100,10 @@ inline NativePackedWorldPositions BuildNativePackedWorldPositions(
     result.instanceOffsets.assign(scene.instances.size(), NativePackedWorldPositions::Missing);
     for (const auto &group : groups) {
         if (group.packingMode != 0u || group.sourceInstanceIndices.empty()) continue;
-        std::uint64_t count = 0u;
-        bool complete = true;
+        // (Each member's world positions are its own: a group whose members
+        // do not add up to its vertex count still has them.)
         for (const auto index : group.sourceInstanceIndices) {
-            if (index >= scene.instances.size() ||
-                scene.instances[index].meshIndex >= scene.meshes.size()) {
-                complete = false;
-                break;
-            }
-            count += scene.meshes[scene.instances[index].meshIndex].vertices.size();
-        }
-        if (!complete || count != group.vertexCount) continue;
-        for (const auto index : group.sourceInstanceIndices) {
+            if (index >= scene.instances.size() || scene.instances[index].meshIndex >= scene.meshes.size()) continue;
             const auto &instance = scene.instances[index];
             if (instance.dynamicVehicle || instance.dynamicCloud || instance.funcTreeAnimation ||
                 result.instanceOffsets[index] != NativePackedWorldPositions::Missing) continue;

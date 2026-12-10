@@ -134,30 +134,16 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
             options_.particleViewportShadowQuality >= 4u &&
             !(mood_.vehicleRgbLightFromMap && !mood_.ambientSettings.lightMapPackPath.empty());
     if (deferredOcclusion || deferredMask) {
-        // The main window's instances from their own recordings.
-        // (-1: the pre-pass rule's window; 0 and 1: the game pre-pass
-        // programs' windows, depth and face normals, tested on the CPU.)
+        // The main window's instances through the game pre-pass programs'
+        // windows (0: depth, 1: face normals).
         const auto drawMainWindow = [&](int game) {
-            DrawResidentMain(residentFrame, game < 0 ? resident_.deferred : resident_.deferredGame[static_cast<std::size_t>(game)],
-                             MainState(), resident_.deferredMasterVersion,
-                             game < 0 ? resident_.deferredCommands.get() : nullptr, true, resident_.deferredMaster, mainOpaqueVisible, mainOpaqueVisibleButBox, mainOpaqueBoxed,
+            DrawResidentMain(residentFrame, resident_.deferredGame[static_cast<std::size_t>(game)],
+                             MainState(), resident_.deferredMasterVersion, nullptr, true, resident_.deferredMaster, mainOpaqueVisible, mainOpaqueVisibleButBox, mainOpaqueBoxed,
                              !mainCulling.disableScene && !mainCulling.disableFence, &frame.camera.scenePlanes,
                              &mainCulling.worldPlaneVisibility, mainCulling.lazyBranches ? nullptr : &mainCulling.highMipBranchRejected);
         };
         DrawDeferredOcclusion(ds, frame, mainCulling, shadowCascades, mainOpaqueVisible, drawMainWindow,
                               deferredOcclusion);
-    }
-    // The main opaque window's commands written by the GPU, before the pass (the
-    // background may begin it).
-    if (gpu_->CurrentPass() == nullptr &&
-        gpu_->GetDevice().Capabilities().bufferDeviceAddress) {
-        if (!resident_.commands) resident_.commands = std::make_unique<vk::ResidentCommands>(*gpu_);
-        resident_.commands->Reserve();
-        // (And the additive window's.)
-        if (!resident_.additive.commands) resident_.additive.commands = std::make_unique<vk::ResidentCommands>(*gpu_);
-        resident_.additive.commands->Reserve();
-        if (!resident_.sorted.commands) resident_.sorted.commands = std::make_unique<vk::ResidentCommands>(*gpu_);
-        resident_.sorted.commands->Reserve();
     }
     if (backgroundAfterOpaque) {
         ds.BlendEnable(false);

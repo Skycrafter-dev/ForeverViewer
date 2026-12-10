@@ -52,7 +52,10 @@ std::optional<PlugShaderFixedPixel> PlugShaderFixedPixel::Record(const CPlugShad
         if (diagnostic != nullptr) *diagnostic = why;
         return std::nullopt;
     };
-    if (shader.GetPassToRenderCount() != 0u) return fail("programmable passes");
+    // (A pass with a pixel program records nothing: its program draws.)
+    if (shader.GetPassToRenderCount() > 1u ||
+            (shader.GetPassToRenderCount() == 1u && shader.GetPassToRender(0u)->FileGpu(1u) != nullptr))
+        return fail("programmable passes");
     PlugShaderFixedPixel record;
     const auto &material = shader.Material();
     const u32 flags = shader.MaterialFlags();
