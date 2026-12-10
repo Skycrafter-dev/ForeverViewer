@@ -1,4 +1,3 @@
-#include "app/viewer/game_programs.h"
 #include "app/viewer/game_batch.h"
 #include "app/viewer/authored_stream_pull.h"
 #include "app/viewer/draw/instance_recording.h"
@@ -354,7 +353,7 @@ static const bool vehicleDrawsOnFrameThread =
     // take the world program, drawn anywhere.
     // The pre-pass and the water fog pass through the game's programs draw
     // every instance on it.
-    static const bool authoredWorld = GamePrograms();
+    static const bool authoredWorld = true;
     // (The fog passes are made by the first fog draw.)
     if (frame.pass.water.fogPass && authoredWorld && !water_.fogPassesTried) return true;
     if (!(frame.pass.mainSceneColor || frame.pass.water.capture != nullptr) || headlightPassActive_ ||
@@ -469,7 +468,7 @@ void Renderer::CapturePacket(const FrameContext &frame, WorldPacket &packet,
     {
         PacketCaptureScope captureScope{ds};
         dynamicsCapture = &inputs;
-        GameSlotRecording() = GameRecordForm() ? &game : nullptr;
+        GameSlotRecording() = nullptr;
         ds.Capture(&packet.draws);
         DrawInstance(instance, ds, frame);
         ds.CaptureEnd();

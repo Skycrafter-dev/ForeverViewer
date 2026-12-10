@@ -382,7 +382,8 @@ bool NativeWorldShaderConstants::Evaluate(std::uint32_t definition, std::uint32_
     }
     case 152:
     case 153:
-    case 156: {
+    case 156:
+    case 157: {
         Pose projection;
         if (!TextureProjection(usage, projection)) return false;
         WritePose(result, projection);

@@ -1,4 +1,3 @@
-#include "app/viewer/game_programs.h"
 #include <map>
 #include "app/viewer/draw/world_vertex_layout.h"
 #include "app/viewer/installed_user_content.h"
@@ -184,7 +183,7 @@ bool Renderer::BuildWorldVertexPrelight(
     marks.Next("shadow sources+mip runtime");
     // The game's programs read the stream of every object whose shader was
     // reloaded prelit (ShaderPreLit_GetCopy); the hand-written modes, theirs.
-    const bool gamePrograms = GamePrograms();
+    const bool gamePrograms = true;
     // (Mode 2 is opt-in until its stream is checked against the game's.)
     const bool directionalPrelight = scene_->collectionPrelightMode == 2u &&
             CACHED_GETENV("FOREVERVIEWER_AUTHORED_MODE2_PRELIGHT") != nullptr;
@@ -714,7 +713,7 @@ void Renderer::BuildPackedDrawGroups() {
     DestroyPackedDrawGroups();
     // (And the game's draws' per-object built-ins, made afresh.)
     if (scene_) gameStaticValues_.assign(scene_->instances.size(), GameStaticValues{});
-    if (!GamePrograms() || GameProgramsExclude("packed") || !scene_) return;
+    if (!scene_) return;
     packedDraws_.instanceGroup.assign(scene_->instances.size(), -1);
     const auto packedGroups = NativeVpackerPackedPrelightGroups(*scene_);
     struct Copy { std::uint32_t source; VkDeviceSize from, to, bytes; };

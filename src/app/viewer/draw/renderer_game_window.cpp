@@ -29,16 +29,6 @@ namespace sandbox = forevervalidator::experimental;
 
 namespace {
 
-// Windows draw their game program draws from their recordings
-// (FOREVERVIEWER_GAME_WINDOWS=0: the usual way).
-bool GameWindows() {
-    static const bool enabled = [] {
-        const char *value = std::getenv("FOREVERVIEWER_GAME_WINDOWS");
-        return value == nullptr || std::strcmp(value, "0") != 0;
-    }();
-    return enabled;
-}
-
 bool TraceGameWindows() {
     static const bool trace = std::getenv("FOREVERVIEWER_TRACE_GAME_WINDOWS") != nullptr;
     return trace;
@@ -369,7 +359,6 @@ bool Renderer::RecordGameWindowLog(ResidentWindowRun &win, GameWindow &window, s
 }
 
 bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
-    if (!GameWindows()) return false;
     const auto refuse = [&](const char *why) {
         if (TraceGameWindows()) {
             static std::mutex mutex;
@@ -381,7 +370,6 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
         return false;
     };
     if (win.order != nullptr) return refuse("ordered");
-    if (!GameBatching() || GameRecordForm()) return refuse("batching");
     const FrameContext &frame = win.context;
     if (frame.diagnostics.instanceIds || frame.diagnostics.instanceInfo != nullptr ||
             frame.diagnostics.materialDebug != nullptr || frame.diagnostics.materialFilter != nullptr ||
@@ -694,32 +682,6 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
     std::vector<const sandbox::PhysicsSandboxRenderInstance *> &others = lists_.drawFrameLists.visibleInstances;
     for (const std::uint32_t index : window.visibleIndex)
         if (window.drawing[index] == 2u) others.push_back(win.master[index]);
-    // (FOREVERVIEWER_GAME_WINDOWS_DRY: all but the drawing, which goes the
-    // usual way.)
-    static const bool dry = std::getenv("FOREVERVIEWER_GAME_WINDOWS_DRY") != nullptr;
-    if (dry) {
-        if (TraceGameWindows()) {
-            static std::atomic<std::uint64_t> frames{0};
-            if (++frames % 50u == 0u) {
-                std::size_t commands = 0u, runs = 0u;
-                for (const std::uint32_t count : window.counts) {
-                    commands += count;
-                    runs += count != 0u;
-                }
-                std::fprintf(stderr, "game-window dry: %zu draws in %zu of %zu runs, %zu others, log %zu draws\n",
-                             commands, runs, window.runs.size(), others.size(), slot.log.draws.size());
-            }
-        }
-        others.clear();
-        for (const std::uint32_t index : window.visibleIndex)
-            if (window.drawing[index] != 0u) others.push_back(win.master[index]);
-        gameKeyState_ = &start;
-        packedChosen_ = true;
-        DrawInstances(frame, others);
-        packedChosen_ = false;
-        gameKeyState_ = nullptr;
-        return true;
-    }
     slot.drawnFrame = frameNumber;
     phase(5);
     // The recording, into segments of its own (main goes on after them),

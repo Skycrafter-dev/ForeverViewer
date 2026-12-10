@@ -11,7 +11,6 @@
 #include "app/viewer/authored_tselfi.h"
 #include "app/viewer/authored_world_pass.h"
 #include "app/viewer/authored_std_gpu_pass.h"
-#include "app/viewer/game_programs.h"
 #include "app/viewer/native_flare_programs.h"
 #include "app/viewer/native_main_raster.h"
 #include "engine/rendering/plug_shader_fixed_pixel.h"
@@ -640,7 +639,7 @@ bool Renderer::DrawFlareQuad(vk::DrawState &ds, const FrameContext &context, std
                              const glm::vec3 &center, const glm::vec3 &right, const glm::vec3 &up, float size,
                              const glm::vec3 &color, const glm::mat4 &viewProjection, const glm::vec3 &eye) {
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
-    if (!GamePrograms() || GameProgramsExclude("flares") || !nativeWorldResources_ || texture == 0u) return false;
+    if (!nativeWorldResources_ || texture == 0u) return false;
     if (!flarePassTried_) {
         flarePassTried_ = true;
         PlugShaderFixedPixel record;

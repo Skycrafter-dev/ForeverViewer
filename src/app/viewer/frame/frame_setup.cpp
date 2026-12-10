@@ -1,4 +1,3 @@
-#include "app/viewer/game_programs.h"
 #include "app/viewer/draw/material_helpers.h"
 #include "app/viewer/draw/material_samplers.h"
 #include "app/viewer/frame/instance_table.h"
@@ -34,7 +33,7 @@ void Renderer::ChooseResidentDrawing() {
     ResidentChoice &choice = resident_.choice;
     static const int forced = [] {
         const char *value = std::getenv("FOREVERVIEWER_RESIDENT");
-        if (value == nullptr || *value == '\0') return GamePrograms() ? 0 : -1;
+        if (value == nullptr || *value == '\0') return 0;
         return std::strcmp(value, "0") != 0 ? 1 : 0;
     }();
     ++choice.frame;
@@ -356,7 +355,7 @@ void Renderer::UpdateDrawFacts() {
                     (index < materials_.authoredTSelfI.size() && materials_.authoredTSelfI[index]);
             // (With the game's programs, the older passes draw only for a
             // material without one of its passes.)
-            if (GamePrograms() ? olderPass && !gamePass : gamePass || olderPass) needsGl |= 2u;
+            if (olderPass && !gamePass) needsGl |= 2u;
 #endif
             materials_.drawsOnFrameThread[index] = needsGl;
         }

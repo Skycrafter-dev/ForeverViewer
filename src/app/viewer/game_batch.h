@@ -320,7 +320,6 @@ private:
     vk::DrawState &ds_;
     const vk::DrawState *previous_;
 };
-// Whether the game's programs' draws go in batches (FOREVERVIEWER_GAME_NO_BATCH: not).
-bool GameBatching();
+
 
 }  // namespace foreverviewer

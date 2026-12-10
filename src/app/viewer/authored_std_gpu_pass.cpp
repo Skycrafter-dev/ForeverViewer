@@ -81,7 +81,7 @@ bool AuthoredStdGpuPass::DrawElements(const Draw &draw, std::string *error) {
     pixel.alphaTest = draw.alphaTest;
     pixel.texture = draw.texture;
     // In a batch when draws batch (else the batch draws first).
-    if (draw.batchable && GameBatching() && !pipeline_->Pulled()) {
+    if (draw.batchable && !pipeline_->Pulled()) {
         std::string batchError;
         if (pipeline_->AddBatched(vertex_->CompiledProgram()->bindings, vertex, pixel_->CompiledProgram()->bindings,
                                   pixel, draw.streams, draw.streamCount, draw.indices, draw.count,

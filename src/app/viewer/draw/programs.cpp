@@ -28,7 +28,6 @@
 #include "shadow_frag.h"
 #include "shadow_opaque_frag.h"
 #include "shadow_vert.h"
-#include "app/viewer/game_programs.h"
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
 #include "app/viewer/native_game_caster_program.h"
 #endif
@@ -859,7 +858,7 @@ bool Renderer::BuildShadowCasterPrograms(std::string *error) {
 // programs stay alive: frames in flight may still use them.
 void Renderer::EnsureGameShadowPrograms() {
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
-    if (shadowPrograms_.gameTried || !GamePrograms() || GameProgramsExclude("casters") || !nativeWorldResources_)
+    if (shadowPrograms_.gameTried || !nativeWorldResources_)
         return;
     shadowPrograms_.gameTried = true;
     std::string error;

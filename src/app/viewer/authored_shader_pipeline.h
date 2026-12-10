@@ -68,11 +68,6 @@ struct NativeAuthoredStageResources {
 // The draw state the authored passes bind and draw into on this thread: the
 // one an AuthoredTargetScope names (a worker's), else the GPU's main state.
 vk::DrawState &AuthoredTarget(vk::Gpu &gpu);
-// Whether the game's programs take their record form: banks as uniforms and
-// vertex inputs pulled from their streams, so that their draws batch,
-// capture and record as the world program's (experimental: opt-in
-// FOREVERVIEWER_GAME_RECORDS=1).
-bool GameRecordForm();
 // Held while a pass's shader functions update its layers (passes draw from
 // several threads and may share their shader).
 std::mutex &AuthoredUvMutex();

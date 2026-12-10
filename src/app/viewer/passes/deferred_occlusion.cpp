@@ -1,4 +1,3 @@
-#include "app/viewer/game_programs.h"
 #include "app/viewer/draw/instance_recording.h"
 #include "app/viewer/frame/frame_camera.h"
 #include "app/viewer/frame/frame_context.h"
@@ -106,7 +105,7 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
     // The game's pre-pass programs, made once: GeomToDepth (vertex 3, pixel
     // GeomToDepth[_Alpha01]) and GeomToFaceNormalInC (vertex 7, pixel
     // GeomToFaceNormalInC[_Alpha01]), as 0099aa80 pairs them.
-    if (!deferred_.stdGpuTried && nativeWorldResources_ && GamePrograms() && !GameProgramsExclude("prepass")) {
+    if (!deferred_.stdGpuTried && nativeWorldResources_) {
         deferred_.stdGpuTried = true;
         namespace P = NativeStdGpuPixel;
         namespace V = NativeStdGpuVertex;
@@ -121,25 +120,14 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
             if (!deferred_.stdGpu[index]) std::fprintf(stderr, "Pre-pass program %zu unavailable: %s\n", index, error.c_str());
         }
     }
-    if (GamePrograms() &&
-            std::all_of(deferred_.stdGpu.begin(), deferred_.stdGpu.end(), [](const auto &pass) { return pass != nullptr; })) {
+    if (std::all_of(deferred_.stdGpu.begin(), deferred_.stdGpu.end(), [](const auto &pass) { return pass != nullptr; })) {
         // As the game draws them: GeomToDepth into the linear depth, then
         // GeomToFaceNormalInC into the face normals over the same depth.
-        // (FOREVERVIEWER_GAME_WINDOWS: the main instances through their
-        // windows, else tested here.)
-        static const bool gameWindows = [] {
-            const char *value = std::getenv("FOREVERVIEWER_GAME_WINDOWS");
-            return value == nullptr || std::strcmp(value, "0") != 0;
-        }();
-        std::vector<const sandbox::PhysicsSandboxRenderInstance *> residentPrepass;
-        if (!gameWindows)
-            for (const auto *instance : resident_.deferredMaster)
-                if (mainOpaqueVisible(*instance)) residentPrepass.push_back(instance);
+        // The main instances through their windows (depth, face normals).
         const auto drawStdGpu = [&](std::uint32_t mode) {
             deferred_.prepassActive = true;
             deferred_.stdGpuMode = mode;
-            if (gameWindows) drawMainWindow(static_cast<int>(mode) - 1);
-            else DrawInstances(frame, residentPrepass);
+            drawMainWindow(static_cast<int>(mode) - 1);
             DrawInstances(frame, vehiclePrepass);
             frame.pass.nativeWorld = true;
             DrawInstances(frame, nativeOpaque);
@@ -243,8 +231,7 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
         // game's own receiver programs.
         // The game's own receiver programs read
         // the resolved mask, as the game's do.
-        const bool resolveShadows = CACHED_GETENV("FOREVERVIEWER_DEFERRED_DUMP") != nullptr ||
-                GamePrograms();
+        const bool resolveShadows = true;
         if (const auto constants = resolveShadows
                 ? BuildNativeDeferredShadowConstants(frustum, cameraToShadow, splitWeights)
                 : std::nullopt) {

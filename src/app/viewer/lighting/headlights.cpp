@@ -1,6 +1,5 @@
 #include "app/viewer/lighting/headlights.h"
 
-#include "app/viewer/game_programs.h"
 
 #include "app/viewer/draw_profile.h"
 #include "app/viewer/frame/frame_context.h"
@@ -102,7 +101,8 @@ bool Renderer::HeadlightReaches(const HeadlightPass &pass, const sandbox::Physic
 void Renderer::DrawHeadlightPass(vk::DrawState &ds, const FrameContext &frame, const HeadlightPass &pass,
                                  const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &list) {
     // The instance-ID image has no additive terms.
-    if (frame.diagnostics.instanceIds || GamePrograms()) return;
+    return;  // (The game's projector programs draw the headlight in the scene pass.)
+    if (frame.diagnostics.instanceIds) return;
     const auto inFrustum = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
         return HeadlightReaches(pass, instance);
     };

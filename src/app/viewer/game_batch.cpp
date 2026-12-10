@@ -497,9 +497,5 @@ GameBatchScope::~GameBatchScope() {
 
 bool GameBatchScope::Active(const vk::DrawState &ds) { return batchScope == &ds; }
 
-bool GameBatching() {
-    static const bool enabled = std::getenv("FOREVERVIEWER_GAME_NO_BATCH") == nullptr;
-    return enabled;
-}
 
 }  // namespace foreverviewer

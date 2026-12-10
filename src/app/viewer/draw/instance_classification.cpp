@@ -1,4 +1,3 @@
-#include "app/viewer/game_programs.h"
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
 #include "app/viewer/authored_fixed_pass.h"
 #include "app/viewer/authored_shader_gpu.h"
@@ -245,7 +244,7 @@ void Renderer::ClassifyFrameInstances(const FrameContext &frame) {
     // the pixel programs' average instruction tally; the first layer's
     // bitmap, by allocation, here by first load), each keeper's draws in
     // their insertion order.
-    if (classifyAll && GamePrograms() && CACHED_GETENV("FOREVERVIEWER_NATIVE_DRAW_ORDER") == nullptr) {
+    if (classifyAll && CACHED_GETENV("FOREVERVIEWER_NATIVE_DRAW_ORDER") == nullptr) {
         if (lists_.classifiedLists.worldOpaque == lists_.opaqueOrderInput) {
             classifiedOpaque = lists_.opaqueOrderOutput;
         } else {

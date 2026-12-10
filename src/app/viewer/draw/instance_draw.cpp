@@ -1,4 +1,3 @@
-#include "app/viewer/game_programs.h"
 #include "app/viewer/lighting/headlights.h"
 #include "app/viewer/game_batch.h"
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
@@ -750,7 +749,6 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     // A draw that will take the game's programs: the world program's value
     // and texture sets below do nothing (the rest of its state stays). Should
     // it not take them after all, it draws again without (see the end).
-    static const bool predictGamePrograms = GamePrograms() && !GameProgramsExclude("predict");
     struct ValueSkip {
         vk::DrawState &ds;
         ~ValueSkip() { ds.SuppressValues(nullptr); }
@@ -760,7 +758,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     const bool predictedPass = (frame.pass.mainSceneColor || frame.pass.water.capture != nullptr || frame.pass.vdepCapture || frame.pass.sceneBackground ||
                                 (deferred_.prepassActive && deferred_.stdGpuMode != 0u)) &&
             (!deferred_.prepassActive || deferred_.stdGpuMode != 0u);
-    if (predictGame && predictGamePrograms && predictedPass &&
+    if (predictGame && predictedPass &&
             !frame.pass.water.fogPass && !headlightPassActive_ && !instance.dynamicVehicle && !instance.dynamicCloud &&
             !frame.diagnostics.instanceIds &&
             ((deferred_.prepassActive && deferred_.stdGpuMode != 0u) ||
@@ -796,20 +794,18 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         dynamics->instanceIndex = static_cast<std::uint32_t>(instanceIndex);
         dynamics->model = model;
         // The game's programs bind their own constants and streams per draw.
-        static const bool gamePrograms = GamePrograms();
+        static const bool gamePrograms = true;
         // (Record form: their draws note their own values, see CapturePacket.)
         dynamics->uncacheable = dynamics->uncacheable || instance.dynamicVehicle || instance.dynamicCloud ||
                 instance.funcTreeAnimation.has_value() ||
-                (gamePrograms && !GameRecordForm() && ((instance.materialIndex < materials_.authoredWorld.size() &&
+                (gamePrograms && ((instance.materialIndex < materials_.authoredWorld.size() &&
                                    materials_.authoredWorld[instance.materialIndex]) ||
                                   (instance.materialIndex < materials_.authoredFixed.size() &&
                                    materials_.authoredFixed[instance.materialIndex])));
     }
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
     // A predicted draw through the game's programs of a static world object
-    // in the scene pass: from only what it reads (FOREVERVIEWER_GAME_FULL_SETUP:
-    // through the whole setup below, to compare).
-    static const bool fullSetup = CACHED_GETENV("FOREVERVIEWER_GAME_FULL_SETUP") != nullptr;
+    // in the scene pass: from only what it reads.
     static const bool traceTimes = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_TIMES") != nullptr;
     static std::atomic<std::uint64_t> fastNs{0}, fastDraws{0};
     const std::uint64_t fastStart = traceTimes ? DrawSplitNow() : 0u;
@@ -823,7 +819,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         }
     } fastTime{traceTimes, fastStart};
     static const bool traceFast = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_FAST") != nullptr;
-    if (!fullSetup && ds.SuppressedValues() != nullptr &&
+    if (ds.SuppressedValues() != nullptr &&
             DrawGameInstanceFast(instance, ds, frame, instanceIndex, model)) {
         if (traceFast) {
             static std::atomic<std::uint64_t> fast{0};
@@ -1421,8 +1417,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             materials_.cloudUvCaches[instance.materialIndex].Value();
     // The game's car programs read the scene camera (cF40..43), not the
     // later effect paint's.
-    const bool useVehicleCamera = !GamePrograms() &&
-            frame.pass.localVehicleCamera && instance.dynamicVehicle &&
+    const bool useVehicleCamera = !frame.pass.localVehicleCamera && instance.dynamicVehicle &&
             instance.dynamicVehicleIndex == 0u &&
             frame.vehicleCamera.separate &&
             materialMode != 9 && materialMode != 43 &&
@@ -1457,7 +1452,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     const bool hasPackedWorldPosition = hasPackedPosition && !hasPackedFramePosition;
     // (Every material the game's programs draw is drawn in visual space.)
     const bool programmable = materials_.usesVisualProjection[instance.materialIndex] ||
-            (GamePrograms() && ((instance.materialIndex < materials_.authoredWorld.size() &&
+            (((instance.materialIndex < materials_.authoredWorld.size() &&
                                  materials_.authoredWorld[instance.materialIndex]) ||
                                 (instance.materialIndex < materials_.authoredFixed.size() &&
                                  materials_.authoredFixed[instance.materialIndex])));
@@ -1500,10 +1495,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         }
     }
     // The game's programs draw vehicles in their visual space too.
-    const bool authoredVehicle = instance.dynamicVehicle &&
-            GamePrograms() && !GameProgramsExclude("vehicles") &&
-            !(instance.dynamicVehicleIndex == 1u && GameProgramsExclude("ghost")) &&
-            !(instance.dynamicVehicleIndex == 0u && GameProgramsExclude("player"));
+    const bool authoredVehicle = instance.dynamicVehicle;
     const int visualCoordinates = NativeVisualProjectionCoordinates(
             programmable, sourceMesh.sprite, instance.dynamicVehicle && !authoredVehicle,
             instanceIndex < worldPacked_.instances.size() && worldPacked_.instances[instanceIndex],
@@ -1529,8 +1521,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     // (The VDep capture draws through the game's programs as the scene
     // pass does, from its own projection.)
     const bool nativeScenePass = frame.pass.mainSceneColor || frame.pass.water.viewProjection != nullptr ||
-            (frame.pass.vdepCapture && GamePrograms() && GameVdepCapture()) ||
-            (frame.pass.sceneBackground && GamePrograms() && !GameProgramsExclude("background"));
+            frame.pass.vdepCapture ||
+            (frame.pass.sceneBackground);
     const bool nativeRaster = nativeScenePass && visualCoordinates != 0;
     setUniform1i(worldProgram_.nativeRasterSlot, nativeRaster);
     const auto &instanceNativeProjection = frame.pass.water.viewProjection != nullptr
@@ -1563,7 +1555,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     // GPU (see uSpriteExpand); the others' corners are made here.
     // The game's programs read the corners the CPU expands (as the game's
     // CPlugVisualSprite stream).
-    const bool authoredSprite = preparedSprite && GamePrograms() && !GameProgramsExclude("sprites");
+    const bool authoredSprite = preparedSprite;
     const bool spriteExpand = preparedSprite && mesh.spriteShared && !packedLowQualitySprite && !authoredSprite;
     setUniform1i(worldProgram_.spriteExpandSlot, spriteExpand);
     // A prepared sprite's corners (and colors) for this draw.
@@ -2621,8 +2613,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     // The water captures too (their fog pass draws through the game's
     // standard shaders: its LEQUAL redraw has the same position arithmetic).
     const bool colorPassCamera = frame.pass.mainSceneColor || frame.pass.water.capture != nullptr ||
-            (frame.pass.vdepCapture && GameVdepCapture()) ||
-            (frame.pass.sceneBackground && !GameProgramsExclude("background"));
+            frame.pass.vdepCapture ||
+            (frame.pass.sceneBackground);
     // D3D9 user clip plane 0 under a vertex program: the capture's world
     // plane in the draw's visual space (the programs test their input
     // position against it).
@@ -2808,8 +2800,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
 #endif
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
     // The refraction's water fog through FogRender's standard shaders.
-    if (frame.pass.water.fogPass && visualCoordinates != 0 && nativeWorldResources_ &&
-            GamePrograms() && !GameProgramsExclude("fog") && frame.pass.water.fogTexture != 0u) {
+    if (frame.pass.water.fogPass && visualCoordinates != 0 && nativeWorldResources_ && frame.pass.water.fogTexture != 0u) {
         if (!water_.fogPassesTried) {
             water_.fogPassesTried = true;
             for (std::uint32_t index = 0; index < water_.fogPasses.size(); ++index) {
@@ -2968,7 +2959,7 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
             frame.pass.water.stencilMask || frame.diagnostics.instanceIds ||
             frame.diagnostics.instanceInfo != nullptr || frame.diagnostics.materialDebug != nullptr ||
             instance.dynamicVehicle || instance.dynamicCloud || instance.funcTreeAnimation.has_value() ||
-            (dynamicsCapture != nullptr && !GameRecordForm()))
+            dynamicsCapture != nullptr)
         return false;
     if (materialIndex >= materials_.authoredWorld.size() || !materials_.authoredWorld[materialIndex] ||
             materials_.authoredFixed[materialIndex])
@@ -2988,10 +2979,9 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
     // drawn again with this frame's per-frame values. Not of a receiver
     // the headlight reaches (a packed object's member: when its list chose
     // as when they were kept, see ReplayGameSlots).
-    static const bool noKept = CACHED_GETENV("FOREVERVIEWER_GAME_NO_KEPT") != nullptr;
     // (Record form: DrawState batches the draws; packets keep them.)
-    const bool batchable = GameBatching() && !GameRecordForm() && GameBatchScope::Active(ds);
-    GameStaticValues *kept = batchable && !noKept && instanceIndex < gameStaticValues_.size() &&
+    const bool batchable = GameBatchScope::Active(ds);
+    GameStaticValues *kept = batchable && instanceIndex < gameStaticValues_.size() &&
             !(!prepass && frameHeadlight_ && frame.pass.mainSceneColor &&
               materials_.authoredWorldProjector[materialIndex][0] && HeadlightReaches(*frameHeadlight_, instance))
             ? &gameStaticValues_[instanceIndex] : nullptr;
@@ -3303,8 +3293,7 @@ int Renderer::ReplayKeptGame(GameStaticValues &kept, std::uint64_t passKey,
 // (true: drawn; else DrawInstance goes on as usual).
 bool Renderer::DrawKeptGameInstance(const sandbox::PhysicsSandboxRenderInstance &instance, vk::DrawState &ds,
                                     const FrameContext &frame, std::size_t instanceIndex) {
-    static const bool noKept = CACHED_GETENV("FOREVERVIEWER_GAME_NO_KEPT") != nullptr;
-    if (noKept || dynamicsCapture != nullptr || !GameBatching() || GameRecordForm() || !GameBatchScope::Active(ds) ||
+    if (dynamicsCapture != nullptr || !GameBatchScope::Active(ds) ||
             instanceIndex >= gameStaticValues_.size())
         return false;
     const auto &diagnostics = frame.diagnostics;
@@ -3500,7 +3489,6 @@ bool Renderer::ComputeKeptValues(const GameSlotEntry &entry, const sandbox::Phys
     const auto plainKeeper = inputs.keeperFlags;
     const auto plainTarget = inputs.renderTargetSize;
     const auto &cloudUv = materials_.cloudUvCaches[instance.materialIndex].Value();
-    static const bool keepLayers = CACHED_GETENV("FOREVERVIEWER_GAME_KEPT_NO_LAYERS") != nullptr;
     for (std::size_t index = 0; index < entry.adds.size(); ++index) {
         const GameSlotAdd &add = entry.adds[index];
         std::uint32_t *words = wordsFor(index);
@@ -3512,7 +3500,6 @@ bool Renderer::ComputeKeptValues(const GameSlotEntry &entry, const sandbox::Phys
         if (add.layers) AuthoredWorldPass::NewDrawValues();
         bool made = true;
         for (const auto &dynamic : add.dynamics) {
-            if (keepLayers && dynamic.layer) continue;
             NativeAuthoredValueRequest request;
             request.bank = dynamic.bank;
             request.usage = dynamic.usage;
@@ -3785,7 +3772,7 @@ bool Renderer::DrawGamePrepass(const GameDrawSetup &setup, const FrameContext &f
         // Batched (or in record form), a shared mesh reads its indices from
         // the shared array (the same values), so that draws of other meshes
         // go in its run.
-        if ((draw.batchable || GameRecordForm()) && packedGroup == nullptr && mesh.shared &&
+        if (draw.batchable && packedGroup == nullptr && mesh.shared &&
                 geometry_.sharedIndexBuffer != 0u) {
             draw.indices = gpu_->Handle(geometry_.sharedIndexBuffer);
             draw.indexByteOffset = static_cast<std::size_t>(mesh.sharedFirstIndex) * sizeof(std::uint32_t);
@@ -4004,7 +3991,7 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
     // (Not yet where the packer prelights in mode 2, whose stream is not
     // made here: there the hand-written modes still draw them.)
     const bool unlitInstead = materials_.authoredWorldPrelit[instance.materialIndex] && !prelightStream &&
-            unlitPasses[0] != nullptr && scene_->collectionPrelightMode == 1u && !GameProgramsExclude("useunlit");
+            unlitPasses[0] != nullptr && scene_->collectionPrelightMode == 1u;
     const auto &retained = unlitInstead ? unlitPasses[0] : materials_.authoredWorld[instance.materialIndex];
     const auto &retainedLayers = materials_.authoredWorldLayers[instance.materialIndex];
     const bool retainedPrelit = materials_.authoredWorldPrelit[instance.materialIndex] && !unlitInstead;
@@ -4026,9 +4013,8 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
     // A receiver the frame's headlight reaches (in the scene pass): the
     // shader's projector programs.
     const auto &projectorPasses = materials_.authoredWorldProjector[instance.materialIndex];
-    static const bool projectorExcluded = GameProgramsExclude("useprojector");
     const HeadlightPass *projector = projectorPasses[0] && !unlitInstead && frameHeadlight_ &&
-            frame.pass.mainSceneColor && !projectorExcluded &&
+            frame.pass.mainSceneColor &&
             !deferred_.prepassActive && [&] {
                 // (A packed object's, drawn whole: any of its members'.)
                 if (instanceIndex < packedDraws_.instanceGroup.size() && packedDraws_.instanceGroup[instanceIndex] >= 0) {
@@ -4043,8 +4029,7 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
             (nativeDiffuseIndex >= 0 || !retainedLayers.empty()) && !debugInstance && !frame.pass.water.fogPass &&
             !headlightPassActive_ && !deferred_.prepassActive &&
             (!sourceMesh.sprite || authoredSprite) && (!instance.dynamicVehicle || authoredVehicle) &&
-            (!instance.dynamicCloud || authoredSprite) && !GameProgramsExclude("world") &&
-            !GameProgramsSkipMaterial(instanceMaterial.sourcePath)) {
+            (!instance.dynamicCloud || authoredSprite)) {
         const std::uint64_t splitBranch = traceSplit ? DrawSplitNow() : 0u;
         struct SplitEnd {
             bool on; std::uint64_t start, branch;
@@ -4109,7 +4094,7 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
             allStreams[streamCount++] = {EPlugVDcl_TangentV, EPlugVDclType_Float3,
                                          gpu_->Handle(worldPacked_.binormalBuffer), 3 * sizeof(float), offset};
         }
-        if (visualCoordinates == 1 && !(instance.dynamicVehicle && GameProgramsExclude("carstreams"))) {
+        if (visualCoordinates == 1) {
             allStreams[streamCount++] = {EPlugVDcl_TangentU, EPlugVDclType_Float3, vertices, sizeof(GpuVertex),
                                          offsetof(GpuVertex, tangent)};
             allStreams[streamCount++] = {EPlugVDcl_TangentV, EPlugVDclType_Float3, vertices, sizeof(GpuVertex),
@@ -4149,7 +4134,7 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
         // base cascade.
         const bool ownReceiver = genericBindings && ownShadowVariant && instanceReceivesShadows && !rgbLightMapContext &&
                 (ownShadowMaterial || !frame.pass.mainSceneColor ||
-                 (!deferred_.maskReady && !GameProgramsExclude("ownfallback"))) &&
+                 (!deferred_.maskReady)) &&
                 shadow_.depthTextures[0] != 0u;
         // (A headlight's receiver: the projector copy of the variant it draws.)
         const std::size_t variantIndex = receiverVariant ? 1u : ownReceiver ? 2u : 0u;
@@ -4219,8 +4204,7 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
         };
         // The built-ins of this pass and object that do not change from
         // frame to frame, kept from its first draw.
-        static const bool noStaticValues = CACHED_GETENV("FOREVERVIEWER_GAME_NO_STATIC_VALUES") != nullptr;
-        GameStaticValues *staticValues = instanceIndex < gameStaticValues_.size() && genericBindings && !noStaticValues
+        GameStaticValues *staticValues = instanceIndex < gameStaticValues_.size() && genericBindings
                 ? &gameStaticValues_[instanceIndex] : nullptr;
         // GbxVisualPw01Shadow0 of an own-map receiver: visual to the base
         // cascade's [0, 1] map coordinates (rows as the camera's).
@@ -4387,7 +4371,7 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
         // Batched (or in record form), a shared mesh reads its indices from
         // the shared array (the same values: its streams stay its own), so
         // that draws of other meshes go in its run.
-        if ((draw.batchable || GameRecordForm()) && packedGroup == nullptr && mesh.shared &&
+        if (draw.batchable && packedGroup == nullptr && mesh.shared &&
                 geometry_.sharedIndexBuffer != 0u && spritePositions.buffer == VK_NULL_HANDLE) {
             draw.indices = gpu_->Handle(geometry_.sharedIndexBuffer);
             draw.indexByteOffset = static_cast<std::size_t>(mesh.sharedFirstIndex) * sizeof(std::uint32_t);
@@ -4589,8 +4573,6 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
                 if (instance.dynamicVehicle) {
                     // The car's render targets (TexRender_Hemisphere,
                     // TexRender_LightFromMap) and the player's skin.
-                    if (GameProgramsExclude("cartex"))
-                        return AuthoredShaderTextureBinding{0u, WaterReflectionStandIn(0xff000000u), std::nullopt};
                     if (sampler.name == "HemiSpec")
                         return hemi_.specTexture != 0u ? std::optional<AuthoredShaderTextureBinding>(
                                 AuthoredShaderTextureBinding{0u, hemi_.specTexture, std::nullopt}) : std::nullopt;

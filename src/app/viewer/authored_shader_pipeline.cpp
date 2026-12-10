@@ -214,7 +214,7 @@ std::unique_ptr<AuthoredShaderPipeline> AuthoredShaderPipeline::Create(vk::Gpu &
         // record, batched, captured and replayed with the draw); else storage
         // blocks streamed per draw and vertex attributes.
         std::vector<PulledVertexInput> pulled;
-        state->pulled = recordForm && GameRecordForm() && gpu.GetDevice().Capabilities().bufferDeviceAddress;
+        state->pulled = false;
         sources.vertex = state->pulled ? PullVertexInputs(BankUniforms(state->shaders.vertex.glsl, nullptr),
                                                           state->shaders.vertex, &pulled)
                                        : state->shaders.vertex.glsl;
@@ -722,9 +722,5 @@ bool AuthoredShaderPipeline::SetPulledStreams(const AuthoredVertexStream *stream
     return true;
 }
 
-bool GameRecordForm() {
-    static const bool enabled = std::getenv("FOREVERVIEWER_GAME_RECORDS") != nullptr;
-    return enabled;
-}
 
 } // namespace foreverviewer

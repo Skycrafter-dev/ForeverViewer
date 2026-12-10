@@ -1,4 +1,3 @@
-#include "app/viewer/game_programs.h"
 #include "app/viewer/passes/main_pass.h"
 
 #include "app/viewer/clouds/cloud_cull.h"
@@ -131,7 +130,7 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
             mood_.ambientSettings.lightMapPackPath.empty();
     // (Not in a light-map pack's RGB context, Sunset and Night: its
     // permutations have no shadow stage.)
-    const bool deferredMask = deferredShadows && GamePrograms() && !GameProgramsExclude("mask") &&
+    const bool deferredMask = deferredShadows &&
             options_.particleViewportShadowQuality >= 4u &&
             !(mood_.vehicleRgbLightFromMap && !mood_.ambientSettings.lightMapPackPath.empty());
     if (deferredOcclusion || deferredMask) {

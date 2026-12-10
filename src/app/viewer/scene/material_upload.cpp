@@ -1,4 +1,3 @@
-#include "app/viewer/game_programs.h"
 #include "app/viewer/scene/material_upload.h"
 
 #include "app/viewer/draw/material_samplers.h"
@@ -189,6 +188,21 @@ NativeWorldResources::Material Renderer::RetainedMaterial(MaterialUpload &materi
             return unavailable("program selection");
         }
     }
+    // A pass with a pixel program over the fixed-function vertex stage (the
+    // cars' rear lights): the vertex program the engine generates for it
+    // (FixedGenVHlsl), the pass's own from then on.
+    if (auto *generic = dynamic_cast<CPlugShaderGeneric *>(shader)) {
+        for (std::size_t i = 0; i < material.shaderPasses.size(); ++i) {
+            auto *pass = const_cast<CPlugShaderPass *>(shader->GetPassToRender(i));
+            if (pass == nullptr || pass->FileGpu(0u) != nullptr || pass->FileGpu(1u) == nullptr) continue;
+            const auto input = PlugShaderFixedVertexInput::FromShader(*generic, true);
+            if (!input) return unavailable("fixed vertex input");
+            auto generated = nativeWorldResources_->CreateGeneratedGpu(false, PlugShaderFixedVHlsl(*input));
+            if (!generated) return unavailable("fixed vertex program");
+            CMwNodRef<CPlugFileGPU> held(generated.release());
+            if (!pass->SetFileGpu(0u, held.Get(), &diagnostic)) return unavailable("fixed vertex program compile");
+        }
+    }
     // (A selected function the engine loaded too is the same selection.)
     const auto functionLoaded = [&](const std::string &path) {
         std::function<bool(const CFuncShader *)> visit = [&](const CFuncShader *function) {
@@ -298,9 +312,7 @@ void Renderer::PrepareFixedFunctionPass(MaterialUpload &materials, std::size_t m
 
 void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t materialIndex) {
     const auto &material = scene_->materials[materialIndex];
-    if (!GamePrograms()) return;
-    if (material.shaderPasses.empty() || materials_.authoredWorld[materialIndex] ||
-            (material.shaderPasses.size() > 1u && GameProgramsExclude("multipass"))) {
+    if (material.shaderPasses.empty() || materials_.authoredWorld[materialIndex]) {
         if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
             std::fprintf(stderr, "world-pass-skipped material=%s passes=%zu retained=%d\n", material.sourcePath.c_str(),
                     material.shaderPasses.size(), materials_.authoredWorld[materialIndex] != nullptr);
@@ -498,7 +510,7 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
         }
     }
     // A prelit material's programs without PreLightV (objects without prelight).
-    if (materials_.authoredWorldPrelit[materialIndex] && !GameProgramsExclude("unlit")) {
+    if (materials_.authoredWorldPrelit[materialIndex]) {
         std::string unlitDiagnostic;
         auto &unlit = materials_.authoredWorldUnlit[materialIndex];
         // (A copy reloaded with PreLightV = 0: loading the material again
@@ -2510,7 +2522,7 @@ bool Renderer::PrepareVehicleParticleMaterial(MaterialUpload &materials, std::si
         }
         // A fixed-function particle material: the vertex program the engine
         // generates for it and its recorded pixel stages.
-        if (material.shaderPasses.empty() && GamePrograms()) {
+        if (material.shaderPasses.empty()) {
             auto fixed = RetainedMaterial(materials, material, false, true);
             if (fixed && nativeWorldResources_) {
                 std::string diagnostic;

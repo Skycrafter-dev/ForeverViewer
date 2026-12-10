@@ -1,4 +1,3 @@
-#include "app/viewer/game_programs.h"
 #include "app/viewer/draw/glsl_program.h"
 #include "app/viewer/draw/material_helpers.h"
 #include "app/viewer/native_main_raster.h"
@@ -503,7 +502,7 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
                 }
             }
             // A fixed-function material through its generated programs.
-            if (!drawn && material && material->shaderPasses.empty() && !GameProgramsExclude("particles") &&
+            if (!drawn && material && material->shaderPasses.empty() &&
                     materialIndex < materials_.particleFixedPasses.size() && materials_.particleFixedPasses[materialIndex]) {
                 auto owner = nativeWorldResources_->Enter();
                 auto &fixedPass = *materials_.particleFixedPasses[materialIndex];

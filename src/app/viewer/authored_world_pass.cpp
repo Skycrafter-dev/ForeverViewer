@@ -414,7 +414,7 @@ bool AuthoredWorldPass::DrawElements(const Draw &draw, std::string *error) {
     static std::atomic<std::uint64_t> bindNs{0}, geometryNs{0}, drawNs{0}, draws{0};
     const auto now = [] { return static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()); };
     const std::uint64_t t0 = traceTimes ? now() : 0u;
-    if (draw.batchable && GameBatching() && !pipeline_->Pulled()) {
+    if (draw.batchable && !pipeline_->Pulled()) {
         std::string batchError;
         if (pipeline_->AddBatched(*pass_, vertex, pixel, draw.streams, draw.streamCount, draw.indices, draw.count,
                                   static_cast<std::uint32_t>(draw.indexByteOffset / sizeof(std::uint32_t)),
