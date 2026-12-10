@@ -210,8 +210,23 @@ std::unique_ptr<GameBatchProgram> GameBatchProgram::Create(vk::Gpu &gpu, const C
         // the inputs, then its own main.
         const bool vertexClip = TakeUniform(vertex, "vec4", "fv_clip_plane");
         vertex = RenameMain(vertex);
-        vertex = Insert(vertex, std::string(SlotDeclarations) + VertexFetchFunction() +
-                                "layout(location = 31) flat out uint fvSlotVarying;\n");
+        // The slot's index travels to the pixel program at the first location
+        // after the pair's own varyings (within the device's 128 components).
+        std::uint32_t slotLocation = 0u;
+        {
+            static const std::regex varying(R"(layout\s*\(\s*location\s*=\s*(\d+)\s*\)\s*(?:flat\s+|noperspective\s+|centroid\s+)*(out|in)\b)");
+            for (const std::string *text : {&vertex, &pixel})
+                for (std::sregex_iterator it(text->begin(), text->end(), varying), end; it != end; ++it) {
+                    // (The vertex program's inputs are pulled: only its outputs.)
+                    if (text == &vertex && (*it)[2].str() == "in") continue;
+                    if (text == &pixel && (*it)[2].str() == "out") continue;
+                    slotLocation = std::max<std::uint32_t>(slotLocation, std::stoul((*it)[1].str()) + 1u);
+                }
+            Require(slotLocation <= 30u, "No varying location left for the slot");
+        }
+        const std::string slotVarying = "layout(location = " + std::to_string(slotLocation) + ") flat ";
+        vertex = Insert(vertex, std::string(SlotDeclarations) + VertexFetchFunction() + slotVarying +
+                                "out uint fvSlotVarying;\n");
         vertex += "void main() {\n"
                   "    fvSlotBase = uint(gl_BaseInstanceARB + gl_InstanceID) * " + units + ";\n"
                   "    fvSlotVarying = fvSlotBase;\n";
@@ -228,7 +243,7 @@ std::unique_ptr<GameBatchProgram> GameBatchProgram::Create(vk::Gpu &gpu, const C
         if (TakeUniform(pixel, "uint", "fv_fog_enabled")) setPixel += "    fv_fog_enabled = floatBitsToUint(" + fog + ".x);\n";
         if (TakeUniform(pixel, "vec3", "fv_fog_color")) setPixel += "    fv_fog_color = " + fog + ".yzw;\n";
         pixel = RenameMain(pixel);
-        pixel = Insert(pixel, std::string(SlotDeclarations) + "layout(location = 31) flat in uint fvSlotVarying;\n");
+        pixel = Insert(pixel, std::string(SlotDeclarations) + slotVarying + "in uint fvSlotVarying;\n");
         pixel += "void main() {\n" + setPixel + "    fvGameMain();\n}\n";
 
         vk::ProgramSources sources;
