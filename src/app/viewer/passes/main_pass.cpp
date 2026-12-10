@@ -112,6 +112,20 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
         }
         return value == 1u;
     };
+    // The main opaque test's data for a window's master entry, fetched
+    // ahead of its test (the arrays are by scene index: read out of turn).
+    const auto opaqueAhead = [&](const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &master) {
+        return [&, masterData = master.data(), count = master.size()](std::size_t index) {
+            if (index >= count) return;
+            const auto scene = static_cast<std::size_t>(masterData[index] - scene_->instances.data());
+            if (scene < mainCulling.opaqueVisible.size()) __builtin_prefetch(&mainCulling.opaqueVisible[scene]);
+            if (scene < mainCulling.worldRejection.size()) __builtin_prefetch(&mainCulling.worldRejection[scene]);
+            if (scene < branches_.cullFlags.size()) __builtin_prefetch(&branches_.cullFlags[scene]);
+            if (scene < instanceFrustumBoxes_.size()) __builtin_prefetch(&instanceFrustumBoxes_[scene]);
+            if (scene < mainCulling.worldPlaneVisibility.size())
+                __builtin_prefetch(&mainCulling.worldPlaneVisibility[scene]);
+        };
+    };
     const auto mainOpaqueVisibleButBox = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
         // Fences' boxes are deformed with the eye: their test stays here.
         const std::size_t index = static_cast<std::size_t>(&instance - scene_->instances.data());
@@ -147,11 +161,14 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
     if (deferredOcclusion || deferredMask) {
         // The main window's instances through the game pre-pass programs'
         // windows (0: depth, 1: face normals).
+        const auto deferredAhead = opaqueAhead(resident_.deferredMaster);
+        const IndexHint deferredHint(deferredAhead);
         const auto drawMainWindow = [&](int game) {
             DrawResidentMain(residentFrame, resident_.deferredGame[static_cast<std::size_t>(game)],
                              MainState(), resident_.deferredMasterVersion, nullptr, true, resident_.deferredMaster, mainOpaqueVisible, mainOpaqueVisibleButBox, mainOpaqueBoxed,
                              !mainCulling.disableScene && !mainCulling.disableFence, &frame.camera.scenePlanes,
-                             &mainCulling.worldPlaneVisibility, mainCulling.lazyBranches ? nullptr : &mainCulling.highMipBranchRejected);
+                             &mainCulling.worldPlaneVisibility, mainCulling.lazyBranches ? nullptr : &mainCulling.highMipBranchRejected,
+                             nullptr, nullptr, &deferredHint);
         };
         DrawDeferredOcclusion(ds, frame, mainCulling, shadowCascades, mainOpaqueVisible, drawMainWindow,
                               deferredOcclusion);

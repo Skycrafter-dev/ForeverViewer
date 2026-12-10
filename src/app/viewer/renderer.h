@@ -2405,6 +2405,10 @@ private:
         const void *target = nullptr;
         std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> master;
         std::uint64_t masterKey = ~std::uint64_t(0), masterVersion = 0u;
+        // The master's cull entries and their mip bindings, in its order
+        // (read in turn by its tests; a vehicle part's: the frame's).
+        std::vector<NativeWaterCaptureCullEntry> entries;
+        std::vector<NativeWaterCaptureMipBinding> mips;
     };
     // The main pass's additive window: its window, GPU writer, master list
     // and the key and version it was made for.
@@ -2492,6 +2496,11 @@ private:
     // Instances per slice of the parallel visibility tests.
     static constexpr std::size_t VisibleChunk = 2048u;
     using InstanceTest = FunctionRef<bool(const forevervalidator::experimental::PhysicsSandboxRenderInstance &)>;
+    // A window's visibility test by master index (in place of its instance
+    // test: data kept in the master's order).
+    using IndexTest = FunctionRef<bool(std::size_t)>;
+    // A window's test's data for a master index, fetched ahead of its test.
+    using IndexHint = FunctionRef<void(std::size_t)>;
     void DrawResidentWindow(ResidentWindowRun &win);
     // DrawResidentWindow's steps.
     void StartResidentWindow(ResidentWindowRun &win);
@@ -2532,7 +2541,8 @@ private:
                           InstanceTest visible, InstanceTest visibleButBox, InstanceTest boxed, bool fencesCulled,
                           const std::array<glm::vec4, 6u> *planes, const std::vector<std::uint8_t> *planeVisibility,
                           const std::vector<std::uint8_t> *branchRejected,
-                          const std::vector<std::uint32_t> *order = nullptr);
+                          const std::vector<std::uint32_t> *order = nullptr, const IndexTest *visibleAt = nullptr,
+                          const IndexHint *ahead = nullptr);
     // The main pass's stages (passes/main_pass.cpp).
     void DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, ResidentWindowFrame &residentFrame,
                          MainViewCulling &mainCulling, const ShadowCascades &shadowCascades, bool fullQuality,

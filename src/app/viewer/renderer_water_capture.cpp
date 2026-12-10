@@ -545,7 +545,8 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
                     foreverviewer::NativeWaterInstanceVisible(*waterCaptureVisibleFilters, waterCaptureReflection,
                             entry.visibleId, capture_.cullShaderVisibleIds[entry.material]);
         };
-        const auto capturedNow = [&](const NativeWaterCaptureCullEntry &entry) {
+        // (`mips`: the bindings the entry's mipFirst counts from.)
+        const auto capturedNowIn = [&](const NativeWaterCaptureCullEntry &entry, const NativeWaterCaptureMipBinding *mips) {
             using Entry = NativeWaterCaptureCullEntry;
             if ((entry.flags & Entry::Vehicle) != 0u) {
                 if (entry.lod != context.activeVehicleLod) return false;
@@ -553,7 +554,7 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
                 const auto &levels = context.pass.useMainMipLevels ? context.mips.main
                         : context.mips.waterCapture ? *context.mips.waterCapture : context.mips.active;
                 for (std::uint32_t binding = 0u; binding < entry.mipCount; ++binding) {
-                    const auto &mip = capture_.cullMips[entry.mipFirst + binding];
+                    const auto &mip = mips[entry.mipFirst + binding];
                     if (mip.selector >= levels.size() || levels[mip.selector] != mip.level) return false;
                 }
             }
@@ -561,6 +562,9 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
                     !(NativeWaterCaptureOutside(entry, capturePlanes.data(), capturePlanes.size()) ||
                       (captureClipEnabled && (entry.flags & Entry::IgnoresClip) == 0u &&
                        NativeWaterCaptureOutside(entry, captureClipPlane.data(), captureClipPlane.size())));
+        };
+        const auto capturedNow = [&](const NativeWaterCaptureCullEntry &entry) {
+            return capturedNowIn(entry, capture_.cullMips.data());
         };
         const auto capturedDrawn = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
             if (context.pass.mainSceneColor)
@@ -670,21 +674,39 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
                     resident->masterKey = fixed;
                     ++resident->masterVersion;
                     resident->master.clear();
+                    resident->entries.clear();
+                    resident->mips.clear();
                     for (std::size_t at = 0u; at < stable; ++at) {
                         const auto *instance = list[at];
-                        if (capturedFixed(capture_.cullEntries[static_cast<std::size_t>(instance - scene_->instances.data())])) {
+                        const NativeWaterCaptureCullEntry &entry =
+                                capture_.cullEntries[static_cast<std::size_t>(instance - scene_->instances.data())];
+                        if (capturedFixed(entry)) {
                             resident->master.push_back(instance);
+                            NativeWaterCaptureCullEntry copy = entry;
+                            copy.mipFirst = static_cast<std::uint32_t>(resident->mips.size());
+                            resident->mips.insert(resident->mips.end(), capture_.cullMips.begin() + entry.mipFirst,
+                                                  capture_.cullMips.begin() + entry.mipFirst + entry.mipCount);
+                            resident->entries.push_back(copy);
                         }
                     }
                 }
                 const auto captureVisible = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
                     return capturedNow(capture_.cullEntries[static_cast<std::size_t>(&instance - scene_->instances.data())]);
                 };
+                // (The master's entries in its order; a vehicle part's box
+                // is the frame's.)
+                const auto captureVisibleAt = [&](std::size_t index) {
+                    const NativeWaterCaptureCullEntry &entry = resident->entries[index];
+                    if ((entry.flags & NativeWaterCaptureCullEntry::Vehicle) != 0u)
+                        return captureVisible(*resident->master[index]);
+                    return capturedNowIn(entry, resident->mips.data());
+                };
+                const IndexTest visibleAt(captureVisibleAt);
                 if (context.profile != nullptr) context.profile->Count("tested", static_cast<long>(resident->master.size()));
                 DrawResidentMain(frame.residentFrame, resident->window, MainState(), resident->masterVersion,
                                  resident->commands.get(), false, resident->master, captureVisible, captureVisible,
                                  [](const sandbox::PhysicsSandboxRenderInstance &) { return false; }, false, nullptr,
-                                 nullptr, nullptr);
+                                 nullptr, nullptr, nullptr, resident->entries.size() == resident->master.size() ? &visibleAt : nullptr);
             }
             if (stable < list.size()) {
                 capture_.tail.assign(list.begin() + static_cast<std::ptrdiff_t>(stable), list.end());
