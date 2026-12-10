@@ -794,6 +794,11 @@ private:
     // Counts CopyStateFrom calls: values_ entries of an older epoch are
     // stale, their bytes taken from source_ again on first use.
     std::uint64_t copyEpoch_ = 0u;
+    // The programs whose values were written in copyEpoch_ (writtenEpoch_),
+    // for AdoptStateFrom.
+    std::vector<std::uint32_t> written_;
+    std::uint64_t writtenEpoch_ = ~std::uint64_t(0);
+    void NoteWritten(ProgramValues &values, std::uint32_t id);
     // An epoch no state reaches: the entry is stale whatever copyEpoch_ is.
     static constexpr std::uint64_t StaleEpoch = ~std::uint64_t(0);
     // Counts values_ entries made current (new, or stale ones taken again);
@@ -1041,6 +1046,7 @@ public:
     void EnterLane(Lane *lane, Frame::Slot *slot);
     // A small zeroed storage buffer, bound where a program's block has none.
     VkBuffer Dummy() const { return dummy_.Handle(); }
+    VkDeviceSize DummyBytes() const { return dummyBytes_; }
     // A worker's state for `segment`, starting from the frame thread's.
     DrawState &Worker(std::uint32_t worker);
     // A state workers start from while the frame thread keeps drawing
@@ -1126,6 +1132,7 @@ private:
     std::mutex textureIndexMutex_;
     std::atomic<std::uint64_t> resourceGeneration_{0u};
     Buffer dummy_;
+    VkDeviceSize dummyBytes_ = 4096u;
     // The buffer table (see BufferTableIndex).
     Buffer bufferTable_;
     std::unordered_map<VkBuffer, std::uint32_t> bufferTableIndices_;

@@ -32,6 +32,10 @@
 #include "app/viewer/world_light_binding.h"
 #include "app/viewer/world_packets.h"
 
+#include <mutex>
+#include <map>
+#include <chrono>
+#include <dlfcn.h>
 #include <glm/gtc/type_ptr.hpp>
 
 #include <algorithm>
@@ -506,18 +510,10 @@ void Renderer::CapturePacket(const FrameContext &frame, WorldPacket &packet,
     }
 }
 
-// (`minimumChunk`: the fewest draws a worker's chunk takes; lower for
-// windows whose draws cost much each.)
-void Renderer::DrawInstancesAfter(const FrameContext &frame,
-                                  const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &instances,
-                                  FunctionRef<void(vk::DrawState &, const sandbox::PhysicsSandboxRenderInstance &)> beforeEach,
-                                  std::size_t minimumChunkDraws) {
-    const std::size_t minimumChunk = minimumChunkDraws != 0u ? minimumChunkDraws : InstanceRecording::MinimumChunkDraws;
-    vk::DrawState &main = MainState();
-    // A packed object draws once per list (see PackedDrawGroups), when one
-    // of its members draws in it and all are at their active level of
-    // detail (those outside the view draw unseen, as in the game's merged
-    // visual).
+// A packed object draws once per list (see PackedDrawGroups): the list's
+// choice, from its instances.
+void Renderer::ChoosePackedDraws(const FrameContext &frame,
+                                 const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &instances) {
     const std::uint64_t packedList = ++packedDraws_.list;
     // Only in the passes whose draws merge them: the scene's colour pass
     // (a material with its game programs' pass) and the depth pre-pass.
@@ -529,6 +525,11 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
     const bool colourMerges = (frame.pass.mainSceneColor && !deferred_.prepassActive && !frame.pass.water.fogPass &&
             !headlightPassActive_ && frame.pass.water.capture == nullptr) || captureMerges;
     if (!packedDraws_.groups.empty() && (prepassMerges || colourMerges)) {
+        // Each group's leader (its first member in the list), then whether
+        // it draws whole, on the workers (each group's test reads its
+        // members alone and writes its own entry).
+        std::vector<std::uint32_t> &candidates = packedDraws_.candidates;
+        candidates.clear();
         for (const auto *instance : instances) {
             const auto index = static_cast<std::size_t>(instance - scene_->instances.data());
             if (index >= packedDraws_.instanceGroup.size() || packedDraws_.instanceGroup[index] < 0) continue;
@@ -544,16 +545,72 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
                                          packedDraws_.prelightBuffer == 0u)))
                     continue;
             }
-            bool whole = true;
-            for (const auto member : packedDraws_.groups[group].members)
-                if (!frame.visibility.DrawEligible(scene_->instances[member]) ||
-                        (captureMerges && CaptureOmits(scene_->instances[member], frame.pass.water, nullptr))) {
-                    whole = false;
-                    break;
-                }
-            if (whole) packedDraws_.whole[group] = packedList;
+            candidates.push_back(static_cast<std::uint32_t>(group));
         }
+        const auto test = [&](std::size_t first, std::size_t last) {
+            for (std::size_t at = first; at < last; ++at) {
+                const std::uint32_t group = candidates[at];
+                bool whole = true;
+                for (const auto member : packedDraws_.groups[group].members)
+                    if (!frame.visibility.DrawEligible(scene_->instances[member]) ||
+                            (captureMerges && CaptureOmits(scene_->instances[member], frame.pass.water, nullptr))) {
+                        whole = false;
+                        break;
+                    }
+                if (whole) packedDraws_.whole[group] = packedList;
+            }
+        };
+        if (candidates.size() >= 256u)
+            frame.scheduler.Chunks(candidates.size(), 64u, [&](std::size_t, std::size_t first, std::size_t last) { test(first, last); });
+        else
+            test(0u, candidates.size());
     }
+}
+
+// (`minimumChunk`: the fewest draws a worker's chunk takes; lower for
+// windows whose draws cost much each.)
+namespace {
+// FOREVERVIEWER_TRACE_DRAW_LISTS: DrawInstances' time per call site.
+thread_local const void *drawListSite = nullptr;
+struct DrawListSiteTimes {
+    std::mutex mutex;
+    std::map<const void *, std::array<double, 3>> sites;  // calls, instances, ms
+    std::uint64_t frames = 0u;
+};
+DrawListSiteTimes &DrawListSites() {
+    static DrawListSiteTimes times;
+    return times;
+}
+}  // namespace
+
+void Renderer::DrawInstancesAfter(const FrameContext &frame,
+                                  const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &instances,
+                                  FunctionRef<void(vk::DrawState &, const sandbox::PhysicsSandboxRenderInstance &)> beforeEach,
+                                  std::size_t minimumChunkDraws) {
+    static const bool traceSites = std::getenv("FOREVERVIEWER_TRACE_DRAW_LISTS") != nullptr;
+    struct SiteTimer {
+        bool on;
+        const void *site;
+        std::size_t count;
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        ~SiteTimer() {
+            if (!on) return;
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            DrawListSiteTimes &times = DrawListSites();
+            std::lock_guard<std::mutex> lock(times.mutex);
+            auto &t = times.sites[site];
+            t[0] += 1.0;
+            t[1] += static_cast<double>(count);
+            t[2] += ms;
+        }
+    } siteTimer{traceSites, drawListSite != nullptr ? drawListSite : __builtin_return_address(0), instances.size()};
+    drawListSite = nullptr;
+    const std::size_t minimumChunk = minimumChunkDraws != 0u ? minimumChunkDraws : InstanceRecording::MinimumChunkDraws;
+    vk::DrawState &main = MainState();
+    // (A game window chose its list's packed draws already.)
+    if (!packedChosen_) ChoosePackedDraws(frame, instances);
+    // (The depth pre-pass's draws: in any order.)
+    const bool prepassMerges = deferred_.prepassActive && deferred_.stdGpuMode != 0u;
     if (frame.profile != nullptr && InstanceRecording::InstanceStats()) {
         // Diagnostic: the window's distinct mesh+material pairs.
         thread_local std::unordered_set<std::uint64_t> pairs;
@@ -759,9 +816,32 @@ void Renderer::DrawInstancesAfter(const FrameContext &frame,
 }
 
 // Draws instances in order (DrawInstancesAfter with nothing before each).
+
 void Renderer::DrawInstances(const FrameContext &frame,
                              const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &instances) {
+    drawListSite = __builtin_return_address(0);
     DrawInstancesAfter(frame, instances, [](vk::DrawState &, const sandbox::PhysicsSandboxRenderInstance &) {});
+    drawListSite = nullptr;
+}
+
+void Renderer::ReportDrawListSites() {
+    static const bool trace = std::getenv("FOREVERVIEWER_TRACE_DRAW_LISTS") != nullptr;
+    if (!trace) return;
+    DrawListSiteTimes &times = DrawListSites();
+    std::lock_guard<std::mutex> lock(times.mutex);
+    if (++times.frames % 100u != 0u) return;
+    Dl_info info{};
+    std::vector<std::pair<double, const void *>> order;
+    for (const auto &[site, t] : times.sites) order.push_back({t[2], site});
+    std::sort(order.rbegin(), order.rend());
+    for (const auto &[ms, site] : order) {
+        const auto &t = times.sites[site];
+        std::uintptr_t offset = reinterpret_cast<std::uintptr_t>(site);
+        if (dladdr(site, &info) != 0 && info.dli_fbase != nullptr) offset -= reinterpret_cast<std::uintptr_t>(info.dli_fbase);
+        std::fprintf(stderr, "draw-list site 0x%zx: %.1f calls %.0f instances %.3f ms per frame\n", static_cast<std::size_t>(offset),
+                     t[0] / 100.0, t[1] / 100.0, t[2] / 100.0);
+    }
+    times.sites.clear();
 }
 
 // Draws the instances of `master` that `visible` keeps, in order, as

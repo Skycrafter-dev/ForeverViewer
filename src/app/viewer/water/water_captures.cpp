@@ -111,6 +111,9 @@ void Renderer::ResetUncoveredDepth(vk::DrawState &ds) {
 // captures' sampler address modes.
 void Renderer::DrawWaterCaptures(vk::DrawState &ds, const FrameContext &frame, std::deque<WaterCapture> &waterCaptures,
                                  WaterCaptureFrame &waterCaptureFrame) {
+    // (CaptureOmits' per-material selections, sized here, before workers ask.)
+    if (captureSelections_.size() != materials_.nativeShaders.size())
+        captureSelections_ = std::vector<std::atomic<std::uint64_t>>(materials_.nativeShaders.size());
     gpu_->SetTarget(TextureTarget(*gpu_, targets_.sceneColorTexture, targets_.sceneDepthTexture));
     const std::int32_t stencilBits =
             (vk::FormatAspect(gpu_->ImageOf(targets_.sceneDepthTexture).Desc().format) & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u

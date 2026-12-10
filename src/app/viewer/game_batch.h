@@ -9,6 +9,7 @@
 #include "app/viewer/authored_shader_compiler.h"
 #include "app/viewer/authored_shader_geometry.h"
 #include "app/viewer/authored_shader_pipeline.h"
+#include "app/vk/frame.h"
 #include "app/vk/gpu.h"
 
 #include <array>
@@ -18,6 +19,10 @@
 #include <optional>
 #include <string>
 #include <vector>
+
+namespace forevervalidator::experimental {
+struct PhysicsSandboxRenderInstance;
+}
 
 namespace foreverviewer {
 
@@ -224,6 +229,78 @@ struct GameSlotEntries {
 };
 // One copy of each draw state kept draws use.
 const vk::DrawState::Saved *InternGameState(const vk::DrawState::Saved &state);
+
+// A window's game program draws recorded once (Renderer::DrawGameWindow):
+// its instances' kept draws (GameSlotEntry, the window's pass key) in runs
+// of one program, indices and state, each run's slots (static words,
+// written once; per-frame words written each frame) and commands in an
+// arena per frame in flight, with a command log of one indirect draw per
+// run replayed each frame with the runs' visible draws' counts.
+struct GameWindow {
+    enum State : std::uint8_t { Missing, Kept, Never };
+    struct Variant {
+        std::uint32_t firstDraw = 0u, draws = 0u;
+        State state = Missing;
+        bool wanted = false;  // (in GameWindow::wanted)
+        std::shared_ptr<const GameSlotEntry> entry;
+    };
+    // Its draws alone, and (a packed object's member) as the one that
+    // draws the object whole.
+    struct Instance {
+        std::array<Variant, 2> variants;
+    };
+    struct Draw {
+        std::uint32_t run = 0u, index = 0u;
+    };
+    struct Run {
+        const GameBatchProgram *program = nullptr;
+        const vk::DrawState::Saved *state = nullptr;
+        VkBuffer indices = VK_NULL_HANDLE;
+        std::uint32_t draws = 0u;
+        // Its slots' place in the window's region, and its first draw's
+        // first instance (its first slot there).
+        VkDeviceSize slotOffset = 0u, slotBytes = 0u, commandOffset = 0u;
+        std::uint32_t firstBase = 0u;
+        std::vector<VkDrawIndexedIndirectCommand> commands;
+    };
+    struct FrameSlot {
+        std::unique_ptr<vk::Arena> arena;
+        std::vector<VkDeviceSize> slotOffsets, commandOffsets;
+        VkDeviceSize regionOffset = 0u;
+        vk::CommandLog log;
+        bool recorded = false;
+        std::uint64_t linked = ~std::uint64_t(0), drawnFrame = ~std::uint64_t(0);
+    };
+    std::vector<Instance> instances;  // by master index (draws 0: not in the window)
+    std::vector<Draw> draws;
+    std::vector<Run> runs;
+    VkDeviceSize regionBytes = 0u;  // (its runs' slots)
+    std::array<FrameSlot, vk::FramesInFlight> slots;
+    // What it was built for, and when; whether built.
+    std::uint64_t masterVersion = ~std::uint64_t(0), generation = ~std::uint64_t(0), startKey = 0u;
+    std::uint64_t builtFrame = 0u, frame = 0u, usedFrame = 0u;
+    bool valid = false, failed = false;
+    // An instance it could hold drew the usual way for want of kept draws
+    // (which that keeps): built again.
+    bool missing = false;
+    std::uint64_t rebuildFrames = 8u;
+    // Those (master index * 2 + variant), for the next build to look up.
+    std::vector<std::uint32_t> wanted;
+    // The passes of its kept draws whose layers move with time.
+    std::vector<AuthoredWorldPass *> timed;
+    // This frame: per run its visible draws, per master index whether the
+    // window draws it.
+    std::vector<std::uint32_t> counts;
+    std::vector<std::uint8_t> drawing;
+    std::vector<std::uint32_t> drawn;
+    std::vector<std::uint8_t> made, variant;
+    std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> visible;
+    // (Their master indices; the workers' slices of the tests and choice.)
+    std::vector<std::uint32_t> visibleIndex;
+    std::vector<std::vector<std::uint32_t>> sliceIndices, sliceDrawn, sliceWanted;
+    std::vector<std::vector<std::uint8_t>> sliceVariant;
+    std::vector<std::uint8_t> sliceMissing;
+};
 
 // Flushes `ds`'s batch, if it has one (before anything else draws).
 void FlushGameBatch(vk::DrawState &ds);

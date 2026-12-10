@@ -202,9 +202,19 @@ void DrawState::NoteChanged(ProgramValues &values) {
     }
 }
 
+void DrawState::NoteWritten(ProgramValues &values, std::uint32_t id) {
+    if (values.writeEpoch == copyEpoch_) return;
+    values.writeEpoch = copyEpoch_;
+    if (writtenEpoch_ != copyEpoch_) {
+        written_.clear();
+        writtenEpoch_ = copyEpoch_;
+    }
+    written_.push_back(id);
+}
+
 void DrawState::MarkChanged(ProgramValues &values, std::size_t offset, std::size_t size) {
     NoteChanged(values);
-    values.writeEpoch = copyEpoch_;
+    NoteWritten(values, program_->Id());
     // The parts the bytes reach: the constants, the push constants that
     // close them, the large arrays.
     const std::size_t small = program_->SmallBytes(), large = program_->LargeOffset(), end = offset + size;
@@ -847,7 +857,7 @@ void DrawState::Prepare(const Program *pipelineProgram) {
             bindings[count] = binding;
             // Every binding a program could read holds a valid buffer.
             infos[count++] = storage_[binding].buffer == VK_NULL_HANDLE
-                    ? VkDescriptorBufferInfo{gpu_.Dummy(), 0u, 4096u}
+                    ? VkDescriptorBufferInfo{gpu_.Dummy(), 0u, gpu_.DummyBytes()}
                     : VkDescriptorBufferInfo{storage_[binding].buffer, storage_[binding].offset, storage_[binding].range};
         }
         recorder.StorageBuffers(count, bindings.data(), infos.data());
@@ -2273,10 +2283,15 @@ void DrawState::AdoptStateFrom(DrawState &other) {
     cullFace_ = other.cullFace_;
     storage_ = other.storage_;
     storageDirty_ = ~0u;
-    // The values other wrote since its CopyStateFrom.
-    for (const auto &[id, from] : other.values_) {
-        if (from.epoch != other.copyEpoch_ || from.writeEpoch != other.copyEpoch_) continue;
-        TakeValues(id, from);
+    // The values other wrote since its CopyStateFrom (those it noted).
+    if (other.writtenEpoch_ == other.copyEpoch_) {
+        for (const std::uint32_t id : other.written_) {
+            const auto found = other.values_.find(id);
+            if (found == other.values_.end()) continue;
+            const ProgramValues &from = found->second;
+            if (from.epoch != other.copyEpoch_ || from.writeEpoch != other.copyEpoch_) continue;
+            TakeValues(id, from);
+        }
     }
     currentValues_ = nullptr;
     recentValues_ = {};
@@ -2295,7 +2310,7 @@ void DrawState::TakeValues(std::uint32_t id, const ProgramValues &from) {
     ProgramValues &values = found->second;
     values.bytes = from.bytes;
     values.epoch = copyEpoch_;
-    values.writeEpoch = copyEpoch_;
+    NoteWritten(values, id);
     values.dirty = 3u;
     ++values.largeVersion;
     values.sharedAll = values.sharedAny = true;
@@ -2423,8 +2438,16 @@ Gpu::Gpu(Context &context) : context_(context), main_(*this), snapshot_(*this), 
     lane_.state = &main_;
     textures_.push_back(nullptr);  // id 0: none
     buffers_.emplace_back();
-    dummy_ = Buffer(context.Memory(), 4096u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUse::Upload);
-    std::memset(dummy_.Mapped(), 0, 4096u);
+    // FOREVERVIEWER_LOUD_DUMMY (diagnostic): 64 KB of 1e4 (what reads it
+    // shows in the image).
+    static const bool loudDummy = std::getenv("FOREVERVIEWER_LOUD_DUMMY") != nullptr;
+    dummyBytes_ = loudDummy ? 65536u : 4096u;
+    dummy_ = Buffer(context.Memory(), dummyBytes_, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUse::Upload);
+    std::memset(dummy_.Mapped(), 0, dummyBytes_);
+    if (loudDummy) {
+        auto *words = reinterpret_cast<float *>(dummy_.Mapped());
+        for (std::size_t word = 0u; word < dummyBytes_ / 4u; ++word) words[word] = 1.0e4f;
+    }
     dummy_.Flush();
     if (context.GetDevice().Capabilities().bufferDeviceAddress) {
         constexpr VkDeviceSize TableEntries = 1u << 16u;

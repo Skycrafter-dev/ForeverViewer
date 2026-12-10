@@ -128,6 +128,44 @@ void Renderer::UpdateSceneLists() {
         capture_.cullEntries.clear();
         ++capture_.cullVersion;
         instanceTable_.Clear();
+        branches_.leafWorldBoxes.assign(scene_->instances.size(), {0.0, 0.0, 0.0, -1.0, 0.0, 0.0});
+        branches_.cullFlags.assign(scene_->instances.size(), 0u);
+        instanceFacts_.material.resize(scene_->instances.size());
+        instanceFacts_.visibleId.resize(scene_->instances.size());
+        instanceFacts_.layer.resize(scene_->instances.size());
+        visualChains_.assign(scene_->instances.size(), {});
+        for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
+            const auto &instance = scene_->instances[index];
+            instanceFacts_.material[index] = instance.materialIndex;
+            instanceFacts_.visibleId[index] = instance.visibleId;
+            instanceFacts_.layer[index] = static_cast<std::uint8_t>(instance.renderLayer);
+            if (instance.staticVisionCorpus && instance.highMipVisualPose &&
+                    instance.renderLayer == sandbox::PhysicsSandboxRenderLayer::World) {
+                const auto &pose = *instance.highMipVisualPose;
+                auto &chain = visualChains_[index];
+                chain.push_back(NativeVisualWorldPose(ToMatrix(pose.parentTransform)));
+                for (const auto &local : pose.localTransforms) chain.push_back(NativeVisualWorldPose(ToMatrix(local)));
+            }
+            std::uint8_t &flags = branches_.cullFlags[index];
+            if (instance.dynamicVehicle || instance.dynamicCloud ||
+                    instance.renderLayer != sandbox::PhysicsSandboxRenderLayer::World)
+                flags |= BranchTree::CullNever;
+            if (instance.staticVisionCorpus) flags |= BranchTree::CullCorpus;
+            if (instance.highMipLeaf && instance.staticVisionCorpus) flags |= BranchTree::CullLeaf;
+            if (!instance.highMipLeaf || !instance.staticVisionCorpus) continue;
+            const auto &leaf = *instance.highMipLeaf;
+            const auto pose = NativeVisualWorldPose(ToMatrix(leaf.parentTransform));
+            const std::array<double, 3> center{leaf.boundsCenter.x, leaf.boundsCenter.y, leaf.boundsCenter.z};
+            const std::array<double, 3> half{leaf.boundsHalfExtents.x, leaf.boundsHalfExtents.y, leaf.boundsHalfExtents.z};
+            auto &box = branches_.leafWorldBoxes[index];
+            for (std::size_t row = 0u; row < 3u; ++row) {
+                box[row] = static_cast<double>(pose[row * 3u]) * center[0] + static_cast<double>(pose[row * 3u + 1u]) * center[1] +
+                        static_cast<double>(pose[row * 3u + 2u]) * center[2] + static_cast<double>(pose[9u + row]);
+                box[3u + row] = std::abs(static_cast<double>(pose[row * 3u])) * half[0] +
+                        std::abs(static_cast<double>(pose[row * 3u + 1u])) * half[1] +
+                        std::abs(static_cast<double>(pose[row * 3u + 2u])) * half[2];
+            }
+        }
         branches_.highMipBranchWorldBoxes.resize(scene_->highMipBranches.size());
         branches_.poseRanges.assign(scene_->highMipBranches.size(), BranchPoses{});
         branches_.poses.clear();

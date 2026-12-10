@@ -10,6 +10,7 @@
 #include "app/viewer/renderer_shared.h"
 #include "app/viewer/vdep_fence.h"
 
+#include <optional>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -24,6 +25,70 @@
 namespace foreverviewer {
 
 namespace sandbox = forevervalidator::experimental;
+
+namespace {
+
+// RenderTree's box test (NativeCloudVisibility::Intersects of the box
+// through the camera) decided from the box's world bounds alone where that
+// is clearly right, in binary64: rejected (true) when a sphere around the
+// box lies wholly outside the frustum's tests (they reject a box inside a
+// rejected one), kept (false) when the box's centre, which the native box
+// shares, lies within them (they keep every box around such a centre);
+// empty otherwise. The margin (1e-4 of the magnitudes involved) is far
+// beyond the native arithmetic's error (about 2^-19 of them).
+std::optional<bool> WorldBoundsDecided(const std::array<double, 6> &world, const NativeVisualTransform::Pose &camera,
+                                       const NativeWorldFrustum &frustum) {
+    if (frustum.orthographic || !(world[3] >= 0.0)) return std::nullopt;
+    double view[3];
+    double magnitude = 1.0;
+    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+        view[axis] = static_cast<double>(camera[axis * 3u]) * world[0] + static_cast<double>(camera[axis * 3u + 1u]) * world[1] +
+                static_cast<double>(camera[axis * 3u + 2u]) * world[2] + static_cast<double>(camera[9u + axis]);
+        magnitude += std::fabs(world[axis]) + std::fabs(static_cast<double>(camera[9u + axis])) + std::fabs(view[axis]);
+    }
+    const double radius = std::sqrt(world[3] * world[3] + world[4] * world[4] + world[5] * world[5]);
+    magnitude += 2.0 * radius;
+    if (!(magnitude < 1e12)) return std::nullopt;
+    const auto &v = frustum.values;
+    double slopes = 1.0;
+    for (const std::size_t at : {0u, 1u, 3u, 4u}) slopes += std::fabs(static_cast<double>(v[at]));
+    const double margin = 1e-4 * magnitude * slopes;
+    // Rejected: the sphere's view box (the native box's bounds) fails a test.
+    const double maximumZ = view[2] + radius, minimumZ = view[2] - radius;
+    if (v[2] > maximumZ + margin || v[5] < minimumZ - margin) return true;
+    const double left = (std::signbit(v[0]) ? maximumZ : minimumZ) * v[0];
+    const double bottom = (std::signbit(v[1]) ? maximumZ : minimumZ) * v[1];
+    const double right = (std::signbit(v[3]) ? minimumZ : maximumZ) * v[3];
+    const double top = (std::signbit(v[4]) ? minimumZ : maximumZ) * v[4];
+    if (view[0] - radius > right + margin || view[0] + radius < left - margin || view[1] - radius > top + margin ||
+            view[1] + radius < bottom - margin)
+        return true;
+    // Kept: the centre within every test (the native bounds hold it).
+    if (v[2] < view[2] - margin && v[5] > view[2] + margin && view[0] < view[2] * v[3] - margin &&
+            view[0] > view[2] * v[0] + margin && view[1] < view[2] * v[4] - margin && view[1] > view[2] * v[1] + margin)
+        return false;
+    return std::nullopt;
+}
+
+// FOREVERVIEWER_CHECK_WORLD_BOUNDS: the exact way runs too, and any
+// disagreement is reported.
+bool CheckWorldBounds() {
+    static const bool check = std::getenv("FOREVERVIEWER_CHECK_WORLD_BOUNDS") != nullptr;
+    return check;
+}
+
+void NoteWorldBoundsCheck(bool decided, bool exact, const char *what, std::size_t index) {
+    static std::atomic<std::uint64_t> tests{0}, differ{0};
+    if (decided != exact) {
+        ++differ;
+        std::fprintf(stderr, "world bounds: %s %zu decided %d, exact %d\n", what, index, decided, exact);
+    }
+    if (++tests % 500000u == 0u)
+        std::fprintf(stderr, "world bounds: %llu decided tests checked, %llu differ\n",
+                     static_cast<unsigned long long>(tests.load()), static_cast<unsigned long long>(differ.load()));
+}
+
+}  // namespace
 
 // Starts the frame's main-view culling: its switches, the plane cull
 // scene's verdicts and, unless lazy, every high-MIP branch's test.
@@ -71,11 +136,17 @@ bool Renderer::MainBranchRejected(const MainViewCulling &culling, const FrameCon
     const auto *pose = branches_.poses.data() + range.first;
     // Decided in binary64 when clearly so (see MainBranchFilterMode()).
     const int filter = MainBranchFilterMode();
+    std::optional<bool> bounded;
+    if (filter == 1 && branchIndex < branches_.highMipBranchWorldBoxes.size()) {
+        bounded = WorldBoundsDecided(branches_.highMipBranchWorldBoxes[branchIndex], culling.viewPose,
+                                     NativeWorldFrustum{false, frame.camera.frustum});
+        if (bounded && !CheckWorldBounds()) return *bounded;
+    }
     std::optional<bool> filtered;
     if (filter != 0) {
         filtered = NativeCloudVisibility::FilteredRejected(pose, range.count, culling.viewPose, box,
                                                            NativeWorldFrustum{false, frame.camera.frustum});
-        if (filtered && filter == 1) return *filtered;
+        if (filtered && filter == 1 && !bounded) return *filtered;
     }
     auto parentView = NativeVisualTransform::Compose(pose[0], culling.viewPose);
     for (std::uint32_t local = 1u; local < range.count; ++local) {
@@ -83,6 +154,7 @@ bool Renderer::MainBranchRejected(const MainViewCulling &culling, const FrameCon
     }
     const bool rejected = !NativeCloudVisibility::Intersects(
             NativeWorldFrustum{false, frame.camera.frustum}, NativeCloudVisibility::Transform(box, parentView));
+    if (bounded) NoteWorldBoundsCheck(*bounded, rejected, "branch", branchIndex);
     if (filter == 2) {
         static std::atomic<long> tests{0}, decided{0};
         const long count = ++tests;
@@ -133,13 +205,29 @@ bool Renderer::MainInRejectedBranch(MainViewCulling &culling, const FrameContext
 
 bool Renderer::MainWorldGeometryTest(MainViewCulling &culling, const FrameContext &frame,
                                      const sandbox::PhysicsSandboxRenderInstance &instance) const {
-    if (instance.dynamicVehicle || instance.dynamicCloud ||
-        instance.renderLayer != sandbox::PhysicsSandboxRenderLayer::World) return false;
+    const std::size_t index = static_cast<std::size_t>(&instance - scene_->instances.data());
+    // (Its flags packed where made, else from the instance.)
+    std::uint8_t flags = 0u;
+    if (index < branches_.cullFlags.size()) {
+        flags = branches_.cullFlags[index];
+    } else {
+        if (instance.dynamicVehicle || instance.dynamicCloud ||
+                instance.renderLayer != sandbox::PhysicsSandboxRenderLayer::World)
+            flags |= BranchTree::CullNever;
+        if (instance.staticVisionCorpus) flags |= BranchTree::CullCorpus;
+        if (instance.highMipLeaf && instance.staticVisionCorpus) flags |= BranchTree::CullLeaf;
+    }
+    if ((flags & BranchTree::CullNever) != 0u) return false;
     if (culling.worldPlaneVisibility.size() == scene_->instances.size() &&
-        culling.worldPlaneVisibility[&instance - scene_->instances.data()] == 0u) return true;
-    if (instance.staticVisionCorpus &&
-        MainInRejectedBranch(culling, frame, static_cast<std::size_t>(&instance - scene_->instances.data()))) return true;
-    if (instance.highMipLeaf && instance.staticVisionCorpus) {
+        culling.worldPlaneVisibility[index] == 0u) return true;
+    if ((flags & BranchTree::CullCorpus) != 0u && MainInRejectedBranch(culling, frame, index)) return true;
+    if ((flags & BranchTree::CullLeaf) != 0u) {
+        std::optional<bool> bounded;
+        if (MainBranchFilterMode() == 1 && index < branches_.leafWorldBoxes.size()) {
+            bounded = WorldBoundsDecided(branches_.leafWorldBoxes[index], culling.viewPose,
+                                         NativeWorldFrustum{false, frame.camera.frustum});
+            if (bounded && !CheckWorldBounds()) return *bounded;
+        }
         const auto &leaf = *instance.highMipLeaf;
         const NativeCloudVisibility::Box box{
                 leaf.boundsCenter.x, leaf.boundsCenter.y, leaf.boundsCenter.z,
@@ -148,14 +236,16 @@ bool Renderer::MainWorldGeometryTest(MainViewCulling &culling, const FrameContex
         // (Decided in binary64 when clearly so, as the branches.)
         if (const auto rejected = NativeCloudVisibility::FilteredRejected(
                     &parentPose, 1u, culling.viewPose, box, NativeWorldFrustum{false, frame.camera.frustum});
-            rejected && MainBranchFilterMode() == 1) {
+            rejected && MainBranchFilterMode() == 1 && !bounded) {
             return *rejected;
         }
         const auto parentView = NativeVisualTransform::Compose(parentPose, NativeVisualViewPose(frame.camera.view));
         // RenderStaticGridTree -> RenderTree: test the retained tree box
         // through the parent camera pose, not the flattened visual pose.
-        return !NativeCloudVisibility::Intersects(NativeWorldFrustum{false, frame.camera.frustum},
+        const bool rejected = !NativeCloudVisibility::Intersects(NativeWorldFrustum{false, frame.camera.frustum},
                 NativeCloudVisibility::Transform(box, parentView));
+        if (bounded) NoteWorldBoundsCheck(*bounded, rejected, "leaf", index);
+        return rejected;
     }
     return false;
 }

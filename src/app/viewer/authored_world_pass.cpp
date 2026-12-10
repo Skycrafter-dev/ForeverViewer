@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 
 namespace foreverviewer {
 namespace {
@@ -145,6 +146,13 @@ bool AuthoredWorldPass::TimeDriven() const {
     return shader_.Get() != nullptr && shader_->GetFuncShader() != nullptr;
 }
 
+namespace {
+double &UvTraceMs() {
+    static double ms = 0.0;
+    return ms;
+}
+}  // namespace
+
 bool AuthoredWorldPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *error) {
     if (error) error->clear();
     // (Already at this time: the layers are current.)
@@ -155,6 +163,33 @@ bool AuthoredWorldPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *err
     }
     auto owner = material_.Enter();
     std::lock_guard<std::mutex> lock(AuthoredUvMutex());
+    {
+        static const bool trace = std::getenv("FOREVERVIEWER_TRACE_UV_UPDATES") != nullptr;
+        static std::uint64_t count = 0u, functions = 0u, distinct = 0u;
+        static std::uint32_t lastTime = 0u;
+        static std::set<const void *> seen;
+        if (trace) {
+            if (timeMs != lastTime) {
+                std::fprintf(stderr, "uv updates at %u: %llu (%llu with functions, %llu passes) %.3f ms\n", lastTime,
+                             static_cast<unsigned long long>(count), static_cast<unsigned long long>(functions),
+                             static_cast<unsigned long long>(distinct), UvTraceMs());
+                UvTraceMs() = 0.0;
+                count = functions = distinct = 0u;
+                seen.clear();
+                lastTime = timeMs;
+            }
+            ++count;
+            functions += shader_->GetFuncShader() != nullptr;
+            distinct += seen.insert(this).second;
+        }
+    }
+    struct Timed {
+        bool on = std::getenv("FOREVERVIEWER_TRACE_UV_UPDATES") != nullptr;
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        ~Timed() {
+            if (on) UvTraceMs() += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        }
+    } timed;
     auto *function = shader_->GetFuncShader();
     if (function != nullptr && function == function_ && timeMs == uvTime_) return true;
     if (!TimeDrivenUv(function)) {

@@ -737,15 +737,44 @@ bool Renderer::PackedWorldSpriteSupported(const sandbox::PhysicsSandboxRenderIns
 // through the replacement shader.
 bool Renderer::CaptureOmits(const sandbox::PhysicsSandboxRenderInstance &instance, const WaterPassState &water,
                             bool *maskReplacement) const {
-    if (water.bitmap != nullptr && instance.materialIndex < materials_.nativeShaders.size()) {
-        auto *shader = materials_.nativeShaders[instance.materialIndex];
+    // (Its facts packed where made: the instances are large.)
+    const std::size_t index = static_cast<std::size_t>(&instance - scene_->instances.data());
+    const bool packed = index < instanceFacts_.material.size() && instanceFacts_.material.size() == scene_->instances.size();
+    const std::uint32_t materialIndex = packed ? instanceFacts_.material[index] : instance.materialIndex;
+    if (water.bitmap != nullptr && materialIndex < materials_.nativeShaders.size()) {
+        auto *shader = materials_.nativeShaders[materialIndex];
         const auto *render = water.bitmap->RenderPayload();
         // The base-plane capture has a null replacement shader. A forced
         // shader bypasses feedback wrapping (00991e30, 009a0590).
         if (shader != nullptr && render != nullptr) {
-            const auto selection = NativeWaterGeometry::SelectShader(render->ShaderControl() != 0u,
-                    NativeShaderBitmapUpdates::ContainsPreparedTarget(*shader, water.bitmap),
-                    true, water.stencilMask);
+            const bool control = render->ShaderControl() != 0u;
+            // (Per material, per capture pass and frame: kept from the
+            // first of its instances asked.)
+            NativeWaterGeometry::ShaderSelection selection;
+            std::atomic<std::uint64_t> *kept =
+                    materialIndex < captureSelections_.size() ? &captureSelections_[materialIndex] : nullptr;
+            std::uint64_t key = 0u;
+            if (kept != nullptr) {
+                const vk::Frame *current = gpu_ != nullptr ? gpu_->Vulkan().Current() : nullptr;
+                key = 0xcbf29ce484222325ull;
+                for (const std::uint64_t word : {reinterpret_cast<std::uint64_t>(water.bitmap), std::uint64_t{control},
+                         std::uint64_t{water.stencilMask}, current != nullptr ? current->Number() : 0u})
+                    key = (key ^ word) * 0x100000001b3ull;
+                key = (key << 8u) | 0x80u;
+                const std::uint64_t held = kept->load(std::memory_order_relaxed);
+                if ((held & ~std::uint64_t{0x7f}) == key) {
+                    selection = static_cast<NativeWaterGeometry::ShaderSelection>(held & 0x7fu);
+                    kept = nullptr;
+                } else {
+                    selection = NativeWaterGeometry::SelectShader(control,
+                            NativeShaderBitmapUpdates::ContainsPreparedTarget(*shader, water.bitmap), true, water.stencilMask);
+                }
+            } else {
+                selection = NativeWaterGeometry::SelectShader(control,
+                        NativeShaderBitmapUpdates::ContainsPreparedTarget(*shader, water.bitmap), true, water.stencilMask);
+            }
+            if (kept != nullptr)
+                kept->store(key | (static_cast<std::uint64_t>(selection) & 0x7fu), std::memory_order_relaxed);
             if (selection == NativeWaterGeometry::ShaderSelection::Omit ||
                     (selection == NativeWaterGeometry::ShaderSelection::Replacement && !water.stencilMask))
                 return true;
@@ -755,19 +784,19 @@ bool Renderer::CaptureOmits(const sandbox::PhysicsSandboxRenderInstance &instanc
             return true;
         }
     }
-    if (water.fogPass && instance.renderLayer !=
-                sandbox::PhysicsSandboxRenderLayer::Background &&
-        instance.materialIndex < scene_->materials.size() &&
-        (scene_->materials[instance.materialIndex].shaderRequirementFlags &
+    const auto layer = packed ? static_cast<sandbox::PhysicsSandboxRenderLayer>(instanceFacts_.layer[index]) : instance.renderLayer;
+    if (water.fogPass && layer != sandbox::PhysicsSandboxRenderLayer::Background &&
+        materialIndex < scene_->materials.size() &&
+        (scene_->materials[materialIndex].shaderRequirementFlags &
          0x40000u) != 0u) {
         return true;
     }
     return water.visibleFilters != nullptr &&
-            instance.materialIndex < scene_->materials.size() &&
+            materialIndex < scene_->materials.size() &&
             !foreverviewer::NativeWaterInstanceVisible(
                     *water.visibleFilters, water.reflection,
-                    instance.visibleId,
-                    scene_->materials[instance.materialIndex].shaderVisibleId);
+                    packed ? instanceFacts_.visibleId[index] : instance.visibleId,
+                    scene_->materials[materialIndex].shaderVisibleId);
 }
 
 // Marks the instances of the rejected high-MIP branches, each once: by
@@ -1243,6 +1272,8 @@ void Renderer::Draw(
     if (sceneFx.colorsComposite) DumpFrameStage("colors", targets_.colorsTexture, state.timeMs);
     if (profile != nullptr) profile->Mark("scenefx");
     DrawFinalComposite(ds, frame, sceneFx);
+    FinishTimedUpdates();
+    ReportDrawListSites();
     if (profile != nullptr) profile->Mark("composite+hud");
     if (profile != nullptr) profile->EndFrame();
 }
@@ -1639,6 +1670,7 @@ void Renderer::UpdateShaderFunctions(std::uint32_t selectedAdapterTimeMs) {
     for (auto &cache : materials_.cloudUvCaches) {
         cache.Update(selectedAdapterTimeMs);
     }
+    StartTimedUpdates();
 }
 
 void Renderer::SetScenePrestartDurationMs(std::uint32_t durationMs) {
@@ -1798,6 +1830,7 @@ void Renderer::PumpLightMapBake() {
 }
 
 void Renderer::DestroyGpuResources() {
+    timedUpdates_.reset();
     pendingLightMapBake_.reset();
     lightMap_.bakeJob.reset();
     geometry_.deferredClassicDynamicVertices.clear();

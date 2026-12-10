@@ -82,7 +82,9 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
     const bool backgroundAfterOpaque = reorderBackground &&
             !(lists_.classifiedLists.backgroundOpaque.empty() && lists_.classifiedLists.backgroundTransparent.empty() && lists_.classifiedLists.backgroundAdditive.empty() &&
               lists_.classifiedLists.backgroundAlphaAdditive.empty());
-    PrepareMainViewCulling(mainCulling, frame, frame.scheduler, residentFrame.residentGpuItems);
+    // (FOREVERVIEWER_EAGER_BRANCHES: every branch tested up front.)
+    static const bool eagerBranches = std::getenv("FOREVERVIEWER_EAGER_BRANCHES") != nullptr;
+    PrepareMainViewCulling(mainCulling, frame, frame.scheduler, residentFrame.residentGpuItems && !eagerBranches);
     // The opaque instances the native world binding leaves to this pass,
     // the same from frame to frame; those visible now draw. Each test
     // touches only its own instance's entries, so workers make them.
@@ -134,9 +136,12 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
             !(mood_.vehicleRgbLightFromMap && !mood_.ambientSettings.lightMapPackPath.empty());
     if (deferredOcclusion || deferredMask) {
         // The main window's instances from their own recordings.
-        const auto drawMainWindow = [&] {
-            DrawResidentMain(residentFrame, resident_.deferred, MainState(), resident_.deferredMasterVersion, resident_.deferredCommands.get(),
-                             true, resident_.deferredMaster, mainOpaqueVisible, mainOpaqueVisibleButBox, mainOpaqueBoxed,
+        // (-1: the pre-pass rule's window; 0 and 1: the game pre-pass
+        // programs' windows, depth and face normals, tested on the CPU.)
+        const auto drawMainWindow = [&](int game) {
+            DrawResidentMain(residentFrame, game < 0 ? resident_.deferred : resident_.deferredGame[static_cast<std::size_t>(game)],
+                             MainState(), resident_.deferredMasterVersion,
+                             game < 0 ? resident_.deferredCommands.get() : nullptr, true, resident_.deferredMaster, mainOpaqueVisible, mainOpaqueVisibleButBox, mainOpaqueBoxed,
                              !mainCulling.disableScene && !mainCulling.disableFence, &frame.camera.scenePlanes,
                              &mainCulling.worldPlaneVisibility, mainCulling.lazyBranches ? nullptr : &mainCulling.highMipBranchRejected);
         };

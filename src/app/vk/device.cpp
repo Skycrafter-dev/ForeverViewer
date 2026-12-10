@@ -134,6 +134,12 @@ std::unique_ptr<DeviceRequirements> Requirements(VkPhysicalDevice physical, std:
     features.depthClamp = can.depthClamp;
     features.multiDrawIndirect = VK_TRUE;
     features.drawIndirectFirstInstance = VK_TRUE;
+    // FOREVERVIEWER_ROBUST_BUFFERS (diagnostic): reads past a bound buffer
+    // range stay inside the buffer (no device faults while one is chased).
+    if (std::getenv("FOREVERVIEWER_ROBUST_BUFFERS") != nullptr) {
+        features.robustBufferAccess = can.robustBufferAccess;
+        std::fprintf(stderr, "robust buffer access: %s\n", can.robustBufferAccess ? "on" : "unsupported");
+    }
     features.independentBlend = can.independentBlend;
     features.shaderClipDistance = can.shaderClipDistance;
     features.textureCompressionBC = can.textureCompressionBC;

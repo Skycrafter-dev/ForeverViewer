@@ -37,7 +37,7 @@ namespace sandbox = forevervalidator::experimental;
 void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &frame,
                                      MainViewCulling &culling, const ShadowCascades &shadows,
                                      FunctionRef<bool(const sandbox::PhysicsSandboxRenderInstance &)> mainOpaqueVisible,
-                                     FunctionRef<void()> drawMainWindow, bool occlusionPass) {
+                                     FunctionRef<void(int)> drawMainWindow, bool occlusionPass) {
     // DeferedShadow_RenderImageSpace's pre-passes: the opaque draws
     // (the main lists, native-bound and +415 output-alpha) into the
     // linear depth, then into the face normals over the same depth.
@@ -95,7 +95,7 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
         // forces its pre-pass outputs.)
         deferred_.prepassActive = true;
         gpu_->DepthOnly(&rule);
-        drawMainWindow();
+        drawMainWindow(-1);
         DrawInstances(frame, vehiclePrepass);
         frame.pass.nativeWorld = true;
         DrawInstances(frame, nativeOpaque);
@@ -125,13 +125,21 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
             std::all_of(deferred_.stdGpu.begin(), deferred_.stdGpu.end(), [](const auto &pass) { return pass != nullptr; })) {
         // As the game draws them: GeomToDepth into the linear depth, then
         // GeomToFaceNormalInC into the face normals over the same depth.
+        // (FOREVERVIEWER_GAME_WINDOWS: the main instances through their
+        // windows, else tested here.)
+        static const bool gameWindows = [] {
+            const char *value = std::getenv("FOREVERVIEWER_GAME_WINDOWS");
+            return value == nullptr || std::strcmp(value, "0") != 0;
+        }();
         std::vector<const sandbox::PhysicsSandboxRenderInstance *> residentPrepass;
-        for (const auto *instance : resident_.deferredMaster)
-            if (mainOpaqueVisible(*instance)) residentPrepass.push_back(instance);
+        if (!gameWindows)
+            for (const auto *instance : resident_.deferredMaster)
+                if (mainOpaqueVisible(*instance)) residentPrepass.push_back(instance);
         const auto drawStdGpu = [&](std::uint32_t mode) {
             deferred_.prepassActive = true;
             deferred_.stdGpuMode = mode;
-            DrawInstances(frame, residentPrepass);
+            if (gameWindows) drawMainWindow(static_cast<int>(mode) - 1);
+            else DrawInstances(frame, residentPrepass);
             DrawInstances(frame, vehiclePrepass);
             frame.pass.nativeWorld = true;
             DrawInstances(frame, nativeOpaque);

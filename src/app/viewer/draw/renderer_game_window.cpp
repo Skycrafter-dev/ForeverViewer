@@ -1,0 +1,850 @@
+// Game windows: a resident window's game program draws recorded once and
+// drawn again each frame from their recording (see GameWindow).
+
+#include "app/viewer/renderer_resident_window.h"
+
+#include "app/viewer/game_batch.h"
+#include "app/viewer/authored_world_pass.h"
+#include "app/viewer/native_authored_bindings.h"
+#include "app/viewer/draw/instance_recording.h"
+#include "app/viewer/lighting/headlights.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <condition_variable>
+#include <map>
+#include <mutex>
+#include <set>
+#include <thread>
+#include <unordered_set>
+#include <string>
+#include <tuple>
+
+namespace foreverviewer {
+
+namespace sandbox = forevervalidator::experimental;
+
+namespace {
+
+// Windows draw their game program draws from their recordings
+// (FOREVERVIEWER_GAME_WINDOWS=0: the usual way).
+bool GameWindows() {
+    static const bool enabled = [] {
+        const char *value = std::getenv("FOREVERVIEWER_GAME_WINDOWS");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+bool TraceGameWindows() {
+    static const bool trace = std::getenv("FOREVERVIEWER_TRACE_GAME_WINDOWS") != nullptr;
+    return trace;
+}
+
+// Builds again this often while instances it could hold had nothing kept.
+constexpr std::uint64_t RebuildFrames = 8u;
+// Room in each frame slot's arena past the slots and commands (the log's
+// constants).
+constexpr VkDeviceSize LogBytes = 1u << 20u;
+
+}  // namespace
+
+bool Renderer::BuildGameWindow(ResidentWindowRun &win, GameWindow &window, const vk::DrawState::Saved &start,
+                               bool prepass, bool unordered, bool extend) {
+    const FrameContext &frame = win.context;
+    const std::uint64_t generation = gpu_->ResourceGeneration();
+    // (Set first: a window that fails is not built again until RebuildFrames
+    // later, or for another list or resources.)
+    window.masterVersion = win.masterVersion;
+    window.generation = generation;
+    std::size_t skipDynamic = 0u, skipPacked = 0u, skipNotGame = 0u, skipNever = 0u, skipNone = 0u, skipOld = 0u;
+    std::size_t seenKept = 0u, seenNever = 0u, seenNone = 0u;
+    gameKeyState_ = &start;
+    // (From the window's start, a draw's key differs only by whether it
+    // draws a packed object whole: the two keys, once.)
+    std::array<std::uint64_t, 2> keys{};
+    for (std::uint32_t variant = 0u; variant < 2u; ++variant) {
+        gamePackedKey_ = static_cast<int>(variant);
+        keys[variant] = GamePassKey(win.main, frame, prepass, ~std::size_t(0));
+    }
+    gamePackedKey_ = -1;
+    gameKeyState_ = nullptr;
+    // An instance's kept draws for the window's key (Kept), or Never, or
+    // none yet (Missing); true when it found either.
+    const auto find = [&](std::size_t index, std::uint32_t variant) {
+        const auto &instance = *win.master[index];
+        const auto instanceIndex = static_cast<std::size_t>(&instance - scene_->instances.data());
+        GameStaticValues &kept = gameStaticValues_[instanceIndex];
+        GameWindow::Variant &held = window.instances[index].variants[variant];
+        GameStaticValues::Lock lock(kept);
+        if (!kept.slots) return false;
+        for (const auto &candidate : kept.slots->entries) {
+            if (candidate.passKey != keys[variant]) continue;
+            if (candidate.never) {
+                held.state = GameWindow::Never;
+                return true;
+            }
+            if (candidate.generation == generation && !candidate.adds.empty()) {
+                held.entry = std::make_shared<const GameSlotEntry>(candidate);
+                held.state = GameWindow::Kept;
+                return true;
+            }
+            ++skipOld;
+            return false;
+        }
+        return false;
+    };
+    if (extend) {
+        // Only the instances wanted since (drawn the usual way for want of
+        // kept draws): the rest stays as it was.
+        std::size_t found = 0u;
+        for (const std::uint32_t wanted : window.wanted) {
+            const std::size_t index = wanted >> 1u;
+            const std::uint32_t variant = wanted & 1u;
+            if (index >= window.instances.size()) continue;
+            window.instances[index].variants[variant].wanted = false;
+            if (window.instances[index].variants[variant].state != GameWindow::Missing) continue;
+            found += find(index, variant) ? 1u : 0u;
+        }
+        window.wanted.clear();
+        window.missing = false;
+        window.builtFrame = window.frame;
+        if (found == 0u) return true;
+    } else {
+        window.valid = false;
+        window.wanted.clear();
+        window.instances.assign(win.master.size(), {});
+        for (std::size_t index = 0u; index < win.master.size(); ++index) {
+            const auto &instance = *win.master[index];
+            const auto instanceIndex = static_cast<std::size_t>(&instance - scene_->instances.data());
+            GameWindow::Instance &into = window.instances[index];
+            if (instanceIndex >= gameStaticValues_.size() || instance.dynamicVehicle || instance.dynamicCloud ||
+                    instance.funcTreeAnimation.has_value()) {
+                ++skipDynamic;
+                for (auto &variant : into.variants) variant.state = GameWindow::Never;
+                continue;
+            }
+            const bool packed = instanceIndex < packedDraws_.instanceGroup.size() && packedDraws_.instanceGroup[instanceIndex] >= 0;
+            const std::uint32_t materialIndex = instance.materialIndex;
+            const bool game = prepass || (materialIndex < materials_.authoredWorld.size() && materials_.authoredWorld[materialIndex]);
+            if (!game) {
+                ++skipNotGame;
+                for (auto &variant : into.variants) variant.state = GameWindow::Never;
+                continue;
+            }
+            if (packed) ++skipPacked;
+            // Its draws alone, and a packed object's member's as the one
+            // that draws the object whole.
+            if (!packed) into.variants[1].state = GameWindow::Never;
+            for (std::uint32_t variant = 0u; variant < (packed ? 2u : 1u); ++variant) {
+                find(index, variant);
+                const GameWindow::Variant &held = into.variants[variant];
+                if (held.state != GameWindow::Kept) ++(held.state == GameWindow::Never ? skipNever : skipNone);
+                if (variant == 0u && TraceGameWindows() && ResidentExactKept(win, index) == 2u) {
+                    ++(held.state == GameWindow::Kept ? seenKept : held.state == GameWindow::Never ? seenNever : seenNone);
+                    if (held.state == GameWindow::Missing) {
+                        static std::mutex mutex;
+                        static std::map<std::string, std::size_t> why;
+                        std::lock_guard<std::mutex> guard(mutex);
+                        const auto &material = scene_->materials[materialIndex];
+                        const std::string reason = materials_.authoredFixed[materialIndex] ? "fixed"
+                                : material.water ? "water" : scene_->meshes[instance.meshIndex].sprite ? "sprite"
+                                : "mode " + std::to_string(materials_.modes[materialIndex]);
+                        ++why[reason + (packed ? " packed" : "")];
+                        if (index + 1u == win.master.size()) {
+                            std::fprintf(stderr, "game-window none reasons:");
+                            for (const auto &[name, count] : why) std::fprintf(stderr, " [%s] %zu", name.c_str(), count);
+                            std::fprintf(stderr, "\n");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The layout: the kept draws in the master's order, into runs (ordered:
+    // a run goes on while program, indices and state stay; unordered: one
+    // run per program, indices and state).
+    window.valid = false;
+    window.draws.clear();
+    window.runs.clear();
+    for (auto &slot : window.slots) {
+        slot.recorded = false;
+        slot.log = vk::CommandLog{};
+    }
+    std::map<std::tuple<const void *, VkBuffer, const void *>, std::uint32_t> buckets;
+    for (GameWindow::Instance &instance : window.instances) {
+        for (GameWindow::Variant &held : instance.variants) {
+            if (held.state != GameWindow::Kept) continue;
+            held.firstDraw = static_cast<std::uint32_t>(window.draws.size());
+            held.draws = static_cast<std::uint32_t>(held.entry->adds.size());
+            for (const GameSlotAdd &add : held.entry->adds) {
+                std::uint32_t run = static_cast<std::uint32_t>(window.runs.size());
+                const auto bucket = std::make_tuple(static_cast<const void *>(add.program), add.indices,
+                                                    static_cast<const void *>(add.state));
+                if (unordered) {
+                    const auto found = buckets.find(bucket);
+                    if (found != buckets.end()) run = found->second;
+                    else buckets.emplace(bucket, run);
+                } else if (!window.runs.empty()) {
+                    const GameWindow::Run &last = window.runs.back();
+                    if (last.program == add.program && last.indices == add.indices && last.state == add.state) --run;
+                }
+                if (run == window.runs.size()) {
+                    GameWindow::Run made;
+                    made.program = add.program;
+                    made.state = add.state;
+                    made.indices = add.indices;
+                    window.runs.push_back(std::move(made));
+                }
+                GameWindow::Run &into = window.runs[run];
+                VkDrawIndexedIndirectCommand command{};
+                command.indexCount = add.count;
+                command.instanceCount = 1u;
+                command.firstIndex = add.firstIndex;
+                command.vertexOffset = add.vertexOffset;
+                command.firstInstance = into.draws;
+                into.commands.push_back(command);
+                window.draws.push_back({run, into.draws++});
+            }
+        }
+    }
+    if (window.runs.empty()) {
+        if (TraceGameWindows() && !extend) {
+            static std::set<std::size_t> told;
+            if (told.insert(win.master.size()).second)
+                std::fprintf(stderr, "game-window empty (%zu instances): dynamic %zu not game %zu never %zu none %zu old %zu; "
+                             "capture %d prepass %d main %d\n", win.master.size(), skipDynamic, skipNotGame, skipNever, skipNone,
+                             skipOld, frame.pass.water.capture != nullptr, prepass, frame.pass.mainSceneColor);
+        }
+        return false;
+    }
+    // (FOREVERVIEWER_TRACE_GAME_VALUES: the per-frame values its draws make.)
+    if (std::getenv("FOREVERVIEWER_TRACE_GAME_VALUES") != nullptr) {
+        std::map<std::string, std::size_t> made;
+        std::size_t draws = 0u, values = 0u;
+        const auto &registry = NativeAuthoredBuiltinRegistry();
+        for (const GameWindow::Instance &instance : window.instances)
+            for (const GameWindow::Variant &held : instance.variants)
+                if (held.state == GameWindow::Kept)
+                    for (const GameSlotAdd &add : held.entry->adds) {
+                        ++draws;
+                        for (const auto &dynamic : add.dynamics) {
+                            ++values;
+                            ++made[std::string(registry[dynamic.definition].name) + (dynamic.layer ? " (layer)" : "") + " x" +
+                                   std::to_string(dynamic.count)];
+                        }
+                    }
+        std::fprintf(stderr, "game-window values (%zu instances): %zu draws, %zu values\n", win.master.size(), draws, values);
+        for (const auto &[name, count] : made) std::fprintf(stderr, "  %6zu %s\n", count, name.c_str());
+    }
+    // The passes whose layers move with time (brought to the frame's time
+    // before the values are made).
+    window.timed.clear();
+    for (const GameWindow::Instance &instance : window.instances)
+        for (const GameWindow::Variant &held : instance.variants)
+            if (held.state == GameWindow::Kept)
+                for (const GameSlotTimed &timed : held.entry->timed) window.timed.push_back(timed.pass.get());
+    std::sort(window.timed.begin(), window.timed.end());
+    window.timed.erase(std::unique(window.timed.begin(), window.timed.end()), window.timed.end());
+    NoteTimedPasses(window);
+    // The arenas: the runs' slots in one region (bound once: a run's draws
+    // find their slots by their first instance, counted from the region's
+    // start in slots of their program's size), then the runs' commands;
+    // the log after.
+    const VkDeviceSize alignment = std::max<VkDeviceSize>(
+            gpu_->GetDevice().Properties().limits.minStorageBufferOffsetAlignment, 16u);
+    VkDeviceSize region = 0u, bytes = 0u;
+    for (GameWindow::Run &run : window.runs) {
+        const VkDeviceSize slotSize = static_cast<VkDeviceSize>(run.program->SlotUnits()) * 16u;
+        run.slotBytes = static_cast<VkDeviceSize>(run.draws) * slotSize;
+        region = (region + slotSize - 1u) / slotSize * slotSize;
+        run.slotOffset = region;
+        const auto base = static_cast<std::uint32_t>(region / slotSize);
+        for (VkDrawIndexedIndirectCommand &command : run.commands)
+            command.firstInstance = base + (command.firstInstance - run.firstBase);
+        run.firstBase = base;
+        region += std::max<VkDeviceSize>(run.slotBytes, 16u);
+        bytes += run.draws * sizeof(VkDrawIndexedIndirectCommand) + 16u;
+    }
+    bytes += region + alignment;
+    window.regionBytes = std::max<VkDeviceSize>(region, 16u);
+    for (auto &slot : window.slots) {
+        // (New arenas: the GPU may still read the old ones, retired.)
+        if (slot.arena) {
+            auto held = std::shared_ptr<vk::Arena>(std::move(slot.arena));
+            gpu_->Vulkan().Retire([held] {});
+        }
+        slot.arena = std::make_unique<vk::Arena>(gpu_->Vulkan(), bytes + LogBytes);
+        slot.drawnFrame = ~std::uint64_t(0);
+        slot.slotOffsets.assign(window.runs.size(), 0u);
+        slot.commandOffsets.assign(window.runs.size(), 0u);
+        const vk::RingSpan slots = slot.arena->Allocate(window.regionBytes, alignment);
+        if (slot.arena->Full() || slots.data == nullptr) return false;
+        slot.regionOffset = slots.offset;
+        for (std::size_t index = 0u; index < window.runs.size(); ++index) {
+            const GameWindow::Run &run = window.runs[index];
+            const vk::RingSpan commands = slot.arena->Allocate(run.draws * sizeof(VkDrawIndexedIndirectCommand), 16u);
+            if (slot.arena->Full() || commands.data == nullptr) return false;
+            slot.slotOffsets[index] = slots.offset + run.slotOffset;
+            slot.commandOffsets[index] = commands.offset;
+        }
+        // The draws' static words.
+        for (std::size_t index = 0u; index < window.instances.size(); ++index)
+            for (const GameWindow::Variant &held : window.instances[index].variants)
+            for (std::uint32_t at = 0u; held.state == GameWindow::Kept && at < held.draws; ++at) {
+                const GameWindow::Draw &draw = window.draws[held.firstDraw + at];
+                const GameWindow::Run &run = window.runs[draw.run];
+                const GameSlotAdd &add = held.entry->adds[at];
+                std::byte *into = slot.arena->Data() + slot.slotOffsets[draw.run] +
+                        static_cast<std::size_t>(draw.index) * run.program->SlotUnits() * 16u;
+                std::memcpy(into, add.words.data(),
+                            std::min<std::size_t>(add.words.size(), run.program->SlotUnits() * 4u) * sizeof(std::uint32_t));
+            }
+        slot.arena->Flush();
+    }
+    window.counts.assign(window.runs.size(), 0u);
+    window.drawing.assign(win.master.size(), 0u);
+    window.masterVersion = win.masterVersion;
+    window.generation = generation;
+    window.builtFrame = window.frame;
+    window.valid = true;
+    window.missing = false;
+    if (TraceGameWindows())
+        std::fprintf(stderr, "game-window built%s: %zu instances, %zu draws, %zu runs%s; skipped dynamic %zu packed %zu "
+                     "not game %zu never %zu none %zu (old %zu); visible alone: kept %zu never %zu none %zu; capture %d prepass %d\n",
+                     extend ? " (extended)" : "", win.master.size(),
+                     window.draws.size(), window.runs.size(), unordered ? " (unordered)" : "", skipDynamic, skipPacked,
+                     skipNotGame, skipNever, skipNone, skipOld, seenKept, seenNever, seenNone,
+                     frame.pass.water.capture != nullptr, prepass);
+    return true;
+}
+
+bool Renderer::RecordGameWindowLog(ResidentWindowRun &win, GameWindow &window, std::uint32_t index) {
+    GameWindow::FrameSlot &slot = window.slots[index];
+    slot.log = vk::CommandLog{};
+    slot.recorded = false;
+    vk::Recorder recorder;
+    recorder.BeginLog(gpu_->Vulkan(), slot.log, *slot.arena);
+    vk::DrawState state(*gpu_);
+    state.CopyStateFrom(win.main);
+    state.DepthOnly(win.main.DepthOnlyMode());
+    state.RecordInto(&recorder);
+    state.Batch(false);
+    for (std::size_t at = 0u; at < window.runs.size(); ++at) {
+        const GameWindow::Run &run = window.runs[at];
+        const GameBatchProgram &program = *run.program;
+        state.Restore(*run.state);
+        state.UseProgram(program.Program());
+        vk::VertexInputState &vertices = state.Vertices();
+        vertices.Clear();
+        vertices.indexBuffer = run.indices;
+        vertices.indexType = VK_INDEX_TYPE_UINT32;
+        state.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+        if (program.DsySign().Valid()) {
+            const float sign = state.IsTopOrigin() ? 1.0f : -1.0f;
+            state.SetFloats(program.DsySign(), &sign, 1u, 1);
+        }
+        if (program.TableBinding() >= 0)
+            state.StorageBuffer(static_cast<std::uint32_t>(program.TableBinding()), program.Table(), 0u, program.TableBytes());
+        state.StorageBuffer(static_cast<std::uint32_t>(program.SlotBinding()), slot.arena->Handle(), slot.regionOffset,
+                            window.regionBytes);
+        state.DrawIndexedIndirect(slot.arena->Handle(), slot.commandOffsets[at], run.draws,
+                                  sizeof(VkDrawIndexedIndirectCommand));
+    }
+    state.RecordInto(nullptr);
+    // (One logged draw per run, in order.)
+    if (slot.log.failed || slot.log.draws.size() != window.runs.size() || slot.arena->Full()) {
+        if (TraceGameWindows())
+            std::fprintf(stderr, "game-window log failed: %zu draws for %zu runs%s\n", slot.log.draws.size(),
+                         window.runs.size(), slot.arena->Full() ? " (arena full)" : "");
+        return false;
+    }
+    slot.arena->Flush();
+    slot.recorded = true;
+    slot.linked = gpu_->Vulkan().GetPipelines().Generation();
+    return true;
+}
+
+bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
+    if (!GameWindows()) return false;
+    const auto refuse = [&](const char *why) {
+        if (TraceGameWindows()) {
+            static std::mutex mutex;
+            static std::map<std::string, std::uint64_t> seen;
+            std::lock_guard<std::mutex> lock(mutex);
+            if (seen[why]++ % 200u == 0u)
+                std::fprintf(stderr, "game-window refused (%zu instances): %s\n", win.master.size(), why);
+        }
+        return false;
+    };
+    if (win.order != nullptr) return refuse("ordered");
+    if (!GameBatching() || GameRecordForm()) return refuse("batching");
+    const FrameContext &frame = win.context;
+    if (frame.diagnostics.instanceIds || frame.diagnostics.instanceInfo != nullptr ||
+            frame.diagnostics.materialDebug != nullptr || frame.diagnostics.materialFilter != nullptr ||
+            frame.diagnostics.instanceExclude != nullptr || frame.diagnostics.instanceInclude != nullptr)
+        return refuse("diagnostics");
+    // (DrawGameInstanceFast's passes.)
+    const bool prepass = deferred_.prepassActive && deferred_.stdGpuMode != 0u;
+    const bool capture = frame.pass.water.capture != nullptr && frame.pass.water.viewProjection != nullptr;
+    if (!(frame.pass.mainSceneColor || capture) || (deferred_.prepassActive && !prepass) || frame.pass.water.fogPass ||
+            headlightPassActive_ || (capture && prepass) || frame.pass.vdepCapture || frame.pass.sceneBackground ||
+            (!capture && (frame.pass.water.capture != nullptr || frame.pass.water.viewProjection != nullptr)) ||
+            frame.pass.water.stencilMask) {
+        if (TraceGameWindows()) {
+            char why[160];
+            std::snprintf(why, sizeof why, "pass main %d capture %d prepassActive %d std %u fog %d headlight %d vdep %d "
+                          "background %d stencil %d", frame.pass.mainSceneColor, capture, deferred_.prepassActive,
+                          deferred_.stdGpuMode, frame.pass.water.fogPass, headlightPassActive_, frame.pass.vdepCapture,
+                          frame.pass.sceneBackground, frame.pass.water.stencilMask);
+            return refuse(why);
+        }
+        return false;
+    }
+    // (FOREVERVIEWER_TRACE_GAME_WINDOW_TIMES: its steps' times per frame,
+    // per window.)
+    struct Phases {
+        bool on = false;
+        std::size_t size = 0u;
+        std::uint64_t frame = 0u;
+        std::chrono::steady_clock::time_point last;
+        void operator()(int at) {
+            if (!on) return;
+            const auto now = std::chrono::steady_clock::now();
+            Totals()[size][at] += std::chrono::duration<double, std::milli>(now - last).count();
+            last = now;
+        }
+        static std::map<std::size_t, std::array<double, 9>> &Totals() {
+            static std::map<std::size_t, std::array<double, 9>> totals;
+            return totals;
+        }
+        void Report() {
+            static std::uint64_t first = 0u, lastFrame = 0u;
+            if (!on) return;
+            if (first == 0u) first = frame;
+            if (frame != lastFrame && frame - first >= 100u) {
+                for (const auto &[instances, t] : Totals())
+                    std::fprintf(stderr, "game-window ms per frame (%zu instances): start %.3f visible %.3f packed %.3f choose %.3f "
+                                 "values %.3f commands %.3f replay %.3f others+uv %.3f (tests %.3f)\n", instances, t[0] / 100, t[1] / 100,
+                                 t[2] / 100, t[3] / 100, t[4] / 100, t[5] / 100, t[6] / 100, t[7] / 100, t[8] / 100);
+                Totals().clear();
+                first = frame;
+            }
+            lastFrame = frame;
+        }
+    } phase;
+    phase.on = std::getenv("FOREVERVIEWER_TRACE_GAME_WINDOW_TIMES") != nullptr;
+    phase.size = win.master.size();
+    phase.frame = gpu_->Vulkan().Current() != nullptr ? gpu_->Vulkan().Current()->Number() : 0u;
+    phase.last = std::chrono::steady_clock::now();
+    if (phase.on) Phases::Totals()[phase.size][8] += std::chrono::duration<double, std::milli>(win.dt1 - win.dt0).count();
+    const vk::DrawState::Saved start = win.main.Save();
+    // The window's start (its pass and base state): the key its kept draws
+    // are found by (see GamePassKey, without an instance's part).
+    std::uint64_t startKey = 0u;
+    {
+        gameKeyState_ = &start;
+        startKey = GamePassKey(win.main, frame, prepass, ~std::size_t(0));
+        gameKeyState_ = nullptr;
+    }
+    // A game window per start the window begins from (a few: some alternate
+    // from frame to frame), the least recently used one made again.
+    auto &games = win.resident.games;
+    std::shared_ptr<GameWindow> *chosen = nullptr;
+    for (auto &[key, held] : games)
+        if (key == startKey) chosen = &held;
+    if (chosen == nullptr) {
+        if (games.size() < 4u) {
+            games.push_back({startKey, nullptr});
+            chosen = &games.back().second;
+        } else {
+            auto oldest = games.begin();
+            for (auto at = games.begin(); at != games.end(); ++at)
+                if (at->second->usedFrame < oldest->second->usedFrame) oldest = at;
+            oldest->first = startKey;
+            // (Its arenas retired: the GPU may still read them.)
+            for (auto &slot : oldest->second->slots)
+                if (slot.arena) {
+                    auto retired = std::shared_ptr<vk::Arena>(std::move(slot.arena));
+                    gpu_->Vulkan().Retire([retired] {});
+                }
+            oldest->second = nullptr;
+            chosen = &oldest->second;
+        }
+        *chosen = std::make_shared<GameWindow>();
+    }
+    GameWindow &window = **chosen;
+    if (window.failed) return refuse("failed");
+    ++window.frame;
+    window.usedFrame = ++gameWindowUses_;
+    // Built again for a new master list, new resources, another start, or
+    // to take instances kept since.
+    const bool unkept = window.valid && window.missing;
+    if (!window.valid && window.builtFrame != 0u && window.frame - window.builtFrame < RebuildFrames &&
+            window.masterVersion == win.masterVersion)
+        return refuse("not built");
+    if (!window.valid || window.masterVersion != win.masterVersion || window.generation != gpu_->ResourceGeneration() ||
+            window.startKey != startKey || (unkept && window.frame - window.builtFrame >= window.rebuildFrames)) {
+        // (Built again for the missing ones less often while that keeps no more.)
+        const std::size_t before = window.draws.size();
+        const bool retry = window.valid && unkept && window.masterVersion == win.masterVersion &&
+                window.generation == gpu_->ResourceGeneration() && window.startKey == startKey;
+        if (TraceGameWindows())
+            std::fprintf(stderr, "game-window rebuild (%zu instances, prepass %d capture %d): valid %d master %d generation %d start %d unkept %d (frame %llu built %llu)\n",
+                         win.master.size(), prepass, capture, window.valid, window.masterVersion != win.masterVersion,
+                         window.generation != gpu_->ResourceGeneration(), window.startKey != startKey, unkept,
+                         static_cast<unsigned long long>(window.frame), static_cast<unsigned long long>(window.builtFrame));
+        window.startKey = startKey;
+        const auto buildStart = std::chrono::steady_clock::now();
+        const bool built = BuildGameWindow(win, window, start, prepass, prepass, retry);
+        if (TraceGameWindows())
+            std::fprintf(stderr, "game-window build (%zu instances%s): %.2f ms\n", win.master.size(), retry ? ", extend" : "",
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - buildStart).count());
+        if (!built) {
+            window.valid = false;
+            window.builtFrame = window.frame;
+            return refuse("build");
+        }
+        window.rebuildFrames = retry && window.draws.size() <= before ? std::min<std::uint64_t>(window.rebuildFrames * 2u, 1024u)
+                                                                       : RebuildFrames;
+    }
+    const vk::Frame *current = gpu_->Vulkan().Current();
+    const auto slotIndex = static_cast<std::uint32_t>((current != nullptr ? current->Number() : 0u) % vk::FramesInFlight);
+    GameWindow::FrameSlot &slot = window.slots[slotIndex];
+    // (Once a frame: its slot's words are the GPU's until the frame is done.)
+    const std::uint64_t frameNumber = current != nullptr ? current->Number() : 0u;
+    if (slot.drawnFrame == frameNumber) return refuse("twice");
+    if (!slot.recorded || slot.linked != gpu_->Vulkan().GetPipelines().Generation()) {
+        if (!RecordGameWindowLog(win, window, slotIndex)) {
+            window.failed = true;
+            return refuse("log");
+        }
+    }
+    phase(0);
+    // The list's visible instances (tested in slices on the workers, each
+    // slice's in order: the exact tests of a window whose GPU tests came
+    // first touch only their instance's entry), and its packed objects'
+    // choice from them.
+    window.visible.clear();
+    window.visibleIndex.clear();
+    std::fill(window.drawing.begin(), window.drawing.end(), 0u);
+    const std::size_t testSlices = (win.master.size() + VisibleChunk - 1u) / VisibleChunk;
+    if (window.sliceIndices.size() < testSlices) window.sliceIndices.resize(testSlices);
+    frame.scheduler.Chunks(win.master.size(), VisibleChunk, [&](std::size_t chunk, std::size_t first, std::size_t last) {
+        std::vector<std::uint32_t> &into = window.sliceIndices[chunk];
+        into.clear();
+        for (std::size_t index = first; index < last; ++index) {
+            if (ResidentExactKept(win, index) == 0u) continue;
+            window.drawing[index] = 2u;  // (drawn the usual way unless made below)
+            into.push_back(static_cast<std::uint32_t>(index));
+        }
+    });
+    for (std::size_t chunk = 0u; chunk < testSlices; ++chunk)
+        for (const std::uint32_t index : window.sliceIndices[chunk]) {
+            window.visibleIndex.push_back(index);
+            window.visible.push_back(win.master[index]);
+        }
+    phase(1);
+    ChoosePackedDraws(frame, window.visible);
+    phase(2);
+    // Which the window draws: eligible, kept (alone, or as the member that
+    // draws its object whole), not reached by the headlight (in slices on
+    // the workers, each slice's in order).
+    std::vector<std::uint32_t> &drawn = window.drawn;
+    drawn.clear();
+    window.variant.clear();
+    static std::array<std::atomic<std::uint64_t>, 8> why{};
+    static std::atomic<std::uint64_t> whyFrames{0};
+    constexpr std::size_t ChooseChunk = 1024u;
+    const std::size_t chooseSlices = (window.visibleIndex.size() + ChooseChunk - 1u) / ChooseChunk;
+    if (window.sliceDrawn.size() < chooseSlices) {
+        window.sliceDrawn.resize(chooseSlices);
+        window.sliceVariant.resize(chooseSlices);
+        window.sliceWanted.resize(chooseSlices);
+    }
+    window.sliceMissing.assign(chooseSlices, 0u);
+    frame.scheduler.Chunks(window.visibleIndex.size(), ChooseChunk, [&](std::size_t chunk, std::size_t first, std::size_t last) {
+        std::vector<std::uint32_t> &sliceDrawn = window.sliceDrawn[chunk];
+        std::vector<std::uint8_t> &sliceVariant = window.sliceVariant[chunk];
+        std::vector<std::uint32_t> &sliceWanted = window.sliceWanted[chunk];
+        sliceDrawn.clear();
+        sliceVariant.clear();
+        sliceWanted.clear();
+        for (std::size_t at = first; at < last; ++at) {
+            const std::uint32_t index = window.visibleIndex[at];
+            const auto &instance = *win.master[index];
+            const auto instanceIndex = static_cast<std::size_t>(&instance - scene_->instances.data());
+            std::uint32_t variant = 0u;
+            if (instanceIndex < packedDraws_.instanceGroup.size() && packedDraws_.instanceGroup[instanceIndex] >= 0) {
+                const auto group = static_cast<std::size_t>(packedDraws_.instanceGroup[instanceIndex]);
+                if (packedDraws_.whole[group] == packedDraws_.list) {
+                    // (Another member draws it.)
+                    if (packedDraws_.leader[group] != instanceIndex) {
+                        window.drawing[index] = 0u;
+                        continue;
+                    }
+                    variant = 1u;
+                }
+            }
+            // (Not eligible: the usual way draws nothing of it.)
+            if (ResidentExactKept(win, index) != 2u) {
+                ++why[0];
+                window.drawing[index] = 0u;
+                continue;
+            }
+            GameWindow::Variant &held = window.instances[index].variants[variant];
+            if (held.state != GameWindow::Kept) {
+                if (held.state == GameWindow::Missing && instanceIndex < gameStaticValues_.size()) {
+                    window.sliceMissing[chunk] = 1u;
+                    if (!held.wanted) {
+                        held.wanted = true;
+                        sliceWanted.push_back(static_cast<std::uint32_t>(index * 2u + variant));
+                    }
+                }
+                ++why[held.state == GameWindow::Missing ? 1 + variant : 3];
+                continue;
+            }
+            if (!prepass && frameHeadlight_ && frame.pass.mainSceneColor &&
+                    instance.materialIndex < materials_.authoredWorldProjector.size() &&
+                    materials_.authoredWorldProjector[instance.materialIndex][0] && HeadlightReaches(*frameHeadlight_, instance)) {
+                ++why[4];
+                continue;
+            }
+            sliceDrawn.push_back(index);
+            sliceVariant.push_back(static_cast<std::uint8_t>(variant));
+        }
+    });
+    for (std::size_t chunk = 0u; chunk < chooseSlices; ++chunk) {
+        drawn.insert(drawn.end(), window.sliceDrawn[chunk].begin(), window.sliceDrawn[chunk].end());
+        window.variant.insert(window.variant.end(), window.sliceVariant[chunk].begin(), window.sliceVariant[chunk].end());
+        window.wanted.insert(window.wanted.end(), window.sliceWanted[chunk].begin(), window.sliceWanted[chunk].end());
+        if (window.sliceMissing[chunk] != 0u) window.missing = true;
+    }
+    if (TraceGameWindows() && ++whyFrames % 40u == 0u)
+        std::fprintf(stderr, "game-window others: not eligible %llu missing alone %llu missing whole %llu never %llu "
+                     "headlight %llu\n", static_cast<unsigned long long>(why[0].exchange(0)),
+                     static_cast<unsigned long long>(why[1].exchange(0)), static_cast<unsigned long long>(why[2].exchange(0)),
+                     static_cast<unsigned long long>(why[3].exchange(0)), static_cast<unsigned long long>(why[4].exchange(0)));
+    phase(3);
+    // Their per-frame values, into this slot's words (in slices on the
+    // workers); those whose values could not be made, the usual way.
+    // (Once each here: the values' slices then find them current.)
+    for (AuthoredWorldPass *pass : window.timed) (void)pass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, nullptr);
+    phase(7);
+    std::byte *const data = slot.arena->Data();
+    std::vector<std::uint8_t> &made = window.made;
+    made.assign(drawn.size(), 0u);
+    static std::atomic<std::uint64_t> valuesNs{0}, valuesCount{0};
+    frame.scheduler.Chunks(drawn.size(), 64u, [&](std::size_t, std::size_t first, std::size_t last) {
+        const auto chunkStart = phase.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        struct Tally {
+            bool on;
+            std::chrono::steady_clock::time_point start;
+            std::size_t count;
+            ~Tally() {
+                if (!on) return;
+                valuesNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - start).count());
+                valuesCount += count;
+            }
+        } tally{phase.on, chunkStart, last - first};
+        for (std::size_t at = first; at < last; ++at) {
+            const std::uint32_t index = drawn[at];
+            const auto &instance = *win.master[index];
+            const auto instanceIndex = static_cast<std::size_t>(&instance - scene_->instances.data());
+            const GameWindow::Variant &held = window.instances[index].variants[window.variant[at]];
+            const glm::mat4 model = frame.poses.Model(instance);
+            made[at] = ComputeKeptValues(*held.entry, instance, frame, instanceIndex, model, capture,
+                                         [&](std::size_t add) -> std::uint32_t * {
+                const GameWindow::Draw &draw = window.draws[held.firstDraw + add];
+                const GameWindow::Run &run = window.runs[draw.run];
+                return reinterpret_cast<std::uint32_t *>(data + slot.slotOffsets[draw.run] +
+                        static_cast<std::size_t>(draw.index) * run.program->SlotUnits() * 16u);
+            }) ? 1u : 0u;
+        }
+    });
+    phase(4);
+    if (phase.on && valuesCount.load() > 200000u) {
+        std::fprintf(stderr, "game-window values: %.3f us per instance (CPU)\n",
+                     static_cast<double>(valuesNs.exchange(0)) / 1000.0 / static_cast<double>(valuesCount.exchange(0)));
+    }
+    // The runs' commands: their visible draws, in their order.
+    std::fill(window.counts.begin(), window.counts.end(), 0u);
+    for (std::size_t at = 0u; at < drawn.size(); ++at) {
+        if (made[at] == 0u) continue;
+        const std::uint32_t index = drawn[at];
+        window.drawing[index] = 1u;
+        const GameWindow::Variant &held = window.instances[index].variants[window.variant[at]];
+        if (held.entry->packedGroup >= 0 && window.variant[at] == 1u)
+            packedDraws_.drawn[static_cast<std::size_t>(held.entry->packedGroup)].store(packedDraws_.list,
+                                                                                     std::memory_order_relaxed);
+        for (std::uint32_t draw = 0u; draw < held.draws; ++draw) {
+            const GameWindow::Draw &which = window.draws[held.firstDraw + draw];
+            const GameWindow::Run &run = window.runs[which.run];
+            auto *commands = reinterpret_cast<VkDrawIndexedIndirectCommand *>(data + slot.commandOffsets[which.run]);
+            commands[window.counts[which.run]++] = run.commands[which.index];
+        }
+    }
+    slot.arena->Flush();
+    // The others, in the master's order.
+    lists_.drawFrameLists.visibleInstances.clear();
+    std::vector<const sandbox::PhysicsSandboxRenderInstance *> &others = lists_.drawFrameLists.visibleInstances;
+    for (const std::uint32_t index : window.visibleIndex)
+        if (window.drawing[index] == 2u) others.push_back(win.master[index]);
+    // (FOREVERVIEWER_GAME_WINDOWS_DRY: all but the drawing, which goes the
+    // usual way.)
+    static const bool dry = std::getenv("FOREVERVIEWER_GAME_WINDOWS_DRY") != nullptr;
+    if (dry) {
+        if (TraceGameWindows()) {
+            static std::atomic<std::uint64_t> frames{0};
+            if (++frames % 50u == 0u) {
+                std::size_t commands = 0u, runs = 0u;
+                for (const std::uint32_t count : window.counts) {
+                    commands += count;
+                    runs += count != 0u;
+                }
+                std::fprintf(stderr, "game-window dry: %zu draws in %zu of %zu runs, %zu others, log %zu draws\n",
+                             commands, runs, window.runs.size(), others.size(), slot.log.draws.size());
+            }
+        }
+        others.clear();
+        for (const std::uint32_t index : window.visibleIndex)
+            if (window.drawing[index] != 0u) others.push_back(win.master[index]);
+        gameKeyState_ = &start;
+        packedChosen_ = true;
+        DrawInstances(frame, others);
+        packedChosen_ = false;
+        gameKeyState_ = nullptr;
+        return true;
+    }
+    slot.drawnFrame = frameNumber;
+    phase(5);
+    // The recording, into segments of its own (main goes on after them),
+    // in slices on the workers: each of the log's states is whole, so a
+    // segment may begin at any of its draws.
+    win.main.RecordInto(nullptr);
+    vk::Pass &pass = gpu_->EnsurePass();
+    const std::size_t logDraws = slot.log.draws.size();
+    constexpr std::size_t SliceDraws = 512u;
+    const std::size_t slices = std::max<std::size_t>(1u, std::min<std::size_t>(
+            (logDraws + SliceDraws - 1u) / SliceDraws, Renderer::RecordingThreads()));
+    const std::vector<vk::Recorder *> segments = pass.Segments(static_cast<std::uint32_t>(slices));
+    const std::size_t perSlice = (logDraws + slices - 1u) / slices;
+    frame.scheduler.Chunks(slices, 1u, [&](std::size_t, std::size_t first, std::size_t last) {
+        for (std::size_t at = first; at < last; ++at) {
+            const std::size_t begin = std::min(logDraws, at * perSlice), end = std::min(logDraws, (at + 1u) * perSlice);
+            if (begin < end) segments[at]->Replay(slot.log, begin, end, window.counts.data() + begin);
+            segments[at]->Finish();
+        }
+    });
+    if (TraceGameWindows()) {
+        static std::atomic<std::uint64_t> frames{0};
+        if (++frames % 100u == 0u) {
+            std::size_t commands = 0u, runs = 0u;
+            for (const std::uint32_t count : window.counts) {
+                commands += count;
+                runs += count != 0u;
+            }
+            std::fprintf(stderr, "game-window: %zu draws in %zu of %zu runs, %zu others\n", commands, runs,
+                         window.runs.size(), others.size());
+        }
+    }
+    phase(6);
+    // The others the usual way (their kept draws keyed by the window's start).
+    if (!others.empty()) {
+        gameKeyState_ = &start;
+        packedChosen_ = true;
+        DrawInstances(frame, others);
+        packedChosen_ = false;
+        gameKeyState_ = nullptr;
+    }
+    phase(7);
+    phase.Report();
+    return true;
+}
+
+struct Renderer::TimedUpdates {
+    std::mutex mutex;
+    std::condition_variable wake, done;
+    // Every game window's timed passes (for the resources they were made
+    // with), and what the thread brings to which time.
+    std::uint64_t generation = ~std::uint64_t(0);
+    std::unordered_set<const AuthoredWorldPass *> known;
+    std::vector<std::shared_ptr<AuthoredWorldPass>> passes, work;
+    std::uint32_t timeMs = 0u;
+    bool pending = false, busy = false, stop = false;
+    std::thread thread;
+
+    TimedUpdates() {
+        thread = std::thread([this] {
+            std::unique_lock<std::mutex> lock(mutex);
+            for (;;) {
+                wake.wait(lock, [this] { return pending || stop; });
+                if (stop) return;
+                pending = false;
+                busy = true;
+                const std::uint32_t time = timeMs;
+                lock.unlock();
+                for (const auto &pass : work) (void)pass->UpdateUvFunctions(time, nullptr);
+                lock.lock();
+                work.clear();
+                busy = false;
+                done.notify_all();
+            }
+        });
+    }
+    ~TimedUpdates() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        wake.notify_all();
+        thread.join();
+    }
+    void Wait() {
+        std::unique_lock<std::mutex> lock(mutex);
+        done.wait(lock, [this] { return !pending && !busy; });
+        work.clear();
+    }
+};
+
+void Renderer::TimedUpdatesDeleter::operator()(TimedUpdates *updates) const {
+    delete updates;
+}
+
+void Renderer::NoteTimedPasses(const GameWindow &window) {
+    if (!timedUpdates_) timedUpdates_.reset(new TimedUpdates);
+    TimedUpdates &updates = *timedUpdates_;
+    std::lock_guard<std::mutex> lock(updates.mutex);
+    if (updates.generation != gpu_->ResourceGeneration()) {
+        updates.generation = gpu_->ResourceGeneration();
+        updates.known.clear();
+        updates.passes.clear();
+    }
+    for (const GameWindow::Instance &instance : window.instances)
+        for (const GameWindow::Variant &held : instance.variants)
+            if (held.state == GameWindow::Kept)
+                for (const GameSlotTimed &timed : held.entry->timed)
+                    if (updates.known.insert(timed.pass.get()).second) updates.passes.push_back(timed.pass);
+}
+
+void Renderer::StartTimedUpdates() {
+    if (!timedUpdates_ || gpu_ == nullptr) return;
+    TimedUpdates &updates = *timedUpdates_;
+    updates.Wait();
+    std::lock_guard<std::mutex> lock(updates.mutex);
+    if (updates.generation != gpu_->ResourceGeneration() || updates.passes.empty()) return;
+    updates.work = updates.passes;
+    updates.timeMs = shaderFunctionAdapterTimeMs_;
+    updates.pending = true;
+    updates.wake.notify_all();
+}
+
+void Renderer::FinishTimedUpdates() {
+    if (timedUpdates_) timedUpdates_->Wait();
+}
+
+}  // namespace foreverviewer

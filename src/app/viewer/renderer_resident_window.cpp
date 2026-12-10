@@ -270,7 +270,7 @@ using Instance = sandbox::PhysicsSandboxRenderInstance;
 
 }  // namespace
 
-inline std::uint8_t Renderer::ResidentExactKept(ResidentWindowRun &win, std::size_t index) {
+std::uint8_t Renderer::ResidentExactKept(ResidentWindowRun &win, std::size_t index) {
     if (!win.gpuCommands) return win.kept[index];
     std::uint8_t &known = win.resident.exact[index];
     if (known == 0u) {
@@ -2509,6 +2509,7 @@ void Renderer::DrawResidentWindow(ResidentWindowRun &win) {
         return;
     }
     if (win.packets == nullptr || !resident_.choice.on) {
+        if (DrawGameWindow(win)) return;
         lists_.drawFrameLists.visibleInstances.clear();
         for (std::size_t index = 0u; index < win.master.size(); ++index) {
             if (ResidentExactKept(win, index) != 0u) lists_.drawFrameLists.visibleInstances.push_back(win.master[index]);

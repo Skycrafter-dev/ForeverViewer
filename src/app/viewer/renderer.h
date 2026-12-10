@@ -130,6 +130,7 @@ struct InstanceRecording;
 struct WorldPacket;
 struct GameSlotEntries;
 struct GameSlotEntry;
+struct GameWindow;
 struct WorldDynamicValues;
 struct SceneFxOutput;
 struct FrameContext;
@@ -726,6 +727,13 @@ private:
         // Per scene: each high-MIP branch's box in the world (center, then half
         // extents), made in double precision through its parent and locals.
         std::vector<std::array<double, 6>> highMipBranchWorldBoxes;
+        // Per instance, its high-MIP leaf's box in the world (as the
+        // branches'; a negative first extent: none).
+        std::vector<std::array<double, 6>> leafWorldBoxes;
+        // Per instance, what MainWorldGeometryTest asks of it, packed (the
+        // instances are large: their fields are far apart in memory).
+        enum CullFlag : std::uint8_t { CullNever = 1u, CullCorpus = 2u, CullLeaf = 4u };
+        std::vector<std::uint8_t> cullFlags;
         std::vector<BranchPoses> poseRanges;
         std::vector<std::array<float, 12>> poses;
         // Per scene, when the valid branches' instance ranges nest (else
@@ -737,6 +745,20 @@ private:
         std::vector<std::uint32_t> instanceBranch;
     };
     BranchTree branches_;
+    // Per instance, the facts the captures' tests read, packed (see
+    // BranchTree::cullFlags), made with the scene lists.
+    struct InstanceFacts {
+        std::vector<std::uint32_t> material, visibleId;
+        std::vector<std::uint8_t> layer;
+    };
+    InstanceFacts instanceFacts_;
+    // Per instance, the static poses GameVisualModelView composes the view
+    // with (a high-MIP visual's parent, then its locals; empty: none), made
+    // with the scene lists.
+    std::vector<std::vector<std::array<float, 12>>> visualChains_;
+    // Per material, the capture shader selection CaptureOmits made last (a
+    // key of the capture pass and frame, then the selection, in one word).
+    mutable std::vector<std::atomic<std::uint64_t>> captureSelections_;
     // Per scene: its clouds, and each instance's index among them (else
     // NoCloudSlot); per frame, their local poses.
     static constexpr std::uint32_t NoCloudSlot = 0xffffffffu;
@@ -805,7 +827,7 @@ private:
     void DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &frame,
                                MainViewCulling &culling, const ShadowCascades &shadows,
                                FunctionRef<bool(const forevervalidator::experimental::PhysicsSandboxRenderInstance &)> mainOpaqueVisible,
-                               FunctionRef<void()> drawMainWindow, bool occlusionPass);
+                               FunctionRef<void(int)> drawMainWindow, bool occlusionPass);
     // FOREVERVIEWER_SHADOW_CAPTURE (shadows/shadow_dump.cpp).
     void DumpShadowMaps(const char *path);
     // The world program's frame values (draw/world_frame_uniforms.cpp).
@@ -1636,6 +1658,8 @@ private:
         // outside the list, leave the members to draw alone), and the
         // count behind it.
         std::vector<std::uint64_t> whole, counted;
+        // (ChoosePackedDraws: the groups whose members it tests.)
+        std::vector<std::uint32_t> candidates;
         // Per group, the member that draws it in the list (its first there).
         std::vector<std::uint32_t> leader;
         std::vector<std::uint32_t> count;
@@ -1896,6 +1920,15 @@ private:
         static std::uint64_t Key(const void *pass, bool packed, const NativeAuthoredValueRequest &request);
     };
     std::vector<GameStaticValues> gameStaticValues_;
+    // While a game window draws its instances the usual way: the window's
+    // start state, which their kept draws' keys take (see GamePassKey).
+    const vk::DrawState::Saved *gameKeyState_ = nullptr;
+    // A game window's build: the packed choice its keys take (-1: the list's).
+    int gamePackedKey_ = -1;
+    // A game window chose the list's packed draws (DrawInstancesAfter does not).
+    bool packedChosen_ = false;
+    void ChoosePackedDraws(const FrameContext &frame,
+                           const std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> &instances);
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
     // What a draw through the game's programs reads of its instance, mesh,
     // material and pass (DrawInstance fills it).
@@ -1950,6 +1983,12 @@ private:
                        const FrameContext &frame, std::size_t instanceIndex, const glm::mat4 &model, bool capture);
     bool DrawKeptGameInstance(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
                               vk::DrawState &ds, const FrameContext &frame, std::size_t instanceIndex);
+    // An instance's kept draws' per-frame built-ins, each add's into the
+    // words `wordsFor` gives it (false: one could not be made).
+    bool ComputeKeptValues(const struct GameSlotEntry &entry,
+                           const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
+                           const FrameContext &frame, std::size_t instanceIndex, const glm::mat4 &model, bool capture,
+                           FunctionRef<std::uint32_t *(std::size_t)> wordsFor);
     // Draws an instance's kept batched draws of this pass again (false:
     // a per-frame value could not be made; nothing drew).
     bool ReplayGameSlots(const struct GameSlotEntry &entry,
@@ -2317,6 +2356,9 @@ private:
         // that draw, made ahead (1: made, 2: failed, 0: not made).
         std::vector<WorldDynamicValues> evaluated;
         std::vector<std::uint8_t> evaluatedOk;
+        // The window's game program draws recorded once (see GameWindow),
+        // per start key.
+        std::vector<std::pair<std::uint64_t, std::shared_ptr<GameWindow>>> games;
     };
     // The water captures' resident opaque windows, by capture target and
     // pass: the window, its GPU writer, its target, and its master list (the
@@ -2378,6 +2420,27 @@ private:
 
     struct ResidentWindowFrame;
     struct ResidentWindowRun;
+    // A resident window drawn by its game window (renderer_game_window.cpp):
+    // false when it does not apply (the window then draws the usual way).
+    bool DrawGameWindow(ResidentWindowRun &win);
+    bool BuildGameWindow(ResidentWindowRun &win, GameWindow &window, const vk::DrawState::Saved &start, bool prepass,
+                         bool unordered, bool extend);
+    bool RecordGameWindowLog(ResidentWindowRun &win, GameWindow &window, std::uint32_t slot);
+    // The game windows' passes whose layers move with time, brought to the
+    // frame's time on a thread of their own from when it is set
+    // (UpdateShaderFunctions) until the frame's end (FinishTimedUpdates).
+    struct TimedUpdates;
+    struct TimedUpdatesDeleter {
+        void operator()(TimedUpdates *updates) const;
+    };
+    std::unique_ptr<TimedUpdates, TimedUpdatesDeleter> timedUpdates_;
+    // Counts game window draws (their least recently used is replaced).
+    std::uint64_t gameWindowUses_ = 0u;
+    void NoteTimedPasses(const GameWindow &window);
+    void StartTimedUpdates();
+    void FinishTimedUpdates();
+    // (FOREVERVIEWER_TRACE_DRAW_LISTS, once a frame.)
+    void ReportDrawListSites();
     // Instances per slice of the parallel visibility tests.
     static constexpr std::size_t VisibleChunk = 2048u;
     using InstanceTest = FunctionRef<bool(const forevervalidator::experimental::PhysicsSandboxRenderInstance &)>;
@@ -2468,6 +2531,8 @@ private:
         // The deferred pre-pass's window: the main opaque instances its queues
         // take, recorded under the pre-pass rule only.
         ResidentMain deferred;
+        // The game pre-pass programs' windows (depth, then face normals).
+        std::array<ResidentMain, 2> deferredGame;
         std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> deferredMaster;
         std::uint64_t deferredMasterVersion = 0u;
         std::uint64_t deferredMasterSource = ~std::uint64_t{0};
