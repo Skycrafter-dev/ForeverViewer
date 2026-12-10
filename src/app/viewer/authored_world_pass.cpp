@@ -183,8 +183,9 @@ bool AuthoredWorldPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *err
             distinct += seen.insert(this).second;
         }
     }
+    static const bool traceUv = std::getenv("FOREVERVIEWER_TRACE_UV_UPDATES") != nullptr;
     struct Timed {
-        bool on = std::getenv("FOREVERVIEWER_TRACE_UV_UPDATES") != nullptr;
+        bool on = traceUv;
         std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
         ~Timed() {
             if (on) UvTraceMs() += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -209,8 +210,9 @@ bool AuthoredWorldPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *err
         function->ComputeFromTime(timeMs, *shader_, cache);
         functionCache_.reset(cache);
         uvTime_ = timeMs;
-        // (The layers' values: a new version when they changed.)
-        NativeWorldShaderInputs made;
+        // (The layers' values: a new version when they changed; AddLayers
+        // fills the samplers again, the vector's room kept.)
+        thread_local NativeWorldShaderInputs made;
         std::uint64_t hash = 0xcbf29ce484222325ull;
         const auto mix = [&](const void *bytes, std::size_t size) {
             for (std::size_t i = 0; i < size; ++i)

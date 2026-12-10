@@ -331,13 +331,14 @@ bool Renderer::CreatePresentationTarget(int width, int height,
 std::uint32_t Renderer::RecordingThreads() {
     // FOREVERVIEWER_DRAW_THREADS sets how many threads record world draws
     // besides the frame thread (0: the frame thread only): by default one
-    // per hardware thread but this one, up to six.
+    // per hardware thread but the frame thread's and the off-scene thread's
+    // (which record alongside them), up to six.
     static const std::uint32_t threads = [] {
         if (const char *value = std::getenv("FOREVERVIEWER_DRAW_THREADS")) {
             return static_cast<std::uint32_t>(std::max(0, std::atoi(value))) + 1u;
         }
         const unsigned hardware = std::thread::hardware_concurrency();
-        return (hardware > 2u ? std::min(hardware - 1u, 6u) : 0u) + 1u;
+        return (hardware > 2u ? std::min(hardware - 2u, 6u) : 0u) + 1u;
     }();
     return threads;
 }

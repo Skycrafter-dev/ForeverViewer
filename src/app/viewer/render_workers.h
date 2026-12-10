@@ -156,7 +156,7 @@ public:
 
 private:
     using Clock = std::chrono::steady_clock;
-    static constexpr auto SpinTime = std::chrono::microseconds(200);
+    static constexpr auto SpinTime = std::chrono::microseconds(50);
 
     static std::chrono::microseconds ConfiguredSpinTime() {
         const char *value = std::getenv("FOREVERVIEWER_WORKER_SPIN_US");
