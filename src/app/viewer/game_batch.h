@@ -167,6 +167,8 @@ struct GameSlotAdd {
     std::vector<Dynamic> dynamics;
     // The pass whose layers its layer built-ins read (null: none).
     std::shared_ptr<class AuthoredWorldPass> layers;
+    // A fixed-function pass's draw (its clip matrix is the draw's own).
+    std::shared_ptr<class AuthoredFixedPass> fixed;
     // What the draw's inputs add (see DrawGameWorld's completeInputs):
     // 1 the shadow mask receiver's (with the mask's size).
     std::uint8_t complete = 0u;
@@ -209,8 +211,10 @@ struct GameSlotRecorder {
     bool records = false;
     std::vector<GameSlotAdd> adds;
     std::vector<GameSlotTimed> timed;
-    // The pass drawing (whose layers its draws read).
+    // The pass drawing (whose layers its draws read), or the fixed-function
+    // pass drawing.
     std::shared_ptr<AuthoredWorldPass> pass;
+    std::shared_ptr<class AuthoredFixedPass> fixed;
     // Record form: what the instance's poses and inputs are made from (its
     // adds and timed passes are the recorder's), once DrawGameInstanceFast
     // set it (`posed`).

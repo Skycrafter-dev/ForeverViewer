@@ -668,6 +668,19 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
     // Kept draws of the game's programs: drawn again from here.
     if (predictGame && DrawKeptGameInstance(instance, ds, frame, instanceIndex)) return;
+    // A fixed-function material's draws, kept for this pass from here: the
+    // key the kept draws are found by, taken before this draw sets its state.
+    // (Its layers' time-driven values are not kept: see GameBuiltinReadsLayers.)
+    GameStaticValues *fixedKept = nullptr;
+    std::uint64_t fixedKey = 0u;
+    if (instance.materialIndex < materials_.authoredFixed.size() && materials_.authoredFixed[instance.materialIndex] &&
+            !materials_.trafficLightGlows[instance.materialIndex] && GameBatchScope::Active(ds) &&
+            instanceIndex < gameStaticValues_.size() && !frame.diagnostics.instanceIds &&
+            frame.diagnostics.instanceInfo == nullptr && frame.diagnostics.materialDebug == nullptr &&
+            frame.diagnostics.materialFilter == nullptr && GameKeptPass(frame, instance)) {
+        fixedKept = &gameStaticValues_[instanceIndex];
+        fixedKey = GamePassKey(ds, frame, deferred_.prepassActive && deferred_.stdGpuMode != 0u, instanceIndex);
+    }
     // The game's programs bind and draw into this draw's state (a worker's).
     AuthoredTargetScope authoredTarget(ds);
     // A draw that will take the game's programs: the world program's value
@@ -2251,8 +2264,16 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         };
         std::string diagnostic;
         units.Apply(ds, worldSamplerUnits_);
+        GameSlotRecorder recorder;
+        recorder.fixed = fixedPass;
+        draw.batchable = fixedKept != nullptr;
+        if (fixedKept != nullptr) GameSlotRecording() = &recorder;
         authoredDrawn = fixedPass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, &diagnostic) &&
                 fixedPass->DrawElements(draw, &diagnostic);
+        GameSlotRecording() = nullptr;
+        if (fixedKept != nullptr && authoredDrawn)
+            KeepGameDraws(*fixedKept, fixedKey, gpu_->ResourceGeneration(), recorder, gameSetup, instance, instanceIndex,
+                          frame, model, frame.pass.water.capture != nullptr && frame.pass.water.viewProjection != nullptr);
         if (!authoredDrawn || CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
             std::fprintf(stderr, "authored-fixed-draw instance=%zu material=%u drawn=%d source=%s shader=%s diagnostic=%s\n",
                     instanceIndex, instance.materialIndex, authoredDrawn, instanceMaterial.sourcePath.c_str(),
@@ -2468,9 +2489,9 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
     const bool prepass = deferred_.prepassActive && deferred_.stdGpuMode != 0u;
     // (A water capture's colour pass, from its own camera.)
     const bool capture = frame.pass.water.capture != nullptr && frame.pass.water.viewProjection != nullptr;
-    if (!(frame.pass.mainSceneColor || capture) || (deferred_.prepassActive && !prepass) || frame.pass.water.fogPass ||
-            headlightPassActive_ || (capture && prepass) ||
-            frame.pass.vdepCapture || frame.pass.sceneBackground ||
+    if (!(frame.pass.mainSceneColor || capture || frame.pass.vdepCapture) || (deferred_.prepassActive && !prepass) ||
+            frame.pass.water.fogPass || headlightPassActive_ || (capture && prepass) ||
+            (frame.pass.vdepCapture && (prepass || capture)) || frame.pass.sceneBackground ||
             (!capture && (frame.pass.water.capture != nullptr || frame.pass.water.viewProjection != nullptr)) ||
             frame.pass.water.stencilMask || frame.diagnostics.instanceIds ||
             frame.diagnostics.instanceInfo != nullptr || frame.diagnostics.materialDebug != nullptr ||
@@ -2577,7 +2598,8 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
             : setup.visualCoordinates == 3 ? *worldPacked_.positionFrames[instanceIndex]
             : NativeVisualWorldPose(model);
     setup.nativeRaster = true;
-    setup.instanceNativeProjection = capture ? &frame.pass.water.capture->nativeProjection : &frame.camera.nativeProjection;
+    setup.instanceNativeProjection = capture ? &frame.pass.water.capture->nativeProjection
+            : frame.pass.vdepCapture ? &frame.nativeVdepProjection : &frame.camera.nativeProjection;
     setup.instanceView = capture ? *frame.pass.water.view : frame.camera.view;
     setup.visualModelView = GameVisualModelView(instance, instanceIndex, model, setup.instanceView,
                                                 setup.visualCoordinates, frame);
@@ -2597,7 +2619,7 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
     if (nativeWorldState != nullptr) BindNativeWorldState(*nativeWorldState, ds);
     setup.zeroOutputAlpha = mood_.isNight && frame.pass.mainSceneColor && !transparent && setup.alphaTest.compare != 6 &&
             !ds.BlendEnabled();
-    setup.nativeDrawFog = frame.fog.enabled && frame.fog.worldEnabled &&
+    setup.nativeDrawFog = frame.fog.enabled && !frame.pass.vdepCapture && frame.fog.worldEnabled &&
             NativeWorldShaderFogEnabled(setup.projectionRequirements);
     setup.colorPassCamera = true;
     setup.batchable = batchable;
@@ -2667,7 +2689,23 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
     }
     // Kept for the next frames when every draw went in a batch (made
     // again while its values change, up to a few times).
-    if (kept != nullptr && drawn) {
+    if (kept != nullptr && drawn)
+        KeepGameDraws(*kept, passKey, generation, recorder, setup, instance, instanceIndex, frame, model, capture);
+    if (nativeStartRoadBorder || nativeWorldState != nullptr) ds.PolygonOffsetEnable(false);
+    return drawn;
+}
+#endif
+
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+// An instance's draws just made for a pass, kept for the next frames when
+// every draw went in a batch (made again while its values change, up to a
+// few times).
+void Renderer::KeepGameDraws(GameStaticValues &keptValues, std::uint64_t passKey, std::uint64_t generation,
+                             GameSlotRecorder &recorder, const GameDrawSetup &setup,
+                             const sandbox::PhysicsSandboxRenderInstance &instance, std::size_t instanceIndex,
+                             const FrameContext &frame, const glm::mat4 &model, bool capture) {
+    GameStaticValues *const kept = &keptValues;
+    const auto &instanceMaterial = scene_->materials[instance.materialIndex];
         GameSlotEntry entry;
         entry.passKey = passKey;
         entry.generation = generation;
@@ -2702,9 +2740,6 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
             entries.push_back(std::move(entry));
         }
     }
-    if (nativeStartRoadBorder || nativeWorldState != nullptr) ds.PolygonOffsetEnable(false);
-    return drawn;
-}
 #endif
 
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
@@ -2733,7 +2768,7 @@ std::uint64_t Renderer::GamePassKey(vk::DrawState &ds, const FrameContext &frame
     desc.topology = 0u;
     for (const std::uint64_t word : {static_cast<std::uint64_t>(prepass), static_cast<std::uint64_t>(deferred_.stdGpuMode),
              // (A capture by its image: its WaterCapture is made each frame.)
-             static_cast<std::uint64_t>(frame.pass.mainSceneColor),
+             static_cast<std::uint64_t>(frame.pass.mainSceneColor), std::uint64_t{frame.pass.vdepCapture},
              reinterpret_cast<std::uint64_t>(frame.pass.water.capture != nullptr ? frame.pass.water.capture->bitmap : nullptr),
              static_cast<std::uint64_t>(frame.pass.water.capture != nullptr),
              static_cast<std::uint64_t>(frame.pass.water.reflection), static_cast<std::uint64_t>(frame.pass.water.mirrored),
@@ -2807,6 +2842,20 @@ int Renderer::ReplayKeptGame(GameStaticValues &kept, std::uint64_t passKey,
 // DrawInstance's first step for an instance whose game program draws are
 // kept for this pass: only what decides they draw, then the kept draws
 // (true: drawn; else DrawInstance goes on as usual).
+// Whether a pass keeps (and draws again) an instance's game draws: the
+// scene's colour pass, a water capture's, the VDep capture or the game
+// pre-pass, of a static object.
+bool Renderer::GameKeptPass(const FrameContext &frame, const sandbox::PhysicsSandboxRenderInstance &instance) const {
+    const bool prepass = deferred_.prepassActive && deferred_.stdGpuMode != 0u;
+    const bool capture = frame.pass.water.capture != nullptr && frame.pass.water.viewProjection != nullptr;
+    return !(!(frame.pass.mainSceneColor || capture || frame.pass.vdepCapture) || (deferred_.prepassActive && !prepass) ||
+            frame.pass.water.fogPass || headlightPassActive_ || (capture && prepass) ||
+            (frame.pass.vdepCapture && (prepass || capture)) || frame.pass.sceneBackground ||
+            (!capture && (frame.pass.water.capture != nullptr || frame.pass.water.viewProjection != nullptr)) ||
+            frame.pass.water.stencilMask || instance.dynamicVehicle || instance.dynamicCloud ||
+            instance.funcTreeAnimation.has_value());
+}
+
 bool Renderer::DrawKeptGameInstance(const sandbox::PhysicsSandboxRenderInstance &instance, vk::DrawState &ds,
                                     const FrameContext &frame, std::size_t instanceIndex) {
     if (dynamicsCapture != nullptr || !GameBatchScope::Active(ds) ||
@@ -2820,12 +2869,7 @@ bool Renderer::DrawKeptGameInstance(const sandbox::PhysicsSandboxRenderInstance 
     // (DrawGameInstanceFast's passes, without the per-object setup.)
     const bool prepass = deferred_.prepassActive && deferred_.stdGpuMode != 0u;
     const bool capture = frame.pass.water.capture != nullptr && frame.pass.water.viewProjection != nullptr;
-    if (!(frame.pass.mainSceneColor || capture) || (deferred_.prepassActive && !prepass) || frame.pass.water.fogPass ||
-            headlightPassActive_ || (capture && prepass) || frame.pass.vdepCapture || frame.pass.sceneBackground ||
-            (!capture && (frame.pass.water.capture != nullptr || frame.pass.water.viewProjection != nullptr)) ||
-            frame.pass.water.stencilMask || instance.dynamicVehicle || instance.dynamicCloud ||
-            instance.funcTreeAnimation.has_value())
-        return false;
+    if (!GameKeptPass(frame, instance)) return false;
     GameStaticValues &kept = gameStaticValues_[instanceIndex];
     {
         // (Nothing kept: the usual way, which keeps them.)
@@ -2963,7 +3007,7 @@ bool Renderer::ComputeKeptValues(const GameSlotEntry &entry, const sandbox::Phys
     std::uint64_t key = 0xcbf29ce484222325ull;
     for (const std::uint64_t word : {frame.spriteFrame, reinterpret_cast<std::uint64_t>(&frame),
              reinterpret_cast<std::uint64_t>(capture ? frame.pass.water.capture : nullptr),
-             reinterpret_cast<std::uint64_t>(frame.pass.water.cameraPosition),
+             reinterpret_cast<std::uint64_t>(frame.pass.water.cameraPosition), std::uint64_t{frame.pass.vdepCapture},
              static_cast<std::uint64_t>(entry.projectionRequirements), static_cast<std::uint64_t>(entry.cameraBitmap)})
         key = (key ^ word) * 0x100000001b3ull;
     if (key != inputsKey) {
@@ -2977,7 +3021,7 @@ bool Renderer::ComputeKeptValues(const GameSlotEntry &entry, const sandbox::Phys
         setup.corpusLights = &noLights;
         setup.projectionRequirements = entry.projectionRequirements;
         setup.instanceNativeProjection = capture ? &frame.pass.water.capture->nativeProjection
-                                                 : &frame.camera.nativeProjection;
+                : frame.pass.vdepCapture ? &frame.nativeVdepProjection : &frame.camera.nativeProjection;
         // (With the sun: some texture projections read it.)
         inputs = GameDrawInputs(setup, frame, false);
         inputsKey = key;
@@ -3022,6 +3066,28 @@ bool Renderer::ComputeKeptValues(const GameSlotEntry &entry, const sandbox::Phys
             request.definition = dynamic.definition;
             request.name = registry[dynamic.definition].name;
             auto *destination = reinterpret_cast<NativeAuthoredWords *>(words + dynamic.unit * 4u);
+            // (A fixed-function pass's clip matrix: its draw's own, from the
+            // projection with the draw's depth convention.)
+            if (add.fixed != nullptr && dynamic.definition == 0u && dynamic.count == 4u) {
+                const auto &projection = capture ? frame.pass.water.capture->nativeProjection
+                        : frame.pass.vdepCapture ? frame.nativeVdepProjection : frame.camera.nativeProjection;
+                const glm::mat4 clip = NativeVisualClipMatrix(projection, inputs.modelView, entry.projectionRequirements);
+                std::array<std::array<float, 4>, 4> rows;
+                for (std::size_t row = 0; row < 4; ++row)
+                    for (std::size_t column = 0; column < 4; ++column) rows[row][column] = clip[column][row];
+                std::memcpy(destination, rows.data(), sizeof rows);
+                continue;
+            }
+            // (A fixed-function pass's layers: from the pass, brought to the
+            // frame's time.)
+            if (add.fixed != nullptr && dynamic.layer) {
+                if (!add.fixed->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, nullptr) ||
+                        !add.fixed->LoadKept(request, inputs, cloudUv, destination, dynamic.count)) {
+                    made = false;
+                    break;
+                }
+                continue;
+            }
             // (The clouds' shadow layer: from the material's cloud UVs, as
             // DrawGameWorld makes it.)
             if (dynamic.definition == 152u && dynamic.count == 2u && cloudUv && add.layers->ProjectsClouds(dynamic.usage)) {
@@ -3068,7 +3134,7 @@ bool Renderer::GameDynamicWords(const GameSlotEntry &entry, const sandbox::Physi
     std::uint64_t key = 0xcbf29ce484222325ull;
     for (const std::uint64_t word : {frame.spriteFrame, reinterpret_cast<std::uint64_t>(&frame),
              reinterpret_cast<std::uint64_t>(capture ? frame.pass.water.capture : nullptr),
-             reinterpret_cast<std::uint64_t>(frame.pass.water.cameraPosition),
+             reinterpret_cast<std::uint64_t>(frame.pass.water.cameraPosition), std::uint64_t{frame.pass.vdepCapture},
              static_cast<std::uint64_t>(entry.projectionRequirements), static_cast<std::uint64_t>(entry.cameraBitmap)})
         key = (key ^ word) * 0x100000001b3ull;
     if (key != inputsKey) {
@@ -3082,7 +3148,7 @@ bool Renderer::GameDynamicWords(const GameSlotEntry &entry, const sandbox::Physi
         setup.corpusLights = &noLights;
         setup.projectionRequirements = entry.projectionRequirements;
         setup.instanceNativeProjection = capture ? &frame.pass.water.capture->nativeProjection
-                                                 : &frame.camera.nativeProjection;
+                : frame.pass.vdepCapture ? &frame.nativeVdepProjection : &frame.camera.nativeProjection;
         // (With the sun: some texture projections read it.)
         inputs = GameDrawInputs(setup, frame, false);
         inputsKey = key;

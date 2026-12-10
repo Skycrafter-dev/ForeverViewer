@@ -130,6 +130,7 @@ struct InstanceRecording;
 struct WorldPacket;
 struct GameSlotEntries;
 struct GameSlotEntry;
+struct GameSlotRecorder;
 struct GameWindow;
 struct WorldDynamicValues;
 struct SceneFxOutput;
@@ -1965,6 +1966,11 @@ private:
     bool DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, const FrameContext &frame, bool drawn,
                        GameDrawTrace *trace);
     bool DrawGamePrepass(const GameDrawSetup &setup, const FrameContext &frame);
+    bool GameKeptPass(const FrameContext &frame, const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
+    void KeepGameDraws(GameStaticValues &kept, std::uint64_t passKey, std::uint64_t generation,
+                       GameSlotRecorder &recorder, const GameDrawSetup &setup,
+                       const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
+                       std::size_t instanceIndex, const FrameContext &frame, const glm::mat4 &model, bool capture);
     bool DrawGameInstanceFast(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
                               vk::DrawState &ds, const FrameContext &frame, std::size_t instanceIndex,
                               const glm::mat4 &model);

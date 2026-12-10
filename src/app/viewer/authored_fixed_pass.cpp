@@ -1,5 +1,6 @@
 #include "app/viewer/authored_shader_pipeline.h"
 #include "app/viewer/authored_fixed_pass.h"
+#include "app/viewer/game_batch.h"
 #include "app/vk/load_profile.h"
 #include "app/viewer/native_shader_uv.h"
 #include "engine/rendering/plug_bitmap.h"
@@ -107,6 +108,11 @@ std::unique_ptr<AuthoredFixedPass> AuthoredFixedPass::Create(vk::Gpu &gpu, const
 }
 
 AuthoredFixedPass::~AuthoredFixedPass() = default;
+
+bool AuthoredFixedPass::TimeDriven() const {
+    auto owner = material_.Enter();
+    return shader_->GetFuncShader() != nullptr;
+}
 
 bool AuthoredFixedPass::UpdateUvFunctions(std::uint32_t timeMs, std::string *error) {
     if (error) error->clear();
@@ -216,6 +222,16 @@ bool AuthoredFixedPass::Load(const NativeAuthoredValueRequest &request, const Dr
     return loaded;
 }
 
+bool AuthoredFixedPass::LoadKept(const NativeAuthoredValueRequest &request, const NativeWorldShaderInputs &inputs,
+                                 const std::optional<std::array<float, 6>> &cloudXy, NativeAuthoredWords *destination,
+                                 std::size_t count) const {
+    Draw draw;
+    draw.inputs = &inputs;
+    draw.cloudXy = cloudXy;
+    auto owner = material_.Enter();
+    return Load(request, draw, destination, count);
+}
+
 bool AuthoredFixedPass::DrawElements(const Draw &draw, std::string *error) {
     if (error) error->clear();
     if (!draw.indices || draw.count == 0 || draw.indexByteOffset % sizeof(std::uint32_t)) {
@@ -236,6 +252,21 @@ bool AuthoredFixedPass::DrawElements(const Draw &draw, std::string *error) {
         }
         return {};
     };
+    if (draw.batchable) {
+        std::string batchError;
+        if (programs_->pipeline->AddBatched(programs_->Vertex().CompiledProgram()->bindings, vertex,
+                                            programs_->pixel->CompiledProgram()->bindings, pixel, draw.streams,
+                                            draw.streamCount, draw.indices, draw.count,
+                                            static_cast<std::uint32_t>(draw.indexByteOffset / sizeof(std::uint32_t)), 0,
+                                            &batchError))
+            return true;
+        FlushGameBatch(AuthoredTarget(*gpu_));
+    }
+    // (A kept draw must be a batched one.)
+    if (GameSlotRecorder *recorder = GameSlotRecording(); recorder != nullptr) {
+        recorder->uncacheable = true;
+        recorder->reasons |= 32u;
+    }
     auto program = programs_->pipeline->BindNative(programs_->Vertex().CompiledProgram()->bindings, vertex,
             programs_->pixel->CompiledProgram()->bindings, pixel, error);
     if (!program) return false;

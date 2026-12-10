@@ -647,10 +647,16 @@ bool AuthoredShaderPipeline::AddBatchedResolved(
             add.maskSize = recorder->maskSize;
             const auto &registry = NativeAuthoredBuiltinRegistry();
             add.layers = recorder->pass;
+            add.fixed = recorder->fixed;
             const auto dynamic = [&](unsigned stage, const NativeAuthoredLoad &load, AuthoredConstantBank bank) {
                 if (!load.builtin) return;
                 const bool layer = GameBuiltinReadsLayers(load.definition);
-                if (GameBuiltinUnkept(load.definition) || (layer && (load.lateSampler || !recorder->pass))) {
+                // (A fixed-function pass's per-frame values of its fixed
+                // state: not made again from the kept draws.)
+                const bool fixedState = recorder->fixed != nullptr && load.definition < registry.size() &&
+                        registry[load.definition].fixedRegister != UINT32_MAX && GameBuiltinPerFrame(load.definition);
+                if (GameBuiltinUnkept(load.definition) || fixedState ||
+                        (layer && (load.lateSampler || (!recorder->pass && !recorder->fixed)))) {
                     recorder->uncacheable = true;
                     recorder->reasons |= GameBuiltinUnkept(load.definition) ? 128u : load.lateSampler ? 256u : 512u;
                     return;

@@ -58,14 +58,23 @@ public:
         std::uint32_t count = 0;
         std::size_t indexByteOffset = 0;
         AuthoredShaderAlphaTest alphaTest;
+        // Into the target's game batch (its draws kept, see GameSlotAdd).
+        bool batchable = false;
     };
     bool UpdateUvFunctions(std::uint32_t selectedAdapterTimeMs, std::string *error);
+    // Whether its layers move with time (its shader has a function).
+    bool TimeDriven() const;
     bool DrawElements(const Draw &draw, std::string *error);
     const PlugShaderFixedPixel &Stages() const { return stages_; }
     const std::vector<Sampler> &Samplers() const { return samplers_; }
     const std::string &VertexText() const { return vertexText_; }
     CPlugShader *Shader() const { return shader_.Get(); }
     const std::string &PixelText() const { return pixelText_; }
+    // A kept draw's value of this frame (its inputs and the material's cloud
+    // transform; the pass's layers brought to the time first).
+    bool LoadKept(const NativeAuthoredValueRequest &request, const NativeWorldShaderInputs &inputs,
+                  const std::optional<std::array<float, 6>> &cloudXy, NativeAuthoredWords *destination,
+                  std::size_t count) const;
 private:
     AuthoredFixedPass() = default;
     bool Load(const NativeAuthoredValueRequest &request, const Draw &draw,

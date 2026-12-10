@@ -119,7 +119,8 @@ bool Renderer::BuildGameWindow(ResidentWindowRun &win, GameWindow &window, const
             }
             const bool packed = instanceIndex < packedDraws_.instanceGroup.size() && packedDraws_.instanceGroup[instanceIndex] >= 0;
             const std::uint32_t materialIndex = instance.materialIndex;
-            const bool game = prepass || (materialIndex < materials_.authoredWorld.size() && materials_.authoredWorld[materialIndex]);
+            const bool game = prepass || (materialIndex < materials_.authoredWorld.size() && materials_.authoredWorld[materialIndex]) ||
+                    (materialIndex < materials_.authoredFixed.size() && materials_.authoredFixed[materialIndex]);
             if (!game) {
                 ++skipNotGame;
                 for (auto &variant : into.variants) variant.state = GameWindow::Never;
@@ -378,8 +379,9 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
     // (DrawGameInstanceFast's passes.)
     const bool prepass = deferred_.prepassActive && deferred_.stdGpuMode != 0u;
     const bool capture = frame.pass.water.capture != nullptr && frame.pass.water.viewProjection != nullptr;
-    if (!(frame.pass.mainSceneColor || capture) || (deferred_.prepassActive && !prepass) || frame.pass.water.fogPass ||
-            headlightPassActive_ || (capture && prepass) || frame.pass.vdepCapture || frame.pass.sceneBackground ||
+    if (!(frame.pass.mainSceneColor || capture || frame.pass.vdepCapture) || (deferred_.prepassActive && !prepass) ||
+            frame.pass.water.fogPass || headlightPassActive_ || (capture && prepass) ||
+            (frame.pass.vdepCapture && (prepass || capture)) || frame.pass.sceneBackground ||
             (!capture && (frame.pass.water.capture != nullptr || frame.pass.water.viewProjection != nullptr)) ||
             frame.pass.water.stencilMask) {
         if (TraceGameWindows()) {
