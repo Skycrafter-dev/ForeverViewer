@@ -743,6 +743,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         if (packedDraws_.whole[group] == packedDraws_.list && packedDraws_.leader[group] != instanceIndex) return;
     }
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    // Kept draws of the game's programs: drawn again from here.
+    if (predictGame && DrawKeptGameInstance(instance, ds, frame, instanceIndex)) return;
     // The game's programs bind and draw into this draw's state (a worker's).
     AuthoredTargetScope authoredTarget(ds);
     // A draw that will take the game's programs: the world program's value
@@ -2993,88 +2995,12 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
             !(!prepass && frameHeadlight_ && frame.pass.mainSceneColor &&
               materials_.authoredWorldProjector[materialIndex][0] && HeadlightReaches(*frameHeadlight_, instance))
             ? &gameStaticValues_[instanceIndex] : nullptr;
-    std::uint64_t passKey = 0u;
     const std::uint64_t generation = gpu_->ResourceGeneration();
-    // (A packed object's member: its list's choice, a kept draw of each.)
-    const std::int32_t packedGroupIndex = instanceIndex < packedDraws_.instanceGroup.size()
-            ? packedDraws_.instanceGroup[instanceIndex] : -1;
-    const bool packedWholeNow = packedGroupIndex >= 0 &&
-            packedDraws_.whole[static_cast<std::size_t>(packedGroupIndex)] == packedDraws_.list &&
-            packedDraws_.leader[static_cast<std::size_t>(packedGroupIndex)] == instanceIndex;
+    const std::uint64_t passKey = kept != nullptr ? GamePassKey(ds, frame, prepass, instanceIndex) : 0u;
     if (kept != nullptr) {
-        passKey = 0xcbf29ce484222325ull;
-        const auto mix = [&](std::uint64_t word) { passKey = (passKey ^ word) * 0x100000001b3ull; };
-        const vk::DrawState::Saved base = ds.Save();
-        // (The base state but what each draw sets itself: its program, vertex
-        // input, cull and depth bias.)
-        vk::PipelineDesc desc = base.desc;
-        desc.specialized = {};
-        desc.source = nullptr;
-        desc.program = 0u;
-        desc.cullMode = desc.frontFace = desc.depthBias = 0u;
-        desc.vertexBindingCount = desc.vertexAttributeCount = 0u;
-        desc.vertexStrides = {};
-        desc.attributes = {};
-        desc.instanceBindings = 0u;
-        desc.topology = 0u;
-        for (const std::uint64_t word : {static_cast<std::uint64_t>(prepass), static_cast<std::uint64_t>(deferred_.stdGpuMode),
-                 static_cast<std::uint64_t>(frame.pass.mainSceneColor), reinterpret_cast<std::uint64_t>(frame.pass.water.capture),
-                 static_cast<std::uint64_t>(frame.pass.water.reflection), static_cast<std::uint64_t>(frame.pass.water.mirrored),
-                 static_cast<std::uint64_t>(frame.pass.water.topOrigin), static_cast<std::uint64_t>(frame.fog.enabled),
-                 static_cast<std::uint64_t>(frame.fog.worldEnabled), static_cast<std::uint64_t>(deferred_.maskReady),
-                 vk::PipelineDescHash{}(desc), static_cast<std::uint64_t>(packedWholeNow)}) {
-            mix(word);
-        }
-        for (const float value : base.viewport) {
-            std::uint32_t word;
-            std::memcpy(&word, &value, sizeof word);
-            mix(word);
-        }
-        bool replayed = false, found = false;
-        {
-            GameStaticValues::Lock lock(*kept);
-            if (kept->slots) {
-                for (const auto &entry : kept->slots->entries) {
-                    if (entry.passKey != passKey) continue;
-                    found = entry.never;
-                    if (!entry.never && entry.generation == generation) {
-                        static const bool traceReplay = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_TIMES") != nullptr;
-                        const std::uint64_t start = traceReplay ? DrawSplitNow() : 0u;
-                        replayed = ReplayGameSlots(entry, instance, frame, instanceIndex, model, capture);
-                        if (traceReplay && replayed) {
-                            static std::atomic<std::uint64_t> ns{0}, count{0};
-                            ns += DrawSplitNow() - start;
-                            if (++count % 20000u == 0u)
-                                std::fprintf(stderr, "game-times per replay: %.2f us (%zu adds)\n", ns.exchange(0) / 20000e3,
-                                             entry.adds.size());
-                        }
-                    }
-                    if (CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_KEPT") != nullptr) {
-                        static std::atomic<std::uint64_t> why[4]{};
-                        ++why[entry.never ? 0 : entry.generation != generation ? 1 : replayed ? 2 : 3];
-                        if ((why[0] + why[1] + why[2] + why[3]) % 100000u == 0u)
-                            std::fprintf(stderr, "game-kept lookups never %llu generation %llu replayed %llu stale %llu entries %zu\n",
-                                         static_cast<unsigned long long>(why[0].exchange(0)),
-                                         static_cast<unsigned long long>(why[1].exchange(0)),
-                                         static_cast<unsigned long long>(why[2].exchange(0)),
-                                         static_cast<unsigned long long>(why[3].exchange(0)), kept->slots->entries.size());
-                    }
-                    break;
-                }
-            }
-        }
-        static const bool traceKept = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_KEPT") != nullptr;
-        if (traceKept) {
-            static std::atomic<std::uint64_t> counts[3]{};
-            ++counts[replayed ? 0 : found ? 1 : 2];
-            if ((counts[0] + counts[1] + counts[2]) % 100000u == 0u)
-                std::fprintf(stderr, "game-kept replayed %llu failed %llu missing %llu\n",
-                             static_cast<unsigned long long>(counts[0].exchange(0)),
-                             static_cast<unsigned long long>(counts[1].exchange(0)),
-                             static_cast<unsigned long long>(counts[2].exchange(0)));
-        }
-        if (replayed) return true;
-        if (found) kept = nullptr;  // (Drawn whole in this pass.)
+        const int kind = ReplayKeptGame(*kept, passKey, instance, frame, instanceIndex, model, capture);
+        if (kind == 0) return true;
+        if (kind == 1) kept = nullptr;  // (Drawn whole in this pass.)
     }
 
     GameDrawSetup setup;
@@ -3272,6 +3198,128 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
     }
     if (nativeStartRoadBorder || nativeWorldState != nullptr) ds.PolygonOffsetEnable(false);
     return drawn;
+}
+#endif
+
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+// The key of an instance's kept draws (GameSlotEntry::passKey): the pass,
+// the base state but what each draw sets itself (its program, vertex input,
+// cull and depth bias), the viewport and a packed member's list choice.
+std::uint64_t Renderer::GamePassKey(vk::DrawState &ds, const FrameContext &frame, bool prepass,
+                                    std::size_t instanceIndex) const {
+    const std::int32_t group = instanceIndex < packedDraws_.instanceGroup.size()
+            ? packedDraws_.instanceGroup[instanceIndex] : -1;
+    const bool packedWhole = group >= 0 && packedDraws_.whole[static_cast<std::size_t>(group)] == packedDraws_.list &&
+            packedDraws_.leader[static_cast<std::size_t>(group)] == instanceIndex;
+    std::uint64_t key = 0xcbf29ce484222325ull;
+    const auto mix = [&](std::uint64_t word) { key = (key ^ word) * 0x100000001b3ull; };
+    vk::PipelineDesc desc = ds.Pipeline();
+    desc.specialized = {};
+    desc.source = nullptr;
+    desc.program = 0u;
+    desc.cullMode = desc.frontFace = desc.depthBias = 0u;
+    desc.vertexBindingCount = desc.vertexAttributeCount = 0u;
+    desc.vertexStrides = {};
+    desc.attributes = {};
+    desc.instanceBindings = 0u;
+    desc.topology = 0u;
+    for (const std::uint64_t word : {static_cast<std::uint64_t>(prepass), static_cast<std::uint64_t>(deferred_.stdGpuMode),
+             static_cast<std::uint64_t>(frame.pass.mainSceneColor), reinterpret_cast<std::uint64_t>(frame.pass.water.capture),
+             static_cast<std::uint64_t>(frame.pass.water.reflection), static_cast<std::uint64_t>(frame.pass.water.mirrored),
+             static_cast<std::uint64_t>(frame.pass.water.topOrigin), static_cast<std::uint64_t>(frame.fog.enabled),
+             static_cast<std::uint64_t>(frame.fog.worldEnabled), static_cast<std::uint64_t>(deferred_.maskReady),
+             vk::PipelineDescHash{}(desc), static_cast<std::uint64_t>(packedWhole)}) {
+        mix(word);
+    }
+    const auto viewport = ds.CurrentViewport();
+    for (const float value : {viewport.x, viewport.y, viewport.width, viewport.height}) {
+        std::uint32_t word;
+        std::memcpy(&word, &value, sizeof word);
+        mix(word);
+    }
+    return key;
+}
+
+// Draws an instance's kept draws of the pass `passKey` again: 0 drawn, 1 its
+// draws are drawn whole in this pass (not kept), 2 none kept (yet).
+int Renderer::ReplayKeptGame(GameStaticValues &kept, std::uint64_t passKey,
+                             const sandbox::PhysicsSandboxRenderInstance &instance, const FrameContext &frame,
+                             std::size_t instanceIndex, const glm::mat4 &model, bool capture) {
+    const std::uint64_t generation = gpu_->ResourceGeneration();
+    static const bool traceKept = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_KEPT") != nullptr;
+    static const bool traceReplay = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_TIMES") != nullptr;
+    bool replayed = false, found = false;
+    {
+        GameStaticValues::Lock lock(kept);
+        if (kept.slots) {
+            for (const auto &entry : kept.slots->entries) {
+                if (entry.passKey != passKey) continue;
+                found = entry.never;
+                if (!entry.never && entry.generation == generation) {
+                    const std::uint64_t start = traceReplay ? DrawSplitNow() : 0u;
+                    replayed = ReplayGameSlots(entry, instance, frame, instanceIndex, model, capture);
+                    if (traceReplay && replayed) {
+                        static std::atomic<std::uint64_t> ns{0}, count{0};
+                        ns += DrawSplitNow() - start;
+                        if (++count % 20000u == 0u)
+                            std::fprintf(stderr, "game-times per replay: %.2f us (%zu adds)\n", ns.exchange(0) / 20000e3,
+                                         entry.adds.size());
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if (traceKept) {
+        static std::atomic<std::uint64_t> counts[3]{}, total{0};
+        ++counts[replayed ? 0 : found ? 1 : 2];
+        if (++total % 100000u == 0u)
+            std::fprintf(stderr, "game-kept replayed %llu never %llu missing %llu\n",
+                         static_cast<unsigned long long>(counts[0].exchange(0)),
+                         static_cast<unsigned long long>(counts[1].exchange(0)),
+                         static_cast<unsigned long long>(counts[2].exchange(0)));
+    }
+    return replayed ? 0 : found ? 1 : 2;
+}
+
+// DrawInstance's first step for an instance whose game program draws are
+// kept for this pass: only what decides they draw, then the kept draws
+// (true: drawn; else DrawInstance goes on as usual).
+bool Renderer::DrawKeptGameInstance(const sandbox::PhysicsSandboxRenderInstance &instance, vk::DrawState &ds,
+                                    const FrameContext &frame, std::size_t instanceIndex) {
+    static const bool noKept = CACHED_GETENV("FOREVERVIEWER_GAME_NO_KEPT") != nullptr;
+    if (noKept || dynamicsCapture != nullptr || !GameBatching() || GameRecordForm() || !GameBatchScope::Active(ds) ||
+            instanceIndex >= gameStaticValues_.size())
+        return false;
+    const auto &diagnostics = frame.diagnostics;
+    if (diagnostics.instanceIds || diagnostics.instanceInfo != nullptr || diagnostics.materialDebug != nullptr ||
+            diagnostics.materialFilter != nullptr || diagnostics.instanceExclude != nullptr ||
+            diagnostics.instanceInclude != nullptr)
+        return false;
+    // (DrawGameInstanceFast's passes, without the per-object setup.)
+    const bool prepass = deferred_.prepassActive && deferred_.stdGpuMode != 0u;
+    const bool capture = frame.pass.water.capture != nullptr && frame.pass.water.viewProjection != nullptr;
+    if (!(frame.pass.mainSceneColor || capture) || (deferred_.prepassActive && !prepass) || frame.pass.water.fogPass ||
+            headlightPassActive_ || (capture && prepass) || frame.pass.vdepCapture || frame.pass.sceneBackground ||
+            (!capture && (frame.pass.water.capture != nullptr || frame.pass.water.viewProjection != nullptr)) ||
+            frame.pass.water.stencilMask || instance.dynamicVehicle || instance.dynamicCloud ||
+            instance.funcTreeAnimation.has_value())
+        return false;
+    GameStaticValues &kept = gameStaticValues_[instanceIndex];
+    {
+        // (Nothing kept: the usual way, which keeps them.)
+        GameStaticValues::Lock lock(kept);
+        if (!kept.slots || kept.slots->entries.empty()) return false;
+    }
+    if (!frame.visibility.DrawEligible(instance)) return false;
+    const std::uint32_t materialIndex = instance.materialIndex;
+    if (!prepass && frameHeadlight_ && frame.pass.mainSceneColor && materialIndex < materials_.authoredWorldProjector.size() &&
+            materials_.authoredWorldProjector[materialIndex][0] && HeadlightReaches(*frameHeadlight_, instance))
+        return false;
+    const glm::mat4 model = frame.poses.Model(instance);
+    AuthoredTargetScope authoredTarget(ds);
+    return ReplayKeptGame(kept, GamePassKey(ds, frame, prepass, instanceIndex), instance, frame, instanceIndex, model,
+                          capture) == 0;
 }
 #endif
 

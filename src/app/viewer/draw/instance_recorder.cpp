@@ -1,5 +1,6 @@
 #include "app/viewer/game_programs.h"
 #include "app/viewer/game_batch.h"
+#include "app/viewer/authored_stream_pull.h"
 #include "app/viewer/draw/instance_recording.h"
 #include "app/viewer/draw/world_vertex_layout.h"
 #include "app/viewer/draw_profile.h"
@@ -35,6 +36,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <type_traits>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -317,6 +319,15 @@ template <typename Target>
 void Renderer::ApplyGameDynamics(Target &ds, const WorldDynamicValues &values, const GameSlotEntry &game,
                                  std::size_t draw) const {
     if (draw >= game.adds.size()) return;
+    // (A replayed draw keeps the pass's storage buffers: its program's
+    // buffer table is bound here, see VertexFetchFunction.)
+    if constexpr (std::is_same_v<Target, vk::DrawState>) {
+        if (const vk::Program *program = ds.CurrentProgram()) {
+            const int binding = program->BlockBinding(VertexFetchTableBlock);
+            if (binding >= 0)
+                ds.StorageBuffer(static_cast<std::uint32_t>(binding), gpu_->BufferTable(), 0u, gpu_->BufferTableBytes());
+        }
+    }
     std::size_t first = 0u;
     for (std::size_t index = 0; index < draw; ++index)
         for (const auto &dynamic : game.adds[index].dynamics) first += 4u * dynamic.count;

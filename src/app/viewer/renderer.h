@@ -1944,6 +1944,12 @@ private:
     std::array<float, 12> GameVisualModelView(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
                                               std::size_t instanceIndex, const glm::mat4 &model, const glm::mat4 &view,
                                               int coordinates, const FrameContext &frame) const;
+    std::uint64_t GamePassKey(vk::DrawState &ds, const FrameContext &frame, bool prepass, std::size_t instanceIndex) const;
+    int ReplayKeptGame(GameStaticValues &kept, std::uint64_t passKey,
+                       const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
+                       const FrameContext &frame, std::size_t instanceIndex, const glm::mat4 &model, bool capture);
+    bool DrawKeptGameInstance(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
+                              vk::DrawState &ds, const FrameContext &frame, std::size_t instanceIndex);
     // Draws an instance's kept batched draws of this pass again (false:
     // a per-frame value could not be made; nothing drew).
     bool ReplayGameSlots(const struct GameSlotEntry &entry,

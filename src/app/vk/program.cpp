@@ -1352,6 +1352,10 @@ bool CompileSpirv(EShLanguage language, const std::string &text, std::vector<std
     glslang::TShader shader(language);
     const char *strings[] = {text.c_str()};
     shader.setStrings(strings, 1);
+    // FOREVERVIEWER_SPIRV_DEBUG (diagnostic): SPIR-V with its source and
+    // lines (validation layers name the line), not cached.
+    static const bool debugInfo = std::getenv("FOREVERVIEWER_SPIRV_DEBUG") != nullptr;
+    if (debugInfo) shader.addSourceText(text.c_str(), text.size());
     shader.setEnvInput(glslang::EShSourceGlsl, language, glslang::EShClientVulkan, 100);
     shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_2);
     shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_5);
@@ -1367,7 +1371,7 @@ bool CompileSpirv(EShLanguage language, const std::string &text, std::vector<std
         return false;
     }
     glslang::SpvOptions options;
-    options.generateDebugInfo = false;
+    options.generateDebugInfo = debugInfo;
     options.disableOptimizer = true;  // keep the GLSL's arithmetic as written
     options.validate = false;
     glslang::GlslangToSpv(*program.getIntermediate(language), *spirv, &options);
@@ -2020,7 +2024,9 @@ std::unique_ptr<Program> Program::BuildWith(Device &device, const ProgramSources
     const std::uint32_t pushLimit = PushConstantBytes(device);
     const ProgramKey key = KeyOf(sources, records, subgroupRecords, pushLimit);
     std::optional<CompiledProgram> compiled;
-    if (const auto cached = program_cache::Find(key)) compiled = Deserialize(*cached);
+    static const bool debugInfo = std::getenv("FOREVERVIEWER_SPIRV_DEBUG") != nullptr;
+    if (!debugInfo)
+        if (const auto cached = program_cache::Find(key)) compiled = Deserialize(*cached);
     LoadProfile::Add(compiled ? "programs/cached" : "programs/key", LoadProfile::Since(start));
     std::unique_ptr<Program> program(new Program());
     program->name_ = sources.name;
@@ -2033,7 +2039,7 @@ std::unique_ptr<Program> Program::BuildWith(Device &device, const ProgramSources
     if (!compiled) {
         compiled.emplace();
         if (!Compile(sources, records, subgroupRecords, pushLimit, *program, &*compiled, error)) return nullptr;
-        program_cache::Store(key, Serialize(*compiled));
+        if (!debugInfo) program_cache::Store(key, Serialize(*compiled));
     }
     program->device_ = &device;
     program->recordBytes_ = compiled->recordBytes;

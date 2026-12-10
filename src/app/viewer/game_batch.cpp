@@ -246,8 +246,20 @@ std::unique_ptr<GameBatchProgram> GameBatchProgram::Create(vk::Gpu &gpu, const C
         result->tableBytes_ = gpu.BufferTableBytes();
         Require(result->attributes_.empty() || (result->tableBinding_ >= 0 && gpu.BufferTable() != VK_NULL_HANDLE),
                 "Batched program without its buffer table");
-        if (std::getenv("FOREVERVIEWER_GAME_BATCH_DUMP") != nullptr)
-            std::fprintf(stderr, "game-batch vertex:\n%s\ngame-batch pixel:\n%s\n", vertex.c_str(), pixel.c_str());
+        // FOREVERVIEWER_GAME_BATCH_DUMP=DIR (diagnostic): each batched pair as
+        // DIR/NNNN.vert / NNNN.frag, its slot's units first.
+        if (const char *directory = std::getenv("FOREVERVIEWER_GAME_BATCH_DUMP")) {
+            static std::atomic<unsigned> dumped{0};
+            const unsigned index = dumped++;
+            for (int stage = 0; stage < 2; ++stage) {
+                char name[32];
+                std::snprintf(name, sizeof name, "/%04u.%s", index, stage ? "frag" : "vert");
+                if (FILE *out = std::fopen((std::string(directory) + name).c_str(), "wb")) {
+                    std::fprintf(out, "// slot units %u\n%s", result->slotUnits_, (stage ? pixel : vertex).c_str());
+                    std::fclose(out);
+                }
+            }
+        }
         return result;
     } catch (const std::exception &failure) {
         if (error) *error = failure.what();
