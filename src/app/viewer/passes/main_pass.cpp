@@ -112,18 +112,48 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
         }
         return value == 1u;
     };
-    // The main opaque test's data for a window's master entry, fetched
-    // ahead of its test (the arrays are by scene index: read out of turn).
-    const auto opaqueAhead = [&](const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &master) {
-        return [&, masterData = master.data(), count = master.size()](std::size_t index) {
-            if (index >= count) return;
-            const auto scene = static_cast<std::size_t>(masterData[index] - scene_->instances.data());
-            if (scene < mainCulling.opaqueVisible.size()) __builtin_prefetch(&mainCulling.opaqueVisible[scene]);
-            if (scene < mainCulling.worldRejection.size()) __builtin_prefetch(&mainCulling.worldRejection[scene]);
-            if (scene < branches_.cullFlags.size()) __builtin_prefetch(&branches_.cullFlags[scene]);
-            if (scene < instanceFrustumBoxes_.size()) __builtin_prefetch(&instanceFrustumBoxes_[scene]);
-            if (scene < mainCulling.worldPlaneVisibility.size())
-                __builtin_prefetch(&mainCulling.worldPlaneVisibility[scene]);
+    // The main opaque test by master index, from the master's records in its
+    // order (the same test and memo as mainOpaqueVisible).
+    const auto opaqueRecords = [&](OpaqueTestRecords &kept,
+                                   const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &master,
+                                   std::uint64_t version) -> const std::vector<OpaqueTestRecords::Record> & {
+        if (kept.version != version || kept.master != master.data() || kept.size != master.size()) {
+            kept.version = version;
+            kept.master = master.data();
+            kept.size = master.size();
+            kept.records.resize(master.size());
+            for (std::size_t index = 0u; index < master.size(); ++index) {
+                auto &record = kept.records[index];
+                record.scene = static_cast<std::uint32_t>(master[index] - scene_->instances.data());
+                record.box = record.scene < instanceFrustumBoxes_.size() ? instanceFrustumBoxes_[record.scene]
+                                                                         : InstanceFrustumBox{};
+            }
+        }
+        return kept.records;
+    };
+    const auto opaqueVisibleAt = [&](const std::vector<OpaqueTestRecords::Record> &records,
+                                     const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &master) {
+        return [&records, &master, this, &mainCulling, &frame, &mainOpaqueVisible](std::size_t index) {
+            const auto &record = records[index];
+            const auto &instance = *master[index];
+            if (record.scene >= mainCulling.opaqueVisible.size()) return mainOpaqueVisible(instance);
+            std::atomic<std::uint8_t> &known = mainCulling.opaqueVisible[record.scene];
+            std::uint8_t value = known.load(std::memory_order_relaxed);
+            if (value == 0u) {
+                bool visible = !MainWorldGeometryRejected(mainCulling, frame, instance);
+                if (visible && !mainCulling.disableScene) {
+                    if (record.box.kind == InstanceFrustumBox::Box) {
+                        visible = !OutsideBoxPlanes(glm::vec3(record.box.center[0], record.box.center[1], record.box.center[2]),
+                                                    glm::vec3(record.box.half[0], record.box.half[1], record.box.half[2]),
+                                                    frame.camera.scenePlanes);
+                    } else if (record.box.kind == InstanceFrustumBox::Fence) {
+                        visible = !OutsideSceneFrustum(frame, &instance, false, !mainCulling.disableFence);
+                    }
+                }
+                value = visible ? 1u : 2u;
+                known.store(value, std::memory_order_relaxed);
+            }
+            return value == 1u;
         };
     };
     const auto mainOpaqueVisibleButBox = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
@@ -161,14 +191,17 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
     if (deferredOcclusion || deferredMask) {
         // The main window's instances through the game pre-pass programs'
         // windows (0: depth, 1: face normals).
-        const auto deferredAhead = opaqueAhead(resident_.deferredMaster);
-        const IndexHint deferredHint(deferredAhead);
         const auto drawMainWindow = [&](int game) {
+            // (Its master as the pre-pass made it.)
+            const auto deferredAt = opaqueVisibleAt(
+                    opaqueRecords(deferredTestRecords_, resident_.deferredMaster, resident_.deferredMasterVersion),
+                    resident_.deferredMaster);
+            const IndexTest deferredTest(deferredAt);
             DrawResidentMain(residentFrame, resident_.deferredGame[static_cast<std::size_t>(game)],
                              MainState(), resident_.deferredMasterVersion, nullptr, true, resident_.deferredMaster, mainOpaqueVisible, mainOpaqueVisibleButBox, mainOpaqueBoxed,
                              !mainCulling.disableScene && !mainCulling.disableFence, &frame.camera.scenePlanes,
                              &mainCulling.worldPlaneVisibility, mainCulling.lazyBranches ? nullptr : &mainCulling.highMipBranchRejected,
-                             nullptr, nullptr, &deferredHint);
+                             nullptr, &deferredTest);
         };
         DrawDeferredOcclusion(ds, frame, mainCulling, shadowCascades, mainOpaqueVisible, drawMainWindow,
                               deferredOcclusion);
@@ -248,11 +281,15 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
         ds.StencilFunction(VK_COMPARE_OP_ALWAYS, 1, 0xffu);
         ds.StencilOperation(VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE);
     }
+    const auto mainAt = opaqueVisibleAt(opaqueRecords(mainTestRecords_, resident_.mainOpaqueMaster, resident_.mainOpaqueVersion),
+                                        resident_.mainOpaqueMaster);
+    const IndexTest mainTest(mainAt);
     DrawResidentMain(residentFrame, resident_.main, MainState(), resident_.mainOpaqueVersion, resident_.commands.get(), true, resident_.mainOpaqueMaster,
                      mainOpaqueVisible,
                      mainOpaqueVisibleButBox, mainOpaqueBoxed, !mainCulling.disableScene && !mainCulling.disableFence,
                      &frame.camera.scenePlanes,
-                     &mainCulling.worldPlaneVisibility, mainCulling.lazyBranches ? nullptr : &mainCulling.highMipBranchRejected);
+                     &mainCulling.worldPlaneVisibility, mainCulling.lazyBranches ? nullptr : &mainCulling.highMipBranchRejected,
+                     nullptr, &mainTest);
     if (backgroundAfterOpaque) {
         ds.StencilFunction(VK_COMPARE_OP_EQUAL, 0, 0xffu);
         ds.StencilOperation(VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP);

@@ -33,11 +33,7 @@ void Renderer::StartResidentWindow(ResidentWindowRun &win) {
     win.dt0 = std::chrono::steady_clock::now();
     win.kept.assign(win.master.size(), 0u);
     win.context.scheduler.Chunks(win.master.size(), VisibleChunk, [&](std::size_t, std::size_t first, std::size_t last) {
-        constexpr std::size_t Ahead = 16u;
-        if (win.ahead != nullptr)
-            for (std::size_t index = first; index < std::min(last, first + Ahead); ++index) (*win.ahead)(index);
         for (std::size_t index = first; index < last; ++index) {
-            if (win.ahead != nullptr && index + Ahead < last) (*win.ahead)(index + Ahead);
             const auto &instance = *win.master[index];
             if (win.visibleAt != nullptr ? !(*win.visibleAt)(index) : !win.visible(instance)) continue;
             win.kept[index] = win.context.visibility.DrawEligible(instance) ? 2u : 1u;
@@ -66,13 +62,12 @@ void Renderer::DrawResidentMain(ResidentWindowFrame &frame, ResidentMain &reside
                                 InstanceTest visible, InstanceTest visibleButBox, InstanceTest boxed, bool fencesCulled,
                                 const std::array<glm::vec4, 6u> *planes, const std::vector<std::uint8_t> *planeVisibility,
                                 const std::vector<std::uint8_t> *branchRejected,
-                                const std::vector<std::uint32_t> *order, const IndexTest *visibleAt,
-                                const IndexHint *ahead) {
+                                const std::vector<std::uint32_t> *order, const IndexTest *visibleAt) {
     const FrameContext &context = frame.context;
     const auto &windowProjection = context.pass.water.viewProjection != nullptr ? context.pass.water.capture->nativeProjection
             : context.pass.vdepCapture ? context.nativeVdepProjection : context.camera.nativeProjection;
     ResidentWindowRun win{frame, context, resident, main, masterVersion, commands, testsOnGpu, master,
-                          visible, visibleButBox, boxed, fencesCulled, planes, planeVisibility, branchRejected, order, visibleAt, ahead,
+                          visible, visibleButBox, boxed, fencesCulled, planes, planeVisibility, branchRejected, order, visibleAt,
                           lists_.drawFrameLists.visibleKept, windowProjection,
                           context.pass.water.viewProjection != nullptr ? *context.pass.water.view : context.camera.view,
                           context.pass.water.cameraPosition != nullptr ? *context.pass.water.cameraPosition

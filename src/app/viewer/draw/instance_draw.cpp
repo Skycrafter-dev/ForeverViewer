@@ -2522,7 +2522,7 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
     const bool batchable = GameBatchScope::Active(ds);
     GameStaticValues *kept = batchable && instanceIndex < gameStaticValues_.size() &&
             !(!prepass && frameHeadlight_ && frame.pass.mainSceneColor &&
-              materials_.authoredWorldProjector[materialIndex][0] && HeadlightReaches(*frameHeadlight_, instance))
+              materials_.authoredWorldProjector[materialIndex][0] && HeadlightReachesDraw(*frameHeadlight_, instance))
             ? &gameStaticValues_[instanceIndex] : nullptr;
     const std::uint64_t generation = gpu_->ResourceGeneration();
     const std::uint64_t passKey = kept != nullptr ? GamePassKey(ds, frame, prepass, instanceIndex) : 0u;
@@ -2911,7 +2911,7 @@ bool Renderer::DrawKeptGameInstance(const sandbox::PhysicsSandboxRenderInstance 
     if (!frame.visibility.DrawEligible(instance)) return false;
     const std::uint32_t materialIndex = instance.materialIndex;
     if (!prepass && frameHeadlight_ && frame.pass.mainSceneColor && materialIndex < materials_.authoredWorldProjector.size() &&
-            materials_.authoredWorldProjector[materialIndex][0] && HeadlightReaches(*frameHeadlight_, instance))
+            materials_.authoredWorldProjector[materialIndex][0] && HeadlightReachesDraw(*frameHeadlight_, instance))
         return false;
     const glm::mat4 model = frame.poses.Model(instance);
     AuthoredTargetScope authoredTarget(ds);
@@ -3870,16 +3870,7 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
     const auto &projectorPasses = materials_.authoredWorldProjector[instance.materialIndex];
     const HeadlightPass *projector = projectorPasses[0] && !unlitInstead && frameHeadlight_ &&
             frame.pass.mainSceneColor &&
-            !deferred_.prepassActive && [&] {
-                // (A packed object's, drawn whole: any of its members'.)
-                if (instanceIndex < packedDraws_.instanceGroup.size() && packedDraws_.instanceGroup[instanceIndex] >= 0) {
-                    for (const auto member : packedDraws_.groups[static_cast<std::size_t>(
-                                 packedDraws_.instanceGroup[instanceIndex])].members)
-                        if (HeadlightReaches(*frameHeadlight_, scene_->instances[member])) return true;
-                    return false;
-                }
-                return HeadlightReaches(*frameHeadlight_, instance);
-            }() ? &*frameHeadlight_ : nullptr;
+            !deferred_.prepassActive && HeadlightReachesDraw(*frameHeadlight_, instance) ? &*frameHeadlight_ : nullptr;
     if (!authoredDrawn && retained && colorPassCamera && nativeRaster && retainedPrelightReady && retainedShadowReady &&
             (nativeDiffuseIndex >= 0 || !retainedLayers.empty()) && !debugInstance && !frame.pass.water.fogPass &&
             !headlightPassActive_ && !deferred_.prepassActive &&

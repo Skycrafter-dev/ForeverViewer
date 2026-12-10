@@ -94,6 +94,19 @@ bool Renderer::HeadlightReaches(const HeadlightPass &pass, const sandbox::Physic
     return glm::dot(sideX, mirroredX) <= radius && glm::dot(sideY, mirroredY) <= radius;
 }
 
+// Whether the headlight reaches what an instance's draw draws: a packed
+// object's member's, any of its group's members (DrawGameWorld draws the
+// projector programs for them).
+bool Renderer::HeadlightReachesDraw(const HeadlightPass &pass, const sandbox::PhysicsSandboxRenderInstance &instance) const {
+    const auto index = static_cast<std::size_t>(&instance - scene_->instances.data());
+    if (index < packedDraws_.instanceGroup.size() && packedDraws_.instanceGroup[index] >= 0) {
+        for (const auto member : packedDraws_.groups[static_cast<std::size_t>(packedDraws_.instanceGroup[index])].members)
+            if (HeadlightReaches(pass, scene_->instances[member])) return true;
+        return false;
+    }
+    return HeadlightReaches(pass, instance);
+}
+
 // Draws the receivers in `list` that the headlight's frustum reaches again,
 // adding the projector's term. (Under the game's programs the receivers
 // draw their projector programs in the scene pass instead: those add the

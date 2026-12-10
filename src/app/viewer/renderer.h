@@ -816,6 +816,8 @@ private:
     bool OutsideFrustumPlanes(const FrameContext &frame,
                               const forevervalidator::experimental::PhysicsSandboxRenderInstance *instance,
                               bool cullDeformedFence, PlaneRange planes) const;
+    // An instance's box against planes (OutsideFrustumPlanes' test).
+    static bool OutsideBoxPlanes(const glm::vec3 &center, const glm::vec3 &half, PlaneRange planes);
     bool OutsideSceneFrustum(const FrameContext &frame, const forevervalidator::experimental::PhysicsSandboxRenderInstance *instance, bool disabled,
                              bool cullDeformedFence) const;
     bool MainWorldGeometryTest(MainViewCulling &culling, const FrameContext &frame,
@@ -850,6 +852,8 @@ private:
     std::optional<HeadlightPass> FindHeadlightPass(const VehicleFrame &vehicle, std::uint32_t activeVehicleLod) const;
     bool HeadlightReaches(const HeadlightPass &pass,
                           const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
+    bool HeadlightReachesDraw(const HeadlightPass &pass,
+                              const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) const;
     void DrawHeadlightPass(vk::DrawState &ds, const FrameContext &frame, const HeadlightPass &pass,
                            const std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> &list);
     // The ghost car's pose (vehicle/ghost_pose.cpp).
@@ -2214,6 +2218,19 @@ private:
         enum : std::uint8_t { Never, Box, Fence } kind = Never;
     };
     std::vector<InstanceFrustumBox> instanceFrustumBoxes_;
+    // A main opaque window's master in its order (its tests read in turn):
+    // per entry its scene index and frustum box, for `version`.
+    struct OpaqueTestRecords {
+        struct Record {
+            std::uint32_t scene = 0u;
+            InstanceFrustumBox box;
+        };
+        std::vector<Record> records;
+        const void *master = nullptr;
+        std::uint64_t version = ~std::uint64_t(0);
+        std::size_t size = 0u;
+    };
+    OpaqueTestRecords deferredTestRecords_, mainTestRecords_;
     // The main opaque window recorded once, in ranges of its master list
     // (see vk::ResidentWindow), and what the recordings hold.
     // The per-frame values a resident run's instances share, written into
@@ -2499,8 +2516,6 @@ private:
     // A window's visibility test by master index (in place of its instance
     // test: data kept in the master's order).
     using IndexTest = FunctionRef<bool(std::size_t)>;
-    // A window's test's data for a master index, fetched ahead of its test.
-    using IndexHint = FunctionRef<void(std::size_t)>;
     void DrawResidentWindow(ResidentWindowRun &win);
     // DrawResidentWindow's steps.
     void StartResidentWindow(ResidentWindowRun &win);
@@ -2541,8 +2556,7 @@ private:
                           InstanceTest visible, InstanceTest visibleButBox, InstanceTest boxed, bool fencesCulled,
                           const std::array<glm::vec4, 6u> *planes, const std::vector<std::uint8_t> *planeVisibility,
                           const std::vector<std::uint8_t> *branchRejected,
-                          const std::vector<std::uint32_t> *order = nullptr, const IndexTest *visibleAt = nullptr,
-                          const IndexHint *ahead = nullptr);
+                          const std::vector<std::uint32_t> *order = nullptr, const IndexTest *visibleAt = nullptr);
     // The main pass's stages (passes/main_pass.cpp).
     void DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, ResidentWindowFrame &residentFrame,
                          MainViewCulling &mainCulling, const ShadowCascades &shadowCascades, bool fullQuality,

@@ -326,6 +326,10 @@ bool Renderer::OutsideFrustumPlanes(const FrameContext &frame, const sandbox::Ph
                          glm::abs(rotation[1]),
                          glm::abs(rotation[2])) * localHalf;
     }
+    return OutsideBoxPlanes(center, half, planes);
+}
+
+bool Renderer::OutsideBoxPlanes(const glm::vec3 &center, const glm::vec3 &half, PlaneRange planes) {
     for (const glm::vec4 &plane : planes) {
         const glm::vec3 normal(plane);
         if (glm::dot(normal, center) + plane.w +

@@ -52,10 +52,8 @@ struct Renderer::ResidentWindowRun {
     const std::vector<std::uint8_t> *branchRejected;
     // The window's draw order (null: the master's).
     const std::vector<std::uint32_t> *order;
-    // The visibility test by master index (null: `visible`), and its data
-    // fetched ahead (null: none).
+    // The visibility test by master index (null: `visible`).
     const IndexTest *visibleAt;
-    const IndexHint *ahead;
     // Visible (1) and eligible (2) instances, tested in slices. With
     // GPU-written commands: eligible and visible but for their box (2),
     // their bits for the GPU; the exact result of an instance on demand.
