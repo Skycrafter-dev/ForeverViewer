@@ -428,7 +428,7 @@ void GameBatch::FlushRun(vk::DrawState &ds, Run &run) {
 
 bool GameBuiltinPerFrame(std::uint32_t definition) {
     switch (definition) {
-    case 0: case 4: case 7: case 9: case 35: case 36: case 112: case 118: case 119: case 137: case 140: case 164:
+    case 0: case 4: case 7: case 9: case 35: case 36: case 112: case 118: case 119: case 136: case 137: case 140: case 164:
     case 165: case 173: case 174: case 175: case 176: case 177: case 200:
         return true;
     default:

@@ -198,6 +198,10 @@ struct GameSlotEntry {
     // a few, the instance draws whole in this pass (`never`).
     std::uint32_t changes = 0u;
     bool never = false;
+    // A tweened mesh's (see GameSlotRecorder::tween): its draws' vertex
+    // offsets and weight follow the frame.
+    bool tween = false;
+    std::int32_t tweenVertex = 0;
     int visualCoordinates = 0;
     std::array<float, 12> cloudWorld{};
     std::uint32_t projectionRequirements = 0u;
@@ -224,6 +228,10 @@ struct GameSlotRecorder {
     GameSlotEntry pose;
     bool posed = false;
     bool uncacheable = false;
+    // A tweened mesh's draws (the frame's vertices, its weight): the frame's
+    // first vertex when recorded.
+    bool tween = false;
+    std::int32_t tweenVertex = 0;
     // (Why, for the trace: a bit per cause.)
     std::uint32_t reasons = 0u;
     std::uint8_t complete = 0u;

@@ -806,6 +806,20 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
                     }
                 }
                 ++why[held.state == GameWindow::Missing ? 1 + variant : 3];
+                if (TraceGameWindows() && held.state == GameWindow::Missing) {
+                    static std::atomic<std::uint64_t> seen{0};
+                    if (++seen % 4000u == 0u) {
+                        const GameStaticValues *kept = instanceIndex < gameStaticValues_.size()
+                                ? &gameStaticValues_[instanceIndex] : nullptr;
+                        std::fprintf(stderr, "game-window missing instance %zu material %u shader %s variant %u "
+                                     "entries %zu packed %d wanted %d\n", instanceIndex, instance.materialIndex,
+                                     scene_->materials[instance.materialIndex].shaderPath.c_str(), variant,
+                                     kept != nullptr && kept->slots ? kept->slots->entries.size() : 0u,
+                                     instanceIndex < packedDraws_.instanceGroup.size()
+                                             ? packedDraws_.instanceGroup[instanceIndex] : -1,
+                                     held.wanted ? 1 : 0);
+                    }
+                }
                 continue;
             }
             if (!prepass && frameHeadlight_ && frame.pass.mainSceneColor &&
@@ -1034,11 +1048,16 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
         if (held.entry->packedGroup >= 0 && window.variant[at] == 1u)
             packedDraws_.drawn[static_cast<std::size_t>(held.entry->packedGroup)].store(packedDraws_.list,
                                                                                      std::memory_order_relaxed);
+        // (A tweened mesh's: its vertices this frame's.)
+        const std::int32_t tweenShift = held.entry->tween ? TweenShift(*held.entry, *win.master[index], frame) : 0;
         for (std::uint32_t draw = 0u; draw < held.draws; ++draw) {
             const GameWindow::Draw &which = window.draws[held.firstDraw + draw];
             const GameWindow::Run &run = window.runs[which.run];
             auto *commands = reinterpret_cast<VkDrawIndexedIndirectCommand *>(data + slot.commandOffsets[which.run]);
-            commands[window.counts[which.run]++] = run.commands[which.index];
+            // (Built here, stored once: the mapped memory is never read.)
+            VkDrawIndexedIndirectCommand command = run.commands[which.index];
+            command.vertexOffset += tweenShift;
+            commands[window.counts[which.run]++] = command;
         }
     }
     std::memcpy(data + slot.countsOffset, window.counts.data(), window.counts.size() * sizeof(std::uint32_t));

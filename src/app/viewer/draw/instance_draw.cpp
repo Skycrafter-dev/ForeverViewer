@@ -2505,7 +2505,7 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
         return false;
     // (Modes whose setup changes what the draw reads.)
     const int materialMode = materials_.modes[materialIndex];
-    if (materialMode == 22 || materialMode == 26 || materialMode == 37 || materialMode == 39 || materialMode == 60 ||
+    if (materialMode == 22 || materialMode == 26 || materialMode == 39 || materialMode == 60 ||
             materialMode == 63 || materialMode == 64)
         return false;
     const auto &instanceMaterial = scene_->materials[materialIndex];
@@ -2712,6 +2712,8 @@ void Renderer::KeepGameDraws(GameStaticValues &keptValues, std::uint64_t passKey
         entry.passKey = passKey;
         entry.generation = generation;
         entry.never = recorder.uncacheable || recorder.adds.empty();
+        entry.tween = recorder.tween;
+        entry.tweenVertex = recorder.tweenVertex;
         entry.adds = std::move(recorder.adds);
         entry.timed = std::move(recorder.timed);
         entry.visualCoordinates = setup.visualCoordinates;
@@ -2948,6 +2950,22 @@ std::array<float, 12> Renderer::GameVisualModelView(const sandbox::PhysicsSandbo
     return modelView;
 }
 
+// Whether a mesh's draws tween between its sub-visuals' vertices (see
+// MeshDrawFrame).
+bool Renderer::MeshTweens(const Mesh &mesh, std::uint32_t materialIndex) const {
+    return materialIndex < materials_.modes.size() && materials_.modes[materialIndex] == 37 &&
+            mesh.subVisualCount > 1u && mesh.subVisualVertexCount > 0u;
+}
+
+// A tweened mesh's kept draws' vertex offsets: moved from the recorded
+// frame's first vertex to this frame's.
+std::int32_t Renderer::TweenShift(const GameSlotEntry &entry, const sandbox::PhysicsSandboxRenderInstance &instance,
+                                  const FrameContext &frame) const {
+    if (!entry.tween) return 0;
+    return MeshDrawFrame(geometry_.meshes[instance.meshIndex], instance.materialIndex, true,
+                         frame.times.subVisualTimeSeconds).first - entry.tweenVertex;
+}
+
 // GbxVisualPw01Shadow0 of an own-map receiver: visual to the base
 // cascade's [0, 1] map coordinates (rows as the camera's).
 std::array<std::array<float, 4>, 4> Renderer::OwnShadowRows(const std::array<float, 12> &cloudWorld) const {
@@ -3008,6 +3026,7 @@ bool Renderer::ReplayGameSlots(const GameSlotEntry &entry, const sandbox::Physic
     }
     vk::DrawState &target = AuthoredTarget(*gpu_);
     GameBatch &batch = GameBatch::For(target);
+    const std::int32_t tweenShift = TweenShift(entry, instance, frame);
     thread_local std::vector<std::size_t> appendedRuns;
     appendedRuns.clear();
     thread_local std::vector<std::vector<std::uint32_t>> verifyWords;
@@ -3020,7 +3039,7 @@ bool Renderer::ReplayGameSlots(const GameSlotEntry &entry, const sandbox::Physic
             words = verifyWords[index].data();
         } else {
             words = batch.Append(target, *add.state, true, *add.program, add.indices, add.count, add.firstIndex,
-                                 add.vertexOffset);
+                                 add.vertexOffset + tweenShift);
             appendedRuns.push_back(batch.LastRun());
         }
         std::memcpy(words, add.words.data(), add.words.size() * sizeof(std::uint32_t));
@@ -3242,6 +3261,14 @@ bool Renderer::ComputeKeptValues(const GameSlotEntry &entry, const sandbox::Phys
         inputsKey = key;
     }
     inputs.world = entry.cloudWorld;
+    // (A tweened mesh's weight: this frame's, as completeInputs sets it.)
+    inputs.subVisualWeight.reset();
+    if (entry.tween) {
+        const auto [frameVertex, frameWeight] = MeshDrawFrame(geometry_.meshes[instance.meshIndex], instance.materialIndex,
+                                                              true, frame.times.subVisualTimeSeconds);
+        if (frameVertex != 0 || frameWeight != 0.0f)
+            inputs.subVisualWeight = static_cast<std::uint8_t>(std::lround(std::clamp(frameWeight, 0.0f, 1.0f) * 255.0f));
+    }
     inputs.modelView = GameVisualModelView(instance, instanceIndex, model, view, entry.visualCoordinates, frame);
     NativeWorldShaderInputs::Bounds box;
     for (int axis = 0; axis < 3; ++axis) {
@@ -3382,6 +3409,14 @@ bool Renderer::GameDynamicWords(const GameSlotEntry &entry, const sandbox::Physi
         inputsKey = key;
     }
     inputs.world = entry.cloudWorld;
+    // (A tweened mesh's weight: this frame's, as completeInputs sets it.)
+    inputs.subVisualWeight.reset();
+    if (entry.tween) {
+        const auto [frameVertex, frameWeight] = MeshDrawFrame(geometry_.meshes[instance.meshIndex], instance.materialIndex,
+                                                              true, frame.times.subVisualTimeSeconds);
+        if (frameVertex != 0 || frameWeight != 0.0f)
+            inputs.subVisualWeight = static_cast<std::uint8_t>(std::lround(std::clamp(frameWeight, 0.0f, 1.0f) * 255.0f));
+    }
     inputs.modelView = GameVisualModelView(instance, instanceIndex, model, view, entry.visualCoordinates, frame);
     NativeWorldShaderInputs::Bounds box;
     for (int axis = 0; axis < 3; ++axis) {
@@ -3968,11 +4003,15 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
         // (Kept draws: none of a headlight's receiver or an animated mesh; a
         // mask receiver's inputs add the mask, an own-map receiver's its map.)
         if (GameSlotRecorder *recorder = GameSlotRecording()) {
-            if (projector != nullptr || frameVertex != 0 || frameWeight != 0.0f || !genericBindings) {
+            // (A tweened mesh's: its frame's first vertex and weight made
+            // again each frame; not of a sprite's positions.)
+            const bool tween = MeshTweens(mesh, instance.materialIndex);
+            if (projector != nullptr || !genericBindings || (tween && spritePositions.buffer != VK_NULL_HANDLE)) {
                 recorder->uncacheable = true;
-                recorder->reasons |= (projector != nullptr ? 1u : 0u) |
-                        (frameVertex != 0 || frameWeight != 0.0f ? 4u : 0u);
+                recorder->reasons |= (projector != nullptr ? 1u : 0u) | (tween ? 4u : 0u);
             }
+            recorder->tween = tween;
+            recorder->tweenVertex = frameVertex;
             recorder->complete = receiverVariant ? 1u : ownReceiver ? 2u : 0u;
             if (receiverVariant) {
                 const auto &mask = gpu_->ImageOf(deferred_.shadowTextures[0]);
