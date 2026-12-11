@@ -38,6 +38,7 @@
 #include "app/viewer/authored_prelight.h"
 #include "app/viewer/authored_tselfi.h"
 #include "app/viewer/authored_world_pass.h"
+#include "engine/rendering/plug_material_custom_parameters.h"
 #include "engine/rendering/plug_shader_fixed_pixel.h"
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
 #include "app/viewer/authored_shader_compiler.h"
@@ -152,6 +153,24 @@ NativeWorldResources::Material Renderer::RetainedMaterial(MaterialUpload &materi
     if (projector != 0u)
         parameters.AddParam(CSystemFidParameters::SParam_Id(CMwId::CreateFromLocalName("Projector"), projector,
                 AnyAssetAudience(), 0));
+    // The race loads its vehicles' materials (005e6210) with LightFromMap
+    // skipped unless the map has a light map and the LightFromMap setting
+    // covers the local vehicle, and DirtMarks skipped unless the vehicle
+    // passes its dirt check (measured: kept on Stadium, skipped on Island and
+    // Desert, which have no light map). Both are skipped together here: a
+    // program without LightFromMap alone shifts the layers' sampler names
+    // (OnNodLoaded) past DirtMarks.
+    const bool vehicleSamplers = std::any_of(material.bitmaps.begin(), material.bitmaps.end(),
+            [](const auto &bitmap) { return bitmap.samplerName == "LightFromMap" || bitmap.samplerName == "DirtMarks"; });
+    if (vehicleSamplers &&
+        !(materials.upload.systemDisplay.LightFromMapAppliesToLocalVehicle() && SceneHasLightMap(materials.upload))) {
+        for (const char *name : {"LightFromMap", "DirtMarks"}) {
+            SPlugGpuParamSkipSampler skip(CMwId::CreateFromLocalName(name),
+                    SPlugGpuParamSkipSampler::EKind::Material, AnyAssetAudience());
+            skip.skip = true;
+            parameters.AddParam(skip);
+        }
+    }
     CSystemFidParameters::Scope parameterScope(parameters, 0);
     auto retained = nativeWorldResources_->LoadMaterial(material.sourcePath, &diagnostic);
     if (!retained) return unavailable("load");

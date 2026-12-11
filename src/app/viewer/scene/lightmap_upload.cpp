@@ -29,13 +29,17 @@
 namespace foreverviewer {
 
 
+bool Renderer::SceneHasLightMap(const SceneUpload &upload) const {
+    const bool standaloneLightMapEnabled =
+            upload.systemDisplay.lightMapCompute != 0u || upload.forceStandaloneLightMap;
+    return lightMap_.texture != 0u ||
+            (upload.lightMapAtlasSize != 0u && standaloneLightMapEnabled && !scene_->preLightCorpuses.empty());
+}
+
 // The light map: the installed one for the scene, else baked.
 bool Renderer::UploadSceneLightMap(SceneUpload &upload) {
     preLightMappings_ = BuildPreLightMappings(*scene_, upload.lightMapAtlasSize);
-    const bool standaloneLightMapEnabled =
-            upload.systemDisplay.lightMapCompute != 0u || upload.forceStandaloneLightMap;
-    if (lightMap_.texture == 0u && upload.lightMapAtlasSize != 0u &&
-        standaloneLightMapEnabled && !scene_->preLightCorpuses.empty()) {
+    if (lightMap_.texture == 0u && SceneHasLightMap(upload)) {
         StandaloneLightMapBakeOptions bakeOptions;
         bakeOptions.atlasSize = upload.lightMapAtlasSize;
         bakeOptions.shadowMapSize = upload.lightMapAtlasSize;

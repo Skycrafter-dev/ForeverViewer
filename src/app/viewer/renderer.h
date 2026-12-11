@@ -909,6 +909,9 @@ private:
     void ReleaseSceneTextureFiles();
     bool UploadSceneMaterials(SceneUpload &upload);
     bool UploadSceneLightMap(SceneUpload &upload);
+    // Whether the scene gets a light map: the installed one, or a standalone
+    // bake (UploadSceneLightMap), known before the materials load.
+    bool SceneHasLightMap(const SceneUpload &upload) const;
     // The materials' upload steps (scene/material_upload.cpp).
     bool UploadMaterial(MaterialUpload &materials, std::size_t materialIndex);
     bool PrepareVehicleParticleMaterial(MaterialUpload &materials, std::size_t materialIndex, const forevervalidator::experimental::PhysicsSandboxRenderMaterial &material);
