@@ -190,6 +190,13 @@ void BlockInfoParsedMobilCollection::MarkAppendedMotionChangesLocations(
     }
 }
 
+void BlockInfoParsedMobilCollection::AppendLeafEmitters(
+        u32 firstMobil, const std::vector<BlockInfoLeafEmitter> &emitters) {
+    for (u32 index = firstMobil; index < Count(); ++index) {
+        mobils[index].leafEmitters.insert(mobils[index].leafEmitters.end(), emitters.begin(), emitters.end());
+    }
+}
+
 void BlockInfoParsedMobilCollection::
         MarkAppendedCollisionUsesInitialTransform(u32 firstMobil) {
     for (u32 index = firstMobil; index < Count(); ++index) {

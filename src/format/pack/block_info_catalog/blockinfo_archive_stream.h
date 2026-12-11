@@ -1,6 +1,8 @@
 #ifndef TMNF_BLOCKINFO_ARCHIVE_STREAM_H
 #define TMNF_BLOCKINFO_ARCHIVE_STREAM_H
 
+#include "format/pack/block_info_catalog/blockinfo_leaves.h"
+#include <vector>
 #include "engine/core/engine_types.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -36,6 +38,8 @@ struct BlockInfoSizeParseStream {
     std::map<ArchiveNodeReference::IndexType,
              BlockInfoDescriptorUnitDefinition> archiveLocalUnits;
     const BlockInfoDescriptorExternalRefs *blockInfoSourceRefs;
+    // The leaf emitters (CMotionEmitterLeaves) the motions parsed so far hold.
+    std::vector<BlockInfoLeafEmitter> leafEmitters;
 
     void SetBlockInfoSourceRefs(const BlockInfoDescriptorExternalRefs *refs);
     int ReadU32(u32 *valueOut);

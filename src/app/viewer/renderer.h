@@ -529,6 +529,9 @@ private:
         VDep,
     };
     bool VDepParticleMaterial(std::size_t materialIndex) const;
+    void UpdateFallingLeaves(std::int64_t nowMs, const glm::vec3 &cameraRight, const glm::vec3 &cameraUp,
+                             const glm::vec3 &cameraPosition);
+    void AppendFallingLeafVertices(std::vector<std::vector<VehicleParticleVertex>> &batches) const;
     bool SimulateVehicleParticles(const forevervalidator::experimental::PhysicsSandboxStateView &state,
                                   const forevervalidator::experimental::PhysicsSandboxStateView *emitterState,
                                   const forevervalidator::experimental::PhysicsSandboxStateView &cachedEmitterState,
@@ -2110,6 +2113,35 @@ private:
         std::uint32_t quality = 0u;
         std::uint32_t randomState = 1u;
         std::uint32_t initialRandomState = 1u;
+        // The falling leaves (scene_->leaves) as CSceneMobilLeaves keeps them:
+        // its leaves, its emitters' leaf counts and the quads it last made.
+        struct FallingLeaf {
+            std::int32_t emitter = -1;
+            float spinPhase = 0.0f;
+            std::array<float, 3> base{};
+            std::int64_t deathMs = 0;
+            float size = 0.0f;
+            float spinRateA = 0.0f;
+            float spinRateB = 0.0f;
+            float fallSpeed = 0.0f;
+            float swingFrequency = 0.0f;
+            float swingRadius = 0.0f;
+        };
+        struct FallingLeaves {
+            std::vector<FallingLeaf> leaves;
+            std::vector<std::uint32_t> emitterCounts;
+            std::vector<std::uint32_t> visibleEmitters;
+            struct Vertex {
+                glm::vec3 position;
+                glm::vec2 uv;
+                glm::vec4 color;
+                glm::vec3 normal;
+            };
+            std::vector<Vertex> vertices;
+        };
+        std::vector<FallingLeaves> fallingLeaves;
+        // The main view's width over height (the leaves' visibility box).
+        float viewAspect = 16.0f / 9.0f;
         std::vector<VehicleParticleRandomBirthState>
                 randomStatesBeforeBirth;
         std::vector<std::pair<std::uint64_t, std::uint32_t>>

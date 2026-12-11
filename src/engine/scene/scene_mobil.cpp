@@ -354,6 +354,7 @@ CSceneMobil *CSceneMobil::CreateModelInstance(void) {
     clone->replayMotionChangesLocations = replayMotionChangesLocations;
     clone->replayCollisionUsesInitialTransform =
             replayCollisionUsesInitialTransform;
+    clone->leafEmitters_ = leafEmitters_;
     if (hmsItem != nullptr) {
         clone->HmsItem()->SetProperties(hmsItem->GetProperties());
     }

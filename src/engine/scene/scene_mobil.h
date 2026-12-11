@@ -2,11 +2,13 @@
 
 #include <optional>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "engine/core/gm_types.h"
 #include "engine/physics/dynamics/hms_item.h"
 #include "engine/scene/scene_object.h"
+#include "engine/scene/scene_leaves.h"
 #include "engine/resources/static_solid_asset.h"
 class CGameCtnBlock;
 struct CHmsPhysicalContact;
@@ -118,6 +120,9 @@ public:
     void SetReplayMotionChangesLocations(int changesLocations);
     void SetReplayCollisionUsesInitialTransform(int usesInitialTransform);
     int ReplayCollisionUsesInitialTransform(void) const;
+    // Its motions' leaf emitters (CMotionEmitterLeaves).
+    void SetLeafEmitters(std::vector<SceneLeafEmitter> emitters) { leafEmitters_ = std::move(emitters); }
+    const std::vector<SceneLeafEmitter> &LeafEmitters(void) const { return leafEmitters_; }
     RuntimeClone CaptureRuntimeClone(void) const noexcept;
     void RestoreRuntimeClone(const RuntimeClone &clone) noexcept;
 
@@ -144,6 +149,7 @@ private:
     std::optional<CHmsItem::Properties> initialItemProperties;
     bool replayMotionChangesLocations = false;
     bool replayCollisionUsesInitialTransform = false;
+    std::vector<SceneLeafEmitter> leafEmitters_;
 
     bool absorbContactEnabled = false;
     bool physicsUpdatesEnabled = false;

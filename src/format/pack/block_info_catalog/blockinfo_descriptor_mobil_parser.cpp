@@ -1028,7 +1028,13 @@ static int blockinfo_descriptor_parse_scene_mobil_archive(
     int motionChangesLocations = 0;
     int collisionUsesInitialTransform = 0;
     const u32 firstMobil = models != nullptr ? models->Count() : 0u;
+    const std::size_t firstLeafEmitter = stream->leafEmitters.size();
     const auto finish = [&]() {
+        if (models != nullptr && stream->leafEmitters.size() > firstLeafEmitter) {
+            models->AppendLeafEmitters(firstMobil, std::vector<BlockInfoLeafEmitter>(
+                    stream->leafEmitters.begin() + static_cast<std::ptrdiff_t>(firstLeafEmitter),
+                    stream->leafEmitters.end()));
+        }
         if (motionChangesLocations != 0u && models != nullptr) {
             models->MarkAppendedMotionChangesLocations(firstMobil);
         }

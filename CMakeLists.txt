@@ -469,6 +469,7 @@ if(FOREVERVIEWER_BUILD_RENDERER)
         src/app/viewer/vehicle/vehicle_frame.cpp
         src/app/viewer/vehicle/particle_simulation.cpp
         src/app/viewer/vehicle/vehicle_particles.cpp
+        src/app/viewer/vehicle/falling_leaves.cpp
         src/app/viewer/vehicle/vehicle_visual_rig.cpp
         src/app/viewer/renderer_resident_window.cpp
         src/app/viewer/renderer_water_capture.cpp

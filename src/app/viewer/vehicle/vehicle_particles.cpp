@@ -172,6 +172,7 @@ void Renderer::ObserveParticlePresentationState(
 
 void Renderer::ResetVehicleParticleSimulation() {
     vehicleParticle_.preparedDrawCount = 0u;
+    vehicleParticle_.fallingLeaves.clear();
     vehicleParticle_.publishedCachedEmitterLightFromMapColors.reset();
     vehicleParticle_.priorPreparedParticles.clear();
     vehicleParticle_.priorPreparedPresentationTimeMs.reset();
@@ -708,9 +709,12 @@ void Renderer::DrawVehicleParticles(
             vehicleParticle_.timeline.HasPresentationAt(state.timeMs);
     const auto &cachedEmitterState =
             emitterState != nullptr ? *emitterState : state;
-    if (!simulationPrepared &&
-        !SimulateVehicleParticles(state, emitterState, cachedEmitterState, deferDistanceReactivation, geometryTimeMs)) {
-        return;
+    if (!simulationPrepared) {
+        if (!SimulateVehicleParticles(state, emitterState, cachedEmitterState, deferDistanceReactivation, geometryTimeMs))
+            return;
+        // The leaves update after the frame's births, on the same stream.
+        UpdateFallingLeaves(static_cast<std::int64_t>(state.timeMs), glm::make_vec3(cameraRightData),
+                            glm::make_vec3(cameraUpData), glm::make_vec3(cameraPositionData));
     }
 
     const bool beforeDirectionalReceiver =
@@ -1340,6 +1344,10 @@ void Renderer::DrawVehicleParticles(
             vertices.push_back({corners[index], uvs[index], nativeRgba});
         }
     }
+    if (renderPass == VehicleParticleRenderPass::AfterDirectionalReceiver ||
+        renderPass == VehicleParticleRenderPass::AfterDirectionalReceiverWithoutStandard ||
+        renderPass == VehicleParticleRenderPass::All)
+        AppendFallingLeafVertices(batches);
     DrawVehicleParticleBatches(state, viewProjectionData, cameraRightData, cameraUpData, cameraPositionData, fixedFog,
                                fogColor, batches, textureAddresses, renderPass == VehicleParticleRenderPass::VDep);
 }

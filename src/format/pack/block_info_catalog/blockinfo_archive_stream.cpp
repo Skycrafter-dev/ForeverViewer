@@ -8,6 +8,7 @@
 #include "format/archive/scene_object_link_archive_chunk_ids.h"
 #include "format/static_solid/static_solid_archive_animation_motion_chunk_ids.h"
 #include "format/replay/replay_static_descriptor_limits.h"
+#include <cstring>
 #include "format/archive/tmnf_archive_ids.h"
 #include "format/archive/mw_id_archive_codec.h"
 #include <charconv>
@@ -800,13 +801,35 @@ private:
                                        PositionAndRadius)) {
             return 0;
         }
-        if (!ReadNodeRef() || !stream_->Skip(3u * sizeof(float))) {
-            return 0;
-        }
+        ArchiveNodeReference manager = ArchiveNodeReference::Invalid();
+        if (!ReadNodeRef(&manager)) return 0;
         const u32 radiusCount = chunkId == ArchiveChunkIdValue(
                 CMotionEmitterLeavesArchiveChunkId::
                         PositionAndScalarRadius) ? 1u : 3u;
-        return stream_->Skip(radiusCount * sizeof(float));
+        float values[6]{};
+        for (u32 i = 0; i < 3u + radiusCount; ++i) {
+            if (stream_->offset + 4u > stream_->byteCount) return 0;
+            std::memcpy(&values[i], stream_->bytes + stream_->offset, 4);
+            if (!stream_->Skip(sizeof(float))) return 0;
+        }
+        // The manager's leaves model (its CSceneMobilLeaves), from the pack
+        // the descriptor comes from; the scalar form is one radius for all.
+        BlockInfoLeafEmitter emitter;
+        emitter.offset = {values[0], values[1], values[2]};
+        emitter.radii = radiusCount == 1u
+                ? std::array<float, 3>{values[3], values[3], values[3]}
+                : std::array<float, 3>{values[3], values[4], values[5]};
+        const auto *reference = stream_->blockInfoSourceRefs->FindReference(manager);
+        char path[512]{};
+        if (reference != nullptr && stream_->blockInfoSourceRefs->InstalledPack() != nullptr &&
+            stream_->blockInfoSourceRefs->PlainPathForReference(reference, path, sizeof path))
+            emitter.model = DecodeBlockInfoLeavesManager(*stream_->blockInfoSourceRefs->InstalledPack(), path);
+        try {
+            stream_->leafEmitters.push_back(std::move(emitter));
+        } catch (const std::bad_alloc &) {
+            return 0;
+        }
+        return 1;
     }
 
     int ParseCMotionManagerLeavesChunk(u32 chunkId) {

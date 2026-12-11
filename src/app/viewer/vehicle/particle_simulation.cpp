@@ -945,14 +945,15 @@ for (std::size_t emitterIndex = 0u;
                 std::fprintf(
                         stderr,
                         "particle birth model=%u type=%u emitter=%u time=%llu "
-                        "rng=%08x->%08x position=%.9g,%.9g,%.9g\n",
+                        "rng=%08x->%08x position=%.9g,%.9g,%.9g up=%.4f,%.4f,%.4f\n",
                         particle.modelIndex, particle.typeIndex,
                         particle.emitterIndex,
                         static_cast<unsigned long long>(
                                 particle.birthTimeMs),
                         randomStateBeforeBirth,
                         vehicleParticle_.randomState, particle.position.x,
-                        particle.position.y, particle.position.z);
+                        particle.position.y, particle.position.z,
+                        particle.surfaceUp.x, particle.surfaceUp.y, particle.surfaceUp.z);
                 std::fprintf(
                         stderr,
                         "particle source transform model=%u type=%u "

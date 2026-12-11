@@ -1160,6 +1160,7 @@ void Renderer::Draw(
                        waterZone, materialWaterCaptures,
                        anisotropicFilteringSupported, maximumAnisotropy, worldGpuCulling, &worldCullReasons,
                        scheduler, recording, activeVehicleLod};
+    if (width > 0 && height > 0) vehicleParticle_.viewAspect = static_cast<float>(width) / static_cast<float>(height);
     // Draws that stay on the frame thread: materials drawn through authored
     // shaders (which vehicles never are), and vehicles with
     // FOREVERVIEWER_VEHICLE_DRAWS_ON_FRAME_THREAD.

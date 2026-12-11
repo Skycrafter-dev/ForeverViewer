@@ -322,8 +322,14 @@ int RunVideoCapture(
                 static_cast<double>(timeUs) / 1000000.0);
         // This output presentation is the offline viewer's explicit completed
         // core step. Draw only consumes the retained shader-function cache.
-        renderer.UpdateShaderFunctions(cameraTimeMs);
-        renderer.SetPresentationAdapterTimeMs(cameraTimeMs);
+        // FOREVERVIEWER_ADAPTER_TIME_BASE_MS=X (diagnostic): the shader
+        // functions' clock is the race time plus X (a game capture's own).
+        std::uint32_t adapterTimeMs = cameraTimeMs;
+        if (const char *base = std::getenv("FOREVERVIEWER_ADAPTER_TIME_BASE_MS"))
+            adapterTimeMs = static_cast<std::uint32_t>(std::max<std::int64_t>(
+                    timeUs / 1000 + std::strtoll(base, nullptr, 10), 0));
+        renderer.UpdateShaderFunctions(adapterTimeMs);
+        renderer.SetPresentationAdapterTimeMs(adapterTimeMs);
         renderer.PublishFlarePresentation(
                 cameraOutput, presentation,
                 timeUs < 0 ? presentation.racePresentationTimeMs

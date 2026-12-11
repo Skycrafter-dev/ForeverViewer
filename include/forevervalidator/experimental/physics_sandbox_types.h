@@ -1051,6 +1051,33 @@ struct PhysicsSandboxVehicleParticleType {
     bool multiState = false;
 };
 
+// Falling leaves (a CSceneMobilLeaves): its values, the material its quads
+// draw with, and its emitters (world ellipsoids) in their attachment order.
+struct PhysicsSandboxLeavesEmitter {
+    Vector3 position{};
+    Vector3 radii{};
+};
+struct PhysicsSandboxLeaves {
+    std::string managerPath;
+    std::uint32_t materialIndex = UINT32_MAX;
+    float sizeMean = 0.0f;
+    float sizeSpread = 0.0f;
+    std::uint32_t leafCount = 0u;
+    std::uint32_t emitterCapacity = 0u;
+    float fallSpeedMean = 0.0f;
+    float fallSpeedSpread = 0.0f;
+    float spinRateA = 0.0f;
+    float spinRateB = 0.0f;
+    float swingFrequencyMean = 0.0f;
+    float swingFrequencySpread = 0.0f;
+    float swingRadiusMean = 0.0f;
+    float swingRadiusSpread = 0.0f;
+    float lifetimeMs = 0.0f;
+    float radius = 0.0f;
+    float bend = 0.0f;
+    std::vector<PhysicsSandboxLeavesEmitter> emitters;
+};
+
 struct PhysicsSandboxVehicleParticleModel {
     std::string sourcePath;
     std::vector<PhysicsSandboxVehicleParticleType> particleTypes;
@@ -1082,6 +1109,7 @@ struct PhysicsSandboxRenderScene {
     std::vector<PhysicsSandboxVehicleParticleEmitter>
             vehicleParticleEmitters;
     std::vector<PhysicsSandboxVehicleParticleModel> vehicleParticleModels;
+    std::vector<PhysicsSandboxLeaves> leaves;
     // Explicit loose-octree box supplied by TMUF's challenge light-map setup.
     // Geometry outside this box is stored in the VPacker root cell.
     Vector3 vpackerBoundsMin{};

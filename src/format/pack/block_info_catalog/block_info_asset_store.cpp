@@ -168,6 +168,7 @@ CSceneMobil *MaterializeModel(
     mobil->SetReplayMotionChangesLocations(model.motionChangesLocations != 0u);
     mobil->SetReplayCollisionUsesInitialTransform(
             model.collisionUsesInitialTransform != 0u);
+    mobil->SetLeafEmitters(model.leafEmitters);
 
     blockInfo.AddSourceMobil(mobil);
     if (model.isSceneObjectLinkMobil != 0u) {

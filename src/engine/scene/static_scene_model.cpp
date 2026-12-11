@@ -99,6 +99,7 @@ void StaticSceneModelCollection::Clear() {
     models_.clear();
     retiredRenderModels_.clear();
     renderOnlyModels_.clear();
+    leafEmitters_.clear();
     fog_.reset();
     ambient_.reset();
     directionalLight_.reset();
@@ -230,4 +231,18 @@ void StaticSceneModelCollection::MarkIncomplete() {
 
 bool StaticSceneModelCollection::IsComplete() const {
     return complete_;
+}
+
+bool StaticSceneModelCollection::AddLeafEmitter(LeafEmitter emitter) {
+    try {
+        leafEmitters_.push_back(std::move(emitter));
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+    return true;
+}
+
+const std::vector<StaticSceneModelCollection::LeafEmitter> &
+StaticSceneModelCollection::LeafEmitters() const {
+    return leafEmitters_;
 }

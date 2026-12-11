@@ -202,6 +202,25 @@ bool AddSubMobilModels(
     return true;
 }
 
+// The block's mobils' leaf emitters, placed with the block.
+bool AddLeafEmitters(const ReplaySceneBlockPlacement &placement, StaticSceneModelCollection &models) {
+    const auto add = [&](const CSceneMobil *mobil) {
+        if (mobil == nullptr) return true;
+        for (const SceneLeafEmitter &emitter : mobil->LeafEmitters()) {
+            if (!emitter.model) continue;
+            GmVec3 position{emitter.offset[0], emitter.offset[1], emitter.offset[2]};
+            position.Mult(placement.WorldIso());
+            if (!models.AddLeafEmitter({{position.x, position.y, position.z}, emitter.radii, emitter.model}))
+                return false;
+        }
+        return true;
+    };
+    if (!add(placement.MainMobil())) return false;
+    for (const ReplaySceneAssetPlacement &asset : placement.SubMobilAssetPlacements())
+        if (!add(asset.SourceMobil())) return false;
+    return true;
+}
+
 bool AddBlockPlacement(
         const ReplaySceneBlockPlacement &placement,
         const ReplaySceneInstallation &installation,
@@ -210,6 +229,7 @@ bool AddBlockPlacement(
     if (placement.IsSuppressed()) {
         return true;
     }
+    if (!AddLeafEmitters(placement, models)) return false;
     if (placement.IsClip()) {
         return AddClipModel(placement, installation, models);
     }

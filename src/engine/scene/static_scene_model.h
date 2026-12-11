@@ -1,5 +1,8 @@
 #pragma once
 
+#include "engine/scene/scene_leaves.h"
+#include <array>
+#include <memory>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -122,6 +125,15 @@ public:
     // decoration, automatic terrain, and generated parts. Fog, ambient,
     // directional light, and water settings stay.
     void KeepAuthoredOnly();
+    // The placed mobils' leaf emitters (CMotionEmitterLeaves) in world space,
+    // in the order the blocks place them (the leaves' emitter order).
+    struct LeafEmitter {
+        std::array<float, 3> position{};
+        std::array<float, 3> radii{};
+        std::shared_ptr<const SceneLeavesModel> model;
+    };
+    bool AddLeafEmitter(LeafEmitter emitter);
+    const std::vector<LeafEmitter> &LeafEmitters() const;
     bool Empty() const;
     void SetFog(const StaticSceneFog &fog);
     const std::optional<StaticSceneFog> &Fog() const;
@@ -138,6 +150,7 @@ private:
     std::vector<StaticSceneModel> models_;
     std::vector<StaticSceneModel> retiredRenderModels_;
     std::vector<RenderOnlyModel> renderOnlyModels_;
+    std::vector<LeafEmitter> leafEmitters_;
     std::optional<StaticSceneFog> fog_;
     std::optional<StaticSceneAmbient> ambient_;
     std::optional<StaticSceneDirectionalLight> directionalLight_;

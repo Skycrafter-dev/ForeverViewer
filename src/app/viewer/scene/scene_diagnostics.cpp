@@ -152,6 +152,15 @@ void Renderer::ReportInstanceSource() {
 // FOREVERVIEWER_PARTICLE_DIAGNOSTICS: the vehicle particle models and emitters.
 void Renderer::ReportVehicleParticleModels() {
     if (CACHED_GETENV("FOREVERVIEWER_PARTICLE_DIAGNOSTICS") != nullptr) {
+        for (const auto &leaves : scene_->leaves) {
+            std::fprintf(stderr, "leaves %s material=%u count=%u cap=%u life=%g radius=%g emitters=%zu\n",
+                         leaves.managerPath.c_str(), leaves.materialIndex, leaves.leafCount, leaves.emitterCapacity,
+                         leaves.lifetimeMs, leaves.radius, leaves.emitters.size());
+            for (std::size_t i = 0; i < leaves.emitters.size(); ++i)
+                std::fprintf(stderr, "leaves emitter %zu pos %g %g %g radii %g %g %g\n", i, leaves.emitters[i].position.x,
+                             leaves.emitters[i].position.y, leaves.emitters[i].position.z, leaves.emitters[i].radii.x,
+                             leaves.emitters[i].radii.y, leaves.emitters[i].radii.z);
+        }
         for (std::size_t modelIndex = 0u;
              modelIndex < scene_->vehicleParticleModels.size();
              ++modelIndex) {

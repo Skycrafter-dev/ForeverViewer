@@ -2355,6 +2355,10 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
             }
         }
     }
+    // The falling leaves draw through the particle batches too.
+    for (const auto &leaves : scene_->leaves)
+        if (leaves.materialIndex < materials.vehicleParticleMaterials.size())
+            materials.vehicleParticleMaterials[leaves.materialIndex] = true;
     for (std::size_t materialIndex = 0u; materialIndex < scene_->materials.size(); ++materialIndex) {
         if (!UploadMaterial(materials, materialIndex)) return false;
     }

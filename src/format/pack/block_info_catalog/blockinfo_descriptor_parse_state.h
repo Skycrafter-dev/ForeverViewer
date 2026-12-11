@@ -9,6 +9,7 @@
 #include "format/pack/block_info_catalog/blockinfo_descriptor_unit_geometry.h"
 #include "format/archive/archive_node_reference.h"
 #include "engine/core/gm_types.h"
+#include "format/pack/block_info_catalog/blockinfo_leaves.h"
 struct BlockInfoDescriptorMobilParser;
 
 struct BlockInfoParsedHmsState {
@@ -88,6 +89,8 @@ struct BlockInfoParsedMobil {
     std::string modelName;
     std::string plainPackPath;
     std::string hashedDescriptorPath;
+    // Its motions' leaf emitters (CMotionEmitterLeaves), in archive order.
+    std::vector<BlockInfoLeafEmitter> leafEmitters;
 };
 
 struct BlockInfoParsedMobilAlias {
@@ -120,6 +123,7 @@ public:
     void MarkAppendedSceneObjectLink(u32 firstMobil);
     void MarkAppendedMotionChangesLocations(u32 firstMobil);
     void MarkAppendedCollisionUsesInitialTransform(u32 firstMobil);
+    void AppendLeafEmitters(u32 firstMobil, const std::vector<BlockInfoLeafEmitter> &emitters);
 
 private:
     struct ArchiveLocalNode {

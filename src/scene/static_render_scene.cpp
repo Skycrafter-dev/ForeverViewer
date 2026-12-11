@@ -461,6 +461,37 @@ public:
             scene_->water = sandbox::PhysicsSandboxRenderWater{
                     source.enabled, source.position, source.normal, -1.0f, {}};
         }
+        // Falling leaves: one set per leaves model, its emitters in the
+        // order the blocks attach them.
+        for (const auto &emitter : models.LeafEmitters()) {
+            const SceneLeavesModel &source = *emitter.model;
+            auto leaves = std::find_if(scene_->leaves.begin(), scene_->leaves.end(),
+                    [&](const auto &value) { return value.managerPath == source.managerPath; });
+            if (leaves == scene_->leaves.end()) {
+                sandbox::PhysicsSandboxLeaves value;
+                value.managerPath = source.managerPath;
+                if (source.material) value.materialIndex = MaterialIndex(source.material.get());
+                value.sizeMean = source.sizeMean;
+                value.sizeSpread = source.sizeSpread;
+                value.leafCount = source.leafCount;
+                value.emitterCapacity = source.emitterCapacity;
+                value.fallSpeedMean = source.fallSpeedMean;
+                value.fallSpeedSpread = source.fallSpeedSpread;
+                value.spinRateA = source.spinRateA;
+                value.spinRateB = source.spinRateB;
+                value.swingFrequencyMean = source.swingFrequencyMean;
+                value.swingFrequencySpread = source.swingFrequencySpread;
+                value.swingRadiusMean = source.swingRadiusMean;
+                value.swingRadiusSpread = source.swingRadiusSpread;
+                value.lifetimeMs = source.lifetimeMs;
+                value.radius = source.radius;
+                value.bend = source.bend;
+                scene_->leaves.push_back(std::move(value));
+                leaves = scene_->leaves.end() - 1;
+            }
+            leaves->emitters.push_back({{emitter.position[0], emitter.position[1], emitter.position[2]},
+                                        {emitter.radii[0], emitter.radii[1], emitter.radii[2]}});
+        }
         std::uint64_t removalOrder = 0u;
         const auto appendModel = [&](const StaticSceneModel &model, bool retired) {
             const std::size_t firstModelRegistration = scene_->vpackerHistory.size();

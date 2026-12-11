@@ -1035,6 +1035,14 @@ bool MergeRoutedStaticSceneModels(
             return false;
         }
     }
+    for (const auto *source : {&decorationModels, &mapModels}) {
+        for (const auto &emitter : source->LeafEmitters()) {
+            if (!out->AddLeafEmitter(emitter)) {
+                out->Clear();
+                return false;
+            }
+        }
+    }
     // Clip replacement leaves accumulated bounds and singleton packed visuals.
     // Routing assets through separate packs must retain that removal history.
     for (const auto *source : {&decorationModels, &mapModels}) {
