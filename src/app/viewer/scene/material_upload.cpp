@@ -2177,6 +2177,16 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
                       [](const auto &bitmap) { return NativeCloudUvSampler(bitmap, "Envmap"); })))
             materials.nativeCloudUvMaterials[instance.materialIndex] = true;
     }
+    // Vehicle particles project the clouds too (GrassMarkGround), through
+    // the mood's clouds function as the world does.
+    for (const auto &model : scene_->vehicleParticleModels)
+        for (const auto &type : model.particleTypes) {
+            if (type.materialIndex >= scene_->materials.size()) continue;
+            const auto &bitmaps = scene_->materials[type.materialIndex].bitmaps;
+            if (std::any_of(bitmaps.begin(), bitmaps.end(),
+                        [](const auto &bitmap) { return NativeCloudUvSampler(bitmap, "Clouds"); }))
+                materials.nativeCloudUvMaterials[type.materialIndex] = true;
+        }
     const bool hasShaderUvFunctions = std::any_of(
             materials.nativeCloudUvMaterials.begin(), materials.nativeCloudUvMaterials.end(),
             [](bool selected) { return selected; });

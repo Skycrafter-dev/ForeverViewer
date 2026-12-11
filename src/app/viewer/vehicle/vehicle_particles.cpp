@@ -366,6 +366,9 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
                 sampler.xy = xy;
                 sampler.matrix = matrix;
             }
+            // Projected clouds: the mood's clouds function (the world's).
+            if ((sampler.uvState & 0xffu) == 12u && materials_.cloudUvCaches[materialIndex].Value())
+                sampler.xy = *materials_.cloudUvCaches[materialIndex].Value();
             for (std::size_t bitmapIndex = 0; bitmapIndex < material->bitmaps.size(); ++bitmapIndex) {
                 const auto &bitmap = material->bitmaps[bitmapIndex];
                 if (bitmap.shaderTextureApplyIndex != i) continue;
