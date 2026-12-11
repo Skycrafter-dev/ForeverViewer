@@ -15,6 +15,8 @@
 #include <string_view>
 #include <utility>
 
+#include <glm/gtc/type_ptr.hpp>
+
 namespace foreverviewer {
 
 namespace sandbox = forevervalidator::experimental;
@@ -63,6 +65,25 @@ void Renderer::RecordVdepCapture(vk::DrawState &ds, const FrameContext &frame, R
                      vdepVisible, [](const sandbox::PhysicsSandboxRenderInstance &) { return true; }, vdepBoxed,
                      false, &frame.camera.scenePlanes, nullptr, nullptr);
     frame.pass.vdepCapture = false;
+    // Then its particles (RenderZoneElems' sorted queue, 0099eda0): the
+    // marks' fence intensity, added where the wheels flattened the grass.
+    const bool particles = std::any_of(scene_->vehicleParticleModels.begin(), scene_->vehicleParticleModels.end(),
+            [&](const auto &model) {
+                return std::any_of(model.particleTypes.begin(), model.particleTypes.end(),
+                        [&](const auto &type) { return VDepParticleMaterial(type.materialIndex); });
+            });
+    if (particles) {
+        const bool cull = ds.CullEnabled();
+        DrawVehicleParticles(frame.effectsState, glm::value_ptr(frame.vdepViewProjection),
+                glm::value_ptr(frame.camera.right), glm::value_ptr(frame.camera.up),
+                glm::value_ptr(frame.camera.position), frame.particleEmitterState,
+                VehicleParticleRenderPass::VDep, false, false, nullptr);
+        ds.UseProgram(worldProgram_.program.get());
+        ds.Viewport(0.0f, 0.0f, static_cast<float>(vdep_.targetWidth), static_cast<float>(vdep_.targetHeight));
+        ds.BlendEnable(false);
+        ds.PolygonOffsetEnable(false);
+        ds.CullEnable(cull);
+    }
     if (vdep_.gutterPassCount != 0u) {
         const bool cullEnabled = ds.CullEnabled();
         ds.CullEnable(false);

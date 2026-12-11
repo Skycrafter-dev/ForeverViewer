@@ -524,7 +524,11 @@ private:
         AfterDirectionalReceiver,
         AfterDirectionalReceiverWithoutStandard,
         StandardOnly,
+        // The VDep capture's particles: the materials its shader filter
+        // selects (GrassMarkFenceIntens), into the VDep target.
+        VDep,
     };
+    bool VDepParticleMaterial(std::size_t materialIndex) const;
     bool SimulateVehicleParticles(const forevervalidator::experimental::PhysicsSandboxStateView &state,
                                   const forevervalidator::experimental::PhysicsSandboxStateView *emitterState,
                                   const forevervalidator::experimental::PhysicsSandboxStateView &cachedEmitterState,
@@ -533,7 +537,7 @@ private:
                                     const float *viewProjectionData, const float *cameraRightData,
                                     const float *cameraUpData, const float *cameraPositionData, bool fixedFog,
                                     const float *fogColor, std::vector<std::vector<VehicleParticleVertex>> &batches,
-                                    std::vector<VehicleParticleTextureAddress> &textureAddresses);
+                                    std::vector<VehicleParticleTextureAddress> &textureAddresses, bool vdepPass);
     void DrawVehicleParticles(
             const forevervalidator::experimental::PhysicsSandboxStateView &state,
             const float *viewProjection, const float *cameraRight,

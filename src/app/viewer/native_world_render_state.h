@@ -143,6 +143,8 @@ struct NativeWorldRenderState {
   bool alphaTestEnabled = false;
   NativeWorldAlphaState alpha{};
   NativeWorldDepthBias depthBias{};
+  // D3DCOLORWRITEENABLE bits (red 1, green 2, blue 4, alpha 8).
+  std::uint8_t colorWriteMask = 0xfu;
 
   constexpr bool IsSupported() const {
     return status == NativeWorldRenderStateStatus::Supported;
@@ -265,6 +267,10 @@ NativeWorldAutomaticRenderState(NativeWorldRenderStateInput input) {
         state.depthCompare = NativeWorldDepthCompare::Less;
     }
   }
+
+  // Undirty (00970930): apply bit 27 selects the alpha-only colour write
+  // (GrassMarkFenceIntens into the VDep target).
+  if ((input.shaderApplyField & 0x08000000u) != 0u) state.colorWriteMask = 0x8u;
 
   state.sourceFactor = static_cast<NativeEGxBlendFactor>(source);
   state.destinationFactor = static_cast<NativeEGxBlendFactor>(destination);

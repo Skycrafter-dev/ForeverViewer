@@ -1687,6 +1687,16 @@ bool Renderer::ReadFramePixels(std::vector<unsigned char> *rgbTopDown,
     }
     width = std::min(width, static_cast<int>(image->Width()));
     height = std::min(height, static_cast<int>(image->Height()));
+    // FOREVERVIEWER_VDEP_DUMP=FILE (diagnostic): the VDep target as the
+    // frame left it (RGBA rows bottom-up; each read overwrites it).
+    if (const char *path = std::getenv("FOREVERVIEWER_VDEP_DUMP"); path && vdep_.colorTexture != 0u) {
+        const auto pixels = gpu_->Read(gpu_->ImageOf(vdep_.colorTexture), 0u, 0u, 0, 0,
+                static_cast<std::uint32_t>(vdep_.targetWidth), static_cast<std::uint32_t>(vdep_.targetHeight));
+        if (FILE *out = std::fopen(path, "wb")) {
+            std::fwrite(pixels.data(), 1, pixels.size(), out);
+            std::fclose(out);
+        }
+    }
     std::vector<std::byte> texels;
     try {
         texels = gpu_->Read(*image, 0u, 0u, 0, 0, static_cast<std::uint32_t>(width),

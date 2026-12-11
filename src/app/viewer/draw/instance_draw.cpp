@@ -2112,9 +2112,12 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         if (materialMode == 32 && !instanceMaterial.transparent) ds.BlendEnable(false);
         ds.DepthWrite(false);
     }
+    // (The VDep capture rasterizes into its own target.)
     const NativeMainRasterScope nativeRasterScope(ds, nativeRaster,
-            frame.pass.water.viewProjection != nullptr ? frame.pass.water.width : frame.width,
-            frame.pass.water.viewProjection != nullptr ? frame.pass.water.height : frame.height,
+            frame.pass.water.viewProjection != nullptr ? frame.pass.water.width
+                    : frame.pass.vdepCapture ? vdep_.targetWidth : frame.width,
+            frame.pass.water.viewProjection != nullptr ? frame.pass.water.height
+                    : frame.pass.vdepCapture ? vdep_.targetHeight : frame.height,
             frame.pass.water.topOrigin);
     bool authoredDrawn = false;
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
@@ -2652,8 +2655,8 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
             recorder->reasons |= 8192u;
         }
     }
-    const int rasterWidth = capture ? frame.pass.water.width : frame.width;
-    const int rasterHeight = capture ? frame.pass.water.height : frame.height;
+    const int rasterWidth = capture ? frame.pass.water.width : frame.pass.vdepCapture ? vdep_.targetWidth : frame.width;
+    const int rasterHeight = capture ? frame.pass.water.height : frame.pass.vdepCapture ? vdep_.targetHeight : frame.height;
     TextureUnitBindings &units = TextureUnitBindings::Begin();
     setup.units = &units;
     bool drawn = false;

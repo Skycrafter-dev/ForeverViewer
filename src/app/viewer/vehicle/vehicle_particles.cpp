@@ -216,7 +216,8 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
                                           const float *cameraUpData, const float *cameraPositionData, bool fixedFog,
                                           const float *fogColor,
                                           std::vector<std::vector<VehicleParticleVertex>> &batches,
-                                          std::vector<VehicleParticleTextureAddress> &textureAddresses) {
+                                          std::vector<VehicleParticleTextureAddress> &textureAddresses,
+                                          bool vdepPass) {
     const std::size_t untexturedWaterBatch = scene_->materials.size();
     const glm::vec3 sortEye = glm::make_vec3(cameraPositionData);
     vk::DrawState &ds = MainState();
@@ -264,9 +265,10 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
         }
         const bool generatedWater = materialIndex == untexturedWaterBatch;
         const auto *material = generatedWater ? nullptr : &scene_->materials[materialIndex];
-        if (material && (IsRaceColorHiddenMaterial(*material) ||
-                (material->shaderVisibleId & 1u) == 0u ||
-                NativeMainShaderCategoryRejected(material->shaderVisibleId))) continue;
+        if (vdepPass ? !VDepParticleMaterial(materialIndex)
+                     : material && (IsRaceColorHiddenMaterial(*material) ||
+                               (material->shaderVisibleId & 1u) == 0u ||
+                               NativeMainShaderCategoryRejected(material->shaderVisibleId))) continue;
         if (const char *dumpTime = CACHED_GETENV("FOREVERVIEWER_PARTICLE_VERTEX_TIME_MS");
                 dumpTime && std::strtoull(dumpTime, nullptr, 10) == state.timeMs) {
             if (const char *prefix = CACHED_GETENV("FOREVERVIEWER_PARTICLE_TEXTURE_DUMP"); prefix && material) {
@@ -419,6 +421,8 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
             ds.BlendEquation(operations[static_cast<std::size_t>(passState.blendOperation)]);
             ds.BlendFunc(factors[static_cast<std::size_t>(passState.sourceFactor)],
                     factors[static_cast<std::size_t>(passState.destinationFactor)]);
+            const std::uint8_t write = passState.colorWriteMask;
+            ds.ColorMask((write & 1u) != 0u, (write & 2u) != 0u, (write & 4u) != 0u, (write & 8u) != 0u);
             ds.DepthWrite(passState.depthWrite == NativeWorldDepthWritePolicy::Enabled);
             ds.DepthTest(true);
             ds.DepthCompare(passState.depthCompare == NativeWorldDepthCompare::Less ? VK_COMPARE_OP_LESS :
@@ -673,6 +677,7 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
     ds.CullEnable(true);
     ds.CullFace(VK_CULL_MODE_BACK_BIT);
     ds.DepthClamp(false);
+    ds.ColorMask(true, true, true, true);
     ds.BlendEquation(VK_BLEND_OP_ADD);
     ds.DepthWrite(true);
     ds.UseProgram(worldProgram_.program.get());
@@ -884,6 +889,7 @@ void Renderer::DrawVehicleParticles(
             const auto &type = model.particleTypes[typeIndex];
             const auto &particles = groupParticles ? typedParticles[typeOffsets[modelIndex] + typeIndex] : mixedParticles;
             const bool beforeReceiver = NativeVehicleParticleBeforeDirectionalReceiver(type.renderKind);
+            if ((renderPass == VehicleParticleRenderPass::VDep) != VDepParticleMaterial(type.materialIndex)) continue;
             // Sprite sorting carries tie order between paints; only chains
             // can be rejected before ordering without touching that history.
             if (type.multiState && !CACHED_GETENV("FOREVERVIEWER_NO_PARTICLE_PASS_FILTER") &&
@@ -947,6 +953,7 @@ void Renderer::DrawVehicleParticles(
         const bool beforeReceiver =
                 NativeVehicleParticleBeforeDirectionalReceiver(
                         type.renderKind);
+        if ((renderPass == VehicleParticleRenderPass::VDep) != VDepParticleMaterial(type.materialIndex)) continue;
         if (renderPass == VehicleParticleRenderPass::StandardOnly &&
             type.renderKind != 0u) continue;
         if (renderPass == VehicleParticleRenderPass::
@@ -1331,7 +1338,16 @@ void Renderer::DrawVehicleParticles(
         }
     }
     DrawVehicleParticleBatches(state, viewProjectionData, cameraRightData, cameraUpData, cameraPositionData, fixedFog,
-                               fogColor, batches, textureAddresses);
+                               fogColor, batches, textureAddresses, renderPass == VehicleParticleRenderPass::VDep);
+}
+
+// The VDep target's shader filter selects a particle material by the bits it
+// requires (GrassMarkFenceIntens: 0x809 against 0x800); no main-view particle
+// material carries them.
+bool Renderer::VDepParticleMaterial(std::size_t materialIndex) const {
+    const std::uint32_t selected = vdep_.visibleFilters[3];
+    return selected != 0u && materialIndex < scene_->materials.size() &&
+            (scene_->materials[materialIndex].shaderVisibleId & selected) == selected;
 }
 
 }  // namespace foreverviewer
