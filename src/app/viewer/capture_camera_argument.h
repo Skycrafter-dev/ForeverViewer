@@ -78,11 +78,16 @@ inline std::optional<CaptureCameraHistory> ReadCaptureCameraHistory(std::istream
     return history;
 }
 
+// The latest sample at or before raceTime holds until the next one; with
+// exact, a sample only applies at its own time (other frames keep their own
+// camera, as a capture that switched cameras for those frames only).
 inline void ApplyCaptureCameraHistory(RenderCameraOutput &camera,
-        const CaptureCameraHistory &history, std::int64_t raceTime) {
+        const CaptureCameraHistory &history, std::int64_t raceTime, bool exact = false) {
     const auto sample = std::upper_bound(history.begin(), history.end(), raceTime,
             [](std::int64_t time, const auto &entry) { return time < entry.first; });
-    if (sample != history.begin()) ApplyCaptureCamera(camera, std::prev(sample)->second);
+    if (sample == history.begin()) return;
+    if (exact && std::prev(sample)->first != raceTime) return;
+    ApplyCaptureCamera(camera, std::prev(sample)->second);
 }
 
 } // namespace foreverviewer

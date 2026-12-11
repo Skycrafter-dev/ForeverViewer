@@ -293,7 +293,10 @@ int RunVideoCapture(
             cameraOutput = cameraPresentation.Evaluate(
                     cameraQuery, state.respawnCount);
             if (settings.cameraHistory != nullptr) {
-                ApplyCaptureCameraHistory(cameraOutput, *settings.cameraHistory, timeUs / 1000);
+                // FOREVERVIEWER_CAMERA_HISTORY_EXACT (diagnostic): samples
+                // apply at their own times only.
+                static const bool exactHistory = std::getenv("FOREVERVIEWER_CAMERA_HISTORY_EXACT") != nullptr;
+                ApplyCaptureCameraHistory(cameraOutput, *settings.cameraHistory, timeUs / 1000, exactHistory);
             }
             if (timeUs >= 0 && state.raceCompleted) {
                 finishCamera = cameraOutput;
