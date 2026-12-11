@@ -1043,7 +1043,7 @@ void Renderer::Draw(
     std::vector<std::array<WaterCapture *, 2>> materialWaterCaptures(scene_->materials.size());
     if (!CollectWaterCaptures(frameCamera, waterPlane, waterCaptures, materialWaterCaptures)) return;
 
-    const float vehicleBodyPitch = VehicleTurboBodyPitch(effectsState, vehicle_.vehicleVisualRandomState);
+    const float vehicleBodyPitch = VehicleTurboBodyPitch(effectsState, vehicleParticle_.randomState);
 
     const float cloudTravel = NativeCloudMotion::Travel(frameTimes.cloudMotionTimeMs, mood_.cloudFunction.speed);
     const InstancePoses instancePoses(

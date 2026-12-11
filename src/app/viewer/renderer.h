@@ -2738,7 +2738,6 @@ private:
         std::optional<std::int64_t> prestartFlareFirstInterfaceTimeMs;
         std::optional<std::int64_t> prestartFlareLastInterfaceTimeMs;
         bool prestartFlareHistoryPending = false;
-        std::uint32_t vehicleVisualRandomState = 1u;
         std::vector<forevervalidator::experimental::PhysicsSandboxStateView>
                 deferredVehicleParticlePresentations;
         std::vector<forevervalidator::experimental::PhysicsSandboxStateView>

@@ -1900,7 +1900,8 @@ void Renderer::RenderRace(const RaceFrame &frame, const Target &target) {
     RaceHistory &history = presentation.history;
     const std::uint32_t prestartMs =
             sandbox::PhysicsSandboxOptions{}.prestartDurationMs;
-    const double clockMs = std::max(0.0, frame.clockMs);
+    // The game's clock counts whole milliseconds (NativeRaceClockUs).
+    const double clockMs = std::floor(std::max(0.0, frame.clockMs));
     // Every camera ran all along: switching only changes the one shown.
     presentation.cameraKey = std::clamp(frame.camera, 1, 3);
     RaceCamera &shown = presentation.cameras[presentation.cameraKey - 1];
@@ -1969,7 +1970,7 @@ void Renderer::RenderRace(const RaceFrame &frame, const Target &target) {
                              : std::max(0.0, clockStepMs)) /
             1000.0);
     presentation.previousClockMs = clockMs;
-    const float blend = std::clamp(frame.tickBlend, 0.0f, 1.0f);
+    const float blend = NativeTickBlend(frame.tickBlend);
 
     sandbox::PhysicsSandboxStateView visible;
     sandbox::PhysicsSandboxStateView particleEmitter;

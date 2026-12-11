@@ -183,7 +183,6 @@ bool Renderer::ApplySceneSystemConfig(SceneUpload &upload) {
     vehicle_.prestartFlareFirstInterfaceTimeMs.reset();
     vehicle_.prestartFlareLastInterfaceTimeMs.reset();
     vehicle_.prestartFlareHistoryPending = false;
-    vehicle_.vehicleVisualRandomState = 1u;
     vehicleParticle_.randomState = vehicleParticle_.initialRandomState;
     vehicleParticle_.birthSequence = 0u;
     vehicleParticle_.timeline.Reset();

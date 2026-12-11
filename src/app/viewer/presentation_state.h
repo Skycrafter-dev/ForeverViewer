@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -9,6 +11,17 @@
 #include "app/viewer/render_camera.h"
 
 namespace foreverviewer {
+
+// TmForever's race clock counts whole milliseconds (its MwTime): physics
+// ticks, the car's blend between ticks and the particles' clock all read it,
+// so a frame drawn between two milliseconds shows the earlier one and the
+// blend between two ticks moves in steps of 0.1.
+inline std::int64_t NativeRaceClockUs(std::int64_t us) {
+    return (us >= 0 ? us / 1000 : -((-us + 999) / 1000)) * 1000;
+}
+inline float NativeTickBlend(float blend) {
+    return std::floor(std::clamp(blend, 0.0f, 1.0f) * 10.0f + 1e-4f) / 10.0f;
+}
 
 forevervalidator::camera::RaceCameraVehicleState CameraVehicle(
         const forevervalidator::experimental::PhysicsSandboxStateView &state,

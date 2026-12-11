@@ -13,12 +13,12 @@ namespace foreverviewer {
 namespace sandbox = forevervalidator::experimental;
 
 float VehicleTurboBodyPitch(const sandbox::PhysicsSandboxStateView &effectsState, std::uint32_t &randomState) {
-    // CSceneVehicleCar::VehicleUpdateAsync drives the first configured
-    // visual handler with a small random X rotation while turbo is active.
-    // Keep the exact native envelope and MSVCRT rand() recurrence. The game
-    // seeds this process-wide generator from wall-clock time; a fixed local
-    // seed makes replay presentation deterministic without changing the
-    // authored distribution or per-frame update behavior.
+    // CSceneVehicleCar::VehicleUpdateAsync (0x7c1540) drives the first
+    // configured visual handler with a small random X rotation while turbo is
+    // active, once per drawn frame, before that frame's particles. It draws
+    // from the same CRT rand() stream as the particle births (0x9c1f4d, one
+    // per-thread state), so randomState is the particles' generator. The game
+    // seeds it from the clock; a fixed seed keeps replays deterministic.
     if (!(effectsState.car.turbo > 0.0f)) return 0.0f;
     const float progress = effectsState.car.turboProgressRatio;
     float envelope = 1.0f;

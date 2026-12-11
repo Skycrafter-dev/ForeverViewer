@@ -170,12 +170,34 @@ int RunVideoCapture(
             ? std::optional<std::int64_t>(std::atoll(snapshotText))
             : std::nullopt;
 
+    // Diagnostic: FOREVERVIEWER_VIDEO_TIMES=FILE (lines "TIME_US [DUMP]", race
+    // times in microseconds, ascending) draws exactly these frames instead of
+    // the fps grid and writes those with DUMP 1 to the frames directory as
+    // t_TIME_US.ppm (no video): another program's frame sequence, replayed.
+    std::vector<std::pair<std::int64_t, bool>> frameTimes;
+    const bool explicitTimes = std::getenv("FOREVERVIEWER_VIDEO_TIMES") != nullptr;
+    if (explicitTimes) {
+        std::ifstream timesFile(std::getenv("FOREVERVIEWER_VIDEO_TIMES"));
+        std::string line;
+        while (std::getline(timesFile, line)) {
+            std::istringstream fields(line);
+            long long us = 0; int dumpFrame = 0;
+            if (fields >> us) { fields >> dumpFrame; frameTimes.emplace_back(us, dumpFrame != 0); }
+        }
+        if (frameTimes.empty() || settings.framesDir.empty()) {
+            std::cerr << "video times: no times read or no --video-frames-dir\n";
+            return 12;
+        }
+    }
+
     renderer.ObservePresentationState(state);
     renderer.ObserveState(state);
 
     for (;; ++frameIndex) {
-        const std::int64_t frameUs = VideoFrameTimeUs(frameIndex, settings.fps);
-        const std::int64_t timeUs = frameUs - prestartUs;
+        if (explicitTimes && frameIndex >= frameTimes.size()) return 0;
+        const std::int64_t frameUs = explicitTimes ? frameTimes[frameIndex].first + prestartUs
+                                                   : VideoFrameTimeUs(frameIndex, settings.fps);
+        const std::int64_t timeUs = NativeRaceClockUs(frameUs - prestartUs);
         const auto cameraTimeMs = static_cast<std::uint32_t>(
                 std::min<std::int64_t>(frameUs / 1000,
                                        std::numeric_limits<
@@ -347,6 +369,19 @@ int RunVideoCapture(
         renderer.Draw(cameraOutput, presentation, nullptr,
                       &particleEmitterState, true, true,
                       timeUs < 0 ? nullptr : &vehicleEffectsState);
+        if (explicitTimes) {
+            if (!frameTimes[frameIndex].second) continue;
+            std::string timesError;
+            int timesWidth = 0, timesHeight = 0;
+            if (!renderer.ReadFramePixels(&pixels, &timesWidth, &timesHeight, &timesError) ||
+                !WritePpmFile(settings.framesDir + "/t_" + std::to_string(frameTimes[frameIndex].first) + ".ppm",
+                              pixels, timesWidth,
+                              timesHeight)) {
+                std::cerr << "video times: frame " << timeUs << " failed: " << timesError << '\n';
+                return 12;
+            }
+            continue;
+        }
         std::string rendererError;
         int readWidth = 0;
         int readHeight = 0;

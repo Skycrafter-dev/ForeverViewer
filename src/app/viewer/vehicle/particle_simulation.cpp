@@ -333,6 +333,13 @@ for (std::size_t emitterIndex = 0u;
                 std::find(ids.begin(), ids.end(),
                           wheel->contactMaterialId) != ids.end();
     }
+    if (CACHED_GETENV("FOREVERVIEWER_PARTICLE_SCHEDULE_DIAGNOSTICS")) {
+        std::fprintf(stderr, "particle gate emitter=%zu clock=%llu wheel=%d sliding=%u allSliding=%u material=%u/%u "
+                     "override=%u active=%u\n", emitterIndex, static_cast<unsigned long long>(state.timeMs),
+                     emitter.simulationWheelIndex, gate.wheelSliding ? 1u : 0u, gate.allWheelsSliding ? 1u : 0u,
+                     gate.materialFilterPresent ? 1u : 0u, gate.materialMatches ? 1u : 0u,
+                     gate.wheelSpeedOverrideActive ? 1u : 0u, NativeVehicleParticleEmitterIsActive(gate) ? 1u : 0u);
+    }
     if (!NativeVehicleParticleEmitterIsActive(gate)) {
         std::fill(vehicleParticle_.emissionAccumulators[emitterIndex].begin(),
                   vehicleParticle_.emissionAccumulators[emitterIndex].end(),
@@ -938,13 +945,14 @@ for (std::size_t emitterIndex = 0u;
                 std::fprintf(
                         stderr,
                         "particle birth model=%u type=%u emitter=%u time=%llu "
-                        "rng=%08x->%08x\n",
+                        "rng=%08x->%08x position=%.9g,%.9g,%.9g\n",
                         particle.modelIndex, particle.typeIndex,
                         particle.emitterIndex,
                         static_cast<unsigned long long>(
                                 particle.birthTimeMs),
                         randomStateBeforeBirth,
-                        vehicleParticle_.randomState);
+                        vehicleParticle_.randomState, particle.position.x,
+                        particle.position.y, particle.position.z);
                 std::fprintf(
                         stderr,
                         "particle source transform model=%u type=%u "

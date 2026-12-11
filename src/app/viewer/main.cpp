@@ -2308,9 +2308,9 @@ int Run(int argc, char **argv) {
                         state.racePresentationTimeMs;
             } else {
                 const auto tickStart = nextTick - std::chrono::milliseconds(10);
-                presentationBlend = static_cast<float>(
+                presentationBlend = foreverviewer::NativeTickBlend(static_cast<float>(
                         std::chrono::duration_cast<std::chrono::microseconds>(
-                                now - tickStart).count()) / 10000.0f;
+                                now - tickStart).count()) / 10000.0f);
                 raceElapsedMs = static_cast<std::uint64_t>(
                         std::chrono::duration_cast<std::chrono::milliseconds>(
                                 now - raceStart).count());
