@@ -142,10 +142,11 @@ bool TestPresentedCameraInputs() {
     if (input.timeMs != 3107u || input.transform.position.x != 11.0f ||
         input.transform.position.y != 2.0f || input.transform.position.z != 7.0f ||
         !input.resetTransform || input.resetTransform->position.x != 12.0f ||
-        input.signedSpeed != 140.0f || input.steering != -0.7f ||
+        input.signedSpeed != static_cast<float>(140.0 * 3.5999999046325684) ||
+        input.steering != -0.7f ||
         input.wheelContact != simulation.car.wheelContact ||
         input.wheelHasSurface != simulation.car.wheelHasSurface) {
-        std::cerr << "camera must read the visible pose, simulation reset pose, and current vehicle inputs\n";
+        std::cerr << "camera must read the visible pose, simulation reset pose, current vehicle inputs and km/h speed\n";
         return false;
     }
     return true;

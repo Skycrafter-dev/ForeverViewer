@@ -292,6 +292,10 @@ int RunVideoCapture(
         } else {
             cameraOutput = cameraPresentation.Evaluate(
                     cameraQuery, state.respawnCount);
+            // FOREVERVIEWER_RACE_CAMERA_FOV=DEGREES (diagnostic): every race
+            // camera frame keeps this field of view.
+            static const char *const fixedFov = std::getenv("FOREVERVIEWER_RACE_CAMERA_FOV");
+            if (fixedFov != nullptr) cameraOutput.lens.fieldOfViewDegrees = static_cast<float>(std::atof(fixedFov));
             if (settings.cameraHistory != nullptr) {
                 // FOREVERVIEWER_CAMERA_HISTORY_EXACT (diagnostic): samples
                 // apply at their own times only.
@@ -318,7 +322,23 @@ int RunVideoCapture(
                       << " position=" << p.x << ',' << p.y << ',' << p.z
                       << " rotation=" << q.w << ',' << q.x << ',' << q.y << ',' << q.z
                       << " fov=" << cameraOutput.lens.fieldOfViewDegrees
-                      << " finish=" << finishCamera.has_value() << '\n';
+                      << " finish=" << finishCamera.has_value() << " us=" << timeUs;
+            if (cameraOutput.nativeBasis) {
+                std::cerr << " basis=";
+                for (std::size_t i = 0; i < 9u; ++i) std::cerr << (i ? "," : "") << (*cameraOutput.nativeBasis)[i];
+            }
+            const auto &cv = cameraQuery.vehicle;
+            const auto &vq = cv.transform.rotation;
+            std::cerr << " input t=" << cv.timeMs << " q=" << vq.w << ',' << vq.x << ',' << vq.y << ',' << vq.z
+                      << " p=" << cv.transform.position.x << ',' << cv.transform.position.y << ','
+                      << cv.transform.position.z << " v=" << cv.linearSpeed.x << ',' << cv.linearSpeed.y << ','
+                      << cv.linearSpeed.z << " speed=" << cv.signedSpeed << " ctrl=" << cv.steering << ','
+                      << cv.accelerate << ',' << cv.brake << ',' << cv.turbo << " flight=" << cv.cameraFlightTransition
+                      << " burning=" << cv.burning << " gear=" << cv.gearChanged << " contact=";
+            for (const bool w : cv.wheelContact) std::cerr << w;
+            std::cerr << " surface=";
+            for (const bool w : cv.wheelHasSurface) std::cerr << w;
+            std::cerr << '\n';
         }
         if (snapshotMs && raceMsRounded < *snapshotMs) continue;
         renderer.SetAnimationClock(

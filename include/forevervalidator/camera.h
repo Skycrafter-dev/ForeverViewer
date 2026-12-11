@@ -93,6 +93,8 @@ struct RaceCameraVehicleState {
 
     Transform transform{};
     Vector3 linearSpeed{};
+    // The car's forward speed in km/h, as the vehicle's speed accessor
+    // returns it (the controllers' speed curves and thresholds use km/h).
     float signedSpeed = 0.0f;
 
     float steering = 0.0f;

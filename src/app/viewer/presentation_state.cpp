@@ -71,7 +71,10 @@ camera::RaceCameraVehicleState CameraVehicle(
             state.car.linearSpeed.x,
             state.car.linearSpeed.y,
             state.car.linearSpeed.z};
-    vehicle.signedSpeed = state.car.signedSpeed;
+    // The controllers read the car's speed accessor (007bcd40): the body's
+    // local forward velocity times the double 3.5999999046325684, in km/h.
+    vehicle.signedSpeed = static_cast<float>(
+            static_cast<double>(state.car.signedSpeed) * 3.5999999046325684);
     vehicle.steering = state.steering;
     vehicle.accelerate = state.accelerate;
     vehicle.brake = state.brake;
