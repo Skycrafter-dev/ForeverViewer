@@ -1131,8 +1131,11 @@ void Renderer::DrawVehicleParticles(
             glm::vec3 axisX = particle.surfaceRight;
             glm::vec3 axisY = particle.surfaceUp;
             if (type.renderKind == 7u) {
-                current.points[0] = center + axisX * sizeX;
-                current.points[1] = center - axisX * sizeX;
+                // The flat ribbon (LightTrail-style quads, 2 points) runs from
+                // the emitter's left to its right, so its quads face up under
+                // the material's culling; U still grows from the right edge.
+                current.points[0] = center - axisX * sizeX;
+                current.points[1] = center + axisX * sizeX;
                 current.normals[0] = current.normals[1] = axisY;
             } else {
                 for (std::uint32_t point = 0u;
@@ -1159,9 +1162,10 @@ void Renderer::DrawVehicleParticles(
                     const float uvDivisor = type.renderKind == 7u
                             ? static_cast<float>(current.pointCount - 1u)
                             : static_cast<float>(current.pointCount);
-                    const float u0 = static_cast<float>(face) / uvDivisor;
-                    const float u1 = static_cast<float>(face + 1u) /
+                    float u0 = static_cast<float>(face) / uvDivisor;
+                    float u1 = static_cast<float>(face + 1u) /
                             uvDivisor;
+                    if (type.renderKind == 7u) { u0 = 1.0f - u0; u1 = 1.0f - u1; }
                     const glm::vec2 uvs[4]{
                             {u0, previous->second.textureV},
                             {u1, previous->second.textureV},
