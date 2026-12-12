@@ -301,7 +301,9 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
                          casterCenter.x, casterCenter.y, casterCenter.z);
         }
         if (options_.directionalVehicleShadowProjectorEnabled &&
-            mood_.directionalLightCastsShadows) {
+            mood_.directionalLightCastsShadows &&
+            (!options_.directionalVehicleShadowNeedsShadowRecords ||
+             mood_.ambientSettings.vehicleShadowCount > 1u)) {
             const glm::vec3 direction = glm::normalize(
                     glm::make_vec3(mood_.sunDirection));
             glm::vec3 right = glm::cross(

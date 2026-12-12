@@ -1,5 +1,3 @@
-#include <cstdio>
-#include <cstdlib>
 #include "app/viewer/presentation_state.h"
 
 #include <algorithm>

@@ -129,11 +129,13 @@ int main() {
         !state.renderPreparationActive || !state.hasEmitted ||
         state.ShouldDetachLineHead()) return 13;
     if (NativeVehicleParticleRenderPreparationRandomCallCount(
-                true, 3u) != 10u ||
+                true, 3u, 9u) != 9u ||
         NativeVehicleParticleRenderPreparationRandomCallCount(
-                false, 3u) != 0u ||
+                true, 3u, 11u) != 11u ||
         NativeVehicleParticleRenderPreparationRandomCallCount(
-                true, 0u) != 0u) return 14;
+                false, 3u, 9u) != 0u ||
+        NativeVehicleParticleRenderPreparationRandomCallCount(
+                true, 0u, 9u) != 0u) return 14;
     if (NativeVehicleParticleContinuousSchedule(
                 8240u, NativeVehicleParticleInitialEmissionTime,
                 true, 50u) !=

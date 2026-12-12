@@ -156,7 +156,9 @@ bool TestVehicleProjectorQualityBoundary() {
            !foreverviewer::UsesDirectionalVehicleShadowProjector(1u) &&
            foreverviewer::UsesDirectionalVehicleShadowProjector(2u) &&
            foreverviewer::UsesDirectionalVehicleShadowProjector(4u) &&
-           !foreverviewer::UsesDirectionalVehicleShadowProjector(5u) &&
+           foreverviewer::UsesDirectionalVehicleShadowProjector(5u) &&
+           !foreverviewer::DirectionalVehicleShadowNeedsShadowRecords(4u) &&
+           foreverviewer::DirectionalVehicleShadowNeedsShadowRecords(5u) &&
            !foreverviewer::UsesDirectionalVehicleShadowProjector(6u) &&
            foreverviewer::NativeDirectionalVehicleShadowLayerCount(0u) ==
                    0u &&
@@ -169,7 +171,7 @@ bool TestVehicleProjectorQualityBoundary() {
            foreverviewer::NativeDirectionalVehicleShadowLayerCount(4u) ==
                    2u &&
            foreverviewer::NativeDirectionalVehicleShadowLayerCount(5u) ==
-                   0u &&
+                   1u &&
            foreverviewer::NativeDirectionalVehicleShadowLayerCount(6u) ==
                    0u &&
            !foreverviewer::UsesPositionalVehicleShadowProjectors(0u) &&

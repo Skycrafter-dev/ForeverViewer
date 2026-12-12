@@ -102,9 +102,9 @@ struct RaceCameraVehicleState {
     float brake = 0.0f;
     float turbo = 0.0f;
 
-    // Raw vehicle-camera transition source used by Race3 while airborne.
-    // This maps the original vehicle field at offset 0x4cc; its gameplay
-    // meaning is intentionally not guessed here.
+    // Race3 tests this vehicle field (offset 0x4cc) as a float while
+    // airborne. The game stores an integer there, the car state's air-control
+    // refresh memory (1 or 0), so pass its bits (1 is a denormal float).
     float cameraFlightTransition = 0.0f;
 
     bool burning = false;

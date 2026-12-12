@@ -696,7 +696,10 @@ void Renderer::DrawVehicleParticles(
         bool simulationAlreadyPrepared, bool fixedFog,
         const float *fogColor, bool deferDistanceReactivation,
         std::optional<std::uint64_t> geometryTimeMs) {
-    ResolveLightFromMapColors();
+    // The VDep pass writes alpha only, and records while other slots may be
+    // open: resolving the light-map colours there would wait for the GPU
+    // mid-frame.
+    if (renderPass != VehicleParticleRenderPass::VDep) ResolveLightFromMapColors();
     if (!scene_ || scene_->vehicleParticleEmitters.empty() ||
         scene_->vehicleParticleModels.empty()) {
         return;

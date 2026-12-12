@@ -1101,6 +1101,13 @@ ReplaySimulationRuntime::CurrentRaceCameraState() const {
     result.gearChanged =
             physics.engineControlState ==
             CSceneVehicleCarEngineControlState_GearShift;
+    // The cameras read vehicle +0x4cc as a float: the presented state's
+    // air-control refresh memory word (copied from the current state), so
+    // its integer bits, 1 or 0.
+    {
+        const std::uint32_t word = physics.airControlRefreshMemory ? 1u : 0u;
+        std::memcpy(&result.cameraFlightTransition, &word, sizeof word);
+    }
     result.waterSplashEventCounter = car.VehicleEventValue(
             CSceneVehicle::EVehicleEvent_WaterSplash);
     result.waterSplashLocalSpeed = car.WaterSplashLocalSpeed();

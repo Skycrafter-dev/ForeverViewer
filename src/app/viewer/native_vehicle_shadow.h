@@ -133,22 +133,27 @@ inline constexpr bool UsesVehicleContactShadowProjector(
 inline bool UsesDirectionalVehicleShadowProjector(
         std::uint32_t shadowQuality) {
     // VisibleZonePrepareShadowAndProjectors creates shadow volumes only at
-    // Medium or above. Minimum retains the separate contact projector. At
-    // quality five the car casts the sun's shadow into the world cascades
-    // alone: no 512-square directional volume is drawn (Rally Day and
-    // Stadium race captures), so the car shadow softens and does not darken
-    // ground the cascades already shade.
-    return shadowQuality >= 2u && shadowQuality <= 4u;
+    // Medium or above. Minimum retains the separate contact projector.
+    return shadowQuality >= 2u && shadowQuality <= 5u;
+}
+
+// At quality five a mood with one car shadow (Day) leaves the car's sun
+// shadow to the world cascades: no 512-square directional volume is drawn
+// (Rally Day and Stadium race captures), so it softens and does not darken
+// ground the cascades already shade. With more than one car shadow (Sunset,
+// Night) the sun's is still a 009ad7e0 record volume (Stadium sunset).
+inline constexpr bool DirectionalVehicleShadowNeedsShadowRecords(
+        std::uint32_t shadowQuality) {
+    return shadowQuality == 5u;
 }
 
 // Actual-RACE quality-four captures at 9.710 and 9.910 seconds each render
 // and apply two independent 512-square directional volumes for the live car.
-// Lower qualities retain one slot beside their positional projectors;
-// quality five draws none (see UsesDirectionalVehicleShadowProjector).
+// Lower qualities retain one slot beside their positional projectors.
 inline constexpr std::uint32_t NativeDirectionalVehicleShadowLayerCount(
         std::uint32_t shadowQuality) {
     return shadowQuality == 4u ? 2u
-                              : (shadowQuality >= 2u && shadowQuality <= 3u ? 1u : 0u);
+                              : (shadowQuality >= 2u && shadowQuality <= 5u ? 1u : 0u);
 }
 
 template <typename Box>

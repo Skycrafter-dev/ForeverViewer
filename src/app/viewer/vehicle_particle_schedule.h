@@ -176,9 +176,12 @@ inline std::uint64_t NativeVehicleParticleDistanceEmissionTime(
                     birthCount;
 }
 
+// An active line (render kind 3) emits one more part while its render is
+// prepared (GroupEmitOnePart, from 00563813): as many draws as a birth of
+// its type makes.
 inline std::uint32_t NativeVehicleParticleRenderPreparationRandomCallCount(
-        bool active, std::uint32_t renderKind) {
-    return active && renderKind == 3u ? 10u : 0u;
+        bool active, std::uint32_t renderKind, std::uint32_t birthRandomCalls) {
+    return active && renderKind == 3u ? birthRandomCalls : 0u;
 }
 
 }  // namespace foreverviewer

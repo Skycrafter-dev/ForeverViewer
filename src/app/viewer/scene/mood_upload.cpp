@@ -300,6 +300,9 @@ bool Renderer::ApplySceneSystemConfig(SceneUpload &upload) {
     options_.directionalVehicleShadowProjectorEnabled =
             UsesDirectionalVehicleShadowProjector(
                     upload.systemDisplay.shadowQuality);
+    options_.directionalVehicleShadowNeedsShadowRecords =
+            DirectionalVehicleShadowNeedsShadowRecords(
+                    upload.systemDisplay.shadowQuality);
     options_.vehicleContactShadowProjectorEnabled =
             UsesVehicleContactShadowProjector(upload.systemDisplay.shadowQuality);
     options_.directionalVehicleShadowLayerCount =

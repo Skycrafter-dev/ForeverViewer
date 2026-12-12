@@ -136,6 +136,17 @@ const auto initializeBirth = [&](VehicleParticle &particle, const auto &type,
     particle.surfaceRight = basis[0]; particle.surfaceUp = basis[1]; particle.surfaceForward = basis[2];
     particle.lineEndpointRights = NativeVehicleParticleLineInitialEndpointRights({basis[0].x,basis[0].y,basis[0].z});
 };
+// The draws one birth of this type makes, the stream left as it was.
+const auto birthRandomCalls = [&](const auto &type, const VehicleParticle::Source &source) {
+    const std::uint32_t before = vehicleParticle_.randomState;
+    VehicleParticle scratch;
+    initializeBirth(scratch, type, source, false);
+    std::uint32_t calls = 0u;
+    for (std::uint32_t walk = before; walk != vehicleParticle_.randomState && calls < 256u; ++calls)
+        NativeVehicleParticleRandomAdvance(walk);
+    vehicleParticle_.randomState = before;
+    return calls;
+};
 std::map<std::array<std::uint32_t,3>,VehicleParticle::Source> liveSources;
 for (auto &particle : vehicleParticle_.particles) particle.virtualSection.reset();
 const auto particleCarBasis = [](const auto &car) {
@@ -602,7 +613,8 @@ for (std::size_t emitterIndex = 0u;
                 schedule.renderPreparationActive;
         renderPreparationRandomCalls +=
                 NativeVehicleParticleRenderPreparationRandomCallCount(
-                        renderPreparationWasActive, type.renderKind);
+                        renderPreparationWasActive, type.renderKind,
+                        type.renderKind == 3u ? birthRandomCalls(type, source) : 0u);
         const bool positionWasValid = schedule.positionValid;
         const bool activationWasPending = schedule.activationPending;
         const bool deferDistanceEmission = type.emissionMode == 4u &&
@@ -1082,7 +1094,8 @@ for (std::size_t emitterIndex = 0u;
             renderPreparationRandomCalls +=
                     NativeVehicleParticleRenderPreparationRandomCallCount(
                             schedule.renderPreparationActive,
-                            type.renderKind);
+                            type.renderKind,
+                            type.renderKind == 3u ? birthRandomCalls(type, source) : 0u);
         }
     }
 }

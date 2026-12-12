@@ -1709,6 +1709,8 @@ private:
     // The display settings from the system config (shadows, post effects, texture and geometry detail).
     struct DisplayOptions {
         bool directionalVehicleShadowProjectorEnabled = false;
+        // Quality five: the sun's car volume only beside other car shadows.
+        bool directionalVehicleShadowNeedsShadowRecords = false;
         bool worldShadowMapsEnabled = false;
         // The display's Z-clip mode is on: background items besides the sky
         // dome (the decoration's far-clip ground and sea planes) are drawn.
