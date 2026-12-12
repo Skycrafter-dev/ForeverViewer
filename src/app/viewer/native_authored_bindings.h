@@ -68,6 +68,9 @@ struct NativeAuthoredValueRequest {
     const NativeAuthoredParameter *parameter = nullptr;
     // Registry identity from the GPU load; absent for custom/manual requests.
     std::uint32_t definition = UINT32_MAX;
+    // A custom parameter's default in the program source (its LoadFx
+    // literal), when the destination holds the pass's value.
+    const NativeAuthoredWords *programDefault = nullptr;
 };
 
 // Values are already evaluated native register vectors. The provider does not

@@ -360,6 +360,15 @@ static std::optional<NativeAuthoredRegisters> ResolveRegisters(
             if (pass && !load.builtin) {
                 if (count) std::memcpy(destination, pass->values.data() + request.parameter->valueStart,
                                        count * sizeof(*destination));
+                // A draw may change a material parameter the game sets at
+                // run time; it reads the pass's value in place (by name: no
+                // registry definition).
+                if (provider && count) {
+                    NativeAuthoredValueRequest parameterRequest = request;
+                    parameterRequest.definition = UINT32_MAX;
+                    parameterRequest.programDefault = bindings.defaults.data() + request.parameter->valueStart;
+                    provider(parameterRequest, destination, count);
+                }
                 if (count && traceFixed) {
                     float value[4];
                     std::memcpy(value, destination, sizeof value);

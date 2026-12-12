@@ -4288,6 +4288,28 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
         }
         draw.alphaTest.clipPlane = authoredClipPlane();
         const auto gameValue = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
+            // A vehicle's underground materials' parameters as the vehicle's
+            // underground update sets them (CSceneVehicle 0x7caa22): the
+            // projector's add 1 - blend, the ambient from the scene's ambient
+            // light toward the program's own default over the blend.
+            if (request.parameter && instance.dynamicVehicle && instance.vehicleEnvironment == 2u && count != 0u) {
+                const float blend = vehicle_.underground[std::min<std::size_t>(instance.dynamicVehicleIndex, 1u)].blend;
+                const auto word = [](float value) { std::uint32_t bits; std::memcpy(&bits, &value, 4); return bits; };
+                const auto value = [&](std::size_t component) {
+                    const NativeAuthoredWords &source = request.programDefault ? *request.programDefault : words[0];
+                    float result; std::memcpy(&result, &source[component], 4); return result;
+                };
+                if (request.name == "ProjectorAdd") {
+                    words[0] = {0u, 0u, 0u, word(1.0f - blend)};
+                    return true;
+                }
+                if (request.name == "Ambient") {
+                    const float open = mood_.ambientColor[0];
+                    const float ambient = open + (value(0) - open) * blend;
+                    words[0] = {word(ambient), word(ambient), word(ambient), word(1.0f)};
+                    return true;
+                }
+            }
             // FOREVERVIEWER_TRACE_GAME_LOADS (diagnostic): the built-ins the
             // game's world draws load, by definition, per 200000 loads.
             static const bool traceLoads = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_LOADS") != nullptr;
