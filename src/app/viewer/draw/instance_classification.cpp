@@ -345,6 +345,23 @@ std::vector<std::array<std::int64_t, 4>> Renderer::KeeperOrderKeys() const {
 }
 #endif
 
+// Whether the game draws a material's opaque visuals with the
+// alpha-tested ones, after the vehicle marks and the sky: its shader's
+// first render state word, bit 7 (set on the alpha-tested grids, fences
+// and awnings, clear on the road beside them). Without the game's shader:
+// the material's own alpha test.
+bool Renderer::MaterialDrawsAlphaTested(std::uint32_t material) const {
+#ifdef FOREVERVIEWER_AUTHORED_SHADERS
+    const CPlugShader *shader = nullptr;
+    if (material < materials_.authoredWorld.size() && materials_.authoredWorld[material])
+        shader = &materials_.authoredWorld[material]->Shader();
+    else if (material < materials_.authoredFixed.size() && materials_.authoredFixed[material])
+        shader = materials_.authoredFixed[material]->Shader();
+    if (shader != nullptr) return (shader->Requirement().RenderStateWord(0u) & 0x80u) != 0u;
+#endif
+    return NativeAlphaTest(scene_->materials[material], true, EffectiveShaderApplyFor(material)).compare != 6;
+}
+
 // A material's shader apply fields as its draws take them.
 std::uint32_t Renderer::EffectiveShaderApplyFor(std::uint32_t materialIndex) const {
     return materials_.effectiveShaderApplyFields[materialIndex].value_or(scene_->materials[materialIndex].shaderApplyField);

@@ -185,8 +185,7 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
         for (const sandbox::PhysicsSandboxRenderInstance *instance : lists_.classifiedLists.worldOpaque) {
             if (NativeWorldBinding(*instance) != nullptr) continue;
             resident_.mainOpaqueMaster.push_back(instance);
-            const auto &material = scene_->materials[instance->materialIndex];
-            const bool alphaTested = NativeAlphaTest(material, true, EffectiveShaderApplyFor(instance->materialIndex)).compare != 6;
+            const bool alphaTested = MaterialDrawsAlphaTested(instance->materialIndex);
             (alphaTested ? resident_.mainAlphaTestMaster : resident_.mainSolidMaster).push_back(instance);
         }
     }

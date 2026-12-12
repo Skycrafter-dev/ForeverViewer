@@ -2660,8 +2660,10 @@ private:
     // deferred pre-pass's), with their memo in MainViewCulling.
     struct MainOpaqueTests;
     // The alpha-tested part of the main opaque window, drawn after the
-    // vehicle marks; its pixels set this stencil bit.
+    // vehicle marks; its pixels set this stencil bit (for marks drawn
+    // after it, which avoid them).
     static constexpr std::uint32_t AlphaTestedOpaqueStencilBit = 2u;
+    bool MaterialDrawsAlphaTested(std::uint32_t material) const;
     void DrawAlphaTestedOpaque(vk::DrawState &ds, const FrameContext &frame, ResidentWindowFrame &residentFrame,
                                MainViewCulling &mainCulling);
     ParticleDeferral DrawQueuesAndTranslucents(vk::DrawState &ds, const FrameContext &frame,
