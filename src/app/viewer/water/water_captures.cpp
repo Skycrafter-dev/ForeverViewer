@@ -142,6 +142,7 @@ void Renderer::DrawWaterCaptures(vk::DrawState &ds, const FrameContext &frame, s
             if (instance.visible && instance.meshIndex < geometry_.meshes.size() && materialValid &&
                 materials_.drawFacts[instance.materialIndex].raceColorDrawable) entry.flags |= Entry::Eligible;
             if (instance.dynamicVehicle) entry.flags |= Entry::Vehicle;
+            if (instance.dynamicVehicle && instance.dynamicVehicleIndex == 1u) entry.flags |= Entry::GhostVehicle;
             entry.mipFirst = static_cast<std::uint32_t>(capture_.cullMips.size());
             for (const auto &binding : instance.mipBindings)
                 capture_.cullMips.push_back({binding.selectorIndex, binding.level});

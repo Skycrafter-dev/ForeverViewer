@@ -63,11 +63,10 @@ void Renderer::ClassifyFrameInstances(const FrameContext &frame) {
                 lists_.frameClassifiedInstances.push_back(static_cast<std::uint32_t>(position));
             }
         }
-        // A hidden car takes the ghost visual with it unless a ghost is
-        // shown: without a pose of its own the ghost stands where the car
-        // does.
-        if (!vehicle_.localVehicleVisible && instance.dynamicVehicle &&
-            (instance.dynamicVehicleIndex == 0u ||
+        // The car only while it is shown; the ghost visual only with a
+        // ghost pose (without one it would stand on the car).
+        if (instance.dynamicVehicle &&
+            ((instance.dynamicVehicleIndex == 0u && !vehicle_.localVehicleVisible) ||
              (instance.dynamicVehicleIndex == 1u && !frame.poses.Ghost().present))) {
             continue;
         }

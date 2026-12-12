@@ -26,6 +26,8 @@ struct NativeWaterCaptureCullEntry {
         IgnoresClip = 8u,
         // The water fog pass leaves it out.
         FogSkips = 16u,
+        // A part of the ghost vehicle (dynamicVehicleIndex 1).
+        GhostVehicle = 32u,
     };
     std::array<float, 3> center{};
     std::array<float, 3> half{};

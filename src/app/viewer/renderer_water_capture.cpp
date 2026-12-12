@@ -550,6 +550,9 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
             using Entry = NativeWaterCaptureCullEntry;
             if ((entry.flags & Entry::Vehicle) != 0u) {
                 if (entry.lod != context.activeVehicleLod) return false;
+                // As the main view: the car while shown, the ghost with a pose.
+                if ((entry.flags & Entry::GhostVehicle) != 0u ? !context.poses.Ghost().present
+                                                               : !vehicle_.localVehicleVisible) return false;
             } else {
                 const auto &levels = context.pass.useMainMipLevels ? context.mips.main
                         : context.mips.waterCapture ? *context.mips.waterCapture : context.mips.active;
