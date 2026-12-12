@@ -368,7 +368,7 @@
  static enum vkd3d_result vsir_program_lower_dcl_input(struct vsir_program *program,
          struct vkd3d_shader_instruction *ins, struct vsir_transformation_context *ctx)
  {
-@@ -3131,10 +3236,29 @@
+@@ -3131,11 +3236,30 @@
      struct vkd3d_shader_message_context *message_context = ctx->message_context;
      struct vkd3d_shader_instruction *ins;
      unsigned int tmp_idx = ~0u;
@@ -377,7 +377,7 @@
      for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
      {
          enum vkd3d_result ret;
-+
+
 +        for (unsigned int i = 0; i < ins->src_count; ++i)
 +        {
 +            const struct vsir_operand *reg = &ins->src[i].reg;
@@ -395,9 +395,10 @@
 +            if (reg->type == VKD3DSPR_TEXTURE && reg->idx[0].offset < 4 && ins->opcode != VSIR_OP_TEXM3x2PAD)
 +                texture_written_mask |= 1u << reg->idx[0].offset;
 +        }
-
++
          switch (ins->opcode)
          {
+             case VSIR_OP_BEM:
 @@ -3155,8 +3279,9 @@
                  ret = vsir_program_lower_rep(program, &it);
                  break;
@@ -431,7 +432,47 @@
              case VSIR_OP_TEXM3x2TEX:
              case VSIR_OP_TEXM3x3DIFF:
              case VSIR_OP_TEXM3x3PAD:
-@@ -5324,6 +5460,7 @@
+@@ -3529,6 +3665,39 @@
+             /* It is always legitimate to ignore _pp. */
+             dst->modifiers &= ~VKD3DSPDM_PARTIALPRECISION;
+
++            /* A legacy result shift scales the value before saturation: the
++             * instruction writes a temporary, then a MUL by the shift's power
++             * of two writes the destination with its remaining modifiers. */
++            if (dst->shift)
++            {
++                static const float scales[16] = {1.0f, 2.0f, 4.0f, 8.0f, 16.0f, 32.0f, 64.0f, 128.0f,
++                        1.0f / 256.0f, 1.0f / 128.0f, 1.0f / 64.0f, 1.0f / 32.0f,
++                        1.0f / 16.0f, 1.0f / 8.0f, 1.0f / 4.0f, 1.0f / 2.0f};
++                const unsigned int shift = dst->shift & 0xfu;
++
++                if (!vsir_program_iterator_insert_after(&it, 1))
++                    return VKD3D_ERROR_OUT_OF_MEMORY;
++                new_ins = vsir_program_iterator_next(&it);
++                ins = vsir_program_iterator_prev(&it);
++                dst = &ins->dst[i];
++
++                if (!vsir_instruction_init_with_params(program, new_ins, &ins->location, VSIR_OP_MUL, 1, 2))
++                {
++                    vkd3d_shader_instruction_make_nop(new_ins);
++                    return VKD3D_ERROR_OUT_OF_MEMORY;
++                }
++
++                new_ins->dst[0] = *dst;
++                new_ins->dst[0].shift = 0;
++
++                vsir_dst_operand_init_ssa(dst, program->ssa_count, dst->reg.data_type, dst->reg.dimension);
++                vsir_src_operand_init_ssa(&new_ins->src[0], program->ssa_count,
++                        dst->reg.data_type, dst->reg.dimension);
++                vsir_src_operand_init_const_f32(&new_ins->src[1], scales[shift]);
++                ++program->ssa_count;
++                continue;
++            }
++
+             if (dst->modifiers & ~VKD3DSPDM_SATURATE)
+             {
+                 vkd3d_shader_error(ctx->message_context, &ins->location, VKD3D_SHADER_ERROR_VSIR_NOT_IMPLEMENTED,
+@@ -5324,6 +5493,7 @@
  {
      struct flat_constant_def *defs;
      size_t def_count, defs_capacity;
@@ -439,11 +480,10 @@
  };
 
  static bool get_flat_constant_register_type(const struct vsir_operand *reg,
-@@ -5369,6 +5506,18 @@
-
+@@ -5370,6 +5540,18 @@
      if (!get_flat_constant_register_type(&src->reg, &set, &index, &rel_addr))
          return;
-+
+
 +    if (set == VKD3D_SHADER_D3DBC_FLOAT_CONSTANT_REGISTER && rel_addr
 +            && normaliser->indexed_float_bank != ~0u)
 +    {
@@ -455,10 +495,11 @@
 +        src->reg.idx_count = 2;
 +        return;
 +    }
-
++
      for (i = 0; i < normaliser->def_count; ++i)
      {
-@@ -5397,13 +5546,73 @@
+         if (normaliser->defs[i].set == set && normaliser->defs[i].index == index)
+@@ -5397,13 +5579,73 @@
      src->reg.idx_count = 3;
  }
 
@@ -533,7 +574,7 @@
 
      for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
      {
-@@ -5432,9 +5641,23 @@
+@@ -5432,11 +5674,25 @@
          {
              for (i = 0; i < ins->src_count; ++i)
              {
@@ -542,8 +583,8 @@
 +                    relative_float_constants = true;
              }
          }
-+    }
-+
+     }
+
 +    if (relative_float_constants
 +            && (ret = vsir_program_materialise_flat_float_constants(program, ctx, &normaliser)) < 0)
 +    {
@@ -555,9 +596,11 @@
 +    {
 +        for (i = 0; i < ins->src_count; ++i)
 +            shader_register_normalise_flat_constants(&ins->src[i], &normaliser);
-     }
-
++    }
++
      vkd3d_free(normaliser.defs);
+     return VKD3D_OK;
+ }
 --- a/libs/vkd3d-shader/hlsl_codegen.c
 +++ b/libs/vkd3d-shader/hlsl_codegen.c
 @@ -2490,6 +2490,9 @@

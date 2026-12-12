@@ -297,8 +297,9 @@ bool UploadSpecularCube(vk::Gpu &gpu, std::uint32_t size, float exponent,
     }
     std::vector<std::uint8_t> pixels(
             static_cast<std::size_t>(size) * size);
-    std::uint32_t levels = 1u;
-    for (std::uint32_t axis = size; axis > 1u; axis /= 2u) ++levels;
+    // The generated cube is one level (the game's FileGen texture has no
+    // mips, and its sampler none to filter).
+    const std::uint32_t levels = 1u;
     vk::ImageDesc desc;
     desc.kind = vk::ImageKind::Cube;
     desc.format = VK_FORMAT_R8_UNORM;
@@ -324,9 +325,7 @@ bool UploadSpecularCube(vk::Gpu &gpu, std::uint32_t size, float exponent,
     vk::SamplerDesc &sampling = gpu.Sampling(name);
     sampling.addressU = sampling.addressV = sampling.addressW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sampling.minFilter = sampling.magFilter = VK_FILTER_LINEAR;
-    sampling.mipmaps = true;
-    sampling.mipmap = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-    gpu.GenerateMipmaps(name);
+    sampling.mipmaps = false;
     *nameOut = name;
     return true;
 }

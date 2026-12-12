@@ -74,6 +74,9 @@ qualified operation graphs after source compilation.
   products and a dependent 2D sample. PAD binds no texture and produces no
   texture-register value; the final stage retains its physical sampler slot.
   Bias and signed-remap modifiers retain SUB and FMA semantics respectively.
+- Apply legacy result shifts (`_x2`, `_x4`, `_x8`, `_d2`, `_d4`, `_d8`): the
+  instruction writes a temporary and a multiply by the shift's power of two
+  writes the destination, before any saturation.
 
 Assembly stages have their own source version and no HLSL entry point or CTAB.
 The native Psh resource uses its reversed declaration parser, compact sampler
