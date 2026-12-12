@@ -504,6 +504,9 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
                         material.sourcePath.c_str(), shader.fid != nullptr, shader.ParamId_CanShadow() ? 1 : 0, sharedShadow);
             }
             if (auto *variant = nativeWorldResources_->CreateShadowShader(shader, 3u, shader, volume, viewport)) {
+                if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+                    std::fprintf(stderr, "world-shadow material=%s passes=%u (shader %u)\n", material.sourcePath.c_str(),
+                                 variant->GetPassToRenderCount(), shader.GetPassToRenderCount());
                 std::string shadowDiagnostic;
                 shared = AuthoredWorldPass::Create(*gpu_, nativeWorldResources_->WrapShader(*variant), 0u,
                                                    &shadowDiagnostic);
@@ -511,8 +514,9 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
                     std::fprintf(stderr, "world-shadow material=%s unavailable: %s\n", material.sourcePath.c_str(),
                             shadowDiagnostic.c_str());
             } else if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr) {
-                std::fprintf(stderr, "world-shadow material=%s none: fid=%d canShadow=%d\n", material.sourcePath.c_str(),
-                        shader.fid != nullptr, shader.ParamId_CanShadow() ? 1 : 0);
+                std::fprintf(stderr, "world-shadow material=%s none: fid=%d canShadow=%d canShadowMask=%d\n",
+                        material.sourcePath.c_str(), shader.fid != nullptr, shader.ParamId_CanShadow() ? 1 : 0,
+                        shader.ParamId_CanShadowMask() ? 1 : 0);
             }
         } catch (const std::exception &failure) {
             if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)

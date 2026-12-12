@@ -1048,6 +1048,9 @@ private:
     void DrawMeshElements(const Mesh &mesh, std::uint32_t materialIndex, const vk::Constant &weightLocation,
                           float subVisualTimeSeconds, bool allowAnimation = true,
                           std::optional<float> *knownWeight = nullptr);
+    void DrawShadowlessReceiverPass(vk::DrawState &ds,
+                                    const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
+                                    const FrameContext &frame, const std::array<float, 12> &visualWorld);
     void DrawWithModel(ModelDraws &queue, const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
                        const glm::mat4 &model, std::uint64_t spriteFrame, float subVisualTimeSeconds);
     // The frame's shadow cascades (shadows/shadow_cascades.cpp).

@@ -317,6 +317,11 @@ struct VehicleShadowPrograms {
     vk::Constant receiverBoundsMinimumSlot;
     vk::Constant receiverBoundsMaximumSlot;
     vk::Constant receiverClipVolumeSlot;
+    // The pass of a sun shadow receiver whose shader takes no shadow.
+    std::unique_ptr<vk::Program> shadowlessProgram;
+    vk::Constant shadowlessModelSlot, shadowlessViewProjectionSlot, shadowlessInverseViewportSlot,
+            shadowlessShadowProjectionSlot, shadowlessSunDirectionSlot, shadowlessSubVisualWeightSlot,
+            shadowlessShadowTextureSlot, shadowlessVolumeColorSlot;
 };
 
 // The vehicle projector program and slots.

@@ -1,4 +1,5 @@
 #include "app/viewer/lighting/headlights.h"
+#include "engine/rendering/native_shadow_factor.h"
 #include "app/viewer/game_batch.h"
 #ifdef FOREVERVIEWER_AUTHORED_SHADERS
 #include "app/viewer/authored_shader_pipeline.h"
@@ -2891,6 +2892,53 @@ bool Renderer::GameKeptPass(const FrameContext &frame, const sandbox::PhysicsSan
             instance.funcTreeAnimation.has_value());
 }
 
+// The receiver pass of 0x009b6890 for the sun's volume: the base map
+// compared at the visual, the light's incidence and the volume's colour (the
+// sun's shadow factor), multiplied into the scene (DESTCOLOR, ZERO).
+void Renderer::DrawShadowlessReceiverPass(vk::DrawState &ds, const sandbox::PhysicsSandboxRenderInstance &instance,
+                                          const FrameContext &frame, const std::array<float, 12> &visualWorld) {
+    if (instance.meshIndex >= geometry_.meshes.size() || !scene_->directionalLight) return;
+    auto &programs = vehicleShadowPrograms_;
+    const auto saved = ds.Save();
+    glm::mat4 model(1.0f);
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) model[column][row] = visualWorld[row * 3 + column];
+        model[3][row] = visualWorld[9 + row];
+    }
+    const auto &sun = *scene_->directionalLight;
+    const GmVec3 factor = ComputeNativeDirectionalShadowFactor(
+            {mood_.sunColor[0] * sun.intensity, mood_.sunColor[1] * sun.intensity, mood_.sunColor[2] * sun.intensity},
+            sun.shadowIntensity, {sun.shadowColor[0], sun.shadowColor[1], sun.shadowColor[2]}, 1.0f);
+    const std::array<float, 4> volumeColor{factor.x, factor.y, factor.z, -0.1f};
+    static bool reported = false;
+    if (!reported && CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr) {
+        reported = true;
+        std::fprintf(stderr, "shadowless-receiver volume colour %g,%g,%g\n", factor.x, factor.y, factor.z);
+    }
+    ds.UseProgram(programs.shadowlessProgram.get());
+    ds.SetMatrix4(programs.shadowlessViewProjectionSlot, glm::value_ptr(frame.camera.viewProjection), 1, false);
+    ds.Set(programs.shadowlessInverseViewportSlot, 1.0f / static_cast<float>(frame.width), 1.0f / static_cast<float>(frame.height));
+    ds.SetMatrix4(programs.shadowlessShadowProjectionSlot, glm::value_ptr(shadow_.baseTextureProjection), 1, false);
+    const glm::vec3 sunDirection = glm::normalize(glm::vec3(mood_.sunDirection[0], mood_.sunDirection[1], mood_.sunDirection[2]));
+    ds.SetFloats(programs.shadowlessSunDirectionSlot, glm::value_ptr(sunDirection), 3u, 1);
+    ds.SetFloats(programs.shadowlessVolumeColorSlot, volumeColor.data(), 4u, 1);
+    ds.SetTexture(programs.shadowlessShadowTextureSlot, shadow_.depthTextures[0]);
+    ds.BlendEnable(true);
+    ds.BlendEquation(VK_BLEND_OP_ADD);
+    ds.BlendFunc(VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO);
+    ds.DepthTest(true);
+    ds.DepthWrite(false);
+    ds.DepthCompare(VK_COMPARE_OP_LESS_OR_EQUAL);
+    ds.CullEnable(true);
+    ds.CullFace(VK_CULL_MODE_BACK_BIT);
+    ds.PolygonOffsetEnable(false);
+    ModelDraws draws;
+    draws.modelLocation = programs.shadowlessModelSlot;
+    draws.weightLocation = programs.shadowlessSubVisualWeightSlot;
+    DrawWithModel(draws, instance, model, frame.spriteFrame, frame.times.subVisualTimeSeconds);
+    ds.Restore(saved);
+}
+
 bool Renderer::DrawKeptGameInstance(const sandbox::PhysicsSandboxRenderInstance &instance, vk::DrawState &ds,
                                     const FrameContext &frame, std::size_t instanceIndex) {
     if (dynamicsCapture != nullptr || !GameBatchScope::Active(ds) ||
@@ -4575,6 +4623,26 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
             }
             draw.alphaTest.compare = state.alphaTestEnabled ? static_cast<std::uint32_t>(state.alpha.compare + 2) : 8u;
             draw.alphaTest.reference = static_cast<std::uint32_t>(std::lround(state.alpha.reference * 255.0f));
+            // (FOREVERVIEWER_TRACE_GAME_VALUES: each pass's state too.)
+            static const char *tracePasses = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_VALUES");
+            if (tracePasses != nullptr && std::strtoull(tracePasses, nullptr, 10) == instanceIndex)
+                std::fprintf(stderr, "game-pass %zu pass=%zu renderState=%08x blend=%d src=%u dst=%u op=%u zwrite=%d zcmp=%u "
+                             "cull=%d face=%u apply=%08x receives=%d groups=%x/%x\n", instanceIndex, passIndex,
+                             stateInput.passRenderState,
+                             state.blendingEnabled ? 1 : 0, static_cast<unsigned>(state.sourceFactor),
+                             static_cast<unsigned>(state.destinationFactor), static_cast<unsigned>(state.blendOperation),
+                             state.depthWrite == NativeWorldDepthWritePolicy::Enabled ? 1 : 0,
+                             static_cast<unsigned>(state.depthCompare), ds.CullEnabled() ? 1 : 0,
+                             static_cast<unsigned>(ds.CullFaceMode()), stateInput.shaderApplyField,
+                             setup.instanceReceivesShadows ? 1 : 0, instance.shadowReceiverGroupMask,
+                             instanceMaterial.shaderShadowReceiverGroupMask);
+            if (tracePasses != nullptr && std::strtoull(tracePasses, nullptr, 10) == instanceIndex && passIndex == 0u) {
+                const auto rows = OwnShadowRows(setup.cloudWorld);
+                std::fprintf(stderr, "game-pass %zu base-map rows %g,%g,%g,%g %g,%g,%g,%g %g,%g,%g,%g %g,%g,%g,%g\n",
+                             instanceIndex, rows[0][0], rows[0][1], rows[0][2], rows[0][3], rows[1][0], rows[1][1],
+                             rows[1][2], rows[1][3], rows[2][0], rows[2][1], rows[2][2], rows[2][3], rows[3][0],
+                             rows[3][1], rows[3][2], rows[3][3]);
+            }
             return true;
         };
         if (GameSlotRecorder *recorder = GameSlotRecording()) {
@@ -4610,6 +4678,14 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
             ds.CullEnable(keptCull);
             ds.PolygonOffsetValues(keptDepthBias[2], keptDepthBias[0], keptDepthBias[1]);
         }
+        // A sun shadow receiver whose shader takes no shadow (no receiver
+        // variant: CWorldShaderShadowCache could not specialize it) draws one
+        // more pass after its own, for the sun's volume (0x00972304 ->
+        // 0x009b6890): the car's glass.
+        if (authoredDrawn && genericBindings && instance.dynamicVehicle && frame.pass.mainSceneColor &&
+                instanceReceivesShadows && !rgbLightMapContext && !shadowVariant && !ownShadowVariant &&
+                !ownShadowMaterial && shadow_.depthTextures[0] != 0u)
+            DrawShadowlessReceiverPass(ds, instance, frame, cloudWorld);
 
         if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
             std::fprintf(stderr, "authored-world-draw instance=%zu material=%u drawn=%d receiver=%d own=%d mask=%d diagnostic=%s\n",

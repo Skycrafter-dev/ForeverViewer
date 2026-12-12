@@ -44,6 +44,8 @@
 #include "vehicle_shadow_blur_vert.h"
 #include "vehicle_shadow_caster_frag.h"
 #include "vehicle_shadow_caster_vert.h"
+#include "shadow_receiver_pass_frag.h"
+#include "shadow_receiver_pass_vert.h"
 #include "vehicle_shadow_receiver_frag.h"
 #include "vehicle_shadow_receiver_vert.h"
 #include "world_frag.h"
@@ -986,6 +988,18 @@ bool Renderer::BuildVehicleShadowProgram(std::string *error) {
     vehicleShadowPrograms_.receiverBoundsMinimumSlot = vehicleShadowPrograms_.receiverProgram->Uniform("uBoundsMinimum");
     vehicleShadowPrograms_.receiverBoundsMaximumSlot = vehicleShadowPrograms_.receiverProgram->Uniform("uBoundsMaximum");
     vehicleShadowPrograms_.receiverClipVolumeSlot = vehicleShadowPrograms_.receiverProgram->Uniform("uClipVolume");
+    auto &shadowless = vehicleShadowPrograms_;
+    shadowless.shadowlessProgram = BuildGlslProgram(*gpu_, ShadowReceiverPassVertexShader,
+                                                    ShadowReceiverPassFragmentShader, "shadow receiver pass", error);
+    if (!shadowless.shadowlessProgram) return false;
+    shadowless.shadowlessModelSlot = shadowless.shadowlessProgram->Uniform("uModel");
+    shadowless.shadowlessViewProjectionSlot = shadowless.shadowlessProgram->Uniform("uViewProjection");
+    shadowless.shadowlessInverseViewportSlot = shadowless.shadowlessProgram->Uniform("uInverseViewport");
+    shadowless.shadowlessShadowProjectionSlot = shadowless.shadowlessProgram->Uniform("uShadowProjection");
+    shadowless.shadowlessSunDirectionSlot = shadowless.shadowlessProgram->Uniform("uSunDirection");
+    shadowless.shadowlessSubVisualWeightSlot = shadowless.shadowlessProgram->Uniform("uSubVisualWeight");
+    shadowless.shadowlessShadowTextureSlot = shadowless.shadowlessProgram->Uniform("uShadowTexture");
+    shadowless.shadowlessVolumeColorSlot = shadowless.shadowlessProgram->Uniform("uVolumeColor");
 
     constexpr std::uint32_t Size = NativeDirectionalVehicleShadowTextureSize;
     vehicleShadow_.vertexInput.Clear();

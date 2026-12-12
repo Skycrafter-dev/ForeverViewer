@@ -1540,9 +1540,10 @@ private:
                 return result;
             };
             output.shaderPasses.reserve(definition.ShaderPasses().size());
-            if (std::getenv("FOREVERVIEWER_SHADER_PIPELINES") != nullptr &&
-                output.sourcePath.find("StadiumRoadRace") !=
-                        std::string::npos) {
+            // FOREVERVIEWER_SHADER_PIPELINES=TEXT (diagnostic): the passes of
+            // the materials whose source path contains TEXT.
+            if (const char *pipelines = std::getenv("FOREVERVIEWER_SHADER_PIPELINES");
+                pipelines != nullptr && output.sourcePath.find(pipelines) != std::string::npos) {
                 std::fprintf(stderr,
                              "scene material pipeline source=%s definition_passes=%zu shader=%s\n",
                              output.sourcePath.c_str(),

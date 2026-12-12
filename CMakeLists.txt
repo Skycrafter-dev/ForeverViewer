@@ -540,6 +540,8 @@ if(FOREVERVIEWER_BUILD_RENDERER)
         vehicle_shadow_blur.frag VehicleShadowBlurFragmentShader
         vehicle_shadow_receiver.vert VehicleShadowReceiverVertexShader
         vehicle_shadow_receiver.frag VehicleShadowReceiverFragmentShader
+        shadow_receiver_pass.vert ShadowReceiverPassVertexShader
+        shadow_receiver_pass.frag ShadowReceiverPassFragmentShader
         cloud_light_occ.vert CloudLightOccVertexShader
         cloud_light_occ.frag CloudLightOccFragmentShader
         cloud_light_occ_copy.frag CloudLightOccCopyFragmentShader
