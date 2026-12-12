@@ -3,6 +3,7 @@
 
 #include <utility>
 
+#include "format/pack/block_info_catalog/blockinfo_descriptor_external_refs.h"
 #include "format/pack/block_info_catalog/blockinfo_descriptor_mobil_parser.h"
 #include "format/pack/installed/byte_buffer.h"
 #include "engine/game/game_ctn_block_info.h"
@@ -432,6 +433,32 @@ BlockInfoAssetHandle BlockInfoAssetStore::Register(
     }
 }
 
+namespace {
+
+// The skin of the first other skinned collector this descriptor references
+// (an inflatable advert's pillar: the inflatable fabric). A block skin's
+// parent pack (CGameCtnBlockSkin ParentPackDesc) applies with it
+// (CGameSkin::StartLoading's parent skin).
+std::vector<GameSkinImageRemap> ReferencedSkinImageRemaps(
+        const unsigned char *bytes, u32 byteCount, const CPlugFilePack &pack,
+        const std::string &ownPath) {
+    BlockInfoDescriptorExternalRefs refs;
+    if (!refs.ParseGbx(bytes, byteCount)) return {};
+    refs.AttachInstalledPack(&pack);
+    for (const BlockInfoDescriptorExternalRef &ref : refs.References()) {
+        char path[512]{};
+        if (!refs.OptionalPlainPathForReference(&ref, path, sizeof path) || ownPath == path) continue;
+        ByteBuffer referenced;
+        if (!pack.ExtractPath(path, &referenced) || referenced.Empty()) continue;
+        std::vector<GameSkinImageRemap> remaps;
+        if (DecodeCollectorSkinImageRemaps(referenced.Data(), referenced.Size(), &remaps) && !remaps.empty())
+            return remaps;
+    }
+    return {};
+}
+
+}  // namespace
+
 CGameCtnBlockInfo *BlockInfoAssetStore::Load(
         BlockInfoAssetHandle asset,
         bool includeArchiveModels) {
@@ -507,6 +534,8 @@ CGameCtnBlockInfo *BlockInfoAssetStore::Load(
         return nullptr;
     }
     blockInfo->SetSkinImageRemaps(std::move(skinImageRemaps));
+    blockInfo->SetParentSkinImageRemaps(ReferencedSkinImageRemaps(
+            bytes.Data(), static_cast<u32>(bytes.Size()), pack, archivePath));
     loaded = std::move(blockInfo);
     return loaded.Get();
 }

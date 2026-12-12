@@ -290,6 +290,16 @@ CGameCtnBlockInfo::SkinImageRemaps(void) const {
     return skinImageRemaps_;
 }
 
+void CGameCtnBlockInfo::SetParentSkinImageRemaps(
+        std::vector<GameSkinImageRemap> remaps) {
+    parentSkinImageRemaps_ = std::move(remaps);
+}
+
+const std::vector<GameSkinImageRemap> &
+CGameCtnBlockInfo::ParentSkinImageRemaps(void) const {
+    return parentSkinImageRemaps_;
+}
+
 const GmNat3 &CGameCtnBlockInfo::SizeForMobilFamily(bool ground) const {
     return ground ? groundSize_ : airSize_;
 }

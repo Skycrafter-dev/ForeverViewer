@@ -309,6 +309,9 @@ struct PhysicsSandboxRenderProvenance {
     std::string sceneObjectId;
     std::string blockSkinPath;
     std::vector<SkinImageRemap> blockSkinImageRemaps;
+    // The parent skin's remaps, applied from the parent pack
+    // (blockSkinPackDescriptors[1]).
+    std::vector<SkinImageRemap> blockSkinParentImageRemaps;
     std::optional<std::uint64_t> placementIdentity;
     std::optional<std::uint32_t> blockInstanceId;
     std::optional<std::uint32_t> variant;

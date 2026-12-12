@@ -40,6 +40,8 @@ struct StaticSceneProvenance {
     std::string sceneObjectId;
     std::string blockSkinPath;
     std::vector<GameSkinImageRemap> blockSkinImageRemaps;
+    // The parent skin's remaps, applied from the block skin's parent pack.
+    std::vector<GameSkinImageRemap> blockSkinParentImageRemaps;
     std::optional<std::uint64_t> placementIdentity;
     std::optional<std::uint32_t> blockInstanceId;
     std::optional<std::uint32_t> variant;

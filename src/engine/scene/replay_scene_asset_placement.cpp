@@ -205,6 +205,9 @@ ReplaySceneBlockPlacement::ReplaySceneBlockPlacement(
         if (block.BlockInfoRef() != nullptr) {
             provenance_.blockSkinImageRemaps =
                     block.BlockInfoRef()->SkinImageRemaps();
+            if (!block.Skin()->packDescriptors[1].name.empty())
+                provenance_.blockSkinParentImageRemaps =
+                        block.BlockInfoRef()->ParentSkinImageRemaps();
         }
     }
     provenance_.placementIdentity = installationOrdinal;

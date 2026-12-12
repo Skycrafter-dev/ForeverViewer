@@ -88,6 +88,12 @@ std::optional<ReplacementImage> ResolveInstalledBlockSkinImage(
             return ResolveSkinImage(files, provenance.blockSkinPath,
                                     remap.replacementPrefix);
     }
+    // The parent skin's images from the parent pack.
+    for (const auto &remap : provenance.blockSkinParentImageRemaps) {
+        if (ImagePathKey(imageSourcePath) == ImagePathKey(remap.sourcePath))
+            return ResolveSkinImage(files, provenance.blockSkinPackDescriptors[1].name,
+                                    remap.replacementPrefix);
+    }
     return std::nullopt;
 }
 
@@ -106,7 +112,8 @@ void ApplyInstalledBlockSkinImages(
             instance.materialIndex >= scene->materials.size()) continue;
         const auto raceAdvertisement = ResolveRaceAdvertisementImage(
                 files, provenance.blockSkinPath);
-        if (!raceAdvertisement && provenance.blockSkinImageRemaps.empty()) {
+        if (!raceAdvertisement && provenance.blockSkinImageRemaps.empty() &&
+            provenance.blockSkinParentImageRemaps.empty()) {
             continue;
         }
         const auto &material = scene->materials[instance.materialIndex];
@@ -120,20 +127,29 @@ void ApplyInstalledBlockSkinImages(
                                       raceAdvertisement->archiveEntry);
                 continue;
             }
-            for (const auto &remap : provenance.blockSkinImageRemaps) {
-                if (ImagePathKey(bitmap.imageSourcePath) !=
-                    ImagePathKey(remap.sourcePath)) continue;
-                const ImageKey key{provenance.blockSkinPath, remap.replacementPrefix};
-                auto found = images.find(key);
-                if (found == images.end()) {
-                    found = images.emplace(key, ResolveSkinImage(
-                            files, key.first, key.second)).first;
+            // The skin's own remaps, then the parent skin's from the
+            // parent pack.
+            bool remapped = false;
+            for (const auto &[remaps, packPath] :
+                 {std::pair{&provenance.blockSkinImageRemaps, &provenance.blockSkinPath},
+                  std::pair{&provenance.blockSkinParentImageRemaps, &provenance.blockSkinPackDescriptors[1].name}}) {
+                for (const auto &remap : *remaps) {
+                    if (ImagePathKey(bitmap.imageSourcePath) !=
+                        ImagePathKey(remap.sourcePath)) continue;
+                    const ImageKey key{*packPath, remap.replacementPrefix};
+                    auto found = images.find(key);
+                    if (found == images.end()) {
+                        found = images.emplace(key, ResolveSkinImage(
+                                files, key.first, key.second)).first;
+                    }
+                    if (found->second) {
+                        bindings.emplace_back(index, found->second->path,
+                                              found->second->archiveEntry);
+                    }
+                    remapped = true;
+                    break;
                 }
-                if (found->second) {
-                    bindings.emplace_back(index, found->second->path,
-                                          found->second->archiveEntry);
-                }
-                break;
+                if (remapped) break;
             }
         }
         if (bindings.empty()) continue;

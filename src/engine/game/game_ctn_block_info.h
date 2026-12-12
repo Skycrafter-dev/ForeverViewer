@@ -125,6 +125,10 @@ public:
     ~CGameCtnBlockInfo(void) override;
     void SetSkinImageRemaps(std::vector<GameSkinImageRemap> remaps);
     const std::vector<GameSkinImageRemap> &SkinImageRemaps(void) const;
+    // The skin a block skin's parent pack applies with (the skin of the
+    // block info this one's descriptor references).
+    void SetParentSkinImageRemaps(std::vector<GameSkinImageRemap> remaps);
+    const std::vector<GameSkinImageRemap> &ParentSkinImageRemaps(void) const;
     void UpdateSize(void);
     void OnNodLoaded(void) override;
     int IsLandscape(void) const;
@@ -218,6 +222,7 @@ private:
     EBlockType blockType_ = EBlockType::Classic;
     bool usesCustomSize_ = false;
     std::vector<GameSkinImageRemap> skinImageRemaps_;
+    std::vector<GameSkinImageRemap> parentSkinImageRemaps_;
     BlockPlacementSource defaultPlacementSource_ =
             BlockPlacementSource::Primary;
     std::vector<std::unique_ptr<CGameCtnBlockUnitInfo>> groundBlockUnitInfos_;

@@ -368,6 +368,10 @@ sandbox::PhysicsSandboxRenderProvenance PublicProvenance(
         result.blockSkinImageRemaps.push_back(
                 {remap.sourcePath, remap.replacementPrefix});
     }
+    for (const auto &remap : source.blockSkinParentImageRemaps) {
+        result.blockSkinParentImageRemaps.push_back(
+                {remap.sourcePath, remap.replacementPrefix});
+    }
     result.placementIdentity = source.placementIdentity;
     result.blockInstanceId = source.blockInstanceId;
     result.variant = source.variant;
