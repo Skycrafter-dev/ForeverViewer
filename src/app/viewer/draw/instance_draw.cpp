@@ -4523,10 +4523,12 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
             stateInput.passRenderStateAvailable = true;
             const auto state = NativeWorldAutomaticRenderState(stateInput);
             if (!state.IsSupported()) return false;
+            // In NativeEGxBlendFactor order: destination colour (6, 7) before
+            // destination alpha (8, 9).
             static constexpr std::array<VkBlendFactor, 11> factors{VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE,
                     VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, VK_BLEND_FACTOR_SRC_ALPHA,
-                    VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
-                    VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_SRC_ALPHA_SATURATE};
+                    VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR,
+                    VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA, VK_BLEND_FACTOR_SRC_ALPHA_SATURATE};
             static constexpr std::array<VkBlendOp, 5> operations{VK_BLEND_OP_ADD, VK_BLEND_OP_SUBTRACT,
                     VK_BLEND_OP_REVERSE_SUBTRACT, VK_BLEND_OP_MIN, VK_BLEND_OP_MAX};
             if (state.depthBias.Enabled()) {
@@ -4547,8 +4549,11 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
                 ds.CullEnable(false);
             } else {
                 ds.CullEnable(true);
-                ds.CullFace(((stateInput.passRenderState >> 8u) & 3u) == 1u ? VK_CULL_MODE_BACK_BIT
-                                                                             : VK_CULL_MODE_FRONT_BIT);
+                // The car's parts are wound the other way round from the
+                // world's (their own draws cull the back faces): its glass,
+                // drawn here, keeps its outer faces like the game's CW cull.
+                const bool inverted = ((stateInput.passRenderState >> 8u) & 3u) == 1u;
+                ds.CullFace(inverted != instance.dynamicVehicle ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_FRONT_BIT);
             }
             draw.alphaTest.compare = state.alphaTestEnabled ? static_cast<std::uint32_t>(state.alpha.compare + 2) : 8u;
             draw.alphaTest.reference = static_cast<std::uint32_t>(std::lround(state.alpha.reference * 255.0f));
