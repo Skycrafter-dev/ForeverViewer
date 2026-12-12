@@ -332,4 +332,76 @@ bool Renderer::CollectWaterCaptures(const FrameCamera &camera, const std::array<
     return true;
 }
 
+std::uint32_t Renderer::WaterSceneRenders(const FrameContext &frame, MainViewCulling &culling,
+                                          std::deque<WaterCapture> &waterCaptures) {
+    if (lists_.classifiedLists.water.empty()) return 0u;
+    const std::uint32_t stencilBits =
+            (vk::FormatAspect(gpu_->ImageOf(targets_.sceneDepthTexture).Desc().format) & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u
+            ? 8u : 0u;
+    const auto ownInstances = [&](const WaterCapture &capture, const auto &visit) {
+        for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
+            const auto &instance = scene_->instances[index];
+            if (instance.materialIndex >= frame.materialWaterCaptures.size()) continue;
+            const auto &slots = frame.materialWaterCaptures[instance.materialIndex];
+            if ((slots[0] == &capture || slots[1] == &capture) && visit(instance)) return true;
+        }
+        return false;
+    };
+    // An instance's mesh box partly inside a capture's view.
+    const auto insideView = [&](const sandbox::PhysicsSandboxRenderInstance &instance, const glm::mat4 &viewProjection) {
+        const auto &mesh = scene_->meshes[instance.meshIndex];
+        const glm::mat4 model = ToMatrix(instance.worldTransform);
+        const glm::mat4 rows = glm::transpose(viewProjection);
+        const std::array<glm::vec4, 6> planes{rows[3] + rows[0], rows[3] - rows[0], rows[3] + rows[1],
+                                              rows[3] - rows[1], rows[2], rows[3] - rows[2]};
+        for (const auto &plane : planes) {
+            bool any = false;
+            for (int corner = 0; corner < 8 && !any; ++corner) {
+                const glm::vec4 point = model * glm::vec4(corner & 1 ? mesh.boundsMax.x : mesh.boundsMin.x,
+                        corner & 2 ? mesh.boundsMax.y : mesh.boundsMin.y,
+                        corner & 4 ? mesh.boundsMax.z : mesh.boundsMin.z, 1.0f);
+                any = glm::dot(plane, point) >= 0.0f;
+            }
+            if (!any) return false;
+        }
+        return true;
+    };
+    auto &seen = vehicleParticle_.fallingLeafFrame.waterSeen;
+    std::vector<const WaterCapture *> rendered;
+    std::uint32_t renders = 0u;
+    for (auto &capture : waterCaptures) {
+        if (capture.standIn != 0u || capture.target == nullptr || capture.target->width == 0 ||
+            capture.target->height == 0) continue;
+        const auto before = std::find_if(seen.begin(), seen.end(),
+                [&](const auto &entry) { return entry.first == capture.metadata; });
+        if (before == seen.end() || !before->second) continue;
+        rendered.push_back(&capture);
+        const auto admission = NativeWaterGeometry::AdmitCapture(stencilBits,
+                capture.metadata->waterFlags.value_or(0u), false, scene_->water.has_value(),
+                frame.waterZone.enabled != 0u, water_.geometry,
+                {frame.camera.nativePose[9], frame.camera.nativePose[10], frame.camera.nativePose[11]},
+                frame.waterZone.position[1], frame.waterZone.geometryPlanes);
+        renders += static_cast<std::uint32_t>(
+                NativeWaterGeometry::CapturePasses(admission, capture.bitmap != nullptr).size());
+    }
+    // Seen this frame: drawn in the main view or in a reflection rendered now.
+    std::vector<std::pair<const void *, bool>> nowSeen;
+    for (auto &capture : waterCaptures) {
+        const bool visible = ownInstances(capture, [&](const auto &instance) {
+            if (!MainWorldGeometryRejected(culling, frame, instance)) return true;
+            return std::any_of(rendered.begin(), rendered.end(), [&](const WaterCapture *other) {
+                return other != &capture && other->reflection && insideView(instance, other->viewProjection);
+            });
+        });
+        nowSeen.emplace_back(capture.metadata, visible);
+    }
+    // The first frame: as if seen before.
+    if (seen.empty()) {
+        seen = nowSeen;
+        return WaterSceneRenders(frame, culling, waterCaptures);
+    }
+    seen = std::move(nowSeen);
+    return renders;
+}
+
 }  // namespace foreverviewer

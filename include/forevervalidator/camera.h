@@ -208,6 +208,9 @@ class RaceCameraSession {
     // carry on later from a moment a consumer went back to.
     RaceCameraSession Clone() const;
     State CaptureState() const;
+    // The controller's output replaced by a native location (basis rows 0..8,
+    // position 9..11) and field of view; later updates go on from it.
+    void ForceOutput(const std::array<float, 12u> &location, float fieldOfViewDegrees);
     // Restore into a session using the same environment/resource selection.
     void RestoreState(const State &state);
 

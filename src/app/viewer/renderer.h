@@ -529,6 +529,9 @@ private:
         VDep,
     };
     bool VDepParticleMaterial(std::size_t materialIndex) const;
+    // The drawn frame's leaf updates, once its count is known and its births
+    // ran (or, `frameEnd`, the frame ends without births).
+    void RunFallingLeafUpdates(bool frameEnd);
     void UpdateFallingLeaves(std::int64_t nowMs, const glm::vec3 &cameraRight, const glm::vec3 &cameraUp,
                              const glm::vec3 &cameraPosition);
     void AppendFallingLeafVertices(std::vector<std::vector<VehicleParticleVertex>> &batches) const;
@@ -553,7 +556,9 @@ private:
             bool fixedFog = false, const float *fogColor = nullptr,
             bool deferDistanceReactivation = false,
             std::optional<std::uint64_t> geometryTimeMs = std::nullopt);
-    void ResetVehicleParticleSimulation();
+    // rewind: also the falling leaves and the random stream start over (the
+    // game's never do: its stream runs on from the frames before the race).
+    void ResetVehicleParticleSimulation(bool rewind = true);
     void UpdateVideoTextures();
     // The sampler object with the parameters ConfigureNativeWorldSampler
     // gives these arguments, shared by every material that samples alike:
@@ -876,6 +881,11 @@ private:
                               std::vector<std::array<WaterCapture *, 2>> &materialWaterCaptures);
     // Water capture publishing (water/water_captures.cpp).
     void FlushWaterMips();
+    // The scene renders the game's water textures make this frame: a capture
+    // renders when one of its water surfaces was in the previous frame's main
+    // view, once per pass (its base and each plane the camera is above).
+    std::uint32_t WaterSceneRenders(const FrameContext &frame, MainViewCulling &culling,
+                                    std::deque<WaterCapture> &waterCaptures);
     void PublishWaterCapture(WaterCapture &capture, bool topOrigin);
     void ResetUncoveredDepth(vk::DrawState &ds);
     // The main pass's queue preparation (draw/main_queue.cpp).
@@ -2142,6 +2152,21 @@ private:
             std::vector<Vertex> vertices;
         };
         std::vector<FallingLeaves> fallingLeaves;
+        // The game updates the leaves once per scene render of each drawn
+        // frame (its own and each water texture render), after the frame's
+        // births, on its millisecond clock (see RunFallingLeafUpdates).
+        struct FallingLeafFrame {
+            std::uint64_t frame = 0u;          // the drawn frame
+            std::uint64_t birthsFrame = ~0ull; // the frame whose births ran
+            std::uint64_t wantedFrame = ~0ull; // the frame whose count is known
+            std::uint64_t doneFrame = ~0ull;
+            std::uint32_t updates = 0u;
+            std::int64_t nowMs = 0;
+            glm::vec3 right{1.0f, 0.0f, 0.0f}, up{0.0f, 1.0f, 0.0f}, position{0.0f};
+            // Each water texture's surfaces seen in the previous frame's main
+            // view (the game renders a water texture the frame after).
+            std::vector<std::pair<const void *, bool>> waterSeen;
+        } fallingLeafFrame;
         // The main view's width over height (the leaves' visibility box).
         float viewAspect = 16.0f / 9.0f;
         std::vector<VehicleParticleRandomBirthState>

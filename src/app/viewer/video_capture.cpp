@@ -170,19 +170,26 @@ int RunVideoCapture(
             ? std::optional<std::int64_t>(std::atoll(snapshotText))
             : std::nullopt;
 
-    // Diagnostic: FOREVERVIEWER_VIDEO_TIMES=FILE (lines "TIME_US [DUMP]", race
-    // times in microseconds, ascending) draws exactly these frames instead of
-    // the fps grid and writes those with DUMP 1 to the frames directory as
-    // t_TIME_US.ppm (no video): another program's frame sequence, replayed.
+    // Diagnostic: FOREVERVIEWER_VIDEO_TIMES=FILE (lines "TIME_US [DUMP
+    // [CLOCK_MS]]", race times in microseconds, ascending) draws exactly these
+    // frames instead of the fps grid and writes those with DUMP 1 to the
+    // frames directory as t_TIME_US.ppm (no video): another program's frame
+    // sequence, replayed. CLOCK_MS: that frame's shader function clock.
     std::vector<std::pair<std::int64_t, bool>> frameTimes;
+    std::vector<std::optional<std::uint32_t>> frameClocks;
     const bool explicitTimes = std::getenv("FOREVERVIEWER_VIDEO_TIMES") != nullptr;
     if (explicitTimes) {
         std::ifstream timesFile(std::getenv("FOREVERVIEWER_VIDEO_TIMES"));
         std::string line;
         while (std::getline(timesFile, line)) {
             std::istringstream fields(line);
-            long long us = 0; int dumpFrame = 0;
-            if (fields >> us) { fields >> dumpFrame; frameTimes.emplace_back(us, dumpFrame != 0); }
+            long long us = 0; int dumpFrame = 0; long long clockMs = -1;
+            if (fields >> us) {
+                fields >> dumpFrame;
+                frameTimes.emplace_back(us, dumpFrame != 0);
+                frameClocks.push_back(fields >> clockMs && clockMs >= 0
+                        ? std::optional<std::uint32_t>(static_cast<std::uint32_t>(clockMs)) : std::nullopt);
+            }
         }
         if (frameTimes.empty() || settings.framesDir.empty()) {
             std::cerr << "video times: no times read or no --video-frames-dir\n";
@@ -301,6 +308,18 @@ int RunVideoCapture(
                 // apply at their own times only.
                 static const bool exactHistory = std::getenv("FOREVERVIEWER_CAMERA_HISTORY_EXACT") != nullptr;
                 ApplyCaptureCameraHistory(cameraOutput, *settings.cameraHistory, timeUs / 1000, exactHistory);
+                // An exact sample stands for a pose the capture forced on the
+                // race camera: its later frames go on from that pose.
+                const auto sample = std::find_if(settings.cameraHistory->begin(), settings.cameraHistory->end(),
+                        [&](const auto &entry) { return entry.first == timeUs / 1000; });
+                if (exactHistory && sample != settings.cameraHistory->end() && sample->second.nativeBasis) {
+                    std::array<float, 12u> location{};
+                    std::copy(sample->second.nativeBasis->begin(), sample->second.nativeBasis->end(), location.begin());
+                    location[9] = sample->second.transform.position.x;
+                    location[10] = sample->second.transform.position.y;
+                    location[11] = sample->second.transform.position.z;
+                    cameraPresentation.ForceOutput(location, sample->second.lens.fieldOfViewDegrees);
+                }
             }
             if (timeUs >= 0 && state.raceCompleted) {
                 finishCamera = cameraOutput;
@@ -351,6 +370,7 @@ int RunVideoCapture(
         if (const char *base = std::getenv("FOREVERVIEWER_ADAPTER_TIME_BASE_MS"))
             adapterTimeMs = static_cast<std::uint32_t>(std::max<std::int64_t>(
                     timeUs / 1000 + std::strtoll(base, nullptr, 10), 0));
+        if (explicitTimes && frameClocks[frameIndex]) adapterTimeMs = *frameClocks[frameIndex];
         renderer.UpdateShaderFunctions(adapterTimeMs);
         renderer.SetPresentationAdapterTimeMs(adapterTimeMs);
         renderer.PublishFlarePresentation(

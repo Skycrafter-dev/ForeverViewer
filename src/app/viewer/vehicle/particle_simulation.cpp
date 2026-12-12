@@ -69,7 +69,9 @@ bool Renderer::SimulateVehicleParticles(const sandbox::PhysicsSandboxStateView &
     const std::uint64_t priorPresentationTimeMs =
             vehicleParticle_.timeline.PresentationTimeMs(state.timeMs);
     if (!vehicleParticle_.timeline.BeginPresentation(state.timeMs)) {
-        ResetVehicleParticleSimulation();
+        // (Rewinds were reset where observed: this is the start-line
+        // presentation giving way to the race's.)
+        ResetVehicleParticleSimulation(false);
         return false;
     }
     vehicleParticle_.timeline.MarkPresented();

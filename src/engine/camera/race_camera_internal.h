@@ -80,6 +80,8 @@ class Controller {
              const SegmentCollisionQuery &segmentCollision) = 0;
     virtual std::unique_ptr<Controller> Clone() const = 0;
     virtual void VisitState(StateArchive &archive) = 0;
+    // Its output replaced (location, field of view): later updates go on from it.
+    virtual void ForceOutput(const GmIso4 &, float) {}
 };
 
 std::unique_ptr<Controller> CreateController(

@@ -25,6 +25,10 @@ class DrivingCamera : public Controller {
     void VisitState(StateArchive &archive) override {
         archive.Fields(output_, initialized_, target_);
     }
+    void ForceOutput(const GmIso4 &location, float fieldOfView) override {
+        output_.transform = location;
+        output_.lens[0] = fieldOfView;
+    }
 
   protected:
     void BeginReset(const VehicleFrame &v) {

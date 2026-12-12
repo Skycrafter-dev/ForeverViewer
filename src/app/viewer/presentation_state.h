@@ -48,6 +48,9 @@ class RaceCameraPresentation {
             const forevervalidator::camera::RaceCameraQuery &query,
             std::uint32_t respawnCount = 0u);
     void Reset();
+    void ForceOutput(const std::array<float, 12u> &location, float fieldOfViewDegrees) {
+        session_.ForceOutput(location, fieldOfViewDegrees);
+    }
     State Save() const;
     void Restore(const State &state);
 

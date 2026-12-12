@@ -290,6 +290,15 @@ RaceCameraProfile RaceCameraSession::Profile() const noexcept {
     return impl_->controller->Profile();
 }
 
+void RaceCameraSession::ForceOutput(const std::array<float, 12u> &location, float fieldOfViewDegrees) {
+    GmIso4 native;
+    native.rotation.basisX = {location[0], location[1], location[2]};
+    native.rotation.basisY = {location[3], location[4], location[5]};
+    native.rotation.basisZ = {location[6], location[7], location[8]};
+    native.translation = {location[9], location[10], location[11]};
+    impl_->controller->ForceOutput(native, fieldOfViewDegrees);
+}
+
 void RaceCameraSession::Reset(const RaceCameraVehicleState &vehicle) {
     impl_->controller->Reset(detail::ToInternal(vehicle));
 }

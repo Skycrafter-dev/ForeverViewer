@@ -170,9 +170,9 @@ void Renderer::ObserveParticlePresentationState(
     vehicle_.deferredVehicleParticleGeometryTimes.push_back(geometryTimeMs.value_or(state.timeMs));
 }
 
-void Renderer::ResetVehicleParticleSimulation() {
+void Renderer::ResetVehicleParticleSimulation(bool rewind) {
     vehicleParticle_.preparedDrawCount = 0u;
-    vehicleParticle_.fallingLeaves.clear();
+    if (rewind) vehicleParticle_.fallingLeaves.clear();
     vehicleParticle_.publishedCachedEmitterLightFromMapColors.reset();
     vehicleParticle_.priorPreparedParticles.clear();
     vehicleParticle_.priorPreparedPresentationTimeMs.reset();
@@ -201,7 +201,7 @@ void Renderer::ResetVehicleParticleSimulation() {
               vehicleParticle_.emitterBirthSequences.end(), 0u);
     vehicleParticle_.previousGhostTransformValid = false;
     vehicleParticle_.waterSplashEventInitialized = false;
-    vehicleParticle_.randomState = vehicleParticle_.initialRandomState;
+    if (rewind) vehicleParticle_.randomState = vehicleParticle_.initialRandomState;
     vehicleParticle_.birthSequence = 0u;
     vehicle_.deferredVehicleParticlePresentations.clear();
     vehicle_.deferredVehicleParticleEmitterPresentations.clear();
@@ -716,8 +716,8 @@ void Renderer::DrawVehicleParticles(
         if (!SimulateVehicleParticles(state, emitterState, cachedEmitterState, deferDistanceReactivation, geometryTimeMs))
             return;
         // The leaves update after the frame's births, on the same stream.
-        UpdateFallingLeaves(static_cast<std::int64_t>(state.timeMs), glm::make_vec3(cameraRightData),
-                            glm::make_vec3(cameraUpData), glm::make_vec3(cameraPositionData));
+        vehicleParticle_.fallingLeafFrame.birthsFrame = vehicleParticle_.fallingLeafFrame.frame;
+        RunFallingLeafUpdates(false);
     }
 
     const bool beforeDirectionalReceiver =

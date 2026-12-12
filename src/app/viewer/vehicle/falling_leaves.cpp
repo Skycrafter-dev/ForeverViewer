@@ -3,6 +3,8 @@
 #include "app/viewer/vehicle_particle_random.h"
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 // The falling leaves of a CSceneMobilLeaves (Rally's trees): its update
 // (0x007da2b0), spawn (0x007d9760) and motion (0x007d9590). They draw from the
@@ -61,6 +63,10 @@ void Renderer::UpdateFallingLeaves(std::int64_t nowMs, const glm::vec3 &cameraRi
             const auto &position = model.emitters[i].position;
             if (inBox(toCamera({position.x, position.y, position.z}))) set.visibleEmitters.push_back(i);
         }
+        set.vertices.clear();
+        // No emitter in view: the update stops here (0x7da578), the leaves
+        // left as they are and none drawn.
+        if (set.visibleEmitters.empty()) continue;
         const auto spawn = [&](VehicleParticleState::FallingLeaf &leaf) {
             const std::size_t visible = set.visibleEmitters.size();
             if (visible == 0u) return false;
@@ -91,7 +97,6 @@ void Renderer::UpdateFallingLeaves(std::int64_t nowMs, const glm::vec3 &cameraRi
             leaf.fallSpeed = RandomAround(random, model.fallSpeedMean, model.fallSpeedSpread);
             return true;
         };
-        set.vertices.clear();
         const std::int64_t lifetime = static_cast<std::int64_t>(model.lifetimeMs);
         for (auto &leaf : set.leaves) {
             if (leaf.deathMs < nowMs || !inBox(toCamera(leaf.base))) {
@@ -133,6 +138,21 @@ void Renderer::UpdateFallingLeaves(std::int64_t nowMs, const glm::vec3 &cameraRi
             set.vertices.push_back({position - x + y, {1.0f, 1.0f}, color, normal});
         }
     }
+}
+
+void Renderer::RunFallingLeafUpdates(bool frameEnd) {
+    auto &leafFrame = vehicleParticle_.fallingLeafFrame;
+    if (leafFrame.doneFrame == leafFrame.frame || leafFrame.wantedFrame != leafFrame.frame) return;
+    if (!frameEnd && leafFrame.birthsFrame != leafFrame.frame) return;
+    leafFrame.doneFrame = leafFrame.frame;
+    for (std::uint32_t update = 0u; update < leafFrame.updates; ++update)
+        UpdateFallingLeaves(leafFrame.nowMs, leafFrame.right, leafFrame.up, leafFrame.position);
+    // FOREVERVIEWER_LEAF_TRACE (diagnostic): each frame's updates and the
+    // random state after them.
+    static const bool trace = std::getenv("FOREVERVIEWER_LEAF_TRACE") != nullptr;
+    if (trace) std::fprintf(stderr, "dbg leafn now=%lld updates=%u state=%08x eye=%.4f,%.4f,%.4f\n",
+            static_cast<long long>(leafFrame.nowMs), leafFrame.updates, vehicleParticle_.randomState,
+            leafFrame.position.x, leafFrame.position.y, leafFrame.position.z);
 }
 
 void Renderer::AppendFallingLeafVertices(std::vector<std::vector<VehicleParticleVertex>> &batches) const {

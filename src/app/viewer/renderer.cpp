@@ -1197,6 +1197,7 @@ void Renderer::Draw(
     // The lists no frame changes are the scene's (classifiedLists_), made
     // when it is classified; the others are this frame's.
     if (profile != nullptr) profile->Mark("draw-setup");
+    ++vehicleParticle_.fallingLeafFrame.frame;
     ClassifyFrameInstances(frame);
     const CloudCull cloudCull = BuildCloudCull(scheduler, instancePoses);
     const bool cloudLightOccReady = CaptureCloudLightOcclusion(ds, frame, scheduler, cloudCull);
@@ -1235,9 +1236,22 @@ void Renderer::Draw(
     if (profile != nullptr) profile->Mark("water-captures");
     MainViewCulling mainCulling;
     DrawOpaqueWorld(ds, frame, residentFrame, mainCulling, shadowCascades, fullQuality, reorderBackground);
+    // The leaves update once per scene render: this frame's and each water
+    // texture render's (known once the main view is culled).
+    if (!scene_->leaves.empty()) {
+        auto &leafFrame = vehicleParticle_.fallingLeafFrame;
+        leafFrame.updates = 1u + WaterSceneRenders(frame, mainCulling, waterCaptures);
+        leafFrame.nowMs = shaderFunctionAdapterTimeMs_;
+        leafFrame.right = frame.camera.right;
+        leafFrame.up = frame.camera.up;
+        leafFrame.position = frame.camera.position;
+        leafFrame.wantedFrame = leafFrame.frame;
+        RunFallingLeafUpdates(false);
+    }
     if (profile != nullptr) profile->Mark("background+opaque");
     const ParticleDeferral particleDeferral = DrawQueuesAndTranslucents(
             ds, frame, residentFrame, mainCulling, cloudCull, sideWork, offScene, liveVehicleShadows);
+    RunFallingLeafUpdates(true);
     if (profile != nullptr) profile->Mark("transparent+additive");
     FlareFrame flareFrame{frame, flareGhostPosition, flareGhostRotation, flareGhostBrakeInput, advanceFlareQueries,
                           synchronizeInitialFlareQuery, cloudLightOccReady, {}};
@@ -1409,9 +1423,11 @@ void Renderer::ObserveState(
         }
     }
     if (scene_ && !scene_->vehicleParticleEmitters.empty() &&
-        !scene_->vehicleParticleModels.empty() &&
-        vehicleParticle_.timeline.Observe(state.timeMs)) {
-        ResetVehicleParticleSimulation();
+        !scene_->vehicleParticleModels.empty()) {
+        // The first observed state only starts the timeline: the random
+        // stream runs on from the frames before it (the falling leaves').
+        const bool first = !vehicleParticle_.timeline.Observed();
+        if (vehicleParticle_.timeline.Observe(state.timeMs)) ResetVehicleParticleSimulation(!first);
     }
     const bool raceRewound = state.tick < clock_.observedRaceTick ||
             state.timeMs < clock_.observedRaceTimeMs || clock_.racePresentationReset;

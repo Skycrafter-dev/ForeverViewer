@@ -98,6 +98,8 @@ public:
         lastRenderPreparationTimeMs_ = 0u;
     }
 
+    bool Observed() const { return observed_; }
+
     bool Observe(std::uint64_t simulationTimeMs) {
         const bool reset = !observed_ || simulationTimeMs < lastObservedTimeMs_;
         observed_ = true;
