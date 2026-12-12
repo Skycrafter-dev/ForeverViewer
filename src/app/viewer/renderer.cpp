@@ -1048,9 +1048,9 @@ void Renderer::Draw(
 
     const float vehicleBodyPitch = VehicleTurboBodyPitch(effectsState, vehicleParticle_.randomState);
 
-    // The ghost's underground state, once a frame at its pose (the local
-    // car's follows its physics: ObserveState).
-    if (!vehicle_.undergroundQuery.Empty() && hasGhostPose)
+    // A held ghost pose's underground state, once a frame (a ghost along
+    // its trajectory follows the physics ticks: ObserveState).
+    if (!vehicle_.undergroundQuery.Empty() && ghost_.trajectoryPositions.empty() && vehicle_.heldGhostPose)
         vehicle_.underground[1].Apply(vehicle_.undergroundQuery.Sample({ghostPosition.x, ghostPosition.y, ghostPosition.z}));
     const float cloudTravel = NativeCloudMotion::Travel(frameTimes.cloudMotionTimeMs, mood_.cloudFunction.speed);
     const InstancePoses instancePoses(
@@ -1394,13 +1394,21 @@ std::optional<std::pair<glm::vec3, glm::vec3>> Renderer::RayThroughLastFrame(
 void Renderer::ObserveState(
         const sandbox::PhysicsSandboxStateView &state) {
     vehicle_.vehicleWaterPresentation.ObservePhysics(state);
-    // The local car's underground state at its latest physics position
-    // (CSceneVehicle's update, 0x502b00); an earlier state starts over.
+    // The cars' underground state at their latest physics position
+    // (CSceneVehicle's update, 0x502b00): the local car's, the ghost's along
+    // its trajectory; an earlier state starts over.
     if (!vehicle_.undergroundQuery.Empty()) {
         if (vehicle_.undergroundObservedTimeMs && state.timeMs < *vehicle_.undergroundObservedTimeMs)
-            vehicle_.underground[0] = {};
+            vehicle_.underground = {};
         vehicle_.undergroundObservedTimeMs = state.timeMs;
         vehicle_.underground[0].Apply(vehicle_.undergroundQuery.Sample(state.car.position));
+        if (!ghost_.trajectoryPositions.empty()) {
+            glm::vec3 ghostPosition(0.0f);
+            glm::quat ghostRotation(1.0f, 0.0f, 0.0f, 0.0f);
+            SampleGhostPose(static_cast<double>(state.timeMs),
+                            ghostPosition, ghostRotation);
+            vehicle_.underground[1].Apply(vehicle_.undergroundQuery.Sample({ghostPosition.x, ghostPosition.y, ghostPosition.z}));
+        }
         if (CACHED_GETENV("FOREVERVIEWER_TRACE_UNDERGROUND") != nullptr)
             std::fprintf(stderr, "underground t=%llu state=%d blend=%g\n", static_cast<unsigned long long>(state.timeMs),
                          vehicle_.underground[0].underground ? 1 : 0, vehicle_.underground[0].blend);
