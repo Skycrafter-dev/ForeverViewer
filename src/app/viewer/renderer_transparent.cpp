@@ -222,7 +222,25 @@ void Renderer::DrawTransparent(TransparentFrame &frame) {
         const char *value = std::getenv("FOREVERVIEWER_RESIDENT_TRANSPARENT");
         return value != nullptr && std::strcmp(value, "0") != 0;
     }();
-    if (residentTransparent && resident_.sorted.commands && !lists_.drawFrameLists.windowInstances.empty()) {
+    if (frame.leaves) {
+        // The leaves by their key among the list, sorted far to near by the
+        // eye's distance to each instance (SortTransparent).
+        const auto &list = lists_.drawFrameLists.windowInstances;
+        const float leavesDistance = glm::dot(context.camera.position, context.camera.position);
+        const auto split = std::find_if(list.begin(), list.end(), [&](const auto *instance) {
+            const glm::vec3 delta = context.poses.Position(*instance) - context.camera.position;
+            return glm::dot(delta, delta) < leavesDistance;
+        });
+        const TransparentFrame::Instances farther(list.begin(), split), nearer(split, list.end());
+        DrawInstances(context, farther);
+        const auto saved = ds.Save();
+        DrawFallingLeaves(context.effectsState, glm::value_ptr(context.camera.viewProjection),
+                          glm::value_ptr(context.camera.right), glm::value_ptr(context.camera.up),
+                          glm::value_ptr(context.camera.position), frame.fixedFunctionFog,
+                          glm::value_ptr(frame.fixedFunctionFogColor), nullptr, nullptr);
+        ds.Restore(saved);
+        DrawInstances(context, nearer);
+    } else if (residentTransparent && resident_.sorted.commands && !lists_.drawFrameLists.windowInstances.empty()) {
         ResidentAdditive &window = resident_.sorted;
         std::vector<std::uint32_t> &masterIndex = resident_.sortedMasterIndex;
         const std::uint64_t key = reinterpret_cast<std::uint64_t>(scene_.get()) ^ lists_.classifiedGeneration << 1u;

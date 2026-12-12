@@ -15,6 +15,9 @@ uniform bool uNativeRaster;
 uniform vec3 uCameraBack;
 uniform bool uFixedFog;
 uniform float uFixedFogEnd;
+// A water capture's clip plane (world space).
+uniform bool uClipEnabled;
+uniform vec4 uClipPlane;
 out vec2 vUv;
 out vec4 vColor;
 out vec3 vNormal;
@@ -55,4 +58,5 @@ void main() {
             0.0, 1.0) : 1.0;
     vTangent = aTangent;
     vLightTrail = aLightTrail;
+    gl_ClipDistance[0] = uClipEnabled ? dot(position, uClipPlane) : 1.0;
 }

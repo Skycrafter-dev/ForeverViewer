@@ -29,6 +29,9 @@ struct Renderer::TransparentFrame {
     bool deferStandardParticles;
     bool fixedFunctionFog;
     const glm::vec3 &fixedFunctionFogColor;
+    // The falling leaves, when the main queue did not draw them: among the
+    // transparent list by the same distance (the eye's to the origin).
+    bool leaves;
 };
 
 }  // namespace foreverviewer

@@ -428,6 +428,8 @@ struct VehicleParticleProgram {
     vk::Constant fixedFogSlot;
     vk::Constant fixedFogEndSlot;
     vk::Constant fogColorSlot;
+    vk::Constant clipPlaneSlot;
+    vk::Constant clipEnabledSlot;
 };
 
 // The post-processing programs (composite, bloom, depth blur, Colors) and slots.

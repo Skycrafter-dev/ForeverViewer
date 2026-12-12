@@ -244,7 +244,8 @@ void Renderer::BuildRealQueue(const FrameContext &frame, const MainQueueLists &l
         mainRealQueue.push_back(MakeNativeDeferredRealKey(index, provider.center, provider.modelView));
         for (const auto source : provider.sources) mainRealSelected[source] = 1u;
     }
-    SortNativeDeferredRealQueue(mainRealQueue);
+    // (Sorted where it draws, with the falling leaves the frame's births
+    // update after this runs.)
 }
 
 void Renderer::SortClouds(const FrameContext &frame, const MainQueueLists &lists) const {

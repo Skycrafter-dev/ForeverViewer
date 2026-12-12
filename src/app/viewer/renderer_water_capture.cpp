@@ -912,6 +912,28 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
         ds.DepthWrite(false);
         drawAllCaptured(clouds);
         ds.DepthWrite(false);
+        // The falling leaves, first of the +424 queue here too (their key is
+        // the eye's distance to the origin): updated from the main view.
+        if (!scene_->leaves.empty()) {
+            const glm::mat4 cameraToWorld = glm::inverse(captureView);
+            const glm::vec3 right(cameraToWorld[0]);
+            // (A mirrored view's basis flips: the particles' fog takes the
+            // camera's back from right x up.)
+            const glm::vec3 up = glm::vec3(cameraToWorld[1]) *
+                    (glm::determinant(glm::mat3(captureView)) < 0.0f ? -1.0f : 1.0f);
+            const FallingLeafCapture leafCamera{static_cast<std::int64_t>(shaderFunctionAdapterTimeMs_),
+                                                context.camera.right, context.camera.up, context.camera.position};
+            const bool leafFog = scene_->fog.has_value();
+            const glm::vec3 leafFogColor = leafFog
+                    ? glm::vec3(context.fog.packedColor[0], context.fog.packedColor[1], context.fog.packedColor[2])
+                    : glm::vec3(0.0f);
+            const auto saved = ds.Save();
+            DrawFallingLeaves(context.effectsState, glm::value_ptr(captureViewProjection), glm::value_ptr(right),
+                              glm::value_ptr(up), glm::value_ptr(captureCameraPosition), leafFog,
+                              glm::value_ptr(leafFogColor),
+                              captureClipEnabled && clipPlane ? &*clipPlane : nullptr, &leafCamera);
+            ds.Restore(saved);
+        }
         drawCapturedResident(transparent, std::min(transparent.size(), lists_.classifiedLists.transparent.size()), 1u,
                              [](auto &, const auto &) {});
         drawAllCaptured(vehicleDistance);

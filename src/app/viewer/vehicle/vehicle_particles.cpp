@@ -115,6 +115,8 @@ bool Renderer::BuildVehicleParticleProgram(std::string *error) {
     vehicleParticleProgram_.fixedFogSlot = vehicleParticleProgram_.program->Uniform("uFixedFog");
     vehicleParticleProgram_.fixedFogEndSlot = vehicleParticleProgram_.program->Uniform("uFixedFogEnd");
     vehicleParticleProgram_.fogColorSlot = vehicleParticleProgram_.program->Uniform("uFogColor");
+    vehicleParticleProgram_.clipPlaneSlot = vehicleParticleProgram_.program->Uniform("uClipPlane");
+    vehicleParticleProgram_.clipEnabledSlot = vehicleParticleProgram_.program->Uniform("uClipEnabled");
     vk::SamplerDesc clamp;
     clamp.addressU = clamp.addressV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
     clamp.border = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -218,7 +220,7 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
                                           const float *fogColor,
                                           std::vector<std::vector<VehicleParticleVertex>> &batches,
                                           std::vector<VehicleParticleTextureAddress> &textureAddresses,
-                                          bool vdepPass) {
+                                          bool vdepPass, const std::array<float, 4> *clipPlane) {
     const std::size_t untexturedWaterBatch = scene_->materials.size();
     const glm::vec3 sortEye = glm::make_vec3(cameraPositionData);
     vk::DrawState &ds = MainState();
@@ -246,6 +248,10 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
     ds.Set(vehicleParticleProgram_.fixedFogEndSlot, NativeVehicleParticleFixedFogEnd);
     const glm::vec3 black(0.0f);
     ds.SetFloats(vehicleParticleProgram_.fogColorSlot, fogColor != nullptr ? fogColor : glm::value_ptr(black), 3u, 1);
+    // A water capture's clip plane (D3D9 user clip plane 0, world space).
+    ds.Set(vehicleParticleProgram_.clipEnabledSlot, clipPlane != nullptr);
+    if (clipPlane != nullptr) ds.SetFloats(vehicleParticleProgram_.clipPlaneSlot, clipPlane->data(), 4u, 1);
+    ds.ClipPlaneEnable(0, clipPlane != nullptr);
     ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     ds.BlendEnable(true);
     ds.BlendFunc(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
@@ -1347,10 +1353,6 @@ void Renderer::DrawVehicleParticles(
             vertices.push_back({corners[index], uvs[index], nativeRgba});
         }
     }
-    if (renderPass == VehicleParticleRenderPass::AfterDirectionalReceiver ||
-        renderPass == VehicleParticleRenderPass::AfterDirectionalReceiverWithoutStandard ||
-        renderPass == VehicleParticleRenderPass::All)
-        AppendFallingLeafVertices(batches);
     DrawVehicleParticleBatches(state, viewProjectionData, cameraRightData, cameraUpData, cameraPositionData, fixedFog,
                                fogColor, batches, textureAddresses, renderPass == VehicleParticleRenderPass::VDep);
 }

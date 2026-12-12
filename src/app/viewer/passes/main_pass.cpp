@@ -14,6 +14,7 @@
 #include "app/viewer/frame_side_work.h"
 #include "app/viewer/lighting/headlights.h"
 #include "app/viewer/native_deferred_real_queue.h"
+#include "app/viewer/native_visual_projection.h"
 #include "app/viewer/native_vehicle_shadow.h"
 #include "app/viewer/passes/off_scene.h"
 #include "app/viewer/renderer_internals.h"
@@ -536,7 +537,30 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
     ds.DepthWrite(false);
     frame.pass.nativeWorld = true;
     sideWork.Finish(realQueueStep);
-    for (const auto &key : mainRealQueue) {
+    // The falling leaves' visual (CSceneMobilLeaves) enters the queue last,
+    // when its update drew any leaf: its quads are in world space and its
+    // centre the origin, so its key is the eye's distance to the origin. The
+    // births have run by now (the particle pass above); a frame without them
+    // updates its leaves here.
+    RunFallingLeafUpdates(true);
+    const bool leavesQueued = mainRealSupported && FallingLeavesDrawn();
+    std::vector<NativeDeferredRealKey> realDrawQueue = mainRealQueue;
+    const auto leavesRecord = static_cast<std::uint32_t>(mainRealProviders.size());
+    if (leavesQueued)
+        realDrawQueue.push_back(MakeNativeDeferredRealKey(leavesRecord, {0.0f, 0.0f, 0.0f},
+                                                          NativeVisualViewPose(frame.camera.view)));
+    SortNativeDeferredRealQueue(realDrawQueue);
+    for (const auto &key : realDrawQueue) {
+        if (key.recordIndex == leavesRecord) {
+            frame.pass.localVehicleCamera = false;
+            const auto saved = ds.Save();
+            DrawFallingLeaves(frame.effectsState, glm::value_ptr(frame.camera.viewProjection),
+                              glm::value_ptr(frame.camera.right), glm::value_ptr(frame.camera.up),
+                              glm::value_ptr(frame.camera.position), fixedFunctionFog,
+                              glm::value_ptr(fixedFunctionFogColor), nullptr, nullptr);
+            ds.Restore(saved);
+            continue;
+        }
         for (const auto source : mainRealProviders[key.recordIndex].sources) {
             const auto &instance = scene_->instances[source];
             frame.pass.localVehicleCamera = instance.dynamicVehicle;
@@ -596,7 +620,7 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
     }
     {
         TransparentFrame transparentFrame{frame, residentFrame, mainCulling, deferStandardParticles, fixedFunctionFog,
-                                          fixedFunctionFogColor};
+                                          fixedFunctionFogColor, !mainRealSupported && FallingLeavesDrawn()};
         // After the main queue's world draws (native-bound instances draw
         // there), before the transparent lists.
         // The IsNight moods (Sunset, Night) add the lamp reflections every

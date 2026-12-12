@@ -534,7 +534,22 @@ private:
     void RunFallingLeafUpdates(bool frameEnd);
     void UpdateFallingLeaves(std::int64_t nowMs, const glm::vec3 &cameraRight, const glm::vec3 &cameraUp,
                              const glm::vec3 &cameraPosition);
-    void AppendFallingLeafVertices(std::vector<std::vector<VehicleParticleVertex>> &batches) const;
+    // Whether the frame's last leaf update left quads to draw (the game's
+    // leaves visual enters the scene render's queue only then).
+    bool FallingLeavesDrawn() const;
+    // The main view's camera and clock, for a water capture's leaves (see
+    // DrawFallingLeaves).
+    struct FallingLeafCapture {
+        std::int64_t nowMs = 0;
+        glm::vec3 right{1.0f, 0.0f, 0.0f}, up{0.0f, 1.0f, 0.0f}, position{0.0f};
+    };
+    // The leaves' quads with the given camera (in the main view's +424 queue,
+    // or a water capture's transparent list: `capture`), clipped by
+    // `clipPlane` (world space) when given.
+    void DrawFallingLeaves(const forevervalidator::experimental::PhysicsSandboxStateView &state,
+                           const float *viewProjection, const float *cameraRight, const float *cameraUp,
+                           const float *cameraPosition, bool fixedFog, const float *fogColor,
+                           const std::array<float, 4> *clipPlane, const FallingLeafCapture *capture);
     bool SimulateVehicleParticles(const forevervalidator::experimental::PhysicsSandboxStateView &state,
                                   const forevervalidator::experimental::PhysicsSandboxStateView *emitterState,
                                   const forevervalidator::experimental::PhysicsSandboxStateView &cachedEmitterState,
@@ -543,7 +558,8 @@ private:
                                     const float *viewProjectionData, const float *cameraRightData,
                                     const float *cameraUpData, const float *cameraPositionData, bool fixedFog,
                                     const float *fogColor, std::vector<std::vector<VehicleParticleVertex>> &batches,
-                                    std::vector<VehicleParticleTextureAddress> &textureAddresses, bool vdepPass);
+                                    std::vector<VehicleParticleTextureAddress> &textureAddresses, bool vdepPass,
+                                    const std::array<float, 4> *clipPlane = nullptr);
     void DrawVehicleParticles(
             const forevervalidator::experimental::PhysicsSandboxStateView &state,
             const float *viewProjection, const float *cameraRight,
