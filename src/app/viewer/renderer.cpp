@@ -975,6 +975,9 @@ void Renderer::Draw(
     ClearNativeSceneTarget(ds, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height));
 
     const FrameCamera frameCamera = MakeFrameCamera(camera, width, height);
+    // The main camera as the game's draws take it (the fixed-function
+    // particles' camera rows: see DrawVehicleParticleBatches).
+    vehicleParticle_.mainCamera = {frameCamera.viewProjection, frameCamera.view, frameCamera.nativeProjection};
     const VehicleCameraView vehicleCameraView = MakeVehicleCameraView(frameCamera, vehicleCamera, width, height);
     bool hasGhostPose = !ghost_.trajectoryPositions.empty() ||
             vehicle_.heldGhostPose.has_value();

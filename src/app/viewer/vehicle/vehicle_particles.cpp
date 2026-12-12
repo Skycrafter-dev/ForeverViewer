@@ -6,6 +6,7 @@
 #include "app/viewer/native_texture_stage.h"
 #include "app/viewer/native_world_fixed_state.h"
 #include "app/viewer/native_world_shader_constants.h"
+#include "app/viewer/native_visual_projection.h"
 #include "app/viewer/particle_pass_scope.h"
 #include "app/viewer/renderer.h"
 #include "app/viewer/renderer_shared.h"
@@ -426,6 +427,9 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
                 const float scale = WorldDepthBiasUnitsScale();
                 ds.PolygonOffsetEnable(true);
                 ds.PolygonOffsetValues(passState.depthBias.slope, passState.depthBias.constant * scale);
+            } else if (std::getenv("FOREVERVIEWER_TMP_MARK_BIAS")) {
+                ds.PolygonOffsetEnable(true);
+                ds.PolygonOffsetValues(0.0f, -std::strtof(std::getenv("FOREVERVIEWER_TMP_MARK_BIAS"), nullptr));
             } else ds.PolygonOffsetEnable(false);
             if (passState.blendingEnabled) ds.BlendEnable(true); else ds.BlendEnable(false);
             ds.BlendEquation(operations[static_cast<std::size_t>(passState.blendOperation)]);
@@ -541,9 +545,26 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
                     if (request.definition != 0u || count != 4u) return false;
                     auto projection = glm::make_mat4(viewProjectionData);
                     std::array<std::array<float, 4>, 4> rows;
-                    for (std::size_t r = 0; r < 4; ++r) for (std::size_t c = 0; c < 4; ++c)
-                        rows[r][c] = r == 2 ? 0.5f * (projection[c][2] + projection[c][3]) : projection[c][r];
+                    const auto &mainCamera = vehicleParticle_.mainCamera;
+                    if (std::memcmp(viewProjectionData, glm::value_ptr(mainCamera.viewProjection), sizeof(glm::mat4)) == 0) {
+                        // The world's camera rows (the game's D3D clip rows, its
+                        // own rounding): the marks then lie at the depth of the
+                        // surfaces they mark.
+                        const glm::mat4 clip = NativeVisualClipMatrix(mainCamera.nativeProjection, mainCamera.view,
+                                                                      glm::mat4(1.0f), requirements, true);
+                        for (std::size_t r = 0; r < 4; ++r) for (std::size_t c = 0; c < 4; ++c) rows[r][c] = clip[c][r];
+                    } else {
+                        for (std::size_t r = 0; r < 4; ++r) for (std::size_t c = 0; c < 4; ++c)
+                            rows[r][c] = r == 2 ? 0.5f * (projection[c][2] + projection[c][3]) : projection[c][r];
+                    }
                     std::memcpy(words, rows.data(), sizeof rows);
+                    if (const char *dumpTime = CACHED_GETENV("FOREVERVIEWER_PARTICLE_VERTEX_TIME_MS");
+                            dumpTime && std::strtoull(dumpTime, nullptr, 10) == state.timeMs)
+                        std::fprintf(stderr, "particle camera rows %.9g,%.9g,%.9g,%.9g %.9g,%.9g,%.9g,%.9g "
+                                     "%.9g,%.9g,%.9g,%.9g %.9g,%.9g,%.9g,%.9g\n",
+                                     rows[0][0], rows[0][1], rows[0][2], rows[0][3], rows[1][0], rows[1][1], rows[1][2],
+                                     rows[1][3], rows[2][0], rows[2][1], rows[2][2], rows[2][3], rows[3][0], rows[3][1],
+                                     rows[3][2], rows[3][3]);
                     return true;
                 };
                 // A layer's bitmap: the material's bitmap the layer applies.

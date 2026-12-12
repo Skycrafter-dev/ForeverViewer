@@ -2188,6 +2188,13 @@ private:
         } fallingLeafFrame;
         // The main view's width over height (the leaves' visibility box).
         float viewAspect = 16.0f / 9.0f;
+        // The frame's main camera: its GL view-projection, view and native
+        // projection (a fixed-function pass drawn with that camera takes the
+        // game's camera rows, as the world's draws do).
+        struct MainCamera {
+            glm::mat4 viewProjection{1.0f}, view{1.0f};
+            std::array<float, 16> nativeProjection{};
+        } mainCamera;
         std::vector<VehicleParticleRandomBirthState>
                 randomStatesBeforeBirth;
         std::vector<std::pair<std::uint64_t, std::uint32_t>>
