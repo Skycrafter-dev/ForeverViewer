@@ -427,9 +427,6 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
                 const float scale = WorldDepthBiasUnitsScale();
                 ds.PolygonOffsetEnable(true);
                 ds.PolygonOffsetValues(passState.depthBias.slope, passState.depthBias.constant * scale);
-            } else if (std::getenv("FOREVERVIEWER_TMP_MARK_BIAS")) {
-                ds.PolygonOffsetEnable(true);
-                ds.PolygonOffsetValues(0.0f, -std::strtof(std::getenv("FOREVERVIEWER_TMP_MARK_BIAS"), nullptr));
             } else ds.PolygonOffsetEnable(false);
             if (passState.blendingEnabled) ds.BlendEnable(true); else ds.BlendEnable(false);
             ds.BlendEquation(operations[static_cast<std::size_t>(passState.blendOperation)]);

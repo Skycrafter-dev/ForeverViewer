@@ -2325,7 +2325,7 @@ private:
         std::uint64_t version = ~std::uint64_t(0);
         std::size_t size = 0u;
     };
-    OpaqueTestRecords deferredTestRecords_, mainTestRecords_;
+    OpaqueTestRecords deferredTestRecords_, mainTestRecords_, alphaTestTestRecords_;
     // The main opaque window recorded once, in ranges of its master list
     // (see vk::ResidentWindow), and what the recordings hold.
     // The per-frame values a resident run's instances share, written into
@@ -2656,6 +2656,14 @@ private:
     void DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, ResidentWindowFrame &residentFrame,
                          MainViewCulling &mainCulling, const ShadowCascades &shadowCascades, bool fullQuality,
                          bool reorderBackground);
+    // The main view's opaque instance tests (the main windows' and the
+    // deferred pre-pass's), with their memo in MainViewCulling.
+    struct MainOpaqueTests;
+    // The alpha-tested part of the main opaque window, drawn after the
+    // vehicle marks; its pixels set this stencil bit.
+    static constexpr std::uint32_t AlphaTestedOpaqueStencilBit = 2u;
+    void DrawAlphaTestedOpaque(vk::DrawState &ds, const FrameContext &frame, ResidentWindowFrame &residentFrame,
+                               MainViewCulling &mainCulling);
     ParticleDeferral DrawQueuesAndTranslucents(vk::DrawState &ds, const FrameContext &frame,
                                                ResidentWindowFrame &residentFrame, MainViewCulling &mainCulling,
                                                const CloudCull &cloudCull, FrameSideWork &sideWork, OffSceneRun &offScene,
@@ -2690,7 +2698,12 @@ private:
         std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> mainOpaqueMaster;
         // Counts rebuilds of mainOpaqueMaster_.
         std::uint64_t mainOpaqueVersion = 0u;
+        // mainOpaqueMaster in the game's two parts: the instances without
+        // alpha test (the main window's), drawn before the vehicle marks,
+        // and those with it (mainAlphaTest's), drawn after them.
+        std::vector<const forevervalidator::experimental::PhysicsSandboxRenderInstance *> mainSolidMaster, mainAlphaTestMaster;
         ResidentMain main;
+        ResidentMain mainAlphaTest;
         // The vdep capture's window: its master list (the opaque instances its
         // filters keep, in order), for the classification and filters it was
         // made for, and its version.

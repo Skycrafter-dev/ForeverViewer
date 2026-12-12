@@ -3,6 +3,7 @@
 #include "app/viewer/clouds/cloud_cull.h"
 #include "app/viewer/draw/instance_recording.h"
 #include "app/viewer/draw/main_queue.h"
+#include "app/viewer/draw/material_helpers.h"
 #include "app/viewer/draw/sprite_sorting.h"
 #include "app/viewer/draw_profile.h"
 #include "app/viewer/frame/frame_camera.h"
@@ -63,6 +64,91 @@ void Renderer::DrawBackground(vk::DrawState &ds, const FrameContext &frame) {
     frame.pass.sceneBackground = sceneBackground;
 }
 
+// The main view's opaque instance tests: CellCullAndRenderObjects and
+// RenderTree reject geometry before RenderVisual selects +406, +415 or
+// +424 (opaque is not exempt). Each instance's result is memoized in
+// MainViewCulling::opaqueVisible (1: visible, 2: not), the same whichever
+// test asks first; each test touches only its own instance's entries, so
+// workers make them.
+struct Renderer::MainOpaqueTests {
+    Renderer &renderer;
+    const FrameContext &frame;
+    MainViewCulling &culling;
+
+    bool Visible(const sandbox::PhysicsSandboxRenderInstance &instance) const {
+        const auto test = [&] {
+            return !renderer.MainWorldGeometryRejected(culling, frame, instance) &&
+                    !renderer.OutsideSceneFrustum(frame, &instance, culling.disableScene, !culling.disableFence);
+        };
+        const auto index = static_cast<std::size_t>(&instance - renderer.scene_->instances.data());
+        if (index >= culling.opaqueVisible.size()) return test();
+        std::atomic<std::uint8_t> &known = culling.opaqueVisible[index];
+        std::uint8_t value = known.load(std::memory_order_relaxed);
+        if (value == 0u) {
+            value = test() ? 1u : 2u;
+            known.store(value, std::memory_order_relaxed);
+        }
+        return value == 1u;
+    }
+    // The same but for the frustum test of the box the geometry lies in
+    // (fences' boxes are deformed with the eye: their test stays here).
+    bool VisibleButBox(const sandbox::PhysicsSandboxRenderInstance &instance) const {
+        const std::size_t index = static_cast<std::size_t>(&instance - renderer.scene_->instances.data());
+        const bool fence = index < renderer.instanceFrustumBoxes_.size() &&
+                renderer.instanceFrustumBoxes_[index].kind == InstanceFrustumBox::Fence;
+        return !renderer.MainWorldGeometryRejected(culling, frame, instance) &&
+                (!fence || !renderer.OutsideSceneFrustum(frame, &instance, culling.disableScene, !culling.disableFence));
+    }
+    bool Boxed(const sandbox::PhysicsSandboxRenderInstance &instance) const {
+        const std::size_t index = static_cast<std::size_t>(&instance - renderer.scene_->instances.data());
+        return !culling.disableScene && index < renderer.instanceFrustumBoxes_.size() &&
+                renderer.instanceFrustumBoxes_[index].kind == InstanceFrustumBox::Box;
+    }
+    // A master's records in its order, made again when it changes.
+    const std::vector<OpaqueTestRecords::Record> &Records(
+            OpaqueTestRecords &kept, const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &master,
+            std::uint64_t version) const {
+        if (kept.version != version || kept.master != master.data() || kept.size != master.size()) {
+            kept.version = version;
+            kept.master = master.data();
+            kept.size = master.size();
+            kept.records.resize(master.size());
+            for (std::size_t index = 0u; index < master.size(); ++index) {
+                auto &record = kept.records[index];
+                record.scene = static_cast<std::uint32_t>(master[index] - renderer.scene_->instances.data());
+                record.box = record.scene < renderer.instanceFrustumBoxes_.size()
+                        ? renderer.instanceFrustumBoxes_[record.scene] : InstanceFrustumBox{};
+            }
+        }
+        return kept.records;
+    }
+    // Visible by master index, from the master's records (the same test
+    // and memo as Visible).
+    bool VisibleAt(const std::vector<OpaqueTestRecords::Record> &records,
+                   const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &master, std::size_t index) const {
+        const auto &record = records[index];
+        const auto &instance = *master[index];
+        if (record.scene >= culling.opaqueVisible.size()) return Visible(instance);
+        std::atomic<std::uint8_t> &known = culling.opaqueVisible[record.scene];
+        std::uint8_t value = known.load(std::memory_order_relaxed);
+        if (value == 0u) {
+            bool visible = !renderer.MainWorldGeometryRejected(culling, frame, instance);
+            if (visible && !culling.disableScene) {
+                if (record.box.kind == InstanceFrustumBox::Box) {
+                    visible = !OutsideBoxPlanes(glm::vec3(record.box.center[0], record.box.center[1], record.box.center[2]),
+                                                glm::vec3(record.box.half[0], record.box.half[1], record.box.half[2]),
+                                                frame.camera.scenePlanes);
+                } else if (record.box.kind == InstanceFrustumBox::Fence) {
+                    visible = !renderer.OutsideSceneFrustum(frame, &instance, false, !culling.disableFence);
+                }
+            }
+            value = visible ? 1u : 2u;
+            known.store(value, std::memory_order_relaxed);
+        }
+        return value == 1u;
+    }
+};
+
 // The opaque world: the background (before, or after the opaque world
 // where it left the target cleared), the deferred occlusion pre-passes, the
 // occluders, the main opaque window, the +412 queue and the native world's
@@ -88,87 +174,36 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
     // The opaque instances the native world binding leaves to this pass,
     // the same from frame to frame; those visible now draw. Each test
     // touches only its own instance's entries, so workers make them.
+    // The game draws the alpha-tested ones after the vehicle marks (which
+    // they then cover), the others before.
     if (resident_.mainOpaqueInput != lists_.classifiedLists.worldOpaque) {
         resident_.mainOpaqueInput = lists_.classifiedLists.worldOpaque;
         ++resident_.mainOpaqueVersion;
         resident_.mainOpaqueMaster.clear();
+        resident_.mainSolidMaster.clear();
+        resident_.mainAlphaTestMaster.clear();
         for (const sandbox::PhysicsSandboxRenderInstance *instance : lists_.classifiedLists.worldOpaque) {
-            if (NativeWorldBinding(*instance) == nullptr) resident_.mainOpaqueMaster.push_back(instance);
+            if (NativeWorldBinding(*instance) != nullptr) continue;
+            resident_.mainOpaqueMaster.push_back(instance);
+            const auto &material = scene_->materials[instance->materialIndex];
+            const bool alphaTested = NativeAlphaTest(material, true, EffectiveShaderApplyFor(instance->materialIndex)).compare != 6;
+            (alphaTested ? resident_.mainAlphaTestMaster : resident_.mainSolidMaster).push_back(instance);
         }
     }
-    const auto mainOpaqueVisible = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
-        // CellCullAndRenderObjects and RenderTree reject geometry before
-        // RenderVisual selects +406, +415 or +424. Opaque is not exempt.
-        const auto test = [&] {
-            return !MainWorldGeometryRejected(mainCulling, frame, instance) &&
-                    !OutsideSceneFrustum(frame, &instance, mainCulling.disableScene, !mainCulling.disableFence);
-        };
-        const auto index = static_cast<std::size_t>(&instance - scene_->instances.data());
-        if (index >= mainCulling.opaqueVisible.size()) return test();
-        std::atomic<std::uint8_t> &known = mainCulling.opaqueVisible[index];
-        std::uint8_t value = known.load(std::memory_order_relaxed);
-        if (value == 0u) {
-            value = test() ? 1u : 2u;
-            known.store(value, std::memory_order_relaxed);
-        }
-        return value == 1u;
+    const MainOpaqueTests tests{*this, frame, mainCulling};
+    const auto mainOpaqueVisible = [&](const sandbox::PhysicsSandboxRenderInstance &instance) { return tests.Visible(instance); };
+    const auto mainOpaqueVisibleButBox = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
+        return tests.VisibleButBox(instance);
     };
-    // The main opaque test by master index, from the master's records in its
-    // order (the same test and memo as mainOpaqueVisible).
+    const auto mainOpaqueBoxed = [&](const sandbox::PhysicsSandboxRenderInstance &instance) { return tests.Boxed(instance); };
     const auto opaqueRecords = [&](OpaqueTestRecords &kept,
                                    const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &master,
                                    std::uint64_t version) -> const std::vector<OpaqueTestRecords::Record> & {
-        if (kept.version != version || kept.master != master.data() || kept.size != master.size()) {
-            kept.version = version;
-            kept.master = master.data();
-            kept.size = master.size();
-            kept.records.resize(master.size());
-            for (std::size_t index = 0u; index < master.size(); ++index) {
-                auto &record = kept.records[index];
-                record.scene = static_cast<std::uint32_t>(master[index] - scene_->instances.data());
-                record.box = record.scene < instanceFrustumBoxes_.size() ? instanceFrustumBoxes_[record.scene]
-                                                                         : InstanceFrustumBox{};
-            }
-        }
-        return kept.records;
+        return tests.Records(kept, master, version);
     };
     const auto opaqueVisibleAt = [&](const std::vector<OpaqueTestRecords::Record> &records,
                                      const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &master) {
-        return [&records, &master, this, &mainCulling, &frame, &mainOpaqueVisible](std::size_t index) {
-            const auto &record = records[index];
-            const auto &instance = *master[index];
-            if (record.scene >= mainCulling.opaqueVisible.size()) return mainOpaqueVisible(instance);
-            std::atomic<std::uint8_t> &known = mainCulling.opaqueVisible[record.scene];
-            std::uint8_t value = known.load(std::memory_order_relaxed);
-            if (value == 0u) {
-                bool visible = !MainWorldGeometryRejected(mainCulling, frame, instance);
-                if (visible && !mainCulling.disableScene) {
-                    if (record.box.kind == InstanceFrustumBox::Box) {
-                        visible = !OutsideBoxPlanes(glm::vec3(record.box.center[0], record.box.center[1], record.box.center[2]),
-                                                    glm::vec3(record.box.half[0], record.box.half[1], record.box.half[2]),
-                                                    frame.camera.scenePlanes);
-                    } else if (record.box.kind == InstanceFrustumBox::Fence) {
-                        visible = !OutsideSceneFrustum(frame, &instance, false, !mainCulling.disableFence);
-                    }
-                }
-                value = visible ? 1u : 2u;
-                known.store(value, std::memory_order_relaxed);
-            }
-            return value == 1u;
-        };
-    };
-    const auto mainOpaqueVisibleButBox = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
-        // Fences' boxes are deformed with the eye: their test stays here.
-        const std::size_t index = static_cast<std::size_t>(&instance - scene_->instances.data());
-        const bool fence = index < instanceFrustumBoxes_.size() &&
-                instanceFrustumBoxes_[index].kind == InstanceFrustumBox::Fence;
-        return !MainWorldGeometryRejected(mainCulling, frame, instance) &&
-                (!fence || !OutsideSceneFrustum(frame, &instance, mainCulling.disableScene, !mainCulling.disableFence));
-    };
-    const auto mainOpaqueBoxed = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
-        const std::size_t index = static_cast<std::size_t>(&instance - scene_->instances.data());
-        return !mainCulling.disableScene && index < instanceFrustumBoxes_.size() &&
-                instanceFrustumBoxes_[index].kind == InstanceFrustumBox::Box;
+        return [&records, &master, &tests](std::size_t index) { return tests.VisibleAt(records, master, index); };
     };
     // DeferedShadow_RenderImageSpace runs from shadow quality 4 with world
     // shadows; its occlusion (the only part the world programs read here:
@@ -269,7 +304,7 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
         if (!occluderStart_) occluderStart_ = std::make_unique<vk::DrawState>(*gpu_);
         occluderStart_->KeepValuesOf(main);
         gpu_->DepthOnly(&occluderRule_);
-        DrawVisibleAfter(frame, resident_.mainOpaqueMaster, [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
+        DrawVisibleAfter(frame, resident_.mainSolidMaster, [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
             return !MainWorldGeometryRejected(mainCulling, frame, instance) &&
                     !OutsideSceneFrustum(frame, &instance, mainCulling.disableScene, !mainCulling.disableFence) && large(instance);
         }, [](auto &, const auto &) {});
@@ -282,10 +317,10 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
         ds.StencilFunction(VK_COMPARE_OP_ALWAYS, 1, 0xffu);
         ds.StencilOperation(VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE);
     }
-    const auto mainAt = opaqueVisibleAt(opaqueRecords(mainTestRecords_, resident_.mainOpaqueMaster, resident_.mainOpaqueVersion),
-                                        resident_.mainOpaqueMaster);
+    const auto mainAt = opaqueVisibleAt(opaqueRecords(mainTestRecords_, resident_.mainSolidMaster, resident_.mainOpaqueVersion),
+                                        resident_.mainSolidMaster);
     const IndexTest mainTest(mainAt);
-    DrawResidentMain(residentFrame, resident_.main, MainState(), resident_.mainOpaqueVersion, resident_.commands.get(), true, resident_.mainOpaqueMaster,
+    DrawResidentMain(residentFrame, resident_.main, MainState(), resident_.mainOpaqueVersion, resident_.commands.get(), true, resident_.mainSolidMaster,
                      mainOpaqueVisible,
                      mainOpaqueVisibleButBox, mainOpaqueBoxed, !mainCulling.disableScene && !mainCulling.disableFence,
                      &frame.camera.scenePlanes,
@@ -344,6 +379,48 @@ void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, Res
     ds.DepthWrite(true);
     ds.DepthCompare(VK_COMPARE_OP_LESS_OR_EQUAL);
     ds.BlendEquation(VK_BLEND_OP_ADD);
+}
+
+// The alpha-tested part of the main opaque window. The game draws it
+// after the vehicle marks (and the sky), before the directional shadow
+// receivers: it covers the marks wherever it lies over them. Its pixels
+// are tagged in the stencil (AlphaTestedOpaqueStencilBit) for marks drawn
+// after it (after the weather fog's resolve), which leave them out.
+void Renderer::DrawAlphaTestedOpaque(vk::DrawState &ds, const FrameContext &frame, ResidentWindowFrame &residentFrame,
+                                     MainViewCulling &mainCulling) {
+    if (resident_.mainAlphaTestMaster.empty()) return;
+    const MainOpaqueTests tests{*this, frame, mainCulling};
+    const auto visible = [&](const sandbox::PhysicsSandboxRenderInstance &instance) { return tests.Visible(instance); };
+    const auto visibleButBox = [&](const sandbox::PhysicsSandboxRenderInstance &instance) {
+        return tests.VisibleButBox(instance);
+    };
+    const auto boxed = [&](const sandbox::PhysicsSandboxRenderInstance &instance) { return tests.Boxed(instance); };
+    const auto &records = tests.Records(alphaTestTestRecords_, resident_.mainAlphaTestMaster, resident_.mainOpaqueVersion);
+    const auto visibleAt = [&](std::size_t index) { return tests.VisibleAt(records, resident_.mainAlphaTestMaster, index); };
+    const IndexTest test(visibleAt);
+    // The state the main window drew with.
+    const bool mainSceneColor = frame.pass.mainSceneColor, useMainMipLevels = frame.pass.useMainMipLevels;
+    frame.pass.mainSceneColor = true;
+    frame.pass.useMainMipLevels = true;
+    ds.Stencil(false);
+    ds.BlendEnable(false);
+    ds.BlendEquation(VK_BLEND_OP_ADD);
+    ds.DepthTest(true);
+    ds.DepthWrite(true);
+    ds.DepthCompare(VK_COMPARE_OP_LESS_OR_EQUAL);
+    ds.Stencil(true);
+    ds.StencilWriteMask(AlphaTestedOpaqueStencilBit);
+    ds.StencilFunction(VK_COMPARE_OP_ALWAYS, AlphaTestedOpaqueStencilBit, 0xffu);
+    ds.StencilOperation(VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE);
+    DrawResidentMain(residentFrame, resident_.mainAlphaTest, MainState(), resident_.mainOpaqueVersion, nullptr, true,
+                     resident_.mainAlphaTestMaster, visible, visibleButBox, boxed,
+                     !mainCulling.disableScene && !mainCulling.disableFence, &frame.camera.scenePlanes,
+                     &mainCulling.worldPlaneVisibility, mainCulling.lazyBranches ? nullptr : &mainCulling.highMipBranchRejected,
+                     nullptr, &test);
+    ds.StencilWriteMask(0xffu);
+    ds.Stencil(false);
+    frame.pass.mainSceneColor = mainSceneColor;
+    frame.pass.useMainMipLevels = useMainMipLevels;
 }
 
 // The passes after the opaque world: the vehicle shadows, the main queue
@@ -465,6 +542,7 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
             fixedFunctionFog && NativeD3D9FixedFunctionFogEnabled(
                     NativeVehicleMarkFixedFunctionStateDword2),
             glm::value_ptr(fixedFunctionFogColor));
+    DrawAlphaTestedOpaque(ds, frame, residentFrame, mainCulling);
     const std::optional<HeadlightPass> headlightPass = frameHeadlight_;
     const auto drawHeadlightPass = [&](const std::vector<const sandbox::PhysicsSandboxRenderInstance *> &list) {
         if (headlightPass) DrawHeadlightPass(ds, frame, *headlightPass, list);
@@ -524,11 +602,11 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
     // attached scene depth texture would form a framebuffer feedback loop;
     // this copy lets WarpGlass distinguish a clear sky background from an
     // opaque surface before it blends.
-    // Depth only: its readers (warp glass, the fog target's depth tests)
-    // never test or read stencil.
+    // With the stencil: the vehicle marks drawn into the fog target leave
+    // out the alpha-tested opaque pixels (DrawAlphaTestedOpaque).
     gpu_->CopyImage(gpu_->ImageOf(targets_.sceneDepthTexture), 0u, 0u, 0, 0, gpu_->ImageOf(targets_.backgroundDepthTexture), 0u, 0u,
                     0, 0, static_cast<std::uint32_t>(frame.width), static_cast<std::uint32_t>(frame.height),
-                    VK_IMAGE_ASPECT_DEPTH_BIT);
+                    VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
     ds.Set(worldProgram_.backgroundDepthReadySlot, true);
     ds.BlendEnable(true);
     ds.BlendFunc(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);

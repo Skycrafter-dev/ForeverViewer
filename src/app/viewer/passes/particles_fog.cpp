@@ -83,6 +83,12 @@ vk::TextureId Renderer::DrawParticlesAndFog(vk::DrawState &ds, const FrameContex
         const glm::vec3 particleFogColor{
                 frame.fog.packedColor[0], frame.fog.packedColor[1], frame.fog.packedColor[2]};
         if (deferVehicleMarks) {
+            // The game draws them before the alpha-tested opaque geometry,
+            // which covers them: not on its pixels.
+            ds.Stencil(true);
+            ds.StencilWriteMask(0u);
+            ds.StencilFunction(VK_COMPARE_OP_NOT_EQUAL, AlphaTestedOpaqueStencilBit, AlphaTestedOpaqueStencilBit);
+            ds.StencilOperation(VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP);
             DrawVehicleParticles(
                     frame.effectsState,
                     glm::value_ptr(frame.camera.viewProjection),
@@ -92,6 +98,8 @@ vk::TextureId Renderer::DrawParticlesAndFog(vk::DrawState &ds, const FrameContex
                     frame.particleEmitterState,
                     VehicleParticleRenderPass::BeforeDirectionalReceiver,
                     true, false, glm::value_ptr(particleFogColor));
+            ds.StencilWriteMask(0xffu);
+            ds.Stencil(false);
         }
         if (deferStandardParticles) {
             DrawVehicleParticles(
