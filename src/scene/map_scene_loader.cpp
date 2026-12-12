@@ -65,6 +65,11 @@ public:
                BuildStaticCollisionTriangles(models, triangles_) &&
                BuildCheckpointTriggers(models, triggers_);
     }
+    bool InstallUndergroundProbe(
+            forevervalidator::experimental::PhysicsSandboxUndergroundProbe probe) override {
+        renderScene_ = AttachUndergroundProbe(std::move(renderScene_), std::move(probe));
+        return renderScene_ != nullptr;
+    }
     bool InstallCloudVisuals(
             const std::vector<StaticSolidPrototype> &prototypes) override {
         if (prototypes.empty()) return true;
@@ -88,7 +93,8 @@ public:
                 collisionTree->Box(), corpusShapes, source.visualVehicles,
                 source.particleMaterialGroups, source.particleEmitters,
                 source.particleModels, readGameData_,
-                vehicleVisualCount_, materialMoodIsNight_);
+                vehicleVisualCount_, materialMoodIsNight_,
+                source.environmentMaterialPaths[0], source.undergroundMaterials);
         if (!renderScene_) return false;
         ++vehicleVisualCount_;
         return true;

@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -44,6 +45,10 @@ bool BuildCheckpointTriggers(const StaticSceneModelCollection &models,
 bool BuildStaticCollisionTriangles(
         const StaticSceneModelCollection &models,
         std::vector<ReplayStaticCollisionTriangle> &triangles);
+// One model's collision triangles in the world.
+void AppendModelCollisionTriangles(
+        const StaticSceneModel &model,
+        std::vector<ReplayStaticCollisionTriangle> &triangles);
 
 // Reads a loose GameData file by its game path ("Vehicles\\Media\\...");
 // false when it is absent. Empty: no loose files.
@@ -65,8 +70,16 @@ BuildStaticRenderScene(
         const std::array<float, 2> &collectionPrelightRange,
         bool materialMoodIsNight);
 
+// The scene with the map's underground probe.
+forevervalidator::experimental::PhysicsSandboxRenderSceneHandle
+AttachUndergroundProbe(
+        forevervalidator::experimental::PhysicsSandboxRenderSceneHandle source,
+        forevervalidator::experimental::PhysicsSandboxUndergroundProbe probe);
+
 std::vector<forevervalidator::experimental::PhysicsSandboxVehicleCorpusShape>
 BuildVehicleCorpusShapes(const VehicleCollisionModelDefinition &definition);
+
+class CPlugMaterial;
 
 // Appends extend the scene in place when the caller holds its only
 // reference; a shared scene is copied first.
@@ -85,7 +98,9 @@ AppendVehicleRenderScene(
         const std::vector<VehicleParticleModelAssetDefinition> &particleModels,
         const GameDataReader &readGameData,
         std::uint32_t vehicleIndex,
-        bool materialMoodIsNight);
+        bool materialMoodIsNight,
+        const std::vector<std::string> &openAirMaterialPaths = {},
+        const std::vector<std::shared_ptr<CPlugMaterial>> &undergroundMaterials = {});
 
 forevervalidator::experimental::PhysicsSandboxRenderSceneHandle
 AppendCloudRenderScene(

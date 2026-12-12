@@ -231,6 +231,14 @@ void AppendTree(std::vector<ReplayStaticCollisionTriangle> &triangles,
 
 }  // namespace
 
+void AppendModelCollisionTriangles(
+        const StaticSceneModel &model,
+        std::vector<ReplayStaticCollisionTriangle> &triangles) {
+    CPlugSolid *solid = model.Prototype().SourceSolid();
+    CPlugTree *tree = solid != nullptr ? solid->CollisionTree() : nullptr;
+    if (tree != nullptr) AppendTree(triangles, *tree, model.WorldIso());
+}
+
 // The checkpoint and finish triggers, one box per placed block.
 bool BuildCheckpointTriggers(const StaticSceneModelCollection &models,
                              std::vector<ReplayCheckpointTrigger> &triggers) {
@@ -817,7 +825,9 @@ public:
 
     bool AppendVehicle(const StaticSolidPrototype &prototype,
                        const GmBoxAligned &collisionBounds,
-                       std::uint32_t vehicleIndex) {
+                       std::uint32_t vehicleIndex,
+                       const std::vector<std::string> &openAirMaterialPaths = {},
+                       const std::vector<std::shared_ptr<CPlugMaterial>> &undergroundMaterials = {}) {
         CPlugSolid *solid = prototype.SourceSolid();
         CPlugTree *root = solid != nullptr ? solid->CollisionTree() : nullptr;
         if (!scene_ || root == nullptr) {
@@ -918,6 +928,32 @@ public:
                     vehicleTreeBounds.halfExtents.y,
                     vehicleTreeBounds.halfExtents.z};
             scene_->instances[index].hasVehicleShadowAlignedBounds = true;
+        }
+        // On a map with underground blocks, the parts with an underground
+        // counterpart (the same material file name in the open-air
+        // environment list): open-air only, and a copy with the underground
+        // material for the underground environment.
+        if (!scene_->undergroundProbe.zones.empty() && undergroundMaterials.size() == openAirMaterialPaths.size() &&
+            !undergroundMaterials.empty()) {
+            const auto fileName = [](const std::string &path) {
+                const std::size_t slash = path.find_last_of('\\');
+                return slash == std::string::npos ? path : path.substr(slash + 1u);
+            };
+            const std::size_t vehicleEnd = scene_->instances.size();
+            for (std::size_t index = firstInstance; index < vehicleEnd; ++index) {
+                if (scene_->instances[index].materialIndex >= scene_->materials.size()) continue;
+                const std::string name = fileName(scene_->materials[scene_->instances[index].materialIndex].sourcePath);
+                for (std::size_t part = 0u; part < openAirMaterialPaths.size(); ++part) {
+                    if (fileName(openAirMaterialPaths[part]) != name || undergroundMaterials[part] == nullptr) continue;
+                    auto copy = scene_->instances[index];
+                    copy.id = scene_->instances.size() + 1u;
+                    copy.materialIndex = MaterialIndex(undergroundMaterials[part].get());
+                    copy.vehicleEnvironment = 2u;
+                    scene_->instances[index].vehicleEnvironment = 1u;
+                    scene_->instances.push_back(std::move(copy));
+                    break;
+                }
+            }
         }
         for (std::size_t index = firstLight;
              index < scene_->lights.size(); ++index) {
@@ -3486,6 +3522,15 @@ std::shared_ptr<sandbox::PhysicsSandboxRenderScene> WritableRenderScene(
 
 }  // namespace
 
+sandbox::PhysicsSandboxRenderSceneHandle AttachUndergroundProbe(
+        sandbox::PhysicsSandboxRenderSceneHandle source,
+        sandbox::PhysicsSandboxUndergroundProbe probe) {
+    if (!source) return {};
+    auto scene = WritableRenderScene(std::move(source));
+    scene->undergroundProbe = std::move(probe);
+    return scene;
+}
+
 sandbox::PhysicsSandboxRenderSceneHandle AppendVehicleRenderScene(
         sandbox::PhysicsSandboxRenderSceneHandle source,
         const StaticSolidPrototype &prototype,
@@ -3499,7 +3544,9 @@ sandbox::PhysicsSandboxRenderSceneHandle AppendVehicleRenderScene(
         const std::vector<VehicleParticleModelAssetDefinition> &particleModels,
         const GameDataReader &readGameData,
         std::uint32_t vehicleIndex,
-        bool materialMoodIsNight) {
+        bool materialMoodIsNight,
+        const std::vector<std::string> &openAirMaterialPaths,
+        const std::vector<std::shared_ptr<CPlugMaterial>> &undergroundMaterials) {
     if (!source || !prototype.IsValid()) {
         return {};
     }
@@ -3510,7 +3557,7 @@ sandbox::PhysicsSandboxRenderSceneHandle AppendVehicleRenderScene(
                 materialMoodIsNight);
         const std::size_t firstVpackerObject = scene->vpackerObjects.size();
         if (!builder.AppendVehicle(
-                    prototype, collisionBounds, vehicleIndex)) {
+                    prototype, collisionBounds, vehicleIndex, openAirMaterialPaths, undergroundMaterials)) {
             return {};
         }
         // Vehicles are dynamic corpuses and are never inserted into the

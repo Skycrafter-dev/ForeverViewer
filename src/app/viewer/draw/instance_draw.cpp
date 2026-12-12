@@ -3728,6 +3728,10 @@ NativeWorldShaderInputs Renderer::GameDrawInputs(const GameDrawSetup &setup, con
                                                                     : frame.camera.position;
     inputs.eye = {eye.x, eye.y, eye.z};
     inputs.ambient = {mood_.ambientColor[0], mood_.ambientColor[1], mood_.ambientColor[2], 1.0f};
+    // GbxGameUnder: a vehicle's own underground blend.
+    if (setup.instance != nullptr && setup.instance->dynamicVehicle)
+        inputs.underwaterBlend =
+                vehicle_.underground[std::min<std::size_t>(setup.instance->dynamicVehicleIndex, 1u)].blend;
     // The mood's directional light: its pose's Z axis is the direction
     // the light travels (the opposite of the direction to the sun), X the
     // horizontal (Z.z, 0, -Z.x) normalized, Y = Z x X (as the game's

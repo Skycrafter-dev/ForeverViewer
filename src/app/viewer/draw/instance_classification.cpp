@@ -70,6 +70,12 @@ void Renderer::ClassifyFrameInstances(const FrameContext &frame) {
              (instance.dynamicVehicleIndex == 1u && !frame.poses.Ghost().present))) {
             continue;
         }
+        // The vehicle's parts of the environment it does not draw now.
+        if (instance.dynamicVehicle && instance.vehicleEnvironment != 0u &&
+            (instance.vehicleEnvironment == 2u) !=
+                    vehicle_.underground[std::min<std::size_t>(instance.dynamicVehicleIndex, 1u)].UndergroundEnvironment()) {
+            continue;
+        }
         if (ordinaryWorld) {
             if (const auto *state = NativeWorldBinding(instance);
                 state && state->specialDelayedPhase == NativeSpecialShaderPhase::BeforeOutputAlpha412) {

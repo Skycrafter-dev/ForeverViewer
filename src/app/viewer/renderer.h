@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include "format/materials/skin_material_remap_catalog.h"
+#include "scene/underground_probe.h"
 #include "app/viewer/frame/frame_camera.h"
 #include "app/viewer/frame/frame_clock.h"
 #include "app/viewer/frame/frame_context.h"
@@ -2836,6 +2837,12 @@ private:
     // The vehicle as presented: flare timing, deferred particle presentations, water contact, the visual drawn and the held ghost pose.
     struct VehiclePresentation {
         bool localVehicleVisible = true;
+        // The map's underground test and each vehicle's underground state
+        // (the local car's, the ghost's): GbxGameUnder's blend and whether
+        // the vehicle draws its underground environment.
+        UndergroundProbeQuery undergroundQuery;
+        std::array<UndergroundVehicleState, 2> underground{};
+        std::optional<std::uint64_t> undergroundObservedTimeMs;
         NativeVehicleShadowCenterHistory directionalVehicleShadowCenterHistory;
         std::uint32_t activeVehicleVisualIndex = 0u;
         std::optional<double> lastVehicleFlareFrameTime;

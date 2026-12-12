@@ -125,6 +125,32 @@ std::optional<PhysicsSandboxError> InstallSandboxVehicleVisuals(
                     resolved->material.render);
         }
     }
+    // The underground environment's materials (resolved as the particle
+    // materials are; under the vehicle media folder by file name when the
+    // mobil's reference folder does not resolve).
+    presentationVehicle.undergroundMaterials.clear();
+    for (const std::string &path : presentationVehicle.environmentMaterialPaths[1]) {
+        const std::size_t slash = path.find_last_of('\\');
+        const std::string vehiclePath = "Vehicles\\Media\\Material\\" +
+                (slash == std::string::npos ? path : path.substr(slash + 1u));
+        std::optional<ResolvedMaterialDefinition> resolved;
+        for (MaterialAssetRepository *assets : {static_cast<MaterialAssetRepository *>(prepared.mapAssets),
+                                                static_cast<MaterialAssetRepository *>(prepared.decorationAssets),
+                                                prepared.vehicleMaterialAssets}) {
+            if (assets == nullptr) continue;
+            resolved = assets->ResolveMaterialPath(path);
+            if (!resolved) resolved = assets->ResolveMaterialPath(vehiclePath);
+            if (resolved) break;
+        }
+        if (!resolved) {
+            presentationVehicle.undergroundMaterials.clear();
+            break;
+        }
+        auto material = std::make_shared<CPlugMaterial>();
+        resolved->material.surface.ApplyTo(*material);
+        material->SetReplayRenderDefinition(resolved->material.render);
+        presentationVehicle.undergroundMaterials.push_back(std::move(material));
+    }
     ReplayVehicleSolidDefinition ghostPresentationSolid =
             presentationSolid;
     if (!options.vehicleVisualOverride.empty()) {

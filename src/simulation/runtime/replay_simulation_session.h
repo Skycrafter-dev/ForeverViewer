@@ -111,6 +111,8 @@ public:
     void ConfigureMaterialMood(bool isNight) override;
     bool PreloadChallenge(CGameCtnChallengeConstruction &construction) override;
     bool InstallStaticScene(StaticSceneModelCollection models) override;
+    bool InstallUndergroundProbe(
+            forevervalidator::experimental::PhysicsSandboxUndergroundProbe probe) override;
     bool InstallCloudVisuals(
             const std::vector<StaticSolidPrototype> &prototypes) override;
     bool InstallVehicleVisual(

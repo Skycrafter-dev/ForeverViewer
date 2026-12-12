@@ -1,5 +1,7 @@
 #include "scene/map_scene_preload.h"
 
+#include "scene/underground_probe.h"
+
 #include <cctype>
 #include <new>
 #include <string_view>
@@ -126,11 +128,14 @@ ReplayChallengePreloadResult MapScenePreload::PreloadStaticSolidSources(
             return staged;
         }
     }
+    forevervalidator::experimental::PhysicsSandboxUndergroundProbe undergroundProbe =
+            BuildUndergroundProbe(*challenge, *placements, sceneModels);
     if (!sink->PreloadChallenge(construction)) {
         return ReplayChallengePreloadResult::ChallengeConstructionFailed;
     }
     sink->ConfigureMaterialMood(MoodSelectsNightMaterials(mapInput.DecorationMood()));
     if (sink->InstallStaticScene(std::move(sceneModels)) &&
+        sink->InstallUndergroundProbe(std::move(undergroundProbe)) &&
         sink->InstallCloudVisuals(cloudVisuals)) {
         return ReplayChallengePreloadResult::Success;
     }

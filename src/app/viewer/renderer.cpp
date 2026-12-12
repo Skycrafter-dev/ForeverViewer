@@ -1048,6 +1048,10 @@ void Renderer::Draw(
 
     const float vehicleBodyPitch = VehicleTurboBodyPitch(effectsState, vehicleParticle_.randomState);
 
+    // The ghost's underground state, once a frame at its pose (the local
+    // car's follows its physics: ObserveState).
+    if (!vehicle_.undergroundQuery.Empty() && hasGhostPose)
+        vehicle_.underground[1].Apply(vehicle_.undergroundQuery.Sample({ghostPosition.x, ghostPosition.y, ghostPosition.z}));
     const float cloudTravel = NativeCloudMotion::Travel(frameTimes.cloudMotionTimeMs, mood_.cloudFunction.speed);
     const InstancePoses instancePoses(
             *scene_, state, vehicleBodyPitch, frameTimes.presentationAdapterTimeMs,
@@ -1390,6 +1394,17 @@ std::optional<std::pair<glm::vec3, glm::vec3>> Renderer::RayThroughLastFrame(
 void Renderer::ObserveState(
         const sandbox::PhysicsSandboxStateView &state) {
     vehicle_.vehicleWaterPresentation.ObservePhysics(state);
+    // The local car's underground state at its latest physics position
+    // (CSceneVehicle's update, 0x502b00); an earlier state starts over.
+    if (!vehicle_.undergroundQuery.Empty()) {
+        if (vehicle_.undergroundObservedTimeMs && state.timeMs < *vehicle_.undergroundObservedTimeMs)
+            vehicle_.underground[0] = {};
+        vehicle_.undergroundObservedTimeMs = state.timeMs;
+        vehicle_.underground[0].Apply(vehicle_.undergroundQuery.Sample(state.car.position));
+        if (CACHED_GETENV("FOREVERVIEWER_TRACE_UNDERGROUND") != nullptr)
+            std::fprintf(stderr, "underground t=%llu state=%d blend=%g\n", static_cast<unsigned long long>(state.timeMs),
+                         vehicle_.underground[0].underground ? 1 : 0, vehicle_.underground[0].blend);
+    }
     // Shadow_ComputeWorldPrVolume reads its distance-plane center from a
     // 50 ms vehicle cache advanced by runtime state, not only by paints that
     // survive to the display. Keep direct capture, offline video, and live

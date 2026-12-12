@@ -542,6 +542,13 @@ bool ReplaySimulationSession::InstallStaticScene(
     return true;
 }
 
+bool ReplaySimulationSession::InstallUndergroundProbe(
+        sandbox::PhysicsSandboxUndergroundProbe probe) {
+    impl->staticRenderScene = AttachUndergroundProbe(
+            std::move(impl->staticRenderScene), std::move(probe));
+    return impl->staticRenderScene != nullptr;
+}
+
 bool ReplaySimulationSession::InstallVehicleVisual(
         const ReplayVehicleSolidDefinition &definition,
         const ReplayVehicleSourceDefinition &source) {
@@ -577,7 +584,9 @@ bool ReplaySimulationSession::InstallVehicleVisual(
                                      source.particleModels,
                                      impl->readGameData,
                                      impl->vehicleVisualCount,
-                                     impl->materialMoodIsNight);
+                                     impl->materialMoodIsNight,
+                                     source.environmentMaterialPaths[0],
+                                     source.undergroundMaterials);
     if (!withVehicle) {
         return false;
     }

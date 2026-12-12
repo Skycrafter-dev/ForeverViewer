@@ -5,6 +5,7 @@
 // map input and installed assets and handed to a sink: the simulation
 // session for races, a render scene for rendering alone.
 
+#include <forevervalidator/experimental/physics_sandbox_types.h>
 #include <optional>
 #include <vector>
 
@@ -43,6 +44,9 @@ public:
     virtual bool InstallVehicleVisual(
             const ReplayVehicleSolidDefinition &definition,
             const ReplayVehicleSourceDefinition &source) = 0;
+    // The map's underground probe (after the static scene).
+    virtual bool InstallUndergroundProbe(
+            forevervalidator::experimental::PhysicsSandboxUndergroundProbe probe) = 0;
 };
 
 // Work a caller adds between the preload's stages; a failure stops it.

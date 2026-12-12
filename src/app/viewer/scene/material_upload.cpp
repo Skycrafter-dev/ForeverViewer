@@ -348,6 +348,19 @@ void Renderer::PrepareFixedFunctionPass(MaterialUpload &materials, std::size_t m
     materials_.authoredFixedLayers[materialIndex] = std::move(layers);
 }
 
+namespace {
+
+// Whether an image is Techno's DefaultEnvCubic, the placeholder the viewport
+// replaces with the mood's environment cube.
+bool IsDefaultEnvironmentCubeImage(const std::string &imagePath) {
+    const std::size_t slash = imagePath.find_last_of("\\/");
+    std::string name = slash == std::string::npos ? imagePath : imagePath.substr(slash + 1u);
+    for (char &character : name) character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+    return name == "defaultenvcubic.dds";
+}
+
+}  // namespace
+
 void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t materialIndex) {
     const auto &material = scene_->materials[materialIndex];
     if (material.shaderPasses.empty() || materials_.authoredWorld[materialIndex]) {
@@ -445,10 +458,12 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
             if (texture < 0) continue;
             layer.texture = textures_[static_cast<std::size_t>(texture)].name;
         } else if (sampler.reflected.dimension == 3u && bitmap->generatedUv && *bitmap->generatedUv == 0x000f8009u &&
-                   sceneTextures_.environmentTexture != 0u) {
-            // The default environment sampler's packed reflection UV: the
-            // viewport binds the mood's environment cube (its soft copy for
-            // the ReflectSoft samplers), not the placeholder image.
+                   sceneTextures_.environmentTexture != 0u && IsDefaultEnvironmentCubeImage(bitmap->imageSourcePath)) {
+            // The default environment sampler's packed reflection UV on the
+            // DefaultEnvCubic placeholder: the viewport binds the mood's
+            // environment cube (its soft copy for the ReflectSoft samplers).
+            // An authored cube (a vehicle's underground environment's
+            // tunnel cube) keeps its image.
             layer.texture = sampler.reflected.name.find("ReflectSoft") != std::string::npos &&
                     sceneTextures_.softEnvironmentTexture != 0u
                     ? sceneTextures_.softEnvironmentTexture : sceneTextures_.environmentTexture;

@@ -655,6 +655,10 @@ struct PhysicsSandboxRenderInstance {
     bool hasVehicleShadowAlignedBounds = false;
     bool dynamicVehicle = false;
     std::uint32_t dynamicVehicleIndex = 0u;
+    // The vehicle environment the part draws in (CSceneVehicleEnvironment):
+    // 0 both, 1 the open-air one only, 2 the underground one only (a copy
+    // of an open-air part with its underground material).
+    std::uint8_t vehicleEnvironment = 0u;
     PhysicsSandboxVehicleVisualTarget vehicleVisualTarget =
             PhysicsSandboxVehicleVisualTarget::None;
     std::uint32_t vehicleWheelIndex = 0u;
@@ -1083,6 +1087,30 @@ struct PhysicsSandboxVehicleParticleModel {
     std::vector<PhysicsSandboxVehicleParticleType> particleTypes;
 };
 
+// The blocks the game's underground test can find under and over a car
+// (CSceneVehicle's underground state): an underground block's zone, and a
+// partly underground block's segment from its face toward open air to its
+// face toward the underground.
+struct PhysicsSandboxUndergroundZone {
+    bool transition = false;
+    Vector3 outside{};
+    Vector3 inside{};
+};
+
+// A block's collision triangle in a column the test can reach, with its
+// block's zone (-1: a block above ground).
+struct PhysicsSandboxUndergroundTriangle {
+    Vector3 a{};
+    Vector3 b{};
+    Vector3 c{};
+    std::int32_t zone = -1;
+};
+
+struct PhysicsSandboxUndergroundProbe {
+    std::vector<PhysicsSandboxUndergroundZone> zones;
+    std::vector<PhysicsSandboxUndergroundTriangle> triangles;
+};
+
 struct PhysicsSandboxRenderScene {
     std::vector<PhysicsSandboxRenderMesh> meshes;
     std::vector<PhysicsSandboxRenderTexture> textures;
@@ -1098,6 +1126,7 @@ struct PhysicsSandboxRenderScene {
     std::vector<PhysicsSandboxRenderHighMipBranch> highMipBranches;
     std::vector<PhysicsSandboxVehicleVisualArm> vehicleVisualArms;
     std::vector<std::uint32_t> vehicleVisualQualities;
+    PhysicsSandboxUndergroundProbe undergroundProbe;
     std::vector<PhysicsSandboxPreLightCorpus> preLightCorpuses;
     // Eligible group-one roots, including collision-only helper corpuses.
     std::vector<PhysicsSandboxShadowCorpus> worldShadowCorpuses;

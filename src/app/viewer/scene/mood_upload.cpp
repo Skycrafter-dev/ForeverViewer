@@ -131,6 +131,9 @@ bool Renderer::ApplySceneSystemConfig(SceneUpload &upload) {
     }
     scene_ = upload.configuredScene;
     ++lists_.sceneGeneration;
+    vehicle_.undergroundQuery = UndergroundProbeQuery(scene_->undergroundProbe);
+    vehicle_.underground = {};
+    vehicle_.undergroundObservedTimeMs.reset();
     {
         std::vector<RaceHologramOverlay::Vertex> vertices;
         std::vector<std::uint32_t> indices;

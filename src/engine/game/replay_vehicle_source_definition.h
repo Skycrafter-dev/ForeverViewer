@@ -184,6 +184,13 @@ struct ReplayVehicleSourceDefinition {
     std::vector<VehicleParticleEmitterDefinition> particleEmitters;
     std::vector<VehicleParticleModelAssetDefinition> particleModels;
     std::optional<VehicleMaterialSetDefinition> materials;
+    // The vehicle's CSceneVehicleEnvironment material lists (CSceneVehicle
+    // +0x28c, +0x298): the open-air set, then the underground ("Under")
+    // set, each in the same part order. The vehicle draws the second while
+    // the underground blend is past half (see the GameUnder constants).
+    std::array<std::vector<std::string>, 2> environmentMaterialPaths;
+    // The underground set's materials, resolved when the visual is installed.
+    std::vector<std::shared_ptr<CPlugMaterial>> undergroundMaterials;
 
     bool HasCompleteWheelContactSettings() const {
         for (const auto &settings : wheelContactSettings) {

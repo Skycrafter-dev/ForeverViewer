@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stddef.h>
 #include <stdint.h>
 #include <string>
@@ -13,6 +14,8 @@
 
 #include "format/archive/classic_archive_reader.h"
 #include "format/pack/installed/plug_file_pack.h"
+#include "format/pack/block_info_catalog/blockinfo_descriptor_external_refs.h"
+#include "format/archive/archive_node_reference.h"
 #include "format/pack/installed_vehicle_asset_graph.h"
 #include "format/pack/installed/plug_file_pack_crypto_constants.h"
 #include "format/archive/scene_vehicle_car_archive_schema.h"
@@ -99,6 +102,54 @@ static int parse_default_vehicle_mobil_member(
     }
     packData->initialParameters = parameters;
     return 1;
+}
+
+// The vehicle's environments' material lists: each CSceneVehicleEnvironment
+// node (chunk 0x0a033002: a count, then that many node references) in the
+// vehicle mobil's body, in archive order, resolved through its external
+// references. Fewer than two lists leave the vehicle without environments.
+static void parse_default_vehicle_environments(
+        const std::vector<uint8_t> &bytes,
+        const CPlugFilePack &pack,
+        ReplayVehicleSourceDefinition *packData) {
+    if (packData == nullptr || bytes.size() > UINT32_MAX) return;
+    BlockInfoDescriptorExternalRefs refs;
+    if (!refs.ParseGbx(bytes.data(), static_cast<u32>(bytes.size()))) return;
+    refs.AttachInstalledPack(&pack);
+    constexpr u32 MaterialRefArrayChunk = 0x0a033002u;
+    std::array<std::vector<std::string>, 2> lists;
+    std::size_t found = 0u;
+    const auto readU32 = [&](std::size_t offset, u32 *value) {
+        if (offset + 4u > bytes.size()) return false;
+        std::memcpy(value, bytes.data() + offset, 4u);
+        return true;
+    };
+    for (std::size_t offset = refs.BodyOffsetForFormatParser(); offset + 8u <= bytes.size() && found < lists.size(); ++offset) {
+        u32 chunkId = 0u, count = 0u;
+        if (!readU32(offset, &chunkId) || chunkId != MaterialRefArrayChunk || !readU32(offset + 4u, &count) ||
+            count == 0u || count > 16u)
+            continue;
+        std::vector<std::string> paths;
+        for (u32 index = 0u; index < count; ++index) {
+            u32 node = 0u;
+            char path[512]{};
+            if (!readU32(offset + 8u + 4u * index, &node) ||
+                !refs.PlainPathForReference(ArchiveNodeReference::FromIndex(node), path, sizeof path)) {
+                paths.clear();
+                break;
+            }
+            paths.emplace_back(path);
+        }
+        if (paths.size() != count) continue;
+        lists[found++] = std::move(paths);
+        offset += 8u + 4u * count - 1u;
+    }
+    if (found != lists.size() || lists[0].size() != lists[1].size()) return;
+    if (std::getenv("FOREVERVIEWER_DIAGNOSTICS") != nullptr)
+        for (std::size_t list = 0u; list < lists.size(); ++list)
+            for (const std::string &path : lists[list])
+                std::fprintf(stderr, "vehicle environment %zu material %s\n", list, path.c_str());
+    packData->environmentMaterialPaths = std::move(lists);
 }
 
 static int parse_default_vehicle_struct_member(
@@ -699,6 +750,7 @@ DefaultVehiclePackArchive::LoadFromPack(
                         pack, &result.vehicle) &&
                 parse_default_vehicle_fake_contact_texture(
                         fakeContactTextureBytes, &result.vehicle);
+        if (loaded) parse_default_vehicle_environments(carBytes, pack, &result.vehicle);
         std::optional<ReplayVehicleTuningDefinition> tuning =
                 VehicleTuningArchive::Decode(tuningBytes);
         if (!loaded || !tuning.has_value()) {
