@@ -77,6 +77,13 @@ void Renderer::ReportInstanceTable() {
                              instance.castsShadows ? 1 : 0, mode, samplers.c_str());
             }
             std::fclose(table);
+            // The animated trees' functions (stderr): "functree INDEX PERIOD PHASE AXIS ANGLES".
+            for (std::size_t index = 0u; index < scene_->instances.size(); ++index) {
+                if (!scene_->instances[index].funcTreeAnimation) continue;
+                const auto &f = *scene_->instances[index].funcTreeAnimation;
+                std::fprintf(stderr, "functree %zu rotate=%d period=%g phase=%g axis=%g,%g,%g angles=%g,%g\n", index,
+                             f.rotate ? 1 : 0, f.period, f.phase, f.axis.x, f.axis.y, f.axis.z, f.angleStart, f.angleEnd);
+            }
         }
     }
 }

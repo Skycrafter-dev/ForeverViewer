@@ -4057,7 +4057,10 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
         };
         // The built-ins of this pass and object that do not change from
         // frame to frame, kept from its first draw.
-        GameStaticValues *staticValues = instanceIndex < gameStaticValues_.size() && genericBindings
+        // (Not of an object that moves: those read its pose, as the light's
+        // direction in it.)
+        GameStaticValues *staticValues = instanceIndex < gameStaticValues_.size() && genericBindings &&
+                        !instance.funcTreeAnimation && !instance.dynamicVehicle && !instance.dynamicCloud
                 ? &gameStaticValues_[instanceIndex] : nullptr;
         // GbxVisualPw01Shadow0 of an own-map receiver: visual to the base
         // cascade's [0, 1] map coordinates (rows as the camera's).
@@ -4232,7 +4235,7 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
             draw.alphaTest.zeroAlpha = zeroOutputAlpha;
         }
         draw.alphaTest.clipPlane = authoredClipPlane();
-        draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
+        const auto gameValue = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
             // FOREVERVIEWER_TRACE_GAME_LOADS (diagnostic): the built-ins the
             // game's world draws load, by definition, per 200000 loads.
             static const bool traceLoads = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_LOADS") != nullptr;
@@ -4367,6 +4370,21 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
                 return NativeWorldShaderConstants(sized)(request, words, count);
             }
             return false;
+        };
+        // FOREVERVIEWER_TRACE_GAME_VALUES=INSTANCE (diagnostic): the values the
+        // instance's game-program draws load (name, usage, words).
+        draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
+            const bool loaded = gameValue(request, words, count);
+            static const char *traceValues = CACHED_GETENV("FOREVERVIEWER_TRACE_GAME_VALUES");
+            if (traceValues != nullptr && std::strtoull(traceValues, nullptr, 10) == instanceIndex) {
+                std::string line = "game-value " + std::to_string(instanceIndex) + " " + std::string(request.name) +
+                        " def=" + std::to_string(request.definition) + " usage=" + std::to_string(request.usage) +
+                        (loaded ? "" : " (none)");
+                const auto *values = reinterpret_cast<const float *>(words);
+                for (std::size_t i = 0; loaded && i < count * 4u; ++i) line += (i % 4u ? "," : " ") + std::to_string(values[i]);
+                std::fprintf(stderr, "%s\n", line.c_str());
+            }
+            return loaded;
         };
         const std::optional<vk::SamplerDesc> diffuseSampler = units.Sampler(0);
         draw.texture = [&](const NativeAuthoredSampler &sampler, CPlugBitmapAddress &address)
