@@ -75,6 +75,10 @@ struct ReplayStuntEvent {
     bool reverseLanding = false;
     bool masterJump = false;
     u32 chain = 0u;
+    // The tick the race announced it at, and the combo window then (how
+    // long the race interface shows the message).
+    u32 timeMs = 0u;
+    u32 comboWindowMs = 0u;
 };
 
 class CTrackManiaRace : public ReplayCheckpointContactObserver {
@@ -198,6 +202,10 @@ public:
     void ApplyReplayStuntRespawnPenalty(unsigned long tickTimeMs);
     u32 StuntsScore() const { return stuntsScore_; }
     void SetRetainStuntEvents(bool retain) { retainStuntEvents_ = retain; }
+    // Figure detection in every play mode (the race's figure messages), not
+    // only in Stunts, where it also scores.
+    void SetStuntFigureDetection(bool detect) { stuntFigureDetection_ = detect; }
+    bool StuntFigureDetection() const { return stuntFigureDetection_; }
     const std::vector<ReplayStuntEvent> &StuntEvents() const {
         return stuntEvents_;
     }
@@ -261,6 +269,7 @@ private:
     u32 stuntsScore_ = 0u;
     std::vector<ReplayStuntEvent> stuntEvents_;
     bool retainStuntEvents_ = true;
+    bool stuntFigureDetection_ = false;
 
     friend struct CTrackManiaRaceTestPeer;
 };

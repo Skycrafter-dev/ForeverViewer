@@ -628,8 +628,10 @@ void ReplaySimulationSession::ConfigureReplayRace(
         EChallengePlayMode playMode,
         bool isLapRace,
         std::uint32_t lapCount,
-        bool retainStuntEvents) {
+        bool retainStuntEvents,
+        bool detectStuntFigures) {
     impl->instance.race.SetRetainStuntEvents(retainStuntEvents);
+    impl->instance.race.SetStuntFigureDetection(detectStuntFigures);
     impl->instance.race.SetReplayChallengePlayMode(playMode);
     impl->instance.race.InitNbLapsAndCheckpoints(
             isLapRace ? lapCount : 1u);
@@ -993,6 +995,8 @@ ReplaySimulationSession::CurrentState() const {
     result.finishTimeMs = impl->instance.runtime->FinishTimeMs();
     result.finishTime = impl->instance.runtime->FinishTime();
     result.stuntsScore = impl->instance.runtime->StuntsScore();
+    if (const auto &events = impl->instance.race.StuntEvents(); !events.empty())
+        result.lastStuntEvent = events.back();
     result.respawnCount = impl->instance.incrementalRespawnCount;
     const ReplayRaceCameraVehicleState camera =
             impl->instance.runtime->CurrentRaceCameraState();

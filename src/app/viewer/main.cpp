@@ -880,6 +880,8 @@ int Run(int argc, char **argv) {
     }
     sandbox::PhysicsSandboxOptions options;
     options.backend = fv::SimulationBackend::Reference;
+    // The race HUD shows the race's figure messages.
+    options.stuntFigureMessages = true;
     options.gameDataDirectory = install->gameData.u8string();
     ReplayFile replayMetadata;
     ReplayFileReadError replayMetadataError = ReadReplayBytes(

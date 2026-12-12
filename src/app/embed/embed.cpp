@@ -227,6 +227,8 @@ bool OpenInstallation(const Options &options, Installation *installation,
     sandboxOptions.gameDataDirectory = gameData;
     sandboxOptions.readGameData = assets::GameDataReaderOf(files);
     sandboxOptions.treeAlwaysHighQuality = display->treeAlwaysHighQuality;
+    // The race HUD shows the race's figure messages.
+    sandboxOptions.stuntFigureMessages = true;
     sandboxOptions.fixedAdvertisingEnabled = display->AdvertisingEnabled();
     // Vulkan devices support the occlusion queries this gates.
     sandboxOptions.advertisingOcclusionQueriesSupported = true;

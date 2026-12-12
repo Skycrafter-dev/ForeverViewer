@@ -7,6 +7,7 @@
 #include "simulation/backends/cuda/cuda_vehicle_cpu_reference.h"
 #endif
 #include "simulation/runtime/replay_finish_time_estimator.h"
+#include <limits>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -365,6 +366,7 @@ struct ReplaySimulationRuntime::State : CHmsCollisionSubstepObserver {
     bool staticSceneReady = false;
     bool firstStep = true;
     bool stuntsEnabled = false;
+    bool stuntFiguresEnabled = false;
     Phase phase = Phase::Detached;
 #ifndef FOREVERVIEWER_REFERENCE_ONLY
     forevervalidator::simulation::OptimizedCpuVehicleForceContext
@@ -473,9 +475,13 @@ ReplaySimulationRunResult ReplaySimulationRuntime::Start(
         state.body.InstallDynaParameters(*parameters);
     }
     state.stuntsEnabled = firstTick.actions.enableStuntsSimulation;
+    // Figures are detected for Stunts scoring, or for the race's figure
+    // messages in any mode (no time limit then: nothing scores).
+    state.stuntFiguresEnabled = state.stuntsEnabled || state.race.StuntFigureDetection();
     state.race.ConfigureReplayStuntsSimulation(
-            state.stuntsEnabled,
-            firstTick.actions.stuntsTimeLimitMs);
+            state.stuntFiguresEnabled,
+            state.stuntsEnabled ? firstTick.actions.stuntsTimeLimitMs
+                                : std::numeric_limits<std::uint32_t>::max());
     state.body.SetSpawnLocation(
             BuildReplayValidationSpawnLocation(
                     spawnLocation, validationSeed));
@@ -564,7 +570,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::Step(
     state.world.Step();
     execution.simulatedFrame = state.body.CaptureCurrentFrame();
     execution.writeFrame = state.body.CaptureWriteState();
-    if (state.stuntsEnabled) {
+    if (state.stuntFiguresEnabled) {
         const CSceneVehicleCar::SVehicleCarState &physics =
                 car.ReplayPhysicsState();
         const ReplayStuntSimulationState stuntState =
@@ -597,7 +603,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
         execution.result = ReplaySimulationRunResult::InvalidControlTimeline;
         return execution;
     }
-    if (state.stuntsEnabled &&
+    if (state.stuntFiguresEnabled &&
         !state.definition->optimizedCpuStadiumSpecializationsEnabled) {
         return Step(tick);
     }
@@ -642,7 +648,7 @@ ReplaySimulationStepExecution ReplaySimulationRuntime::StepOptimizedCpu(
     }
     execution.simulatedFrame = state.body.CaptureCurrentFrame();
     execution.writeFrame = state.body.CaptureWriteState();
-    if (state.stuntsEnabled) {
+    if (state.stuntFiguresEnabled) {
         const CSceneVehicleCar::SVehicleCarState &physics =
                 car.ReplayPhysicsState();
         const ReplayStuntSimulationState stuntState =
@@ -741,7 +747,7 @@ ReplaySimulationRuntime::StepOptimizedCpuNativeBinary32(
     }
     execution.simulatedFrame = state.body.CaptureCurrentFrame();
     execution.writeFrame = state.body.CaptureWriteState();
-    if (state.stuntsEnabled) {
+    if (state.stuntFiguresEnabled) {
         const CSceneVehicleCar::SVehicleCarState &physics =
                 car.ReplayPhysicsState();
         const ReplayStuntSimulationState stuntState =
@@ -1196,6 +1202,7 @@ std::uint64_t ReplaySimulationRuntimeSemanticHash(
     hash.AddOptional(clone.finishTime);
     hash.Add(clone.firstStep);
     hash.Add(clone.stuntsEnabled);
+    hash.Add(clone.stuntFiguresEnabled);
     return hash.Value();
 }
 
@@ -1238,6 +1245,7 @@ bool ReplaySimulationRuntime::CaptureRuntimeClone(
     clone.finishTime = state_->finishTime;
     clone.firstStep = state_->firstStep;
     clone.stuntsEnabled = state_->stuntsEnabled;
+    clone.stuntFiguresEnabled = state_->stuntFiguresEnabled;
     return true;
 }
 
@@ -1472,6 +1480,7 @@ void ReplaySimulationRuntime::RestoreRuntimeClone(
 #endif
     state_->firstStep = clone.firstStep;
     state_->stuntsEnabled = clone.stuntsEnabled;
+    state_->stuntFiguresEnabled = clone.stuntFiguresEnabled;
     state_->finishTime = clone.finishTime;
     state_->phase = Phase::Idle;
 }

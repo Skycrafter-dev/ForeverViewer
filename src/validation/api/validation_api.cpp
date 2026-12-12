@@ -1079,7 +1079,7 @@ struct PhysicsSandbox::Impl {
                 challengeMetadata.playMode.value_or(EChallengePlayMode::Race),
                 challengeMetadata.isLapRace,
                 challengeMetadata.isLapRace ? challengeMetadata.lapCount : 1u,
-                options.retainStuntEvents);
+                options.retainStuntEvents, options.stuntFigureMessages);
         tmnf::simulation::DeterministicExecutionScope deterministicScope;
         if (!deterministicScope.Established()) {
             return PhysicsSandboxResult<PhysicsSandboxStateView>::Failure(
@@ -1287,6 +1287,20 @@ struct PhysicsSandbox::Impl {
         }
         view.respawnCount = state->respawnCount;
         view.stuntsScore = state->stuntsScore;
+        if (const auto &event = state->lastStuntEvent) {
+            PhysicsSandboxStateView::StuntMessage message;
+            message.raceTimeMs = event->timeMs >= options.prestartDurationMs
+                    ? event->timeMs - options.prestartDurationMs : 0u;
+            message.figure = static_cast<std::uint32_t>(event->figure);
+            message.degree = event->degree;
+            message.score = event->score;
+            message.straightLanding = event->straightLanding;
+            message.reverseLanding = event->reverseLanding;
+            message.masterJump = event->masterJump;
+            message.chain = event->chain;
+            message.comboWindowMs = event->comboWindowMs;
+            view.stuntMessage = message;
+        }
         return PhysicsSandboxResult<PhysicsSandboxStateView>::Success(view);
     }
 };

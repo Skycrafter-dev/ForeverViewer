@@ -102,6 +102,7 @@ public:
         std::optional<forevervalidator::FinishTimeEstimate> finishTime;
         bool firstStep = true;
         bool stuntsEnabled = false;
+        bool stuntFiguresEnabled = false;
     };
     ReplaySimulationRuntime(
             CTrackManiaRace &race,

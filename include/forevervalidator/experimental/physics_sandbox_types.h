@@ -81,6 +81,9 @@ struct PhysicsSandboxOptions {
     bool advertisingOcclusionQueriesSupported = false;
     // Diagnostic stunt messages are not needed by an interactive race.
     bool retainStuntEvents = true;
+    // The race's figure messages in every play mode (the race HUD shows
+    // them); otherwise figures are detected only in Stunts.
+    bool stuntFigureMessages = false;
 };
 
 enum class PhysicsSandboxInputAction : std::uint8_t {
@@ -1212,6 +1215,20 @@ struct PhysicsSandboxStateView {
     std::optional<FinishTimeEstimate> finishTime;
     std::uint32_t respawnCount = 0u;
     std::optional<std::uint32_t> stuntsScore;
+    // The race's latest figure message (CTrackManiaRace::DisplayStuntMessages).
+    struct StuntMessage {
+        std::uint32_t raceTimeMs = 0u;
+        std::uint32_t figure = 0u;
+        std::uint32_t degree = 0u;
+        std::uint32_t score = 0u;
+        bool straightLanding = false;
+        bool reverseLanding = false;
+        bool masterJump = false;
+        std::uint32_t chain = 0u;
+        // The race's combo window then: how long the interface shows it.
+        std::uint32_t comboWindowMs = 0u;
+    };
+    std::optional<StuntMessage> stuntMessage;
     float distanceFromStartMeters = 0.0f;
     // Viewer presentation time is negative during the native race countdown.
     std::int32_t racePresentationTimeMs = 0;

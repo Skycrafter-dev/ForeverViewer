@@ -44,6 +44,8 @@ struct ReplaySimulationStateView {
     std::optional<std::uint32_t> finishTimeMs;
     std::optional<forevervalidator::FinishTimeEstimate> finishTime;
     std::optional<std::uint32_t> stuntsScore;
+    // The race's latest figure message.
+    std::optional<ReplayStuntEvent> lastStuntEvent;
     std::uint32_t respawnCount = 0u;
     GmVec3 raceHudLinearSpeed{};
     float signedSpeed = 0.0f;
@@ -122,7 +124,8 @@ public:
     void ConfigureReplayRace(EChallengePlayMode playMode,
                              bool isLapRace,
                              std::uint32_t lapCount,
-                             bool retainStuntEvents = true);
+                             bool retainStuntEvents = true,
+                             bool detectStuntFigures = false);
 
     ReplaySimulationTimelineResult SimulateTimeline(
             const ReplaySimulationDefinition &simulationDefinition,

@@ -166,6 +166,8 @@ void CTrackManiaRace::DisplayStuntMessages(
     event.reverseLanding = reverseLanding != 0;
     event.masterJump = masterJump != 0;
     event.chain = static_cast<u32>(chain);
+    event.timeMs = replayStuntState_.tickTimeMs;
+    event.comboWindowMs = replayStuntComboWindowMs_;
     try {
         stuntEvents_.push_back(event);
     } catch (const std::bad_alloc &) {

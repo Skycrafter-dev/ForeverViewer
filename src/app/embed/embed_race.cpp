@@ -721,6 +721,7 @@ std::unique_ptr<Race> Race::Create(const Options &options,
     sandboxOptions.backend = fv::SimulationBackend::OptimizedCpu;
     sandboxOptions.simulationHorizonMs = InitialHorizonMs;
     sandboxOptions.retainStuntEvents = false;
+    sandboxOptions.stuntFigureMessages = false;
     // Lets a renderer show a ghost car next to the driven one.
     sandboxOptions.enableGhostVehicleVisual = true;
     sandbox::PhysicsSandboxResult<sandbox::PhysicsSandbox> created =

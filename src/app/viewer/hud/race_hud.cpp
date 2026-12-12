@@ -2,6 +2,7 @@
 #include "app/viewer/frame/frame_clock.h"
 #include "app/viewer/hud_layout.h"
 #include "app/viewer/hud_speed_distance.h"
+#include "app/viewer/hud_stunt.h"
 #include "app/viewer/hud_timer.h"
 #include "app/viewer/render_diagnostics.h"
 #include "app/viewer/renderer.h"
@@ -1558,6 +1559,14 @@ void Renderer::DrawHud(
     // UpdateCheckpointInfo hides the four checkpoint controls only when the
     // interface clock is strictly greater than PlayerOnCheckPoint's captured
     // clock plus 2000 ms. Finished/retired player state bypasses that hide.
+    if (CACHED_GETENV("FOREVERVIEWER_TRACE_STUNTS") != nullptr && state.stuntMessage) {
+        const auto &message = *state.stuntMessage;
+        const auto text = RaceHudStuntMessageText(message.figure, message.degree, message.straightLanding,
+                                                  message.reverseLanding, message.masterJump, message.chain);
+        std::fprintf(stderr, "stunt-message t=%llu at=%u figure=%u degree=%u chain=%u text=%s\n",
+                     static_cast<unsigned long long>(state.timeMs), message.raceTimeMs, message.figure,
+                     message.degree, message.chain, text ? text->c_str() : "-");
+    }
     const bool showSplit = hud_.split.timeMs.has_value() &&
             (hud_.split.isFinish ||
              RaceHudCheckpointSplitRemainsVisible(
@@ -1609,6 +1618,28 @@ void Renderer::DrawHud(
                 drawSplitEntry("EntryCheckPointDeltaTime", run.text,
                                run.color.data());
             }
+        }
+    }
+    // FrameStuntsInfo / LabelCurrentStuntName: the race's latest figure
+    // message (CTrackManiaRaceInterface 0x4c3090 sets it and shows the
+    // label; 0x4bebd0 hides it once the interface clock reaches the message
+    // time plus the race's combo window). A figure without a message
+    // empties the label.
+    if (state.stuntMessage) {
+        const auto &message = *state.stuntMessage;
+        const auto text = RaceHudStuntMessageText(message.figure, message.degree, message.straightLanding,
+                                                  message.reverseLanding, message.masterJump, message.chain);
+        const StaticSolidArchiveControlNode *labelNode = raceHudControlModel_.FindById("LabelCurrentStuntName");
+        const AuthoredControlRect label = authoredTextOrigin("LabelCurrentStuntName");
+        const StaticSolidArchiveControlNode *labelStyle = authoredTextStyle("LabelCurrentStuntName");
+        if (text && RaceHudStuntMessageVisible(state.timeMs, message.raceTimeMs, message.comboWindowMs) &&
+            labelNode != nullptr && labelNode->hasAlignment && label.valid && labelStyle != nullptr) {
+            const float textWidth = MeasureHudText(*text, interfaceUnit, nullptr, interfaceHalfWidth, labelStyle);
+            const float centerX = static_cast<float>(width) * 0.5f;
+            const float anchorX = centerX + (screenX(label.x - dynamicRootOffset) - centerX) * interfaceHalfWidth;
+            DrawHudText(*text, RaceHudAlignedTextStart(anchorX, textWidth, labelNode->horizontalAlign),
+                        screenY(label.y), interfaceUnit, white, width, height, nullptr, interfaceHalfWidth,
+                        labelStyle, false, 1.0f, false, false, 1.0f, labelNode->verticalAlign);
         }
     }
     ds.CullEnable(true);

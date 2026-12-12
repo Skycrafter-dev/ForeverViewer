@@ -378,6 +378,9 @@ bool LoadInstalledRaceHudControlModel(
         !decodeControlStyle(
                 "MenuForever\\Media\\ControlStyle\\"
                 "TextRaceChrono.ControlStyle.Gbx") ||
+        !decodeControlStyle(
+                "MenuForever\\Media\\ControlStyle\\"
+                "TextRaceMessage.ControlStyle.Gbx") ||
         !decodeLooseControlStyle(
                 "MenuForever/Media/ControlStyle/"
                 "TextPlayerCardName.ControlStyle.Gbx") ||
