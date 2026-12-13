@@ -172,7 +172,7 @@ ReplayFileReadError DecompressReplayBody(
         !IsReplayClassId(rootClassId) ||
         file.data[5] != GbxBinary ||
         file.data[6] != GbxUncompressed ||
-        file.data[7] != GbxCompressed ||
+        (file.data[7] != GbxCompressed && file.data[7] != GbxUncompressed) ||
         file.data[8] != GbxReference ||
         headerChunkCount > GbxMaximumHeaderChunks ||
         headerSize < 4u || headerSize > file.size ||
@@ -219,6 +219,17 @@ ReplayFileReadError DecompressReplayBody(
     }
 
     const std::size_t bodyBlock = referenceTable.bodyOffset;
+    // An uncompressed body follows the reference table as it is.
+    if (file.data[7] == GbxUncompressed) {
+        Nat32 firstChunk = 0u;
+        if (!file.ReadU32(bodyBlock, &firstChunk)) return ReplayFileReadError::InvalidContainer;
+        try {
+            outBody->assign(file.data + bodyBlock, file.data + file.size);
+        } catch (const std::bad_alloc &) {
+            return ReplayFileReadError::AllocationFailed;
+        }
+        return ReplayFileReadError::Success;
+    }
     Nat32 uncompressedSize = 0u;
     Nat32 compressedSize = 0u;
     if (!file.ReadU32(bodyBlock, &uncompressedSize) ||
@@ -1145,7 +1156,7 @@ ReplayFileReadError ReadChallengeContainer(
         CMwDeprecated::WrapClassId(classId) != ChallengeClassId ||
         nested.data[5] != GbxBinary ||
         nested.data[6] != GbxUncompressed ||
-        nested.data[7] != GbxCompressed ||
+        (nested.data[7] != GbxCompressed && nested.data[7] != GbxUncompressed) ||
         (nested.data[8] != GbxReference &&
          nested.data[8] != GbxExternalReference) ||
         headerChunkCount > GbxMaximumHeaderChunks ||
@@ -1181,45 +1192,64 @@ ReplayFileReadError ReadChallengeContainer(
 
     Nat32 parsedClassId = 0u;
     GbxBodyReferenceTable referenceTable;
-    Nat32 uncompressedSize = 0u;
-    Nat32 compressedSize = 0u;
     if (nested.size > std::numeric_limits<Nat32>::max() ||
         !GbxBodyOffsetReader::TryParseWithReferences(
                 nested.data,
                 static_cast<Nat32>(nested.size),
                 &parsedClassId,
                 &referenceTable) ||
-        parsedClassId != classId ||
-        referenceTable.bodyOffset < headerEnd + 8u ||
-        !nested.ReadU32(referenceTable.bodyOffset, &uncompressedSize) ||
-        !nested.ReadU32(referenceTable.bodyOffset + 4u, &compressedSize)) {
+        parsedClassId != classId) {
         return ReplayFileReadError::InvalidEmbeddedChallenge;
     }
-    const std::size_t compressedOffset = referenceTable.bodyOffset + 8u;
-    if (uncompressedSize == 0u || compressedSize == 0u ||
-        uncompressedSize > MaximumChallengeBodyBytes ||
-        !nested.Contains(compressedOffset, compressedSize) ||
-        compressedOffset + compressedSize != nested.size) {
-        return ReplayFileReadError::InvalidEmbeddedChallenge;
-    }
-
     std::vector<Byte> challengeStorage;
-    try {
-        challengeStorage.assign(uncompressedSize, 0u);
-    } catch (const std::bad_alloc &) {
-        return ReplayFileReadError::InvalidEmbeddedChallenge;
+    // (Where the body starts in the file: the custom music's path is read
+    // from the header before it.)
+    std::size_t compressedOffset = referenceTable.bodyOffset;
+    if (nested.data[7] == GbxUncompressed) {
+        // An uncompressed body follows the reference table as it is.
+        if (referenceTable.bodyOffset < headerEnd || referenceTable.bodyOffset >= nested.size ||
+            nested.size - referenceTable.bodyOffset > MaximumChallengeBodyBytes) {
+            return ReplayFileReadError::InvalidEmbeddedChallenge;
+        }
+        try {
+            challengeStorage.assign(nested.data + referenceTable.bodyOffset, nested.data + nested.size);
+        } catch (const std::bad_alloc &) {
+            return ReplayFileReadError::InvalidEmbeddedChallenge;
+        }
+    } else {
+        Nat32 uncompressedSize = 0u;
+        Nat32 compressedSize = 0u;
+        if (referenceTable.bodyOffset < headerEnd + 8u ||
+            !nested.ReadU32(referenceTable.bodyOffset, &uncompressedSize) ||
+            !nested.ReadU32(referenceTable.bodyOffset + 4u, &compressedSize)) {
+            return ReplayFileReadError::InvalidEmbeddedChallenge;
+        }
+        compressedOffset = referenceTable.bodyOffset + 8u;
+        if (uncompressedSize == 0u || compressedSize == 0u ||
+            uncompressedSize > MaximumChallengeBodyBytes ||
+            !nested.Contains(compressedOffset, compressedSize) ||
+            compressedOffset + compressedSize != nested.size) {
+            return ReplayFileReadError::InvalidEmbeddedChallenge;
+        }
+        try {
+            challengeStorage.assign(uncompressedSize, 0u);
+        } catch (const std::bad_alloc &) {
+            return ReplayFileReadError::InvalidEmbeddedChallenge;
+        }
+        std::size_t decodedSize = challengeStorage.size();
+        const int lzoResult = lzo1x_decompress_safe(
+                nested.data + compressedOffset,
+                compressedSize,
+                challengeStorage.data(),
+                &decodedSize);
+        if (lzoResult != 0 || decodedSize != uncompressedSize) {
+            return ReplayFileReadError::InvalidEmbeddedChallenge;
+        }
     }
-    std::size_t decodedSize = challengeStorage.size();
-    const int lzoResult = lzo1x_decompress_safe(
-            nested.data + compressedOffset,
-            compressedSize,
-            challengeStorage.data(),
-            &decodedSize);
     const Bytes challengeBody{
             challengeStorage.data(), challengeStorage.size()};
     Nat32 firstChunk = 0u;
-    if (lzoResult != 0 || decodedSize != uncompressedSize ||
-        !challengeBody.ReadU32(0u, &firstChunk)) {
+    if (!challengeBody.ReadU32(0u, &firstChunk)) {
         return ReplayFileReadError::InvalidEmbeddedChallenge;
     }
     const ReplayFileReadError result = ReadReplayChallengeBody(challengeBody.data, challengeBody.size,
