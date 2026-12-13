@@ -528,6 +528,15 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
     const glm::vec3 fixedFunctionFogColor = fixedFunctionFog
             ? glm::vec3(frame.fog.packedColor[0], frame.fog.packedColor[1], frame.fog.packedColor[2])
             : glm::vec3(0.0f);
+    // The IsNight moods (Sunset, Night) add the lamp reflections every frame,
+    // with or without the car, where the scene's alpha holds a mask: each
+    // opaque program leaves its own output alpha there, the DiffG CSpecL ones
+    // LightReflect * gloss (LightReflect = 1); the car's leave none. They
+    // draw after the opaque world, before the vehicle marks, the alpha-tested
+    // opaque draws and the blended queue, whose alpha they do not see.
+    if (mood_.isNight && CACHED_GETENV("FOREVERVIEWER_NO_LAMP_REFLECTIONS") == nullptr)
+        DrawLampReflections(frame.camera.viewProjection, frame.camera.position, frame.camera.right, frame.camera.up,
+                            frame.camera.forward);
     DrawVehicleParticles(
             frame.effectsState, deferVehicleMarks
                     ? nullptr
@@ -698,14 +707,7 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
                                           fixedFunctionFogColor, !mainRealSupported && FallingLeavesDrawn()};
         // After the main queue's world draws (native-bound instances draw
         // there), before the transparent lists.
-        // The IsNight moods (Sunset, Night) add the lamp reflections every
-        // frame, with or without the car, where the scene's alpha holds a
-        // mask: each opaque program leaves its own output alpha there, the
-        // DiffG CSpecL ones LightReflect * gloss (LightReflect = 1), as do
-        // the headlight pass's receivers.
-        const bool lampReflections = mood_.isNight && CACHED_GETENV("FOREVERVIEWER_NO_LAMP_REFLECTIONS") == nullptr;
         drawHeadlightPass(lists_.classifiedLists.worldOpaque);
-        if (lampReflections) DrawLampReflections(frame.camera.viewProjection, frame.camera.position, frame.camera.right, frame.camera.up, frame.camera.forward);
         if (lateVehicleShadows) {
             vk::DrawState &shadowState = MainState();
             const auto savedShadowState = shadowState.Save();
