@@ -4025,8 +4025,14 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
         // holds the shadows.
         const bool rgbLightMapContext = mood_.vehicleRgbLightFromMap &&
                 !mood_.ambientSettings.lightMapPackPath.empty();
+        // A visual of the distance-sorted blended queue (+424) is not in the
+        // depth pre-pass, so the image-space mask holds the surface behind
+        // it: the game draws it with the receiver on a map of its own.
+        const NativeWorldRenderState *delayedBinding = NativeWorldBinding(instance);
+        const bool distanceQueued = delayedBinding != nullptr &&
+                delayedBinding->delayedBuffer == NativeWorldMainDelayedBuffer::Distance424;
         const bool receiverVariant = genericBindings && shadowVariant && frame.pass.mainSceneColor &&
-                !rgbLightMapContext &&
+                !rgbLightMapContext && !distanceQueued &&
                 !ownShadowMaterial && instanceReceivesShadows && deferred_.maskReady &&
                 deferred_.shadowTextures[0] != 0u;
         // The receivers on a map of their own (the shader's keeper keeps no
@@ -4034,7 +4040,7 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
         // mood without the image-space mask, lit by a light-map pack): the
         // base cascade.
         const bool ownReceiver = genericBindings && ownShadowVariant && instanceReceivesShadows && !rgbLightMapContext &&
-                (ownShadowMaterial || !frame.pass.mainSceneColor ||
+                (ownShadowMaterial || !frame.pass.mainSceneColor || distanceQueued ||
                  (!deferred_.maskReady)) &&
                 shadow_.depthTextures[0] != 0u;
         // (A headlight's receiver: the projector copy of the variant it draws.)
