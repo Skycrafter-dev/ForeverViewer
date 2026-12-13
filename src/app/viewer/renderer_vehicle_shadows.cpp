@@ -434,10 +434,12 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
             if (angle > 1e-6f) spotTurn = glm::mat3(glm::rotate(glm::mat4(1.0f), angle, glm::normalize(angular)));
         }
         std::array<glm::vec3, 8u> spotCasterCorners{};
+        glm::vec3 spotCasterHalf(0.0f);
         {
             const glm::mat3 basis = spotTurn * glm::mat3(frame.vehicle.effectToWorld);
             const glm::mat3 absoluteBasis{glm::abs(basis[0]), glm::abs(basis[1]), glm::abs(basis[2])};
             const glm::vec3 half = absoluteBasis * localCaster.half;
+            spotCasterHalf = half;
             for (std::size_t corner = 0u; corner < spotCasterCorners.size(); ++corner)
                 spotCasterCorners[corner] = spotCasterCenter + glm::vec3(
                         (corner & 1u) != 0u ? half.x : -half.x, (corner & 2u) != 0u ? half.y : -half.y,
@@ -550,9 +552,11 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
                     distanceSquared / (light.shadowRadius * light.shadowRadius)});
             if (options_.positionalVehicleShadowFaded) {
                 // Unclipped; fades along the projector axis from the
-                // caster's nearest depth over 23.5 m.
+                // caster's nearest depth over ten times the box's largest
+                // half extent (Bay, Coast and Island cars, 24.5 to 27 m).
                 const glm::vec3 axis = -glm::vec3(lightView[0][2], lightView[1][2], lightView[2][2]);
-                constexpr float FadeLength = 23.5f;
+                const float FadeLength = NativeSpotVehicleShadowFadeLengthPerHalfExtent *
+                        std::max(spotCasterHalf.x, std::max(spotCasterHalf.y, spotCasterHalf.z));
                 const float startDepth = glm::dot(axis, lightPosition) + minimumDepth;
                 frame.liveVehicleShadows.back().distanceFadePlane =
                         glm::vec4(axis / FadeLength, -startDepth / FadeLength);

@@ -122,6 +122,9 @@ inline constexpr std::uint64_t NativeDirectionalVehicleShadowCenterDelayMs =
 // The spot-light shadows aim at the authored-box center two physics ticks
 // ahead of the drawn state (the latest tick's corpus).
 inline constexpr std::uint64_t NativeSpotVehicleShadowCasterLeadMs = 20u;
+// The spot-light shadows fade over this many of the caster box's largest
+// world half extent.
+inline constexpr float NativeSpotVehicleShadowFadeLengthPerHalfExtent = 10.0f;
 
 // The 512-square quality-four target has a five-pixel blur interior, distinct
 // from the one-pixel viewport inset on each side. Shadow_ComputeWorldPrVolume
