@@ -1664,7 +1664,9 @@ std::optional<std::size_t> AdvanceGhostChunk(
         }
         sections.vehicleIdentifier =
                 ToReplayIdentifier(vehicleIdentifiers);
-    } else {
+    } else if (!SkipWrapped(bytes, offset, &next)) {
+        // (A chunk the ghost does not read, skippable: its SKIP size steps
+        // over it, as the archive does; any other ends the scan.)
         return std::nullopt;
     }
     if (next <= offset || next > bytes.size) {
