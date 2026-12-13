@@ -7,9 +7,11 @@ uniform vec2 uTexelSize;
 uniform float uMaximumCoc;
 uniform bool uPostEffectsEnabled;
 out vec4 fragColor;
+// The frame a host receives is opaque: the scene's alpha holds the game's
+// own render-target values, which hosts would read as coverage.
 void main() {
     if (!uPostEffectsEnabled) {
-        fragColor = texture(uSceneTexture, vUv);
+        fragColor = vec4(texture(uSceneTexture, vUv).rgb, 1.0);
         return;
     }
     vec2 centerDepthBlur = texture(uDepthBlurTexture, vUv).rg;
@@ -32,5 +34,5 @@ void main() {
         totalWeight += tapWeight;
     }
     copy /= totalWeight;
-    fragColor = copy;
+    fragColor = vec4(copy.rgb, 1.0);
 }
