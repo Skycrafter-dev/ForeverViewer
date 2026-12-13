@@ -411,12 +411,18 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
         }
         // The projected shadows' records keep the authored caster center
         // (009b1ee0 copies it to +0xf4): the projector aims at it and the
-        // fade starts from its box.
-        const glm::vec3 spotCasterCenter = cachedAuthoredWorldCaster.center;
+        // fade starts from its box. That center leads the drawn car by two
+        // physics ticks (Coast night spots at 79 and 132 km/h aim 20 ms of
+        // travel ahead of the drawn state's box), not the receiver's 50 ms
+        // cache.
+        const glm::vec3 spotCasterCenter = authoredWorldCaster.center +
+                glm::vec3(frame.state.car.linearSpeed.x, frame.state.car.linearSpeed.y,
+                          frame.state.car.linearSpeed.z) *
+                        (static_cast<float>(NativeSpotVehicleShadowCasterLeadMs) * 0.001f);
         std::array<glm::vec3, 8u> spotCasterCorners{};
         for (std::size_t corner = 0u; corner < spotCasterCorners.size(); ++corner) {
             const glm::vec3 half = cachedAuthoredWorldCaster.half;
-            spotCasterCorners[corner] = cachedAuthoredWorldCaster.center + glm::vec3(
+            spotCasterCorners[corner] = spotCasterCenter + glm::vec3(
                     (corner & 1u) != 0u ? half.x : -half.x, (corner & 2u) != 0u ? half.y : -half.y,
                     (corner & 4u) != 0u ? half.z : -half.z);
         }
