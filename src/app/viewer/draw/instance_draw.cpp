@@ -2525,7 +2525,7 @@ bool Renderer::DrawGameInstanceFast(const sandbox::PhysicsSandboxRenderInstance 
     // (Record form: DrawState batches the draws; packets keep them.)
     const bool batchable = GameBatchScope::Active(ds);
     GameStaticValues *kept = batchable && instanceIndex < gameStaticValues_.size() &&
-            !(!prepass && frameHeadlight_ && frame.pass.mainSceneColor &&
+            !(!prepass && frameHeadlight_ && HeadlightReceiversDraw(frame.pass) &&
               materials_.authoredWorldProjector[materialIndex][0] && HeadlightReachesDraw(*frameHeadlight_, instance))
             ? &gameStaticValues_[instanceIndex] : nullptr;
     const std::uint64_t generation = gpu_->ResourceGeneration();
@@ -2961,7 +2961,7 @@ bool Renderer::DrawKeptGameInstance(const sandbox::PhysicsSandboxRenderInstance 
     }
     if (!frame.visibility.DrawEligible(instance)) return false;
     const std::uint32_t materialIndex = instance.materialIndex;
-    if (!prepass && frameHeadlight_ && frame.pass.mainSceneColor && materialIndex < materials_.authoredWorldProjector.size() &&
+    if (!prepass && frameHeadlight_ && HeadlightReceiversDraw(frame.pass) && materialIndex < materials_.authoredWorldProjector.size() &&
             materials_.authoredWorldProjector[materialIndex][0] && HeadlightReachesDraw(*frameHeadlight_, instance))
         return false;
     const glm::mat4 model = frame.poses.Model(instance);
@@ -3920,11 +3920,11 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
     // (A receiver whose shadow variant the cache could not make, as the
     // game's CreateShadowShader leaves it, draws its plain programs.)
     const bool retainedShadowReady = true;
-    // A receiver the frame's headlight reaches (in the scene pass): the
-    // shader's projector programs.
+    // A receiver the frame's headlight reaches (in the passes that draw
+    // them): the shader's projector programs.
     const auto &projectorPasses = materials_.authoredWorldProjector[instance.materialIndex];
     const HeadlightPass *projector = projectorPasses[0] && !unlitInstead && frameHeadlight_ &&
-            frame.pass.mainSceneColor &&
+            HeadlightReceiversDraw(frame.pass) &&
             !deferred_.prepassActive && HeadlightReachesDraw(*frameHeadlight_, instance) ? &*frameHeadlight_ : nullptr;
     if (!authoredDrawn && retained && colorPassCamera && nativeRaster && retainedPrelightReady && retainedShadowReady &&
             (nativeDiffuseIndex >= 0 || !retainedLayers.empty()) && !debugInstance && !frame.pass.water.fogPass &&

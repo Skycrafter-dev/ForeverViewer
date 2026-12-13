@@ -156,8 +156,6 @@ struct Renderer::MainOpaqueTests {
 void Renderer::DrawOpaqueWorld(vk::DrawState &ds, const FrameContext &frame, ResidentWindowFrame &residentFrame,
                                MainViewCulling &mainCulling, const ShadowCascades &shadowCascades, bool fullQuality,
                                bool reorderBackground) {
-    // The frame's headlight: its receivers draw their projector programs.
-    frameHeadlight_ = FindHeadlightPass(frame.vehicle, frame.activeVehicleLod);
     // Batched, the background lists draw after the main opaque window,
     // only where it left the target as cleared (it marks what it draws in
     // the stencil, which the scene's clear zeroed), and then the depth

@@ -1237,6 +1237,9 @@ void Renderer::Draw(
     WaterCaptureFrame waterCaptureFrame{frame, residentFrame, waterPlane, {}, {}, 0u, disableCaptureCulling,
                                         amortizeWaterCaptures, keptCaptureFrames, waterCaptureCopies, reorderBackground};
     if (profile != nullptr) profile->Mark("vdep+water-setup");
+    // The frame's headlight: its receivers draw their projector programs
+    // (in the water refraction captures as in the scene pass).
+    frameHeadlight_ = FindHeadlightPass(frame.vehicle, frame.activeVehicleLod);
     if (!lists_.classifiedLists.water.empty() && !waterCaptures.empty()) {
         DrawWaterCaptures(ds, frame, waterCaptures, waterCaptureFrame);
     }

@@ -822,7 +822,7 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
                 }
                 continue;
             }
-            if (!prepass && frameHeadlight_ && frame.pass.mainSceneColor &&
+            if (!prepass && frameHeadlight_ && HeadlightReceiversDraw(frame.pass) &&
                     instance.materialIndex < materials_.authoredWorldProjector.size() &&
                     materials_.authoredWorldProjector[instance.materialIndex][0] && HeadlightReachesDraw(*frameHeadlight_, instance)) {
                 ++why[4];

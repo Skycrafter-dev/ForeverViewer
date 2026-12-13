@@ -36,6 +36,14 @@ struct PassState {
     WaterPassState water;
 };
 
+// Whether the frame's headlight receivers draw their projector programs in
+// the pass: the scene's colour pass and the water refraction captures (the
+// mirrored reflection captures and the water fog pass draw the plain ones).
+inline bool HeadlightReceiversDraw(const PassState &pass) {
+    return pass.mainSceneColor ||
+            (pass.water.capture != nullptr && !pass.water.reflection && !pass.water.fogPass);
+}
+
 // The scene pass's values for the frame (Renderer::SetSceneFrameUniforms).
 struct SceneFrameValues {
     // The clouds' shadow texture phase.
