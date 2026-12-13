@@ -4584,6 +4584,15 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
                 return {};
             }
             if (sampler.dimension != 1u) return {};
+            // (A headlight's receiver among them: the projector image.)
+            if (sampler.name == "Projector" && projector != nullptr) {
+                vk::SamplerDesc clamp;
+                clamp.addressU = clamp.addressV = clamp.addressW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                return sceneTextures_.headlightTexture != 0u
+                        ? std::optional<AuthoredShaderTextureBinding>(AuthoredShaderTextureBinding{
+                                  0u, sceneTextures_.headlightTexture, clamp})
+                        : std::nullopt;
+            }
             if (sampler.name == "Diffuse") return AuthoredShaderTextureBinding{0u,
                     textures_[static_cast<std::size_t>(nativeDiffuseIndex)].name,
                     materials_.authoredTSelfI[instance.materialIndex]

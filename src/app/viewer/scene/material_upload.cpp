@@ -361,12 +361,42 @@ bool IsDefaultEnvironmentCubeImage(const std::string &imagePath) {
 
 }  // namespace
 
+// The headlight receivers' programs of a material's world pass (Projector =
+// 1), at night: copies of the base and of its receiver variants (the shadow
+// stays).
+void Renderer::PrepareAuthoredWorldProjector(std::size_t materialIndex, const AuthoredWorldPass &base) {
+    const auto &material = scene_->materials[materialIndex];
+    if (mood_.vehicleRearRunningLightEnabled && material.shaderPasses.size() == 1u) {
+        bool canProject = false;
+        {
+            auto scope = nativeWorldResources_->Enter();
+            canProject = base.Shader().ParamId_CanProject();
+        }
+        auto &projectors = materials_.authoredWorldProjector[materialIndex];
+        const std::array<const AuthoredWorldPass *, 3> sources{&base, materials_.authoredWorldShadow[materialIndex].get(),
+                                                              materials_.authoredWorldOwnShadowPass[materialIndex].get()};
+        for (std::size_t variant = 0u; canProject && variant < sources.size(); ++variant) {
+            if (sources[variant] == nullptr) continue;
+            std::string projectorDiagnostic;
+            if (auto copy = nativeWorldResources_->ReloadWithParameter(sources[variant]->Shader(), "Projector", 1u))
+                projectors[variant] = AuthoredWorldPass::Create(*gpu_, std::move(copy), 0u, &projectorDiagnostic);
+            if (!projectors[variant] && CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
+                std::fprintf(stderr, "world-projector material=%s variant=%zu unavailable: %s\n", material.sourcePath.c_str(),
+                             variant, projectorDiagnostic.c_str());
+        }
+    }
+}
+
 void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t materialIndex) {
     const auto &material = scene_->materials[materialIndex];
     if (material.shaderPasses.empty() || materials_.authoredWorld[materialIndex]) {
         if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
             std::fprintf(stderr, "world-pass-skipped material=%s passes=%zu retained=%d\n", material.sourcePath.c_str(),
                     material.shaderPasses.size(), materials_.authoredWorld[materialIndex] != nullptr);
+        // (A prelight material's pass, made with its PreLight programs: its
+        // projector programs still.)
+        if (materials_.authoredWorld[materialIndex])
+            PrepareAuthoredWorldProjector(materialIndex, *materials_.authoredWorld[materialIndex]);
         return;
     }
     // FOREVERVIEWER_AUTHORED_WORLD_SKIP=A;B (diagnostic): shaders whose path
@@ -545,27 +575,7 @@ void Renderer::PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t m
         auto scope = nativeWorldResources_->Enter();
         materials_.authoredWorldOwnShadow[materialIndex] = sharedShadow == 0u && pass->Shader().ParamId_CanShadow();
     }
-    // The headlight receivers' programs (Projector = 1), at night: copies of
-    // the base and of its receiver variants (the shadow stays).
-    if (mood_.vehicleRearRunningLightEnabled && material.shaderPasses.size() == 1u) {
-        bool canProject = false;
-        {
-            auto scope = nativeWorldResources_->Enter();
-            canProject = pass->Shader().ParamId_CanProject();
-        }
-        auto &projectors = materials_.authoredWorldProjector[materialIndex];
-        const std::array<const AuthoredWorldPass *, 3> sources{pass.get(), materials_.authoredWorldShadow[materialIndex].get(),
-                                                              materials_.authoredWorldOwnShadowPass[materialIndex].get()};
-        for (std::size_t variant = 0u; canProject && variant < sources.size(); ++variant) {
-            if (sources[variant] == nullptr) continue;
-            std::string projectorDiagnostic;
-            if (auto copy = nativeWorldResources_->ReloadWithParameter(sources[variant]->Shader(), "Projector", 1u))
-                projectors[variant] = AuthoredWorldPass::Create(*gpu_, std::move(copy), 0u, &projectorDiagnostic);
-            if (!projectors[variant] && CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
-                std::fprintf(stderr, "world-projector material=%s variant=%zu unavailable: %s\n", material.sourcePath.c_str(),
-                             variant, projectorDiagnostic.c_str());
-        }
-    }
+    PrepareAuthoredWorldProjector(materialIndex, *pass);
     // A prelit material's programs without PreLightV (objects without prelight).
     if (materials_.authoredWorldPrelit[materialIndex]) {
         std::string unlitDiagnostic;

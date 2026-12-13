@@ -960,6 +960,7 @@ private:
     // A programmable material drawn with its own programs and
     // every layer bound.
     void PrepareAuthoredWorldPass(MaterialUpload &materials, std::size_t materialIndex);
+    void PrepareAuthoredWorldProjector(std::size_t materialIndex, const AuthoredWorldPass &base);
     NativeWorldResources::Material RetainedMaterial(MaterialUpload &materials, const forevervalidator::experimental::PhysicsSandboxRenderMaterial &material, bool explain = false,
                                                     bool fixedFunction = false, bool prelit = false, bool lightOcc = false,
                                                     std::uint32_t projector = 0u);
