@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <optional>
 
 #include <glm/glm.hpp>
 
@@ -336,6 +337,24 @@ public:
     }
 
     void Reset() { entries_.clear(); }
+
+    // Where the latest center moves `leadMs` later along the quadratic
+    // through the last three observed centers (the path's curvature: a car
+    // in a loop), from the latest; none before three are observed.
+    std::optional<glm::vec3> Lead(std::uint64_t leadMs) const {
+        if (entries_.size() < 3u) return std::nullopt;
+        const Entry &a = entries_[entries_.size() - 3u], &b = entries_[entries_.size() - 2u], &c = entries_.back();
+        const double ta = static_cast<double>(a.timeMs) - static_cast<double>(c.timeMs);
+        const double tb = static_cast<double>(b.timeMs) - static_cast<double>(c.timeMs);
+        if (!(ta < tb && tb < 0.0)) return std::nullopt;
+        // Lagrange basis at t = leadMs, nodes ta, tb, 0, less the latest.
+        const double t = static_cast<double>(leadMs);
+        const double la = (t - tb) * t / ((ta - tb) * ta);
+        const double lb = (t - ta) * t / ((tb - ta) * tb);
+        const double lc = (t - ta) * (t - tb) / (ta * tb);
+        const glm::dvec3 lead = la * glm::dvec3(a.center) + lb * glm::dvec3(b.center) + (lc - 1.0) * glm::dvec3(c.center);
+        return glm::vec3(lead);
+    }
 
 private:
     struct Entry {

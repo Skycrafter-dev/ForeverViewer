@@ -2845,6 +2845,8 @@ private:
         std::array<UndergroundVehicleState, 2> underground{};
         std::optional<std::uint64_t> undergroundObservedTimeMs;
         NativeVehicleShadowCenterHistory directionalVehicleShadowCenterHistory;
+        // The observed states' centers alone (the spot shadows' lead).
+        NativeVehicleShadowCenterHistory spotVehicleShadowCenterHistory;
         std::uint32_t activeVehicleVisualIndex = 0u;
         std::optional<double> lastVehicleFlareFrameTime;
         std::optional<std::int64_t> prestartFlareFirstInterfaceTimeMs;

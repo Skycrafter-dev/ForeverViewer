@@ -1363,6 +1363,7 @@ void Renderer::ResetRacePresentation() {
     vehicle_.vehicleWaterPresentation.Reset();
     vehicle_.flarePresentation.Reset();
     vehicle_.directionalVehicleShadowCenterHistory.Reset();
+    vehicle_.spotVehicleShadowCenterHistory.Reset();
     clock_.racePresentationReset = true;
 }
 
@@ -1420,7 +1421,7 @@ void Renderer::ObserveState(
     // 50 ms vehicle cache advanced by runtime state, not only by paints that
     // survive to the display. Keep direct capture, offline video, and live
     // playback independent from how many intermediate frames are discarded.
-    if (options_.directionalVehicleShadowProjectorEnabled && scene_) {
+    if ((options_.directionalVehicleShadowProjectorEnabled || options_.positionalVehicleShadowProjectorsEnabled) && scene_) {
         // The scene's vehicle instances, in order (Draw's list, once it
         // is this scene's; until then every instance).
         const bool listed = lists_.sceneListsScene == scene_.get() && lists_.sceneListsCount == scene_->instances.size();
@@ -1446,8 +1447,9 @@ void Renderer::ObserveState(
             const glm::vec3 center = glm::vec3{
                     car.position.x, car.position.y, car.position.z} +
                     rotation * localCenter;
-            vehicle_.directionalVehicleShadowCenterHistory.Observe(
-                    state.timeMs, center);
+            if (options_.directionalVehicleShadowProjectorEnabled)
+                vehicle_.directionalVehicleShadowCenterHistory.Observe(state.timeMs, center);
+            vehicle_.spotVehicleShadowCenterHistory.Observe(state.timeMs, center);
             break;
         }
     }
