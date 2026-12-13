@@ -120,7 +120,8 @@ inline constexpr float NativeDirectionalVehicleShadowFadeAtCenter = 0.069f;
 inline constexpr std::uint64_t NativeDirectionalVehicleShadowCenterDelayMs =
         50u;
 // The spot-light shadows aim at the authored-box center two physics ticks
-// ahead of the drawn state (the latest tick's corpus).
+// after the drawn state's tick (the latest tick's corpus).
+inline constexpr std::uint64_t NativeSpotVehicleShadowTickMs = 10u;
 inline constexpr std::uint64_t NativeSpotVehicleShadowCasterLeadMs = 20u;
 // The spot-light shadows fade over this many of the caster box's largest
 // world half extent.
@@ -342,11 +343,21 @@ public:
     void Reset() { entries_.clear(); }
 
     // Where the latest center moves `leadMs` later along the quadratic
-    // through the last three observed centers (the path's curvature: a car
-    // in a loop), from the latest; none before three are observed.
+    // through it and two earlier observed centers at least a physics tick
+    // apart (the path's curvature: a car in a loop; closer states would
+    // amplify their rounding), from the latest; none before those exist.
     std::optional<glm::vec3> Lead(std::uint64_t leadMs) const {
+        constexpr std::uint64_t Spacing = 10u;
         if (entries_.size() < 3u) return std::nullopt;
-        const Entry &a = entries_[entries_.size() - 3u], &b = entries_[entries_.size() - 2u], &c = entries_.back();
+        const Entry &c = entries_.back();
+        std::size_t bIndex = entries_.size() - 1u;
+        while (bIndex > 0u && entries_[bIndex].timeMs + Spacing > c.timeMs) --bIndex;
+        std::size_t aIndex = bIndex;
+        while (aIndex > 0u && entries_[aIndex].timeMs + Spacing > entries_[bIndex].timeMs) --aIndex;
+        if (aIndex == bIndex || entries_[bIndex].timeMs + Spacing > c.timeMs ||
+                entries_[aIndex].timeMs + Spacing > entries_[bIndex].timeMs)
+            return std::nullopt;
+        const Entry &a = entries_[aIndex], &b = entries_[bIndex];
         const double ta = static_cast<double>(a.timeMs) - static_cast<double>(c.timeMs);
         const double tb = static_cast<double>(b.timeMs) - static_cast<double>(c.timeMs);
         if (!(ta < tb && tb < 0.0)) return std::nullopt;

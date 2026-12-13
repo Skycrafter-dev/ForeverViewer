@@ -411,17 +411,18 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
         }
         // The projected shadows' records keep the authored caster center
         // (009b1ee0 copies it to +0xf4): the projector aims at it and the
-        // fade starts from its box. That center leads the drawn car by two
-        // physics ticks (the spots aim where the car is 20 ms later, along
-        // its curving path in a loop), not the receiver's 50 ms cache;
-        // before three states are known, along the car's velocity.
-        const std::optional<glm::vec3> spotLead =
-                vehicle_.spotVehicleShadowCenterHistory.Lead(NativeSpotVehicleShadowCasterLeadMs);
+        // fade starts from its box. That center is the car's two physics
+        // ticks after the drawn state's tick (the spots aim where the car is
+        // then, along its curving path in a loop), not the receiver's 50 ms
+        // cache; before three states are known, along the car's velocity.
+        const std::uint64_t spotLeadMs = frame.state.timeMs / NativeSpotVehicleShadowTickMs * NativeSpotVehicleShadowTickMs +
+                NativeSpotVehicleShadowCasterLeadMs - frame.state.timeMs;
+        const std::optional<glm::vec3> spotLead = vehicle_.spotVehicleShadowCenterHistory.Lead(spotLeadMs);
         const glm::vec3 spotCasterCenter = authoredWorldCaster.center +
                 (spotLead ? *spotLead
                           : glm::vec3(frame.state.car.linearSpeed.x, frame.state.car.linearSpeed.y,
                                       frame.state.car.linearSpeed.z) *
-                                    (static_cast<float>(NativeSpotVehicleShadowCasterLeadMs) * 0.001f));
+                                    (static_cast<float>(spotLeadMs) * 0.001f));
         // That record is of the latest physics tick: the authored box turned
         // on by the car's angular velocity over the lead too, whose world
         // box the projectors fit (the car casts from its drawn pose).
@@ -429,8 +430,7 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
         {
             const glm::vec3 angular(frame.state.car.angularSpeed.x, frame.state.car.angularSpeed.y,
                                     frame.state.car.angularSpeed.z);
-            const float angle = glm::length(angular) *
-                    (static_cast<float>(NativeSpotVehicleShadowCasterLeadMs) * 0.001f);
+            const float angle = glm::length(angular) * (static_cast<float>(spotLeadMs) * 0.001f);
             if (angle > 1e-6f) spotTurn = glm::mat3(glm::rotate(glm::mat4(1.0f), angle, glm::normalize(angular)));
         }
         std::array<glm::vec3, 8u> spotCasterCorners{};
