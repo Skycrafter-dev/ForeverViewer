@@ -1,34 +1,42 @@
 # ForeverViewer
 
-ForeverViewer plays a TrackMania United Forever replay in a native window and
-closes when the run finishes. It is a reference-backend specialization of
-ForeverValidator: the shipped executable contains no batched, CUDA,
-optimized-CPU, speculative-ticking, validation CLI, or search backend.
+ForeverViewer draws TrackMania Nations/United Forever the way the game does,
+with Vulkan. It plays a replay in a window, renders it to an image or a video,
+and is a library that games, editors and TAS tools use to draw maps and races.
 
-The viewer reconstructs the race from the replay's recorded inputs and loads
-the original installed TMUF assets. It supports all seven United environments,
-all seven vehicle models, their cross-environment combinations, installed
-vehicle skins, the active player camera selection, and the active TMUF display
-profile. The race view includes the native camera, geometry, materials,
-lighting, shadows, sky, water, particles, post effects, vehicle animation, and
-the requested race HUD: time, speed and distance, track, and author.
+Races are rerun from the replay's recorded inputs through ForeverValidator's
+reference physics. Maps, cars and effects come from the installed game files.
 
-## Requirements
+## Supported content
 
-- A TrackMania United Forever (or Nations Forever, Stadium only)
-  installation
-- A GPU with Vulkan 1.2
-- CMake 3.21 or newer, a C++17 compiler, and Perl
-- Vulkan (headers and loader), OpenSSL, zlib, libjpeg, GLFW, and FFmpeg
+All seven United environments and vehicles, and their 49 combinations.
+Installed and downloaded vehicle skins, map mods and Bink advertising videos.
+The game's race cameras, the active player profile's camera and display
+settings, and the race HUD (time, speed, distance, track, author).
+
+The race view reproduces the game's geometry, materials, light maps,
+shadows, headlights, sky, water, particles, skid marks, post effects,
+vehicle animation and stunt messages. MediaTracker clips are not played.
+
+## Game files
+
+ForeverViewer needs an installed TrackMania United Forever, or Nations
+Forever for Stadium only. It looks in `$FOREVERVIEWER_GAME_DIR`, Program
+Files, Wine prefixes (`~/.wine`, `~/Games/*`) and Steam libraries.
+`--pak-dir` names any other install folder, `Packs` or `GameData` folder.
+Downloaded files (skins, mods, videos) are read from the game's
+`ProgramData/TrackMania/Cache`, or the folder given by `--downloads`.
+
+## Linux build
+
+Requirements:
+
+- CMake 3.21 or newer, a C++17 compiler (GCC or Clang), Perl
+- Vulkan headers and loader, OpenSSL, zlib, libjpeg, GLFW 3 and FFmpeg
   development packages
-
-ForeverViewer finds the installation in the usual places
-(`$FOREVERVIEWER_GAME_DIR`, Program Files, Wine prefixes under `~/Games`
-and `~/.wine`, Steam libraries). Pass `--pak-dir` when it is elsewhere.
-
-## Build
-
-Build the release product without inherited tools or tests:
+- Network access on the first configure (pinned glslang, Vulkan Memory
+  Allocator, SPIRV-Cross, SPIRV-Headers and MojoShader)
+- At run time: a GPU with Vulkan 1.2
 
 ```sh
 cmake -S . -B build-product \
@@ -37,71 +45,44 @@ cmake -S . -B build-product \
   -DFOREVERVALIDATOR_BUILD_TESTS=OFF \
   -DFOREVERVALIDATOR_BUILD_BENCHMARKS=OFF \
   -DFOREVERVALIDATOR_ENABLE_CUDA=OFF
-cmake --build build-product --target foreverviewer -j2
+cmake --build build-product --target foreverviewer
 ```
 
-The product executable is `build-product/foreverviewer`.
+This creates `build-product/foreverviewer`. Clang Release builds use ThinLTO
+and need an LTO-capable linker such as lld (`-fuse-ld=lld`); without one,
+LTO is skipped.
 
-GCC and Clang both build it. The Release targets that use link-time
-optimisation (the simulation's tools and benchmarks; not the renderer's
-libraries) get LTO with GCC and ThinLTO with Clang, which needs a linker
-that understands it, such as lld:
-
-```sh
-CC=clang CXX=clang++ cmake -S . -B build-clang \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld \
-  -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld \
-  -DCMAKE_MODULE_LINKER_FLAGS=-fuse-ld=lld
-```
-
-Without a linker that can do LTO, configuration warns and builds without it.
-
-## Run
+## Command line
 
 ```sh
 build-product/foreverviewer "/path/to/run.Replay.Gbx"
 ```
 
-Use a different TMUF installation:
+The window plays the countdown, the race and the finish, then closes. Keys:
+`1` `2` `3` switch race cameras, `F3` cycles the timing overlay, `V` toggles
+vsync.
 
-```sh
-build-product/foreverviewer \
-  --pak-dir "/path/to/TmUnitedForever/Packs" \
-  "/path/to/run.Replay.Gbx"
-```
+| Option | |
+| --- | --- |
+| `--pak-dir PATH` | game install to use |
+| `--downloads PATH` | folder with downloaded skins, mods and videos |
+| `--camera 1\|2\|3` | starting race camera (default: the player profile's) |
+| `--width N --height N` | resolution (default: the game's display settings) |
+| `--no-hud` | hide the race HUD |
+| `--overlay` | start with the timing overlay |
+| `--no-vsync` | start without vsync |
+| `--capture PATH --capture-ms TIME` | render one frame at race time `TIME` (negative during the countdown) to a PPM file |
+| `--video PATH` | render the whole run offline to MP4 or WebM ([options](docs/video-capture.md)) |
+| `--diagnostics` | print decoded replay, scene, material and camera details |
 
-`--camera 1|2|3` selects the corresponding in-race camera from the vehicle's
-installed camera collector. Without that option, ForeverViewer uses the camera
-selected by the active TMUF player profile. The legacy class aliases
-`race|race2|race3|internal` remain available; `race2` is Stadium camera 1 and
-`race3` is Stadium camera 2, not their displayed camera numbers.
+## Library
 
-The camera controllers and their retained update lifecycle are reconstructed
-from ordinary in-race execution, not MediaTracker. Native trace provenance,
-coverage, and measured numerical error are in [the camera fixtures](tests/data/camera/README.md).
-
-For deterministic visual inspection, render one frame to a PPM file:
-
-```sh
-build-product/foreverviewer \
-  --capture /tmp/frame.ppm \
-  --capture-ms 5000 \
-  "/path/to/run.Replay.Gbx"
-```
-
-`--capture-ms` also accepts negative countdown times. Add `--diagnostics` to
-print decoded camera, scene, material, vehicle, and replay state details.
-
-## Using ForeverViewer as a library
-
-The renderer is also a library any game, editor or TAS tool can use: a
-stable C interface (`include/foreverviewer/render.h`, C++ wrappers in
-`render.hpp`) loads maps and draws frames into an image in memory, the
-host's own window, the host's Vulkan images, or frames shared with OpenGL
-and Direct3D hosts without copies. An optional race layer
-(`render_race.h`) drives TMUF's physics from controls or replays and shows
-the race as the game does.
+The renderer is a library with a stable C interface
+(`include/foreverviewer/render.h`, C++ wrappers in `render.hpp`). It loads
+maps and draws frames into memory, the host's window, the host's Vulkan
+images, or images shared with OpenGL and Direct3D hosts without copies. The
+optional race layer (`render_race.h`) drives TMUF's physics from controls or
+replays and shows the race as the game does.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFOREVERVIEWER_BUILD_APP=OFF \
@@ -110,11 +91,36 @@ cmake --build build && cmake --install build
 ```
 
 ```cmake
-find_package(ForeverViewer 0.1 REQUIRED COMPONENTS render)
+find_package(ForeverViewer 0.3 REQUIRED COMPONENTS render)
 target_link_libraries(game PRIVATE ForeverViewer::render)
 ```
 
-Start with [docs/library.md](docs/library.md) (requirements, build and
-install, integration modes, game files, race layer) and the programs in
-`examples/library/`; every call is described in
-[docs/render-api.md](docs/render-api.md).
+Guide: [docs/library.md](docs/library.md). Reference:
+[docs/render-api.md](docs/render-api.md). Examples: `examples/library/`,
+`examples/interop/`.
+
+## Browser
+
+`web/` builds the viewer to WebAssembly with WebGPU, from the same engine and
+renderer sources. See [web/README.md](web/README.md).
+
+## Repository layout
+
+```text
+include/foreverviewer     renderer and race-layer API
+include/forevervalidator  simulation and validation API
+src/app/viewer            renderer and the foreverviewer program
+src/app/render_api        C interface
+src/app/vk                Vulkan layer
+src/app/assets            game install and file access
+src/engine                game scene, materials and physics runtime
+src/format                replay, GBX, pack and solid decoding
+src/simulation            deterministic simulation runtime
+web                       WebAssembly/WebGPU build
+forevertas                ForeverTAS render module
+examples                  library and interop host programs
+```
+
+## Acknowledgements
+
+Development was accelerated with LLM assistance.
