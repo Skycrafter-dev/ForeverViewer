@@ -1867,19 +1867,20 @@ void Renderer::ReserveGameValues() {
 void Renderer::DestroyGpuResources() {
     timedUpdates_.reset();
     gameValues_.reset();
-    // (The windows' kept commands: freed with their pool.)
-    if (gameWindowPool_ != VK_NULL_HANDLE) {
-        vkDestroyCommandPool(gpu_->GetDevice().Handle(), gameWindowPool_, nullptr);
-        gameWindowPool_ = VK_NULL_HANDLE;
-        ++gameWindowPoolEpoch_;
-    }
     pendingLightMapBake_.reset();
     lightMap_.bakeJob.reset();
     geometry_.deferredClassicDynamicVertices.clear();
     if (gpu_ == nullptr) {
         return;
     }
+    // The frames in flight finish first: their command buffers may run the
+    // windows' kept commands, which are freed with their pool.
     gpu_->Vulkan().Drain();
+    if (gameWindowPool_ != VK_NULL_HANDLE) {
+        vkDestroyCommandPool(gpu_->GetDevice().Handle(), gameWindowPool_, nullptr);
+        gameWindowPool_ = VK_NULL_HANDLE;
+        ++gameWindowPoolEpoch_;
+    }
     host_.debugOverlay.Release();
     materials_.authoredPreLight.clear();
     materials_.authoredTSelfI.clear();
