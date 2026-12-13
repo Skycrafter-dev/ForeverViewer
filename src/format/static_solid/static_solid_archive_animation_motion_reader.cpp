@@ -765,11 +765,22 @@ int CGameCtnReplayStaticSolidArchiveAnimationMotionReader::
             if (chunkId == TMNF_CLASS_CFuncShaderLayerUV + 5u) {
                 return byteStream->ReadStringSkip() && byteStream->Skip(4u);
             }
-            if (chunkId == TMNF_CLASS_CFuncShaderLayerUV + 0x0au ||
-                chunkId == TMNF_CLASS_CFuncShaderLayerUV + 0x0du) {
-                return byteStream->Skip(24u);
+            // The other versions' fixed payloads (FunctionShaderArchiveCodec
+            // reads them); the animated-bitmap versions (+0x0e..+0x11) keep a
+            // node reference and stay unsupported here.
+            switch (chunkId - TMNF_CLASS_CFuncShaderLayerUV) {
+            case 0x02u: return byteStream->Skip(12u);
+            case 0x03u: return byteStream->Skip(8u);
+            case 0x04u: return byteStream->Skip(4u);
+            case 0x09u: case 0x14u: return byteStream->Skip(16u);
+            case 0x0au: case 0x0du: case 0x13u: return byteStream->Skip(24u);
+            case 0x0bu: return byteStream->Skip(8u);
+            case 0x0cu: return byteStream->Skip(12u);
+            case 0x12u: return byteStream->Skip(8u);
+            case 0x15u: return byteStream->Skip(16u);
+            case 0x16u: return byteStream->Skip(4u);
+            default: return 0;
             }
-            return 0;
         }
         return chunkId == TMNF_CLASS_CFuncShaders &&
                CAnimationMotionDiscardedRefsPayload::ReadCountedArray(
