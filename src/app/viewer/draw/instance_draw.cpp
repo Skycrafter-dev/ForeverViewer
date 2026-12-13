@@ -663,6 +663,9 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
     if (frame.diagnostics.instanceInclude != nullptr && !ListedIndex(frame.diagnostics.instanceInclude, instanceIndex)) {
         return;
     }
+    // Clouds beyond a host's shorter far distance stay, at the back of the
+    // depth range (their own reach is the race frustum's: FrameCamera).
+    ds.DepthClamp(instance.dynamicCloud && frame.camera.cloudFarDistance > frame.camera.farDistance);
     // A member of a packed object another member draws in this list.
     if (instanceIndex < packedDraws_.instanceGroup.size() && packedDraws_.instanceGroup[instanceIndex] >= 0) {
         const auto group = static_cast<std::size_t>(packedDraws_.instanceGroup[instanceIndex]);
@@ -3799,8 +3802,8 @@ NativeWorldShaderInputs Renderer::GameDrawInputs(const GameDrawSetup &setup, con
         inputs.screenProjection = screen;
     }
     // The camera's frustum (its far Z fades the clouds' opacity from
-    // 0.9 of it, 0x00d13ca0).
-    inputs.frustum = frame.camera.frustum;
+    // 0.9 of it, 0x00d13ca0); the clouds', the race frustum's reach.
+    inputs.frustum = setup.instance != nullptr && setup.instance->dynamicCloud ? frame.camera.cloudFrustum : frame.camera.frustum;
     inputs.cloudsOpacityStart = 0.9f;
     // The visual's box (GbxVisualMadBBox01 and the box-relative constants).
     NativeWorldShaderInputs::Bounds box;

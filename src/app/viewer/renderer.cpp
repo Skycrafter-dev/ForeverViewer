@@ -1056,7 +1056,7 @@ void Renderer::Draw(
     const InstancePoses instancePoses(
             *scene_, state, vehicleBodyPitch, frameTimes.presentationAdapterTimeMs,
             GhostCarPose{hasGhostPose, ghostPosition, ghostRotation},
-            CloudField{&mood_.cloudFunction, cloudTravel, frameCamera.position, frameCamera.farDistance, &lists_.cloudSlots, &lists_.cloudPoses});
+            CloudField{&mood_.cloudFunction, cloudTravel, frameCamera.position, frameCamera.cloudFarDistance, &lists_.cloudSlots, &lists_.cloudPoses});
     // Each cloud's local pose, made once a frame in parallel: draws, tests
     // and sort keys ask for it many times.
     lists_.cloudPoses.resize(lists_.cloudInstances.size());

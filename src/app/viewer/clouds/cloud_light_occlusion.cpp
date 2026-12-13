@@ -96,7 +96,7 @@ bool Renderer::CaptureCloudLightOcclusion(vk::DrawState &ds, const FrameContext 
                 NativeCloudLightOcc::LightOrientation(
                         {mood_.sunDirection[0], mood_.sunDirection[1], mood_.sunDirection[2]}),
                 {frame.camera.position.x, frame.camera.position.y, frame.camera.position.z},
-                lightOccParameters.projectionExtentDegrees, frame.camera.frustum);
+                lightOccParameters.projectionExtentDegrees, frame.camera.cloudFrustum);
         if (maskIndex >= 0 && atlasIndex >= 0 &&
             static_cast<std::size_t>(maskIndex) < textures_.size() &&
             static_cast<std::size_t>(atlasIndex) < textures_.size()) {

@@ -61,7 +61,7 @@ float Renderer::CloudDistanceSquared(const FrameContext &frame, const sandbox::P
 bool Renderer::CloudOutsideFrustum(const FrameContext &frame, const sandbox::PhysicsSandboxRenderInstance *instance) const {
     const auto &mesh = scene_->meshes[instance->meshIndex];
     const glm::mat4 model = frame.poses.Model(*instance);
-    const glm::mat4 clipFromLocal = frame.camera.viewProjection * model;
+    const glm::mat4 clipFromLocal = frame.camera.cloudViewProjection * model;
     std::array<glm::vec4, 8u> boundsCorners{};
     for (unsigned corner = 0u; corner < boundsCorners.size(); ++corner) {
         const glm::vec4 local(
@@ -101,7 +101,7 @@ void Renderer::CullClouds(const FrameContext &frame, const MainQueueLists &lists
     auto &clouds = *lists.clouds;
     const auto mainCloudVisibility = cloudCull.hierarchy
             ? NativeCloudVisibility::Cull(cloudCull.leaves, *cloudCull.hierarchy,
-                    NativeVisualViewPose(frame.camera.view), NativeWorldFrustum{false, frame.camera.frustum})
+                    NativeVisualViewPose(frame.camera.view), NativeWorldFrustum{false, frame.camera.cloudFrustum})
             : std::vector<std::uint8_t>{};
     std::size_t visibleCloudCount = 0;
     for (std::size_t index = 0; index < clouds.size(); ++index) {

@@ -19,7 +19,7 @@ FrameCamera MakeFrameCamera(const RenderCameraOutput &camera, int width, int hei
     result.nearDistance = camera.lens.nearClipDistance > 0.0f
             ? camera.lens.nearClipDistance : 0.2f;
     result.farDistance = camera.lens.farClipDistance > result.nearDistance
-            ? camera.lens.farClipDistance : 50000.0f;
+            ? camera.lens.farClipDistance : NativeRaceCameraFarDistance;
     result.fieldOfViewDegrees = std::clamp(camera.lens.fieldOfViewDegrees,
                                            15.0f, 150.0f);
     result.frustum = NativeFrustumMath::Perspective(
@@ -28,6 +28,12 @@ FrameCamera MakeFrameCamera(const RenderCameraOutput &camera, int width, int hei
     result.nativeProjection = NativeFrustumMath::Projection(false, result.frustum, true, 1u);
     result.projection = NativeCameraOpenGlProjection(result.nativeProjection);
     result.viewProjection = result.projection * result.view;
+    result.cloudFarDistance = std::max(result.farDistance, NativeRaceCameraFarDistance);
+    result.cloudFrustum = NativeFrustumMath::Perspective(
+            result.fieldOfViewDegrees, static_cast<float>(width) / height,
+            result.nearDistance, result.cloudFarDistance);
+    result.cloudViewProjection = NativeCameraOpenGlProjection(
+            NativeFrustumMath::Projection(false, result.cloudFrustum, true, 1u)) * result.view;
     const auto clipRow = [&](unsigned row) {
         return glm::vec4(result.viewProjection[0][row], result.viewProjection[1][row],
                          result.viewProjection[2][row], result.viewProjection[3][row]);

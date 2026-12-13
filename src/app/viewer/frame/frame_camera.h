@@ -17,6 +17,9 @@
 
 namespace foreverviewer {
 
+// The race frustum's far distance (Challenge setup's 0.2/50000).
+inline constexpr float NativeRaceCameraFarDistance = 50000.0f;
+
 struct FrameCamera {
     glm::vec3 position{0.0f};
     // The camera's native (TMUF) pose, and the world planes of its frustum
@@ -30,6 +33,12 @@ struct FrameCamera {
     float farDistance = 50000.0f;
     float fieldOfViewDegrees = 60.0f;
     NativeFrustumMath::Values frustum{};
+    // The clouds keep the race frustum's 50 km reach whatever shorter far
+    // distance a host gives (the sky stays whole): the far distance their
+    // layer and culling take, that frustum and its view-projection.
+    float cloudFarDistance = 50000.0f;
+    NativeFrustumMath::Values cloudFrustum{};
+    glm::mat4 cloudViewProjection{1.0f};
     // TMUF's D3D projection, whose negative horizontal scale keeps the
     // game's screen-space winding and back-face culling.
     NativeFrustumMath::Matrix nativeProjection{};
