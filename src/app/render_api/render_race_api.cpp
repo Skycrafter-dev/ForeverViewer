@@ -82,6 +82,7 @@ FVR_API fvr_result fvr_race_create(fvr_context context, const fvr_map_desc *in, 
         std::string error;
         fe::Options options = context->options;
         options.lightingInBackground = (desc.flags & FVR_SCENE_LIGHTING_IN_BACKGROUND) != 0u;
+        options.raceFigureMessages = (desc.flags & FVR_SCENE_RACE_FIGURE_MESSAGES) != 0u;
         race->race = fe::Race::Create(options, challenge, &error);
         if (!race->race) return Fail(FVR_ERROR_LOAD, error);
         race->renderer = fe::Renderer::Create(options, &error);

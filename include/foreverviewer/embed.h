@@ -157,6 +157,11 @@ struct Options {
     // bake, then the full one (LightingPending until then). False: the
     // loads wait for the bake and every frame shows the final light map.
     bool lightingInBackground = false;
+    // A Race detects the car's figures for the race HUD's figure messages
+    // ("Chained Master Flip 360!!"), as replays always do. Outside Stadium
+    // each tick then takes about a third longer (no change in Stadium);
+    // false: the live race shows no figure messages.
+    bool raceFigureMessages = false;
     // The host's device. Frames draw into the frame the host has begun on
     // it (vk::Gpu::BeginFrame) and the host ends it. Needed by every call
     // but Create and PrepareScene.

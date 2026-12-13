@@ -8,7 +8,7 @@
 //       [--downloads DIR] [--cache DIR]
 //       [--width W] [--height H] [--camera 1|2|3] [--seconds S]
 //       [--device N] [--dump DIR --dump-every N] [--frame-ms MS] (--dump: also with --gameplay)
-//       [--window [--vsync]] [--load-only] [--lighting-background]
+//       [--window [--vsync]] [--load-only] [--lighting-background] [--figure-messages]
 //       [--gameplay N | --start S[,S...]] [--window-seconds S] [--warmup-frames N]
 //       REPLAY...
 //
@@ -21,6 +21,9 @@
 // frame-weighted fps over all windows. --physics simulates to the windows
 // instead (the race steps there; only practical near the start), to see
 // what the ghost-driven mode leaves out.
+//
+// --figure-messages detects the car's figures for the race HUD's figure
+// messages (Options::raceFigureMessages).
 //
 // --lighting-background bakes a light map missing from the cache in the
 // background (Options::lightingInBackground) and prints the frame times
@@ -99,6 +102,7 @@ struct Arguments {
     bool vsync = false;
     bool loadOnly = false;  // stop after the first frame (load timing)
     bool lightingInBackground = false;
+    bool figureMessages = false;
     int gameplay = 0;         // windows over the whole replay, ghost-driven
     std::vector<double> starts;  // --start: one ghost-driven window from each of these race times (s)
     double windowSeconds = 2.0;
@@ -144,6 +148,8 @@ std::optional<Arguments> Parse(int argc, char **argv) {
             arguments.vsync = true;
         } else if (argument == "--lighting-background") {
             arguments.lightingInBackground = true;
+        } else if (argument == "--figure-messages") {
+            arguments.figureMessages = true;
         } else if (argument == "--gameplay" && hasValue) {
             arguments.gameplay = std::max(1, std::atoi(argv[++index]));
         } else if (argument == "--start" && hasValue) {
@@ -547,6 +553,7 @@ int Run(int argc, char **argv) {
     options.cacheDirectory = arguments.cache;
     options.gpu = &gpu;
     options.lightingInBackground = arguments.lightingInBackground;
+    options.raceFigureMessages = arguments.figureMessages;
     PrintDisplayProfile(options);
     std::string error;
     int failures = 0;

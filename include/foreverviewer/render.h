@@ -348,6 +348,9 @@ FVR_API fvr_result fvr_context_add_file(fvr_context context, uint32_t area,
  * a coarse bake, then the full one, while the bake runs in the background
  * (fvr_scene_lighting_pending says when it is done). */
 #define FVR_SCENE_LIGHTING_IN_BACKGROUND 0x4u
+/* Races: detect the car's figures for the race HUD's figure messages, as
+ * replays always do (outside Stadium each tick takes about a third longer). */
+#define FVR_SCENE_RACE_FIGURE_MESSAGES 0x8u
 
 /* A map: a .Challenge.Gbx file, by path or bytes (bytes win when set). */
 typedef struct fvr_map_desc {
