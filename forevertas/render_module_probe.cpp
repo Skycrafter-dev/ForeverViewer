@@ -34,6 +34,37 @@
 
 namespace {
 
+// FTRM_PROBE_CAMERA=ex,ey,ez,tx,ty,tz,fov[,ux,uy,uz]: a fixed camera
+// (vertical field of view in degrees); FTRM_PROBE_CLIP=near,far: its clip
+// distances (ForeverTAS fits them to the map).
+void ApplyProbeCamera(FtrmCamera *camera) {
+    if (const char *fixed = std::getenv("FTRM_PROBE_CAMERA")) {
+        float v[10] = {0, 0, 0, 0, 0, 1, 60, 0, 1, 0};
+        std::sscanf(fixed, "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6],
+                    &v[7], &v[8], &v[9]);
+        *camera = {{v[0], v[1], v[2]}, {v[3], v[4], v[5]}, {v[7], v[8], v[9]}, v[6], 0.2f, 50000.0f};
+    }
+    if (const char *clip = std::getenv("FTRM_PROBE_CLIP")) {
+        std::sscanf(clip, "%f,%f", &camera->nearClip, &camera->farClip);
+    }
+}
+
+// Hosts draw the frame as it is: a pixel not fully opaque lets their own
+// background through.
+void PrintOpacity(const std::vector<unsigned char> &rgba) {
+    std::size_t translucent = 0u, sum = 0u;
+    unsigned lowest = 255u;
+    for (std::size_t pixel = 0; pixel < rgba.size() / 4; ++pixel) {
+        const unsigned alpha = rgba[pixel * 4 + 3];
+        translucent += alpha != 255u;
+        sum += alpha;
+        lowest = alpha < lowest ? alpha : lowest;
+    }
+    std::printf("pixels not opaque: %zu of %zu (alpha lowest %u, mean %.1f)\n", translucent, rgba.size() / 4, lowest,
+                rgba.empty() ? 0.0 : static_cast<double>(sum) / static_cast<double>(rgba.size() / 4));
+}
+
+
 #if defined(_WIN32)
 using Library = HMODULE;
 void *Symbol(Library library, const char *name) {
@@ -327,6 +358,7 @@ int ProbeFrame(Library library, const char *packs, const char *map, const char *
         const float y = known ? car.position[1] : 0.0f;
         const float z = known ? car.position[2] : 0.0f;
         view.camera = {{x - 12.0f, y + 6.0f, z - 12.0f}, {x, y, z}, {0.0f, 1.0f, 0.0f}, 60.0f, 0.2f, 50000.0f};
+        ApplyProbeCamera(&view.camera);
         // Forward to the requested time: from the start, or from the
         // countdown's beginning for a countdown moment.
         view.raceTimeMs = (raceTimeMs < 0.0 ? -2600.0 : 0.0) +
@@ -377,6 +409,7 @@ int ProbeFrame(Library library, const char *packs, const char *map, const char *
     }
     std::fclose(file);
     std::printf("wrote %s\n", out);
+    PrintOpacity(pixels);
     release(module);
     destroy(module);
     return 0;
@@ -467,14 +500,7 @@ int ProbePixels(Library library, const char *packs, const char *map, const char 
         const float y = known ? car.position[1] : 0.0f;
         const float z = known ? car.position[2] : 0.0f;
         view.camera = {{x - 12.0f, y + 6.0f, z - 12.0f}, {x, y, z}, {0.0f, 1.0f, 0.0f}, 60.0f, 0.2f, 50000.0f};
-        // FTRM_PROBE_CAMERA=ex,ey,ez,tx,ty,tz,fov[,ux,uy,uz]: a fixed camera
-        // (vertical field of view in degrees).
-        if (const char *fixed = std::getenv("FTRM_PROBE_CAMERA")) {
-            float v[10] = {0, 0, 0, 0, 0, 1, 60, 0, 1, 0};
-            std::sscanf(fixed, "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6],
-                        &v[7], &v[8], &v[9]);
-            view.camera = {{v[0], v[1], v[2]}, {v[3], v[4], v[5]}, {v[7], v[8], v[9]}, v[6], 0.2f, 50000.0f};
-        }
+        ApplyProbeCamera(&view.camera);
         // Forward to the requested time: from the start, or from the
         // countdown's beginning for a countdown moment.
         view.raceTimeMs = (raceTimeMs < 0.0 ? -2600.0 : 0.0) +
@@ -504,6 +530,7 @@ int ProbePixels(Library library, const char *packs, const char *map, const char 
     for (std::size_t pixel = 0; pixel < pixels.size() / 4; ++pixel) std::fwrite(&pixels[pixel * 4], 1, 3, file);
     std::fclose(file);
     std::printf("wrote %s%s\n", out, varied ? "" : " (blank)");
+    PrintOpacity(pixels);
     release(module);
     destroy(module);
     return varied ? 0 : 1;
