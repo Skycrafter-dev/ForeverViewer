@@ -554,7 +554,19 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
                 }
             }
         }
-        if (directionalFlare_.enabled) {
+        // LensFlareAdd (00959260) takes the sun's flare from the scene's
+        // directional light: only while its flags have 0x10 and its
+        // Intensity x FlareIntensity (a float product) exceeds 0.01, which
+        // is then the level the flare fades in to.
+        float directionalTarget = 1.0f;
+        bool directionalFlareShown = directionalFlare_.enabled;
+        if (scene_->directionalLight) {
+            const auto &sun = *scene_->directionalLight;
+            directionalTarget = static_cast<float>(NativeFloat::Multiply(sun.intensity, sun.flareIntensity));
+            directionalFlareShown = directionalFlareShown && (sun.flags & 0x10u) != 0u && directionalTarget > 0.01f;
+        }
+        if (!directionalFlareShown) directionalFlare_.state.visibleIntensity = 0.0f;
+        if (directionalFlareShown) {
             VehicleFlareState &flare = directionalFlare_.state;
             ds.SetMatrix4(vehicleFlareProgram_.occlusionViewProjectionSlot, glm::value_ptr(frame.values.flareViewProjection), 1, false);
             VehicleFlareOcclusionQueryWheel &queryWheel = flare.queryWheel;
@@ -598,15 +610,8 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
                             directionalFlare_.presentationTimeMs.value_or(0u),
                             directionalFlare_.presentationTimeMs.has_value(),
                             flareDelta));
-            if (flare.visible && inFrustum) {
-                flare.visibleIntensity = NativeVehicleFlareAdvanceIntensity(
-                        flare.visibleIntensity, 1.0f,
-                        directionalFlareDelta, true);
-            } else {
-                flare.visibleIntensity = NativeVehicleFlareAdvanceIntensity(
-                        flare.visibleIntensity, 1.0f,
-                        directionalFlareDelta, false);
-            }
+            flare.visibleIntensity = NativeVehicleFlareAdvanceIntensity(
+                    flare.visibleIntensity, directionalTarget, directionalFlareDelta, flare.visible && inFrustum);
             };
             if (awaitsRead) {
                 initialReads.back().finish = finish;
@@ -933,6 +938,10 @@ void Renderer::DrawFlares(const FlareFrame &frame) {
                     directionalFlare_.state.visibleIntensity);
             const glm::vec3 color{
                     packedColor[0], packedColor[1], packedColor[2]};
+            if (std::getenv("CLAUDE_TRACE_FLARE"))
+                std::fprintf(stderr, "SUNCOLOR t=%lld int=%g color=%g,%g,%g size=%g dist=%g sun=%g,%g,%g param=%g\n", static_cast<long long>(context.state.timeMs),
+                        directionalFlare_.state.visibleIntensity, color.r * 255.0f, color.g * 255.0f, color.b * 255.0f, flareSize,
+                        frame.values.directionalDistance, mood_.sunColor[0], mood_.sunColor[1], mood_.sunColor[2], directionalFlare_.parameter);
             ds.SetFloats(vehicleFlareProgram_.colorSlot, glm::value_ptr(color), 3u, 1);
             ds.Draw(6u);
             ds.Set(vehicleFlareProgram_.useLightOccSlot, false);

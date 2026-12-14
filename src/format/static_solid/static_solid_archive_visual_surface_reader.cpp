@@ -108,6 +108,7 @@ int GxLightArchiveParser::Read(
       u32 flags = 0u;
       float intensity = 0.0f;
       float shadowIntensity = 1.0f;
+      float flareIntensity = 1.0f;
       std::array<float, 3> shadowColor{};
       // Color, flags, Intensity, three multipliers, ShadowIntensity,
       // FlareIntensity, ShadowColor.
@@ -116,7 +117,7 @@ int GxLightArchiveParser::Read(
           !byteStream->ReadF32(&baseRgb[2]) ||
           !byteStream->ReadU32(&flags) ||
           !byteStream->ReadF32(&intensity) || !byteStream->Skip(12u) ||
-          !byteStream->ReadF32(&shadowIntensity) || !byteStream->Skip(4u) ||
+          !byteStream->ReadF32(&shadowIntensity) || !byteStream->ReadF32(&flareIntensity) ||
           !byteStream->ReadF32(&shadowColor[0]) ||
           !byteStream->ReadF32(&shadowColor[1]) ||
           !byteStream->ReadF32(&shadowColor[2])) {
@@ -129,7 +130,9 @@ int GxLightArchiveParser::Read(
                     context.currentArchiveNode)) {
           definition = *known;
         }
+        definition.flags = flags;
         definition.intensity = intensity;
+        definition.flareIntensity = flareIntensity;
         definition.shadowIntensity = shadowIntensity;
         definition.shadowColor = shadowColor;
         if (!context.archiveNodeGraph->RememberGxLightDirectional(

@@ -466,7 +466,8 @@ public:
             const auto &source = *models.DirectionalLight();
             scene_->directionalLight = sandbox::PhysicsSandboxRenderDirectionalLight{
                     source.shadowFarPointEnabled, source.shadowFarPoint,
-                    source.intensity, source.shadowIntensity, source.shadowColor};
+                    source.intensity, source.shadowIntensity, source.shadowColor,
+                    source.flags, source.flareIntensity};
         }
         if (models.Water().has_value()) {
             const auto &source = *models.Water();

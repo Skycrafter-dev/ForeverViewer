@@ -949,6 +949,9 @@ struct PhysicsSandboxRenderDirectionalLight {
     float intensity = 1.0f;
     float shadowIntensity = 1.0f;
     std::array<float, 3> shadowColor{1.0f, 1.0f, 1.0f};
+    // GxLight flags (0x10: the sun's lens flare) and FlareIntensity.
+    std::uint32_t flags = 0u;
+    float flareIntensity = 1.0f;
 };
 
 struct PhysicsSandboxVehicleParticleEmitter {
