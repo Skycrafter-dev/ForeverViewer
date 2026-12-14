@@ -1107,6 +1107,10 @@ ReplaySimulationRuntime::CurrentRaceCameraState() const {
     result.gearChanged =
             physics.engineControlState ==
             CSceneVehicleCarEngineControlState_GearShift;
+    // The cameras' burning mode (no reverse turn, the burnout look) follows
+    // the vehicle's burnout flag, set from the burnout's start to the end of
+    // its exit fade.
+    result.burning = car.BurnoutActive();
     // The cameras read vehicle +0x4cc as a float: the presented state's
     // air-control refresh memory word (copied from the current state), so
     // its integer bits, 1 or 0.

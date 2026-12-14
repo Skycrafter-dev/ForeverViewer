@@ -321,6 +321,11 @@ public:
   const SVehicleCarState &ReplayPhysicsState(void) const {
     return frameHistory.physicsCurrent;
   }
+  // Whether a burnout is under way, its exit fade included: the vehicle's
+  // flag the race cameras read as "burning" (+0x464).
+  bool BurnoutActive(void) const {
+    return gearedDrive.burnoutPhase != CSceneVehicleCarBurnoutPhase_Inactive;
+  }
   // Whether this tick's contacts rubbed a side surface, which slows the car.
   bool LateralContactActive(void) const {
     return contacts.lateralSlowDownContactActive;
