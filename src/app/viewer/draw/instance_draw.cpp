@@ -1810,6 +1810,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
             static_cast<float>((debugId >> 16u) & 0xffu) / 255.0f);
     // Only the instance-ID path reads the color.
     if (debugInstance) {
+        ds.Set(worldProgram_.debugInstanceSlot, true);
+        ds.SetFloats(worldProgram_.debugInstanceColorSlot, glm::value_ptr(debugColor), 3u, 1);
     }
     // Proven world delayed routes use native automatic output alpha. Preserve
     // the existing authored/continuous-alpha path for other material modes.
@@ -2466,6 +2468,24 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         return;
     }
 #endif
+    // FOREVERVIEWER_INSTANCE_IDS (diagnostic): the game's programs leave the
+    // draw to the world program, which writes the instance's id colour.
+    if (debugInstance && !authoredDrawn) {
+        const Mesh &idMesh = geometry_.meshes[instance.meshIndex];
+        ds.SetMatrix4(worldProgram_.modelSlot, glm::value_ptr(model), 1, false);
+        const auto [idBaseVertex, idWeight] =
+                MeshDrawFrame(idMesh, instance.materialIndex, true, frame.times.subVisualTimeSeconds);
+        (void)idWeight;
+        units.Apply(ds, worldSamplerUnits_);
+        ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+        if (sharedGeometry) {
+            ds.DrawIndexed(idMesh.indexCount, idMesh.sharedFirstIndex,
+                           idBaseVertex + static_cast<std::int32_t>(idMesh.sharedFirstVertex));
+        } else {
+            ds.DrawIndexed(idMesh.indexCount, 0u, idBaseVertex);
+        }
+        authoredDrawn = true;
+    }
     if (frame.profile != nullptr && &ds == &MainState()) frame.profile->Count("draws");
     // FOREVERVIEWER_TRACE_DRAW_PATH (diagnostic): every draw the game's
     // programs did not take (it draws nothing), with what kept it from them.

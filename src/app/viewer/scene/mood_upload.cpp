@@ -1025,7 +1025,8 @@ bool Renderer::LoadColorsAndSceneFx(SceneUpload &upload) {
         default:
             break;
         }
-        sceneFxActivity.push_back(options_.postEffectsEnabled && active);
+        // Instance ids are exact values: no scene effect runs over them.
+        sceneFxActivity.push_back(options_.postEffectsEnabled && active && !RenderDiagnostics::Get().instanceIds);
     }
     auto sceneFxBinding = NativeSceneFxBuildRuntimeGraph(
             sceneFxArchive_.archive.graph, sceneFxActivity);
