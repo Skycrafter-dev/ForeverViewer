@@ -426,13 +426,13 @@ bool TestDirectionalReceiverCenterCache() {
         resolved = history.Observe(time, {static_cast<float>(time), 2.0f,
                                           3.0f});
     }
-    if (!Near(resolved.x, 9660.0f, 1.0e-5f,
+    if (!Near(resolved.x, 9700.0f, 1.0e-5f,
               "directional receiver center cache changed")) {
         return false;
     }
     const glm::vec3 sameTimePaint = history.Observe(
             9710u, {9711.0f, 2.0f, 3.0f});
-    if (!Near(sameTimePaint.x, 9660.0f, 1.0e-5f,
+    if (!Near(sameTimePaint.x, 9700.0f, 1.0e-5f,
               "target paint replaced the runtime shadow cache")) {
         return false;
     }

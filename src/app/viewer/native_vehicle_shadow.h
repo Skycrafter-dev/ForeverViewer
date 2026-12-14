@@ -114,9 +114,12 @@ inline constexpr float NativeDirectionalVehicleShadowClearAlpha = 0.0f;
 // center. Measured on the Stadium and Snow receivers (both within 0.1%).
 inline constexpr float NativeDirectionalVehicleShadowFadeExtentPerHalfWidth = 0.7909f;
 inline constexpr float NativeDirectionalVehicleShadowFadeAtCenter = 0.069f;
-// At the 9.710 s native presentation, cF7.W resolves to the authored-box
-// center submitted at 9.660 s. The projector itself uses the current live
-// tree, so only the receiver fade-center cache carries this 50 ms delay.
+// The receiver fade plane's center (cF7.W) is the authored-box center the
+// previous presented frame submitted: a 9.710 s presentation 50 ms after
+// its previous frame read the 9.660 s center, and a fine capture 1 ms apart
+// (an Island loop at 160 m/s) reads a center within a metre of the car.
+// The projector itself uses the current live tree. The history keeps 50 ms
+// of centers for the spot shadows' lead.
 inline constexpr std::uint64_t NativeDirectionalVehicleShadowCenterDelayMs =
         50u;
 // The spot-light shadows aim at the authored-box center two physics ticks
@@ -337,7 +340,9 @@ public:
         while (entries_.size() > 1u && entries_[1].timeMs <= target) {
             entries_.pop_front();
         }
-        return entries_.front().center;
+        // The previous presented frame's center (this one's on the first).
+        return entries_.size() > 1u ? entries_[entries_.size() - 2u].center
+                                    : entries_.back().center;
     }
 
     void Reset() { entries_.clear(); }
