@@ -1358,8 +1358,16 @@ void Renderer::DrawHud(
                             static_cast<float>(width));
     const float challengeRight = static_cast<float>(width) -
             challengeHorizontalScale * interfaceUnit / 64.0f;
+    // EntryChallengeName / EntryChallengeAuthor fit their text to the
+    // entry's width: a longer name is squeezed on X to that width.
+    const auto entryWidth = [&](const char *id) {
+        const StaticSolidArchiveControlNode *node = raceHudControlModel_.FindById(id);
+        return node != nullptr && node->hasBounds
+                ? 2.0f * node->bounds[3] * challengeHorizontalScale * interfaceUnit
+                : 0.0f;
+    };
     const auto drawFormattedChallengeText = [&] (
-            const std::string &formatted, float y) {
+            const std::string &formatted, float y, float maxWidth) {
         const std::vector<TrackManiaTextRun> runs =
                 trackManiaTextRuns(formatted);
         std::vector<float> offsets;
@@ -1381,21 +1389,23 @@ void Renderer::DrawHud(
             totalWidth += connectedWidth;
             prefix += run.text;
         }
-        const float left = challengeRight - totalWidth;
+        const float squeeze = maxWidth > 0.0f && totalWidth > maxWidth
+                ? maxWidth / totalWidth : 1.0f;
+        const float left = challengeRight - totalWidth * squeeze;
         for (std::size_t index = 0u; index < runs.size(); ++index) {
             const TrackManiaTextRun &run = runs[index];
             if (run.text.empty()) continue;
-            DrawHudText(run.text, left + offsets[index], y, interfaceUnit,
+            DrawHudText(run.text, left + offsets[index] * squeeze, y, interfaceUnit,
                         run.color.data(), width, height,
-                        "TextRaceStaticSmall", challengeHorizontalScale,
+                        "TextRaceStaticSmall", challengeHorizontalScale * squeeze,
                         nullptr, run.bold, run.widthScale, run.italic,
                         run.shadowToggle, 1.0f, std::nullopt, labelColor.data());
         }
     };
     drawFormattedChallengeText(
-            mapName, 3.0f * interfaceUnit / 64.0f);
+            mapName, 3.0f * interfaceUnit / 64.0f, entryWidth("EntryChallengeName"));
     drawFormattedChallengeText(
-            authorName, 3.0f * interfaceUnit / 32.0f);
+            authorName, 3.0f * interfaceUnit / 32.0f, entryWidth("EntryChallengeAuthor"));
 
     // FramePackDescInfo / FrameMusicInfo: the custom music's panel at the
     // top center, shown for 10 s of the game's clock once the music plays
