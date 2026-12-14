@@ -1448,6 +1448,12 @@ bool Renderer::LoadSceneEnvironmentAndHud(SceneUpload &upload) {
         mood_.sunDirection[1] = 1.0f / 3.0f;
         mood_.sunDirection[2] = -2.0f / 3.0f;
     }
+    // MotionManagerWeathers setup (005fe6d0) leaves shadow group 0, the car's
+    // projected sun shadow, off at shadow quality four and above while the
+    // remapped time is in (0.25, 0.75): Day and Sunrise moods (0.5-0.65) leave
+    // the car to the world cascades, Sunset (0.75-0.88) and Night (0.03) keep it.
+    mood_.daytimeCarSunShadowOff = upload.decorationMood.remappedTime > 0.25f &&
+            upload.decorationMood.remappedTime < 0.75f;
     if (RenderDiagnostics::Get().diagnostics) {
         std::fprintf(stderr, "ambient weather image=%s rgb=%.9g %.9g %.9g\n",
                 ambientImagePath.c_str(), ambient[0], ambient[1], ambient[2]);

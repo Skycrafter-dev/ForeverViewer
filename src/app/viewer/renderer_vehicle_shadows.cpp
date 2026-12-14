@@ -300,10 +300,14 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
                          casterBoundsMaximum.y, casterBoundsMaximum.z,
                          casterCenter.x, casterCenter.y, casterCenter.z);
         }
+        // At quality five the sun's car shadow is a 009ad7e0 record, made
+        // only while the mood's time keeps the car's sun shadow group on.
+        const bool sunShadowRecord = options_.directionalVehicleShadowNeedsShadowRecords
+                ? !mood_.daytimeCarSunShadowOff
+                : mood_.ambientSettings.vehicleShadowCount > 1u;
         if (options_.directionalVehicleShadowProjectorEnabled &&
             mood_.directionalLightCastsShadows &&
-            (!options_.directionalVehicleShadowNeedsShadowRecords ||
-             mood_.ambientSettings.vehicleShadowCount > 1u)) {
+            (!options_.directionalVehicleShadowNeedsShadowRecords || sunShadowRecord)) {
             const glm::vec3 direction = glm::normalize(
                     glm::make_vec3(mood_.sunDirection));
             glm::vec3 right = glm::cross(
@@ -363,13 +367,12 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
                             frustum.maximum.x, frustum.maximum.y,
                             frustum.maximum.z);
                 }
-                // With more than one car shadow (Sunset and Night moods) the
-                // sun's is a 009ad7e0 record: the base scene's directional
-                // light (its archived ShadowIntensity and ShadowColor, the
-                // sampled sun color) scaled by the mood's car shadow strength.
-                // A single shadow keeps the directional pass's fixed factor.
+                // A sun record (see sunShadowRecord) is the base scene's
+                // directional light (its archived ShadowIntensity and
+                // ShadowColor, the sampled sun color) scaled by the mood's car
+                // shadow strength; otherwise the directional pass's fixed factor.
                 glm::vec3 sunShadowFactor(NativeDirectionalVehicleShadowFactor);
-                if (scene_->directionalLight && mood_.ambientSettings.vehicleShadowCount > 1u) {
+                if (scene_->directionalLight && sunShadowRecord) {
                     const auto &sun = *scene_->directionalLight;
                     const GmVec3 factor = ComputeNativeDirectionalShadowFactor(
                             {mood_.sunColor[0] * sun.intensity, mood_.sunColor[1] * sun.intensity,

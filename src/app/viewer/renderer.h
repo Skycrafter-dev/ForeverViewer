@@ -1592,6 +1592,9 @@ private:
         float doubleSidedLightColor[3]{1.0f, 1.0f, 1.0f};
         float sunDirection[3]{-0.32f, 0.84f, 0.43f};
         bool directionalLightCastsShadows = true;
+        // The mood's remapped time lies in (0.25, 0.75): in daylight the car's
+        // projected sun shadow group is off at high shadow quality (005fe6d0).
+        bool daytimeCarSunShadowOff = false;
         float ambientColor[3]{0.34f, 0.36f, 0.42f};
         forevervalidator::config::DecorationMoodAmbientSettings ambientSettings;
         float lightGenScaleTrans[4]{0.65f, 1.0f, 0.0f, 0.35f};
