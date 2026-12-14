@@ -107,8 +107,10 @@ void Renderer::SetWorldFrameUniforms(vk::DrawState &ds, const forevervalidator::
     ds.Set(worldProgram_.nativePixelSpecularSlot, 0);
     ds.Set(worldProgram_.useTransTreeMipSlot, 0);
     ds.Set(worldProgram_.transTreeMipAlphaSlot, 1.0f);
-    // The roulette's tick delta is unsigned race time: during the countdown
-    // it wraps (-1710 ms gives 586, the orange sample).
+    // The roulette's tick delta is unsigned race time one 10 ms tick ahead:
+    // during the countdown it wraps (-1710 ms gives 596, the orange sample).
+    // The game's colour log over whole races: yellow from x.990 s, orange
+    // from x.570, purple from x.850, the countdown included.
     // FOREVERVIEWER_ROULETTE_SPAWN_MS (measurements): the vehicle's spawn time
     // in race ms, for a reference that respawned (the phase restarts there).
     static const std::int32_t rouletteSpawnMs = [] {
@@ -116,16 +118,16 @@ void Renderer::SetWorldFrameUniforms(vk::DrawState &ds, const forevervalidator::
         return value != nullptr ? static_cast<std::int32_t>(std::atoi(value)) : 0;
     }();
     const std::uint32_t rouletteTick =
-            static_cast<std::uint32_t>(state.racePresentationTimeMs - rouletteSpawnMs) % 1000u;
+            static_cast<std::uint32_t>(state.racePresentationTimeMs + 10 - rouletteSpawnMs) % 1000u;
     const float roulettePhase =
             static_cast<float>(rouletteTick) / 1000.0f;
     // CSceneVehicleCar::GetRouletteValue01 and CPlugFileImg::
     // FilterWrappedPixel yield these exact three installed TGA samples.
     const glm::vec3 turboRouletteRgb = roulettePhase < 0.5714286f
-            ? glm::vec3(90.0f, 0.0f, 166.0f) / 255.0f
+            ? glm::vec3(255.0f, 230.0f, 88.0f) / 255.0f
             : roulettePhase < 0.8571428656578064f
             ? glm::vec3(255.0f, 49.0f, 0.0f) / 255.0f
-            : glm::vec3(255.0f, 230.0f, 88.0f) / 255.0f;
+            : glm::vec3(90.0f, 0.0f, 166.0f) / 255.0f;
     ds.SetFloats(worldProgram_.turboRouletteRgbSlot, glm::value_ptr(turboRouletteRgb), 3u, 1);
     turboRouletteRgb_ = {turboRouletteRgb.r, turboRouletteRgb.g, turboRouletteRgb.b, 1.0f};
     // Start lights: red through the first two thirds of the 2.6 s countdown,
