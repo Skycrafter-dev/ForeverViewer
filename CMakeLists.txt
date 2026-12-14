@@ -409,6 +409,7 @@ if(FOREVERVIEWER_BUILD_RENDERER)
         src/app/assets/game_files.cpp
         src/app/assets/pack_source.cpp
         src/app/embed/embed.cpp
+        src/app/embed/embed_skins.cpp
         src/app/render_api/render_api.cpp
         src/app/render_api/render_api_window.cpp
         src/app/viewer/block_skin_images.cpp

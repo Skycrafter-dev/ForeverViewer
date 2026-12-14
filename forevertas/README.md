@@ -16,6 +16,12 @@ OpenGL context without copies through the CPU: a ring of exported images
 with ready/released semaphores, which ForeverTAS imports with
 GL_EXT_memory_object and GL_EXT_semaphore.
 
+The car's skin (optional calls): `ftrm_set_vehicle_skin` takes a skin zip
+by game path or on disk (kept for maps prepared later);
+`ftrm_profile_vehicle_skin` gives the player's profile choice and
+`ftrm_vehicle_skins` the installed skins of a car, once a map is prepared.
+Without a skin the car shows its own material.
+
 `forevertas-render-module-probe` loads the module as ForeverTAS does:
 `frame` draws frames into a headless OpenGL 4.5 host (EGL) and writes the
 last one as the host sees it; `video` exports a video.

@@ -51,6 +51,11 @@ public:
         return fvr_race_set_controls(Get(), events.data(), static_cast<std::uint32_t>(events.size())) == FVR_OK;
     }
     bool Step(std::uint32_t ticks = 1u) const { return fvr_race_step(Get(), ticks) == FVR_OK; }
+    // The car's skin from the next frame on, as Scene::SetVehicleSkin.
+    bool SetVehicleSkin(const char *skin) const { return fvr_race_set_vehicle_skin(Get(), skin) == FVR_OK; }
+    bool SetVehicleSkinBytes(const void *zip, std::size_t count) const {
+        return fvr_race_set_vehicle_skin_bytes(Get(), zip, count) == FVR_OK;
+    }
     fvr_race_state State() const {
         fvr_race_state state = FVR_INIT(fvr_race_state);
         fvr_race_get_state(Get(), &state);

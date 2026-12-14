@@ -478,6 +478,9 @@ public:
     // The track's custom music (ChallengeMusics\\X): the race interface
     // shows its information panel when the file is among the downloads.
     void SetTrackMusic(const assets::Provider &files, const std::string &customMusicPath);
+    // The car's skin from now on: a skin zip's bytes, or none (empty: the
+    // car's own material). False when the zip has no car image.
+    bool SetVehicleSkin(const std::vector<std::uint8_t> &zip);
 private:
     void DrawHudQuad(float x, float y, float width, float height,
                      float u0, float v0, float u1, float v1,
@@ -584,6 +587,7 @@ private:
     vk::SamplerDesc SharedWorldSampler(const NativeWorldSamplerState &state, bool anisotropySupported,
                                        float configuredAnisotropy, float hardwareAnisotropy);
     void ApplyInstalledTextureFiltering();
+    bool UploadVehicleSkin(const std::vector<std::uint8_t> &zip, bool ghost);
     void BuildStaticLightInteractions();
     void BuildInstanceFrustumBoxes();
     bool BuildWorldVertexPrelight(const assets::Provider &files,

@@ -432,6 +432,33 @@ FVR_API fvr_result fvr_scene_get_info(fvr_scene scene, fvr_scene_info *info);
  * else 0. It only turns 0 when a frame is drawn, so keep rendering. */
 FVR_API int32_t fvr_scene_lighting_pending(fvr_scene scene);
 
+/* --- car skins ------------------------------------------------------------ */
+
+/* The car's skin from the next frame on: a skin zip by game path, as
+ * fvr_map_desc's vehicle_skin (the player's folder, GameData or the
+ * downloads), a zip file on the local disk, or NULL or "" for the car's own
+ * material. Only the skin's car image (its Diffuse.dds) applies. */
+FVR_API fvr_result fvr_scene_set_vehicle_skin(fvr_scene scene, const char *skin);
+/* As fvr_scene_set_vehicle_skin, from a skin zip's bytes (none: the car's
+ * own material). */
+FVR_API fvr_result fvr_scene_set_vehicle_skin_bytes(fvr_scene scene, const void *zip,
+                                                    size_t byte_count);
+
+/* The skin the player's TrackMania profile picks for a car
+ * (FVR_VEHICLE_*): its game path, written with a terminating NUL into
+ * `buffer` (an empty string when the profile picks none or the game never
+ * ran). `length` (optional) receives the path's length; FVR_ERROR_TOO_SMALL
+ * when the buffer cannot hold it. */
+FVR_API fvr_result fvr_context_profile_vehicle_skin(fvr_context context, uint32_t vehicle,
+                                                    char *buffer, size_t buffer_size,
+                                                    size_t *length);
+/* The skins installed for a car (FVR_VEHICLE_*) in GameData, the player's
+ * folder and the downloads: `each` is called with every skin's game path,
+ * in order. `count` (optional) receives how many. */
+FVR_API fvr_result fvr_context_vehicle_skins(fvr_context context, uint32_t vehicle,
+                                             void (*each)(void *user, const char *skin),
+                                             void *user, uint32_t *count);
+
 /* --- targets ------------------------------------------------------------- */
 
 /* An image the context owns, for offscreen rendering and readback. */

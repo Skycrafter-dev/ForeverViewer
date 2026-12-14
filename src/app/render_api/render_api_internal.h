@@ -53,6 +53,8 @@ struct fvr_context_t {
 struct fvr_scene_t {
     fvr_context context = nullptr;
     std::unique_ptr<foreverviewer::Renderer> renderer;
+    // The game's files it loaded from (skins set later are read there).
+    std::shared_ptr<const foreverviewer::assets::Provider> files;
     forevervalidator::experimental::PhysicsSandboxStateView state;
     // The state the scene's car rests in; each frame starts from it.
     forevervalidator::experimental::PhysicsSandboxStateView resting;

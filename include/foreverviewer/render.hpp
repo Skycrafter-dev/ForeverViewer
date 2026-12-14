@@ -134,6 +134,27 @@ public:
         return handles;
     }
     bool WaitIdle() const { return fvr_context_wait_idle(Get()) == FVR_OK; }
+    // The skin the player's TrackMania profile picks for a car
+    // (FVR_VEHICLE_*), empty when none.
+    std::string ProfileVehicleSkin(std::uint32_t vehicle) const {
+        std::size_t length = 0u;
+        if (fvr_context_profile_vehicle_skin(Get(), vehicle, nullptr, 0u, &length) != FVR_ERROR_TOO_SMALL &&
+            length == 0u)
+            return {};
+        std::string skin(length + 1u, '\0');
+        if (fvr_context_profile_vehicle_skin(Get(), vehicle, &skin[0], skin.size(), &length) != FVR_OK) return {};
+        skin.resize(length);
+        return skin;
+    }
+    // The skins installed for a car (FVR_VEHICLE_*), as game paths.
+    std::vector<std::string> VehicleSkins(std::uint32_t vehicle) const {
+        std::vector<std::string> skins;
+        fvr_context_vehicle_skins(
+                Get(), vehicle,
+                [](void *user, const char *skin) { static_cast<std::vector<std::string> *>(user)->push_back(skin); },
+                &skins, nullptr);
+        return skins;
+    }
     // A file in memory, in front of every other source, for later loads.
     bool AddFile(std::uint32_t area, const char *path, const void *bytes, std::size_t count,
                  std::uint64_t stamp = 0u) const {
@@ -227,6 +248,12 @@ public:
         fvr_scene handle = nullptr;
         fvr_scene_load_blocks(context.Get(), &desc, &handle);
         return Scene(handle, context.Life());
+    }
+    // The car's skin from the next frame on: a game path, a zip on disk, or
+    // empty for the car's own material.
+    bool SetVehicleSkin(const char *skin) const { return fvr_scene_set_vehicle_skin(Get(), skin) == FVR_OK; }
+    bool SetVehicleSkinBytes(const void *zip, std::size_t count) const {
+        return fvr_scene_set_vehicle_skin_bytes(Get(), zip, count) == FVR_OK;
     }
     fvr_scene_info Info() const {
         fvr_scene_info info = FVR_INIT(fvr_scene_info);

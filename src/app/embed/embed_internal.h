@@ -89,6 +89,10 @@ struct Installation {
     // Reference physics, with the parity target's scene options.
     sandbox::PhysicsSandboxOptions sandboxOptions;
 };
+// The game's files as Options name them (the host's provider, or the
+// install found from its folders), and GameData's folder when on disk.
+bool OpenGameFiles(const Options &options, std::shared_ptr<const assets::Provider> *files,
+                   std::string *gameData, std::string *error);
 bool OpenInstallation(const Options &options, Installation *installation,
                       std::string *error);
 

@@ -47,6 +47,11 @@ typedef struct fvr_control_event {
 FVR_API fvr_result fvr_race_create(fvr_context context, const fvr_map_desc *map,
                                    fvr_race *race);
 FVR_API void fvr_race_destroy(fvr_race race);
+/* The race's car skin from the next frame on, as fvr_scene_set_vehicle_skin
+ * takes it (a game path, a zip on disk, or NULL for the car's own material). */
+FVR_API fvr_result fvr_race_set_vehicle_skin(fvr_race race, const char *skin);
+/* As fvr_race_set_vehicle_skin, from a skin zip's bytes. */
+FVR_API fvr_result fvr_race_set_vehicle_skin_bytes(fvr_race race, const void *zip, size_t byte_count);
 /* As fvr_scene_lighting_pending, for the race's scene. */
 FVR_API int32_t fvr_race_lighting_pending(fvr_race race);
 

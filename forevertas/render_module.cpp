@@ -416,6 +416,8 @@ struct FtrmModule {
     bool uploaded = false;
     std::vector<fvr_control_event> pendingControls;
     bool controlsPending = false;
+    // The car's skin (ftrm_set_vehicle_skin), kept for maps prepared later.
+    std::string vehicleSkin;
     // The map prepared and the controls the clock runs, to start again
     // after a lost device; when that last happened.
     std::string mapPath;
@@ -542,6 +544,12 @@ bool Prepare(FtrmModule *module, const std::string &mapPath, std::string *messag
         std::vector<std::uint8_t> challenge;
         if (ReadChallenge(module->context, mapPath, &challenge, message)) {
             module->race = CreateRace(module->context, challenge, message);
+            if (module->race != nullptr && !module->vehicleSkin.empty() &&
+                fvr_race_set_vehicle_skin(module->race, module->vehicleSkin.c_str()) != FVR_OK) {
+                *message = LastError("the car's skin could not be loaded");
+                fvr_race_destroy(module->race);
+                module->race = nullptr;
+            }
             if (module->race != nullptr) {
                 module->clock = std::make_unique<RaceClock>(module->race);
                 if (module->clock->Start(message)) {
@@ -838,6 +846,35 @@ FTRM_EXPORT int ftrm_car_state(FtrmModule *module, FtrmCarState *state) {
 FTRM_EXPORT void ftrm_release(FtrmModule *module) {
     if (module == nullptr) return;
     module->Release();
+}
+
+FTRM_EXPORT int ftrm_set_vehicle_skin(FtrmModule *module, const char *skin, char *error, int errorSize) {
+    if (module == nullptr) return 0;
+    const std::string wanted = skin != nullptr ? skin : "";
+    if (module->race != nullptr && fvr_race_set_vehicle_skin(module->race, wanted.c_str()) != FVR_OK) {
+        Report(error, errorSize, LastError("the car's skin could not be loaded"));
+        return 0;
+    }
+    module->vehicleSkin = wanted;
+    return 1;
+}
+
+FTRM_EXPORT int ftrm_profile_vehicle_skin(FtrmModule *module, int vehicle, char *buffer, int bufferSize) {
+    if (module == nullptr || module->context == nullptr || vehicle < 0 || bufferSize < 0) return -1;
+    std::size_t length = 0u;
+    if (fvr_context_profile_vehicle_skin(module->context, static_cast<std::uint32_t>(vehicle), buffer,
+                                         static_cast<std::size_t>(bufferSize), &length) != FVR_OK)
+        return -1;
+    return static_cast<int>(length);
+}
+
+FTRM_EXPORT int ftrm_vehicle_skins(FtrmModule *module, int vehicle, void (*each)(void *user, const char *skin),
+                                   void *user) {
+    if (module == nullptr || module->context == nullptr || vehicle < 0) return -1;
+    std::uint32_t count = 0u;
+    if (fvr_context_vehicle_skins(module->context, static_cast<std::uint32_t>(vehicle), each, user, &count) != FVR_OK)
+        return -1;
+    return static_cast<int>(count);
 }
 
 FTRM_EXPORT void ftrm_destroy(FtrmModule *module) {

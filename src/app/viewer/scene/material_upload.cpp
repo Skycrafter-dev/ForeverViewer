@@ -2327,50 +2327,15 @@ bool Renderer::UploadSceneMaterials(SceneUpload &upload) {
     mood_.hasNativeSkyMaterial = false;
     // A skin for the game's programs: block-compressed rows as the game
     // reads them (none when the format has no such rows).
-    const auto UploadNativeRowsSkin = [&](const std::vector<unsigned char> &bytes, std::uint32_t *texture) {
-        bool nativeRows = false;
-        if (UploadDdsBytes(*gpu_, bytes, true, texture, options_.textureMipSkipCount, false, false, true, nullptr,
-                           &nativeRows) && !nativeRows) {
-            gpu_->DestroyTexture(*texture);
-            *texture = 0u;
-        }
-    };
-    if (!upload.vehicleSkinPath.empty()) {
-        const assets::GameFile skinArchive =
-                ResolveUserContent(upload.files, upload.vehicleSkinPath);
-        std::vector<unsigned char> diffuse;
-        if (!skinArchive.empty() &&
-            ExtractZipFile(skinArchive, "Diffuse.dds", &diffuse) &&
-            UploadDdsBytes(*gpu_, diffuse, true, &sceneTextures_.vehicleSkinTexture,
-                           options_.textureMipSkipCount)) {
-            UploadNativeRowsSkin(diffuse, &sceneTextures_.vehicleSkinNativeTexture);
-            if (RenderDiagnostics::Get().diagnostics) {
-                std::fprintf(stderr, "vehicle skin uploaded: %s\n",
-                             skinArchive.c_str());
-            }
-        } else if (RenderDiagnostics::Get().diagnostics) {
-            std::fprintf(stderr, "vehicle skin upload failed: %s (%s)\n",
-                         upload.vehicleSkinPath.c_str(), skinArchive.c_str());
-        }
-    }
-    if (!upload.ghostVehicleSkinPath.empty()) {
-        const assets::GameFile skinArchive =
-                ResolveUserContent(upload.files, upload.ghostVehicleSkinPath);
-        std::vector<unsigned char> diffuse;
-        if (!skinArchive.empty() &&
-            ExtractZipFile(skinArchive, "Diffuse.dds", &diffuse) &&
-            UploadDdsBytes(*gpu_, 
-                    diffuse, true, &ghost_.vehicleSkinTexture,
-                    options_.textureMipSkipCount)) {
-            UploadNativeRowsSkin(diffuse, &ghost_.vehicleSkinNativeTexture);
-            if (RenderDiagnostics::Get().diagnostics) {
-                std::fprintf(stderr, "replay ghost skin uploaded: %s\n",
-                             skinArchive.c_str());
-            }
-        } else if (RenderDiagnostics::Get().diagnostics) {
-            std::fprintf(stderr,
-                         "replay ghost skin upload failed: %s (%s)\n",
-                         upload.ghostVehicleSkinPath.c_str(), skinArchive.c_str());
+    for (const bool ghost : {false, true}) {
+        const std::string &path = ghost ? upload.ghostVehicleSkinPath : upload.vehicleSkinPath;
+        if (path.empty()) continue;
+        const assets::GameFile skinArchive = ResolveUserContent(upload.files, path);
+        std::vector<std::uint8_t> zip;
+        const bool uploaded = !skinArchive.empty() && skinArchive.Read(&zip) && UploadVehicleSkin(zip, ghost);
+        if (RenderDiagnostics::Get().diagnostics) {
+            std::fprintf(stderr, "%s skin %s: %s (%s)\n", ghost ? "replay ghost" : "vehicle",
+                         uploaded ? "uploaded" : "upload failed", path.c_str(), skinArchive.c_str());
         }
     }
     materials.outputAlphaBitmap = nullptr;
@@ -2778,6 +2743,41 @@ void Renderer::ReportMaterial(std::size_t materialIndex, const sandbox::PhysicsS
             }
         }
     }
+}
+
+
+// A skin zip's car image (its Diffuse.dds) as the car's or the ghost car's
+// skin, in place of the one it had; an empty zip: none (the car's own
+// material). The textures it replaces are released once no frame uses them.
+bool Renderer::UploadVehicleSkin(const std::vector<std::uint8_t> &zip, bool ghost) {
+    std::uint32_t &texture = ghost ? ghost_.vehicleSkinTexture : sceneTextures_.vehicleSkinTexture;
+    std::uint32_t &nativeTexture = ghost ? ghost_.vehicleSkinNativeTexture : sceneTextures_.vehicleSkinNativeTexture;
+    std::uint32_t uploaded = 0u, uploadedNative = 0u;
+    if (!zip.empty()) {
+        std::vector<std::uint8_t> diffuse;
+        if (!assets::ExtractZipEntry(zip, "Diffuse.dds", &diffuse) ||
+            !UploadDdsBytes(*gpu_, diffuse, true, &uploaded, options_.textureMipSkipCount)) {
+            return false;
+        }
+        // The rows as the game's programs read them, when they differ.
+        bool nativeRows = false;
+        if (UploadDdsBytes(*gpu_, diffuse, true, &uploadedNative, options_.textureMipSkipCount, false, false, true,
+                           nullptr, &nativeRows) && !nativeRows) {
+            gpu_->DestroyTexture(uploadedNative);
+            uploadedNative = 0u;
+        }
+    }
+    if (texture != 0u) gpu_->DestroyTexture(texture);
+    if (nativeTexture != 0u) gpu_->DestroyTexture(nativeTexture);
+    texture = uploaded;
+    nativeTexture = uploadedNative;
+    return true;
+}
+
+bool Renderer::SetVehicleSkin(const std::vector<std::uint8_t> &zip) {
+    if (!UploadVehicleSkin(zip, false)) return false;
+    ApplyInstalledTextureFiltering();
+    return true;
 }
 
 }  // namespace foreverviewer

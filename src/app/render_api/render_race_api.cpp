@@ -102,6 +102,27 @@ FVR_API void fvr_race_destroy(fvr_race race) {
     Destroy(race);
 }
 
+FVR_API fvr_result fvr_race_set_vehicle_skin(fvr_race race, const char *skin) {
+    return Guard([&]() -> fvr_result {
+        if (race == nullptr || !race->renderer) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_set_vehicle_skin: no race");
+        std::string error;
+        if (!race->renderer->SetVehicleSkin(skin != nullptr ? skin : "", &error)) return Fail(FVR_ERROR_LOAD, error);
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_race_set_vehicle_skin_bytes(fvr_race race, const void *zip, size_t byte_count) {
+    return Guard([&]() -> fvr_result {
+        if (race == nullptr || !race->renderer || (zip == nullptr && byte_count != 0u))
+            return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_set_vehicle_skin: no race or no bytes");
+        const auto *begin = static_cast<const std::uint8_t *>(zip);
+        std::string error;
+        if (!race->renderer->SetVehicleSkinBytes(std::vector<std::uint8_t>(begin, begin + byte_count), &error))
+            return Fail(FVR_ERROR_LOAD, error);
+        return Ok();
+    });
+}
+
 FVR_API std::int32_t fvr_race_lighting_pending(fvr_race race) {
     return race != nullptr && race->renderer && race->renderer->LightingPending() ? 1 : 0;
 }

@@ -146,6 +146,19 @@ textures (from user content or downloads), as the game does.
 - `fvr_scene_get_info`: environment, car, mood, name, author, uid, and the
   car's start pose on a map.
 
+## Car skins
+
+- `fvr_scene_set_vehicle_skin` / `fvr_race_set_vehicle_skin`: the car's
+  skin from the next frame on, without reloading: a skin zip by game path
+  (as `vehicle_skin` takes it), a zip file on the local disk, or `NULL` for
+  the car's own material. The `_bytes` forms take a zip in memory. Only the
+  skin's car image (its `Diffuse.dds`) applies.
+- `fvr_context_profile_vehicle_skin`: the skin the player's TrackMania
+  profile picks for a car (`FVR_VEHICLE_*`), as a game path ("" when none or
+  the game never ran).
+- `fvr_context_vehicle_skins`: the skins installed for a car in GameData,
+  the player's folder and the downloads, as game paths, for a host's picker.
+
 ## Frames
 
 `fvr_render(scene, target, view, submit)` draws one frame and submits it.

@@ -258,6 +258,16 @@ struct ReplayDriver {
 bool ReadReplay(const Options &options, const std::vector<std::uint8_t> &replay,
                 ReplayRun *run, std::string *error);
 
+// The skin the player's TrackMania profile picks for a car: a skin zip's
+// game path ("Skins\\Vehicles\\StadiumCar\\Red.zip"), empty when the
+// profile picks none or the game never ran. Any thread may call it.
+bool ProfileVehicleSkin(const Options &options, Vehicle vehicle, std::string *skin,
+                        std::string *error);
+// The skins installed for a car (in GameData, the player's folder and the
+// downloads), as game paths, sorted. Any thread may call it.
+bool InstalledVehicleSkins(const Options &options, Vehicle vehicle,
+                           std::vector<std::string> *skins, std::string *error);
+
 struct RaceState {
     // Race time reached by the last tick, in milliseconds.
     std::uint32_t timeMs = 0u;
@@ -690,6 +700,13 @@ public:
     // As LoadRace, with the car's skin: a game path of a skin zip in the
     // player's folder or the downloads ("Skins\\Vehicles\\StadiumCar\\Red.zip").
     bool LoadRace(Race &race, const std::string &vehicleSkin, std::string *error);
+    // The car's skin from now on, on the loaded scene or race: a skin zip
+    // by game path (as LoadRace takes it), a zip file on the local disk, or
+    // empty for the car's own material. Takes effect from the next frame.
+    bool SetVehicleSkin(const std::string &skin, std::string *error);
+    // As SetVehicleSkin, from a skin zip's bytes (empty: the car's own
+    // material).
+    bool SetVehicleSkinBytes(const std::vector<std::uint8_t> &zip, std::string *error);
     // Whether LoadRace bakes nothing for this race: the cache directory holds
     // its light map, or TMUF's installed cache for the track serves it.
     bool HasCachedLighting(const Race &race) const;

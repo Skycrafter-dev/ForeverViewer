@@ -163,33 +163,44 @@ std::optional<fv::config::SystemConfigDisplay> DecodeSystemDisplay(
 
 }  // namespace
 
-bool OpenInstallation(const Options &options, Installation *installation,
-                      std::string *error) {
-    const auto fail = [error](std::string message) {
-        if (error != nullptr) *error = std::move(message);
-        return false;
-    };
-    std::shared_ptr<const assets::Provider> files = options.assets;
-    std::string gameData;
-    if (!files) {
+bool OpenGameFiles(const Options &options, std::shared_ptr<const assets::Provider> *files,
+                   std::string *gameData, std::string *error) {
+    *files = options.assets;
+    gameData->clear();
+    if (!*files) {
         assets::Install overrides;
         overrides.gameData = std::filesystem::u8path(options.gameDataDirectory);
         std::string findError;
         const std::optional<assets::Install> install = assets::FindInstall(
                 std::filesystem::u8path(options.packDirectory), &findError,
                 &overrides);
-        if (!install) return fail(findError);
-        gameData = install->gameData.u8string();
-        files = assets::OpenInstall(*install);
+        if (!install) {
+            if (error != nullptr) *error = findError;
+            return false;
+        }
+        *gameData = install->gameData.u8string();
+        *files = assets::OpenInstall(*install);
         if (!options.downloadDirectory.empty()) {
             assets::Install downloads;
             downloads.downloads =
                     std::filesystem::u8path(options.downloadDirectory);
-            files = assets::Layer({assets::OpenInstall(downloads), files});
+            *files = assets::Layer({assets::OpenInstall(downloads), *files});
         }
     } else if (!options.gameDataDirectory.empty()) {
-        gameData = options.gameDataDirectory;
+        *gameData = options.gameDataDirectory;
     }
+    return true;
+}
+
+bool OpenInstallation(const Options &options, Installation *installation,
+                      std::string *error) {
+    const auto fail = [error](std::string message) {
+        if (error != nullptr) *error = std::move(message);
+        return false;
+    };
+    std::shared_ptr<const assets::Provider> files;
+    std::string gameData;
+    if (!OpenGameFiles(options, &files, &gameData, error)) return false;
     fv::Result<fv::AssetSource> packs = assets::PackAssetSource(files);
     if (!packs) {
         return fail("installed packs could not be opened: " +

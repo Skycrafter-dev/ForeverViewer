@@ -11,6 +11,8 @@
 #include <exception>
 #include <stdexcept>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <new>
@@ -630,6 +632,7 @@ fvr_result Upload(fvr_context context, fvr_scene_t &scene, const fd::Installatio
     renderer->SetTrackMusic(*installation.files, upload.customMusicPath);
     context->options.gpu->Vulkan().SaveCaches();
     scene.renderer = std::move(renderer);
+    scene.files = installation.files;
     return Ok();
 }
 
@@ -867,6 +870,69 @@ FVR_API fvr_result fvr_scene_get_info(fvr_scene scene, fvr_scene_info *info) {
     std::copy_n(scene->startRotation, 4, value.start_rotation);
     if (!WriteInfo(value, info)) return Fail(FVR_ERROR_INVALID_ARGUMENT, "scene_get_info: unsized output");
     return Ok();
+}
+
+// --- car skins -----------------------------------------------------------
+
+FVR_API fvr_result fvr_scene_set_vehicle_skin_bytes(fvr_scene scene, const void *zip, size_t byte_count) {
+    return Guard([&]() -> fvr_result {
+        if (scene == nullptr || !scene->renderer || (zip == nullptr && byte_count != 0u))
+            return Fail(FVR_ERROR_INVALID_ARGUMENT, "scene_set_vehicle_skin: no scene or no bytes");
+        const auto *begin = static_cast<const std::uint8_t *>(zip);
+        const std::vector<std::uint8_t> bytes(begin, begin + byte_count);
+        if (!scene->renderer->SetVehicleSkin(bytes))
+            return Fail(FVR_ERROR_LOAD, "scene_set_vehicle_skin: the skin has no car image (Diffuse.dds)");
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_scene_set_vehicle_skin(fvr_scene scene, const char *skin) {
+    return Guard([&]() -> fvr_result {
+        if (scene == nullptr || !scene->renderer) return Fail(FVR_ERROR_INVALID_ARGUMENT, "scene_set_vehicle_skin: no scene");
+        std::vector<std::uint8_t> bytes;
+        if (skin != nullptr && *skin != '\0') {
+            const fa::GameFile file = scene->files ? fa::FindUserContent(*scene->files, skin) : fa::GameFile{};
+            if (file.empty() || !file.Read(&bytes)) {
+                std::ifstream local(std::filesystem::u8path(skin), std::ios::binary);
+                if (!local) return Fail(FVR_ERROR_LOAD, std::string("scene_set_vehicle_skin: no skin ") + skin);
+                bytes.assign(std::istreambuf_iterator<char>(local), std::istreambuf_iterator<char>());
+            }
+        }
+        return fvr_scene_set_vehicle_skin_bytes(scene, bytes.data(), bytes.size());
+    });
+}
+
+FVR_API fvr_result fvr_context_profile_vehicle_skin(fvr_context context, uint32_t vehicle, char *buffer,
+                                                    size_t buffer_size, size_t *length) {
+    return Guard([&]() -> fvr_result {
+        const auto model = ToVehicle(vehicle);
+        if (context == nullptr || !model || (buffer == nullptr && buffer_size != 0u))
+            return Fail(FVR_ERROR_INVALID_ARGUMENT, "context_profile_vehicle_skin: bad argument");
+        std::string skin, error;
+        if (!foreverviewer::embed::ProfileVehicleSkin(context->options, *model, &skin, &error)) return Fail(FVR_ERROR_LOAD, error);
+        if (length != nullptr) *length = skin.size();
+        if (buffer_size <= skin.size())
+            return Fail(FVR_ERROR_TOO_SMALL, "context_profile_vehicle_skin: buffer too small");
+        std::copy(skin.begin(), skin.end(), buffer);
+        buffer[skin.size()] = '\0';
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_context_vehicle_skins(fvr_context context, uint32_t vehicle,
+                                             void (*each)(void *user, const char *skin), void *user,
+                                             uint32_t *count) {
+    return Guard([&]() -> fvr_result {
+        const auto model = ToVehicle(vehicle);
+        if (context == nullptr || !model) return Fail(FVR_ERROR_INVALID_ARGUMENT, "context_vehicle_skins: bad argument");
+        std::vector<std::string> skins;
+        std::string error;
+        if (!foreverviewer::embed::InstalledVehicleSkins(context->options, *model, &skins, &error)) return Fail(FVR_ERROR_LOAD, error);
+        if (count != nullptr) *count = static_cast<std::uint32_t>(skins.size());
+        if (each != nullptr)
+            for (const std::string &skin : skins) each(user, skin.c_str());
+        return Ok();
+    });
 }
 
 // --- targets -------------------------------------------------------------
