@@ -2901,6 +2901,16 @@ bool Renderer::GameKeptPass(const FrameContext &frame, const sandbox::PhysicsSan
 void Renderer::DrawShadowlessReceiverPass(vk::DrawState &ds, const sandbox::PhysicsSandboxRenderInstance &instance,
                                           const FrameContext &frame, const std::array<float, 12> &visualWorld) {
     if (instance.meshIndex >= geometry_.meshes.size() || !scene_->directionalLight) return;
+    // A world object's: after its own draws, which a game batch may still
+    // hold; and never kept (a kept replay draws the batch alone).
+    const bool world = !instance.dynamicVehicle;
+    if (world) {
+        FlushGameBatch(ds);
+        if (GameSlotRecorder *recorder = GameSlotRecording()) {
+            recorder->uncacheable = true;
+            recorder->reasons |= 16384u;
+        }
+    }
     auto &programs = vehicleShadowPrograms_;
     const auto saved = ds.Save();
     glm::mat4 model(1.0f);
@@ -2935,10 +2945,23 @@ void Renderer::DrawShadowlessReceiverPass(vk::DrawState &ds, const sandbox::Phys
     ds.CullEnable(true);
     ds.CullFace(VK_CULL_MODE_BACK_BIT);
     ds.PolygonOffsetEnable(false);
-    ModelDraws draws;
-    draws.modelLocation = programs.shadowlessModelSlot;
-    draws.weightLocation = programs.shadowlessSubVisualWeightSlot;
-    DrawWithModel(draws, instance, model, frame.spriteFrame, frame.times.subVisualTimeSeconds);
+    if (world) {
+        // (Inside the game programs' raster scope: back to this program's
+        // own depth convention and viewport.) Its own pass laid its depth
+        // with the game's program: a nudge toward the eye keeps this one on it.
+        ds.ZeroToOneDepth(false);
+        ds.Viewport(0.0f, 0.0f, static_cast<float>(frame.width), static_cast<float>(frame.height));
+        ds.PolygonOffsetEnable(true);
+        ds.PolygonOffsetValues(-1.0f, -1.0f);
+    }
+    // (Into this draw's own state: game draws record on their own.)
+    const Mesh &mesh = geometry_.meshes[instance.meshIndex];
+    ds.SetMatrix4(programs.shadowlessModelSlot, glm::value_ptr(model), 1, false);
+    UseMeshInput(ds, mesh, frame.spriteFrame);
+    const auto [baseVertex, weight] = MeshDrawFrame(mesh, instance.materialIndex, true, frame.times.subVisualTimeSeconds);
+    ds.Set(programs.shadowlessSubVisualWeightSlot, weight);
+    ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    ds.DrawIndexed(mesh.indexCount, 0u, baseVertex);
     ds.Restore(saved);
 }
 
@@ -4725,8 +4748,8 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
         // A sun shadow receiver whose shader takes no shadow (no receiver
         // variant: CWorldShaderShadowCache could not specialize it) draws one
         // more pass after its own, for the sun's volume (0x00972304 ->
-        // 0x009b6890): the car's glass.
-        if (authoredDrawn && genericBindings && instance.dynamicVehicle && frame.pass.mainSceneColor &&
+        // 0x009b6890): the car's glass, the world's self-lit signs.
+        if (authoredDrawn && (genericBindings || !instance.dynamicVehicle) && frame.pass.mainSceneColor &&
                 instanceReceivesShadows && !rgbLightMapContext && !shadowVariant && !ownShadowVariant &&
                 !ownShadowMaterial && shadow_.depthTextures[0] != 0u)
             DrawShadowlessReceiverPass(ds, instance, frame, cloudWorld);
