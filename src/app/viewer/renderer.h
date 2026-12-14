@@ -498,7 +498,8 @@ private:
                      bool italic = false, bool shadowToggle = false,
                      float advanceScale = 1.0f,
                      std::optional<std::uint32_t> verticalAlignment =
-                             std::nullopt);
+                             std::nullopt,
+                     const float *shadowBasisColor = nullptr);
     float MeasureHudText(const std::string &text,
                                float interfaceUnit,
                                const char *styleId =

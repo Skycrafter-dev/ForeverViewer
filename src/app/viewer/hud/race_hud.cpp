@@ -325,7 +325,8 @@ void Renderer::DrawHudText(
         const StaticSolidArchiveControlNode *styleOverride, bool bold,
         float widthScale, bool italic, bool shadowToggle,
         float advanceScale,
-        std::optional<std::uint32_t> verticalAlignment) {
+        std::optional<std::uint32_t> verticalAlignment,
+        const float *shadowBasisColor) {
     const StaticSolidArchiveControlNode *style = styleOverride != nullptr
             ? styleOverride : raceHudControlModel_.FindById(styleId);
     // Inline race-entry styles reference node 6, the Led.Font descriptor.
@@ -394,9 +395,11 @@ void Renderer::DrawHudText(
         // CPlugFontBitmap::CreateVisual chooses a contrasting shadow: black
         // for any light text color, white when all three components are
         // below 0.5. Player-card scores therefore use a white shadow around
-        // their black LED glyphs.
-        const float shadowValue = color[0] >= 0.5f || color[1] >= 0.5f ||
-                color[2] >= 0.5f ? 0.0f : 1.0f;
+        // their black LED glyphs. It reads the label's own color, not the
+        // $RGB codes in its text: a dark-coded name keeps a black shadow.
+        const float *basis = shadowBasisColor != nullptr ? shadowBasisColor : color;
+        const float shadowValue = basis[0] >= 0.5f || basis[1] >= 0.5f ||
+                basis[2] >= 0.5f ? 0.0f : 1.0f;
         const float shadowColor[4]{shadowValue, shadowValue, shadowValue,
                                    color[3]};
         std::int16_t textBottom =
@@ -1072,6 +1075,8 @@ void Renderer::DrawHud(
         bool shadowToggle = false;
         bool uppercase = false;
     };
+    // The label's own color: a run's before any $ code.
+    const std::array<float, 4> labelColor = TrackManiaTextRun{}.color;
     const auto trackManiaTextRuns = [](const std::string &text) {
         std::vector<TrackManiaTextRun> runs(1u);
         const auto beginRun = [&runs]() {
@@ -1323,7 +1328,7 @@ void Renderer::DrawHud(
                         cardScreenY(rootY - 2.5f / 64.0f), cardUnit,
                         run.color.data(), width, height, nameStyle, 1.0f,
                         nullptr, run.bold, run.widthScale, run.italic,
-                        run.shadowToggle);
+                        run.shadowToggle, 1.0f, std::nullopt, labelColor.data());
             nameX += isolatedWidth;
             namePrefix += run.text;
         }
@@ -1384,7 +1389,7 @@ void Renderer::DrawHud(
                         run.color.data(), width, height,
                         "TextRaceStaticSmall", challengeHorizontalScale,
                         nullptr, run.bold, run.widthScale, run.italic,
-                        run.shadowToggle);
+                        run.shadowToggle, 1.0f, std::nullopt, labelColor.data());
         }
     };
     drawFormattedChallengeText(
