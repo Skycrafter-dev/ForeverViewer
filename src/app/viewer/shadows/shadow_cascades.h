@@ -45,9 +45,12 @@ struct ShadowCascades {
 
 // Whether an instance takes part in the shadow pass as far as visibility
 // goes: the decoration's "High" tree casts whatever the background quality
-// shows (the Low tree only replaces it on screen).
+// shows (the Low tree only replaces it on screen), and a hidden tree with
+// its own caster bit casts without being drawn (Island's pillar
+// IslandShadowCaster meshes: the game draws them into every cascade that
+// reaches them).
 inline bool CastsWhileShown(const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance) {
-    return instance.visible ||
+    return instance.visible || instance.castsShadows ||
             (instance.backgroundBranch == 1u && instance.backgroundBranchVisible);
 }
 
