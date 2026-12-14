@@ -726,6 +726,7 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
         waterCaptureReflection = reflection;
         waterCaptureMirrored = mirrored;
         waterCaptureStencilMask = pass.stencil == 0u;
+        context.pass.water.plane = pass.stencil == UINT32_MAX ? 0u : pass.stencil;
         context.mips.waterCapture = collectCaptureMips(captureCamera, clipPlane);
         passOmittedMaterials.assign(scene_->materials.size(), 0u);
         if (waterCaptureBitmap != nullptr) {
@@ -1027,6 +1028,7 @@ void Renderer::DrawWaterCapture(WaterCaptureFrame &frame, WaterCapture &capture,
     waterCaptureViewProjection = nullptr;
     waterCaptureView = nullptr;
     waterCaptureStencilMask = false;
+    context.pass.water.plane = 0u;
     waterCaptureBitmap = nullptr;
     activeWaterCapture = nullptr;
     context.pass.water.clipPlane.reset();

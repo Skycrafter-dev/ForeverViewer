@@ -2793,6 +2793,8 @@ std::uint64_t Renderer::GamePassKey(vk::DrawState &ds, const FrameContext &frame
              reinterpret_cast<std::uint64_t>(frame.pass.water.capture != nullptr ? frame.pass.water.capture->bitmap : nullptr),
              static_cast<std::uint64_t>(frame.pass.water.capture != nullptr),
              static_cast<std::uint64_t>(frame.pass.water.reflection), static_cast<std::uint64_t>(frame.pass.water.mirrored),
+             // (Each water plane's pass mirrors about its own plane.)
+             std::uint64_t{frame.pass.water.plane},
              static_cast<std::uint64_t>(frame.pass.water.topOrigin), static_cast<std::uint64_t>(frame.fog.enabled),
              static_cast<std::uint64_t>(frame.fog.worldEnabled), static_cast<std::uint64_t>(deferred_.maskReady),
              vk::PipelineDescHash{}(desc), static_cast<std::uint64_t>(packedWhole)}) {

@@ -51,6 +51,9 @@ struct WaterPassState {
     bool reflection = false;
     bool mirrored = false;
     bool stencilMask = false;
+    // The water plane a stencil pass draws (its stencil value; 0: none).
+    // Passes of one capture differ only by it and their cameras.
+    std::uint32_t plane = 0u;
     bool topOrigin = false;
     bool fogPass = false;
     // The capture's world-space clip plane while its draws are clipped.
