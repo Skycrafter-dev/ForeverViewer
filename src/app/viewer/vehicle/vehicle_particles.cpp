@@ -467,12 +467,15 @@ void Renderer::DrawVehicleParticleBatches(const sandbox::PhysicsSandboxStateView
                     std::vector<std::uint32_t> indices(vertices.size());
                     std::iota(indices.begin(), indices.end(), 0u);
                     const vk::RingSpan indexSpan = ds.Stream(indices.data(), indices.size() * sizeof(std::uint32_t));
-                    const std::array<AuthoredVertexStream, 5> streams{{
+                    // LightTrail PC3 reads the trail tangent as TangentU (LightTrailAddPartVerts); other
+                    // particle shaders as TexCoord1.
+                    const std::array<AuthoredVertexStream, 6> streams{{
                         {EPlugVDcl_Position,EPlugVDclType_Float3,particleVertices.buffer,sizeof(VehicleParticleVertex),particleVertices.offset+offsetof(VehicleParticleVertex,position)},
                         {EPlugVDcl_Color0,EPlugVDclType_Float4,particleVertices.buffer,sizeof(VehicleParticleVertex),particleVertices.offset+offsetof(VehicleParticleVertex,color)},
                         {EPlugVDcl_TexCoord0,EPlugVDclType_Float2,particleVertices.buffer,sizeof(VehicleParticleVertex),particleVertices.offset+offsetof(VehicleParticleVertex,uv)},
                         {EPlugVDcl_Normal,EPlugVDclType_Float3,particleVertices.buffer,sizeof(VehicleParticleVertex),particleVertices.offset+offsetof(VehicleParticleVertex,normal)},
-                        {EPlugVDcl_TexCoord1,EPlugVDclType_Float3,particleVertices.buffer,sizeof(VehicleParticleVertex),particleVertices.offset+offsetof(VehicleParticleVertex,tangent)}}};
+                        {EPlugVDcl_TexCoord1,EPlugVDclType_Float3,particleVertices.buffer,sizeof(VehicleParticleVertex),particleVertices.offset+offsetof(VehicleParticleVertex,tangent)},
+                        {EPlugVDcl_TangentU,EPlugVDclType_Float3,particleVertices.buffer,sizeof(VehicleParticleVertex),particleVertices.offset+offsetof(VehicleParticleVertex,tangent)}}};
                     AuthoredWorldPass::Draw draw;
                     draw.streams = streams.data(); draw.streamCount = streams.size();
                     draw.indices = indexSpan.buffer; draw.count = static_cast<std::uint32_t>(indices.size());
