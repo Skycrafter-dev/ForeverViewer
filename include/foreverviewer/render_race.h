@@ -21,6 +21,7 @@ extern "C" {
 
 typedef struct fvr_race_t *fvr_race;
 typedef struct fvr_snapshot_t *fvr_snapshot;
+typedef struct fvr_cameras_t *fvr_cameras;
 
 /* The controls a TMUF player has. Switches are 1 (pressed) or 0; STEER and
  * GAS are analog, -65536 to 65536. */
@@ -97,12 +98,27 @@ FVR_API fvr_result fvr_race_save(fvr_race race, fvr_snapshot *snapshot);
 FVR_API fvr_result fvr_race_restore(fvr_race race, fvr_snapshot snapshot);
 FVR_API uint32_t fvr_snapshot_time_ms(fvr_snapshot snapshot);
 FVR_API void fvr_snapshot_destroy(fvr_snapshot snapshot);
+/* The race cameras' state (all three: position, springs, timers), to carry on
+ * from later: after a restore the next frame keeps them through a jump instead
+ * of starting them afresh. A host that ran the cameras along its timeline
+ * (FVR_RACE_VIEW_CAMERA_ONLY) shows after a jump what playing up to it would. */
+FVR_API fvr_result fvr_race_save_cameras(fvr_race race, fvr_cameras *cameras);
+FVR_API fvr_result fvr_race_restore_cameras(fvr_race race, fvr_cameras cameras);
+FVR_API void fvr_cameras_destroy(fvr_cameras cameras);
 
 #define FVR_RACE_VIEW_HUD 0x1u       /* draw TMUF's race HUD */
 #define FVR_RACE_VIEW_REWINDING 0x2u /* showing an earlier moment than before */
 #define FVR_RACE_VIEW_RESET 0x4u     /* the race jumped: cameras and effects start afresh */
 #define FVR_RACE_VIEW_INTERFACE_TIME 0x8u /* interface_time_ms is given */
 #define FVR_RACE_VIEW_NO_CAR 0x10u   /* leave the race's car out (a host draws its own) */
+#define FVR_RACE_VIEW_CAMERA_ONLY 0x40u /* move the race cameras on to the frame, draw nothing (target may be
+                                         * NULL) */
+#define FVR_RACE_VIEW_EXACT_BLEND 0x20u /* tick_blend as given (by default it falls to whole ms, as the game's
+                                         * millisecond clock makes it): for race times between milliseconds,
+                                         * such as a slowed clip's, where the rounding shook the car against
+                                         * the camera and the cars a host places itself */
+#define FVR_RACE_VIEW_EXACT_CLOCK 0x80u /* the host's time as given, not the game's whole milliseconds
+                                           (a host drawing its own camera or things between ticks) */
 
 typedef struct fvr_race_view {
     uint32_t size;
@@ -142,6 +158,155 @@ FVR_API fvr_result fvr_race_set_ghost(fvr_race race, const fvr_ghost_pose *poses
                                       uint32_t count);
 /* Holds the ghost at a pose instead (NULL: it follows its poses again). */
 FVR_API fvr_result fvr_race_hold_ghost(fvr_race race, const fvr_ghost_pose *pose);
+
+/* --- crowds: many ghost cars (docs/crowds.md) ------------------------------ */
+
+/* A car of a crowd: the run it follows, the race time its run starts at
+ * (negative: that far along its run when the race starts) and its skin
+ * (0: the car's Default.zip; k: skins[k - 1]). */
+typedef struct fvr_crowd_car {
+    uint32_t size;
+    uint32_t run;
+    int32_t start_ms;
+    uint32_t skin;
+} fvr_crowd_car;
+
+/* Sets the crowd: run_count runs of poses taken every step_ms (a multiple of
+ * 10 ms) from each run's start, stored one run after the other in `poses`
+ * (run i has run_counts[i] poses), the cars following them, and the skins
+ * they name (game paths or zips on disk). car_count 0 removes the crowd. */
+FVR_API fvr_result fvr_race_set_crowd(fvr_race race, const fvr_ghost_pose *poses,
+                                      const uint32_t *run_counts, uint32_t run_count,
+                                      uint32_t step_ms, const fvr_crowd_car *cars,
+                                      uint32_t car_count, const char *const *skins,
+                                      uint32_t skin_count);
+
+/* Live cars: after fvr_race_set_crowd with one single-pose run per car (car k
+ * following run k), moves them to this frame's poses, with the metres each
+ * car's wheels have rolled (their turn), in the same order, without making
+ * the crowd again. FVR_ERROR_INVALID_ARGUMENT when the crowd is not such a
+ * crowd of `count` cars. */
+FVR_API fvr_result fvr_race_move_crowd(fvr_race race, const fvr_ghost_pose *poses,
+                                       const float *rolled, uint32_t count);
+
+/* --- simulations: more cars of the same race, stepped by the host ---------- */
+
+typedef struct fvr_sim_t *fvr_sim;
+
+/* A copy of the race (its track, car and state as it stands) that the host
+ * steps on its own: restore one of the race's snapshots, give it controls,
+ * step it, read its state. Calls on one simulation must not overlap. */
+FVR_API fvr_result fvr_sim_create(fvr_race race, fvr_sim *sim);
+FVR_API void fvr_sim_destroy(fvr_sim sim);
+/* A snapshot of its race (fvr_race_save) or of itself (fvr_sim_save). */
+FVR_API fvr_result fvr_sim_restore(fvr_sim sim, fvr_snapshot snapshot);
+FVR_API fvr_result fvr_sim_save(fvr_sim sim, fvr_snapshot *snapshot);
+/* The whole control timeline, as fvr_race_set_controls takes it (events
+ * before the current time must be those it already has). */
+FVR_API fvr_result fvr_sim_set_controls(fvr_sim sim, const fvr_control_event *events, uint32_t count);
+FVR_API fvr_result fvr_sim_step(fvr_sim sim, uint32_t ticks);
+FVR_API fvr_result fvr_sim_get_state(fvr_sim sim, fvr_race_state *state);
+
+/* --- text and pictures over the race ------------------------------------- */
+
+/* One overlay, as a MediaTracker text or image block shows it. Text: the
+ * game's United font with TrackMania formatting codes, `height` tall. Image:
+ * a picture from fvr_race_add_image, its longest side 0.5 units. Placed at
+ * x, y in interface units (the game's interface: x points left, y up, the
+ * frame 1.5 tall), scaled, then turned (radians). */
+typedef struct fvr_overlay {
+    uint32_t size;
+    const char *text; /* UTF-8; ignored for an image */
+    uint32_t image;   /* fvr_race_add_image id; 0: text */
+    float x, y, height;
+    float scale_x, scale_y, rotation;
+    float color[4];   /* text colour, or the picture's tint; alpha: opacity */
+    uint32_t centered;
+    /* FVR_OVERLAY_ANCHOR_*: x, y then offset (interface units) from where a
+     * world point shows in this very frame (hidden behind the eye). */
+    uint32_t anchor;
+    float world[3];   /* the point; FVR_OVERLAY_ANCHOR_CAR: added to the race car's drawn position */
+} fvr_overlay;
+
+#define FVR_OVERLAY_ANCHOR_NONE 0u
+#define FVR_OVERLAY_ANCHOR_WORLD 1u
+#define FVR_OVERLAY_ANCHOR_CAR 2u
+
+/* Replaces the overlays drawn over every frame, in drawing order; count 0
+ * removes them. */
+FVR_API fvr_result fvr_race_set_overlays(fvr_race race, const fvr_overlay *overlays, uint32_t count);
+/* An RGBA8 picture (rows top first) for overlays: its id in *image. */
+FVR_API fvr_result fvr_race_add_image(fvr_race race, const uint8_t *rgba, uint32_t width, uint32_t height,
+                                      uint32_t *image);
+FVR_API fvr_result fvr_race_remove_image(fvr_race race, uint32_t image);
+
+/* --- MediaTracker scene effects -------------------------------------------- */
+
+/* Each turns the game's own effect on, as its clip player does. Colours: near
+ * parameters scaled by intensity, far ones blended in by far_intensity *
+ * intensity from distance to far_distance; parameters: inverse, hue,
+ * saturation, brightness, contrast, modulate rgb, blend rgb, blend alpha.
+ * Depth of field: lens size, and focus_z when force_focus. Trails: light trails. */
+typedef struct fvr_media_effects {
+    uint32_t size;
+    uint32_t bloom;
+    uint32_t colors;
+    float colors_intensity, colors_far_intensity;
+    float colors_distance, colors_far_distance;
+    float colors_near[12], colors_far[12];
+    uint32_t depth_of_field;
+    float lens_size;
+    uint32_t force_focus;
+    float focus_z;
+    uint32_t light_trails; /* trails: the race's car draws the game's light trails */
+} fvr_media_effects;
+
+/* The parts of the race HUD that show with FVR_RACE_VIEW_HUD (all by default). */
+#define FVR_HUD_CHALLENGE_INFO 0x1u
+#define FVR_HUD_MUSIC 0x2u
+#define FVR_HUD_COUNTDOWN 0x4u
+#define FVR_HUD_RACE_TIME 0x8u
+#define FVR_HUD_SPEED 0x10u
+#define FVR_HUD_CHECKPOINTS 0x20u
+#define FVR_HUD_STUNTS 0x40u
+#define FVR_HUD_ALL 0x7fu
+FVR_API fvr_result fvr_race_set_hud_parts(fvr_race race, uint32_t parts);
+
+/* Coloured triangles over the race (MediaTracker Triangles blocks). */
+typedef struct fvr_triangle_vertex {
+    uint32_t size;
+    float position[3]; /* world, or screen (-1..1, x to the left, y up) */
+    float color[4];    /* RGB and opacity */
+} fvr_triangle_vertex;
+typedef struct fvr_triangles {
+    uint32_t size;
+    uint32_t screen;   /* 1: on the screen; 0: in the world, hidden behind the scene */
+    const fvr_triangle_vertex *vertices;
+    uint32_t vertex_count;
+    const uint32_t *indices; /* three a triangle */
+    uint32_t index_count;
+} fvr_triangles;
+/* Replaces the triangles drawn over every frame; count 0 removes them. */
+FVR_API fvr_result fvr_race_set_triangles(fvr_race race, const fvr_triangles *batches, uint32_t count);
+
+/* Sets the effects of the next frames; NULL: none. */
+FVR_API fvr_result fvr_race_set_media_effects(fvr_race race, const fvr_media_effects *effects);
+
+/* --- ghost-driven races ---------------------------------------------------- */
+
+/* The race's car follows the ghost recorded in a replay of this track
+ * instead of its physics (embed.h Race::LoadGhost): replays without inputs
+ * play too. fvr_race_follow_ghost puts the race at time_ms with the car
+ * where the ghost is; jump 1 starts the camera and effects afresh.
+ * fvr_race_step must not be mixed in. */
+FVR_API fvr_result fvr_race_load_ghost(fvr_race race, const void *replay, size_t byte_count);
+FVR_API fvr_result fvr_race_follow_ghost(fvr_race race, uint32_t time_ms, int32_t jump);
+/* The loaded ghost's length in ms (0 without one). */
+FVR_API uint32_t fvr_race_ghost_duration(fvr_race race);
+/* Non-zero: the followed ghost's car moves along a curve through its samples
+ * instead of holding each until the next (the game's state; a 10 Hz step on
+ * screen). Off by default. */
+FVR_API fvr_result fvr_race_set_ghost_smoothing(fvr_race race, int32_t on);
 
 #define FVR_MOTION_GROUND 0u
 #define FVR_MOTION_SLIDING 1u
@@ -225,6 +390,15 @@ FVR_API fvr_result fvr_race_project(fvr_race race, const float point[3], float p
 /* The ray from the eye through a pixel of the last race frame. */
 FVR_API fvr_result fvr_race_ray(fvr_race race, float x, float y, float origin[3],
                                 float direction[3]);
+/* How far along a segment it first meets the track's surfaces, from 0 at
+ * `from` to 1 at `to`, in *fraction; FVR_ERROR_NOT_READY when it meets none. */
+FVR_API fvr_result fvr_race_cast(fvr_race race, const float from[3], const float to[3], float *fraction);
+/* The last race frame's camera as drawn: view-projection (column-major, clip
+ * = m * world), eye, and the frame's size in pixels; FVR_ERROR_NOT_READY
+ * before a first frame. With it a host projects and casts rays itself. */
+FVR_API fvr_result fvr_race_last_frame_view(fvr_race race, float view_projection[16], float eye[3], float size[2]);
+/* The track's block grid: a block's width (and depth) and height in metres. */
+FVR_API fvr_result fvr_race_get_grid(fvr_race race, float *square_size, float *square_height);
 /* The camera the last race frame was shown from. */
 FVR_API fvr_result fvr_race_last_camera(fvr_race race, fvr_camera *camera);
 

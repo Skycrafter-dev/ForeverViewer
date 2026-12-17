@@ -374,6 +374,7 @@ public:
     void DrawIndexedIndirect(VkBuffer buffer, VkDeviceSize offset, std::uint32_t count, std::uint32_t stride);
     void DrawIndexedIndirectCount(VkBuffer buffer, VkDeviceSize offset, VkBuffer countBuffer,
                                   VkDeviceSize countOffset, std::uint32_t maxCount, std::uint32_t stride);
+    void DrawIndirect(VkBuffer buffer, VkDeviceSize offset, std::uint32_t count, std::uint32_t stride);
     // Streams vertices/indices for one draw (GL's client-side arrays).
     RingSpan Stream(const void *bytes, std::size_t size, VkDeviceSize alignment = 16u);
 

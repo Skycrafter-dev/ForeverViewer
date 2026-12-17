@@ -878,6 +878,13 @@ void CPlugShader::SetReplayRenderDefinition(
     SetVisibleId(definition.EffectiveShaderVisibleId().value_or(definition.ShaderVisibleId()));
 }
 
+void CPlugShader::SetReplayRenderDefinition(std::shared_ptr<const MaterialRenderDefinition> definition) {
+    if (!definition) return;
+    SetArchiveFlags(definition->ShaderFlags());
+    SetVisibleId(definition->EffectiveShaderVisibleId().value_or(definition->ShaderVisibleId()));
+    replayRenderDefinition_ = std::move(definition);
+}
+
 const MaterialRenderDefinition *CPlugShader::ReplayRenderDefinition(void) const {
     return replayRenderDefinition_.get();
 }

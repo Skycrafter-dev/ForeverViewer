@@ -1,9 +1,12 @@
 #include "app/viewer/authored_shader_pipeline.h"
 #include "app/viewer/authored_world_pass.h"
 #include "app/vk/load_profile.h"
+#include <map>
+#include "app/vk/program_cache.h"
 #include "app/viewer/authored_shader_gpu.h"
 #include "app/viewer/game_batch.h"
 #include "app/viewer/authored_stream_pull.h"
+#include "app/viewer/crowd/crowd_capture.h"
 #include "engine/rendering/plug_shader.h"
 
 #include <algorithm>
@@ -20,6 +23,12 @@
 #include <stdexcept>
 
 namespace foreverviewer {
+
+CrowdCapture *&CrowdCapturing() {
+    thread_local CrowdCapture *capture = nullptr;
+    return capture;
+}
+
 namespace {
 
 void Require(bool condition, const char *message) {
@@ -113,8 +122,8 @@ struct AuthoredShaderPipeline::State {
     std::array<std::vector<Block>, 2> blocks;
     std::array<std::vector<Sampler>, 2> samplers;
     std::array<vk::Constant, 3> alphaUniforms{};
-    // The pair rewritten for batched draws (made at the first, once).
-    std::unique_ptr<GameBatchProgram> batch;
+    // The pair rewritten for batched draws (made at the first, once; shared by every pipeline of the same pair).
+    std::shared_ptr<GameBatchProgram> batch;
     bool batchTried = false;
     std::mutex batchMutex;
     vk::Constant fogEnabled{}, fogColor{}, zeroAlpha{}, clipPlane{}, dsySign{};
@@ -414,6 +423,12 @@ std::unique_ptr<AuthoredShaderDrawScope> AuthoredShaderPipeline::BindNativeResol
         const std::function<std::optional<NativeAuthoredRegisters>(unsigned)> &resolve,
         std::string *error, const std::array<const NativeAuthoredBindings *, 2> *resolvedLoads) {
     if (error) error->clear();
+    // (A crowd's capture keeps batched draws only: this one is not drawn.)
+    if (CrowdCapture *capture = CrowdCapturing()) {
+        capture->Fail("a draw of the car's programs cannot be batched");
+        if (error) *error = "crowd capture";
+        return nullptr;
+    }
     try {
         static const bool traceTimes = std::getenv("FOREVERVIEWER_TRACE_GAME_TIMES") != nullptr;
         static std::atomic<std::uint64_t> resolveNs{0}, bindNs{0}, binds{0};
@@ -561,6 +576,43 @@ bool AuthoredShaderPipeline::AddBatched(
     }, streams, streamCount, indices, count, firstIndex, vertexOffset, error, &resolvedLoads);
 }
 
+namespace {
+// Rewriting a pair for batched draws takes milliseconds, and many materials share a pair: one program per pair
+// (and device), kept while any pipeline uses it.
+std::shared_ptr<GameBatchProgram> SharedBatchProgram(vk::Gpu &gpu, const CompiledAuthoredShaderPair &shaders,
+                                                     std::string *message) {
+    vk::ProgramKeyHasher hasher;
+    const void *device = &gpu;
+    hasher.Bytes(&device, sizeof device);
+    for (const CompiledAuthoredShader *stage : {&shaders.vertex, &shaders.pixel}) {
+        hasher.Text(stage->glsl);
+        for (const auto &block : stage->uniformBlocks) {
+            hasher.Text(block.name);
+            const auto bank = static_cast<std::uint64_t>(block.bank);
+            hasher.Bytes(&bank, sizeof bank);
+        }
+        for (const auto &sampler : stage->samplers) {
+            hasher.Text(sampler.name);
+            hasher.Bytes(&sampler.slot, sizeof sampler.slot);
+        }
+        for (const auto &input : stage->inputs) {
+            hasher.Text(input.name);
+            hasher.Bytes(&input.index, sizeof input.index);
+            hasher.Bytes(&input.location, sizeof input.location);
+        }
+    }
+    const vk::ProgramKey key = hasher.Value();
+    static std::mutex mutex;
+    static std::map<vk::ProgramKey, std::weak_ptr<GameBatchProgram>> made;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (auto found = made.find(key); found != made.end())
+        if (auto alive = found->second.lock()) return alive;
+    std::shared_ptr<GameBatchProgram> program = GameBatchProgram::Create(gpu, shaders, message);
+    if (program) made[key] = program;
+    return program;
+}
+}  // namespace
+
 bool AuthoredShaderPipeline::AddBatchedResolved(
         const std::array<const NativeAuthoredBindings *, 2> &layouts,
         const std::array<const NativeAuthoredStageResources *, 2> &resources,
@@ -574,7 +626,9 @@ bool AuthoredShaderPipeline::AddBatchedResolved(
         if (!state_->batchTried) {
             state_->batchTried = true;
             std::string message;
-            state_->batch = GameBatchProgram::Create(*state_->gpu, state_->shaders, &message);
+            const auto start = LoadProfile::Clock::now();
+            state_->batch = SharedBatchProgram(*state_->gpu, state_->shaders, &message);
+            LoadProfile::Add("draw/game batch program", LoadProfile::Since(start));
             if (!state_->batch && std::getenv("FOREVERVIEWER_TRACE_GAME_BATCH") != nullptr)
                 std::fprintf(stderr, "game-batch unavailable: %s\n", message.c_str());
         }
@@ -636,6 +690,82 @@ bool AuthoredShaderPipeline::AddBatchedResolved(
             std::memcpy(words.data() + attribute.unit * 4u, pulled->data(), sizeof *pulled);
         }
         const vk::DrawState::Saved state = target.Save();
+        // A crowd's capture: the draw kept (not drawn), with every built-in
+        // its program loads.
+        if (CrowdCapture *capture = CrowdCapturing()) {
+            CrowdCapturedDraw captured;
+            captured.program = batch;
+            captured.shaders = &state_->shaders;
+            captured.state = InternGameState(state);
+            captured.indices = indices;
+            captured.count = count;
+            captured.firstIndex = firstIndex;
+            captured.vertexOffset = vertexOffset;
+            captured.words = words;
+            const auto &registry = NativeAuthoredBuiltinRegistry();
+            const auto load = [&](unsigned stage, const NativeAuthoredBindings &bindings, const NativeAuthoredLoad &entry,
+                                  AuthoredConstantBank bank) {
+                std::uint32_t registers = 0u;
+                std::string name;
+                float programDefault = 0.0f;
+                if (entry.builtin) {
+                    if (entry.definition >= registry.size()) return;
+                    registers = registry[entry.definition].registers;
+                } else {
+                    if (entry.definition >= bindings.parameters.size()) return;
+                    const auto &parameter = bindings.parameters[entry.definition];
+                    registers = parameter.vectors * parameter.elements;
+                    name = parameter.name;
+                    if (parameter.valueStart < bindings.defaults.size())
+                        std::memcpy(&programDefault, &bindings.defaults[parameter.valueStart][0], sizeof programDefault);
+                }
+                for (const auto &kept : batch->Banks()) {
+                    if (kept.stage != stage || kept.bank != bank || entry.slot >= kept.registers) continue;
+                    captured.loads.push_back({kept.first + entry.slot, std::min(registers, kept.registers - entry.slot),
+                                              entry.builtin ? entry.definition : UINT32_MAX, entry.usage,
+                                              static_cast<std::uint8_t>(stage), std::move(name), programDefault});
+                    return;
+                }
+            };
+            for (unsigned stage = 0; stage < 2; ++stage) {
+                const NativeAuthoredBindings &loads = resolvedLoads ? *(*resolvedLoads)[stage] : *layouts[stage];
+                for (unsigned bank = 0; bank < loads.loads.size(); ++bank)
+                    for (const auto &entry : loads.loads[bank])
+                        load(stage, loads, entry, static_cast<AuthoredConstantBank>(bank));
+                for (const auto &entry : loads.fixed)
+                    if (entry.definition < registry.size()) load(stage, loads, entry, registry[entry.definition].bank);
+            }
+            if (!capture->pending) capture->Fail("a draw of the car's programs without its values");
+            else captured.values = *capture->pending;
+            captured.cloudUsages = capture->pendingClouds;
+            captured.uvGenerations = capture->pendingGenerations;
+            captured.uvHalves = capture->pendingHalves;
+            if (capture->skinnable)
+                for (const auto &sampler : batch->Samplers()) {
+                    const auto &reflected = layouts[sampler.stage]->samplers;
+                    const auto found = std::find_if(reflected.begin(), reflected.end(),
+                            [&](const auto &candidate) { return candidate.slot == sampler.slot; });
+                    if (found == reflected.end() || found->name != "Diffuse_Gloss") continue;
+                    if (sampler.kind != 0u) capture->Fail("the car's skin is sampled as other than a 2D image");
+                    captured.skinWords.push_back(sampler.word);
+                }
+            for (const auto &sampler : batch->Samplers()) {
+                const auto &reflected = layouts[sampler.stage]->samplers;
+                const auto found = std::find_if(reflected.begin(), reflected.end(),
+                        [&](const auto &candidate) { return candidate.slot == sampler.slot; });
+                if (found == reflected.end()) continue;
+                if (found->name == "HemiSpec") {
+                    if (sampler.kind != 0u) capture->Fail("the car's HemiSpec is sampled as other than a 2D image");
+                    captured.hemiWords.push_back(sampler.word);
+                    continue;
+                }
+                if (found->name != "LightFromMap") continue;
+                if (sampler.kind != 0u) capture->Fail("the car's LightFromMap is sampled as other than a 2D image");
+                captured.lightFromMapWords.push_back(sampler.word);
+            }
+            capture->draws.push_back(std::move(captured));
+            return true;
+        }
         GameBatch::For(target).Add(target, state, false, *batch, indices, words.data(), count, firstIndex, vertexOffset);
         if (GameSlotRecorder *recorder = GameSlotRecording()) {
             GameSlotAdd add;

@@ -41,6 +41,12 @@ struct VehicleFrame {
     // hemisphere lighting probe sits.
     glm::vec3 lightLocalHalf{0.0f};
     glm::vec3 lightPosition{0.0f};
+    // The light box's center in the car's frame, and in the world for the
+    // ghost car (posed: its own pose's, else the car's).
+    glm::vec3 lightLocalCenter{0.0f};
+    // The hemisphere's corpus center in the car's frame (hemiPosition's).
+    glm::vec3 hemiLocalCenter{0.0f};
+    glm::vec3 ghostLightPosition{0.0f};
     glm::vec3 hemiPosition{0.0f};
 };
 

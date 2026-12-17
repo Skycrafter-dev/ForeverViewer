@@ -3414,6 +3414,8 @@ sandbox::PhysicsSandboxRenderSceneHandle BuildStaticRenderScene(
             scene->collectionPrelightMode = collectionPrelightMode;
             scene->collectionShadowReceiverMode = collectionShadowReceiverMode;
             scene->collectionPrelightRange = collectionPrelightRange;
+            if (squareSize > 0.0f) scene->collectionSquareSize = squareSize;
+            if (squareHeight > 0.0f) scene->collectionSquareHeight = squareHeight;
             if (scene->water) {
                 const auto table = BuildNativeSceneWaterPlanes(models,
                         scene->water->enabled && collectionGeometryWaterPlanes

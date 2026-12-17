@@ -4,7 +4,8 @@
 // GPU and the submitting thread overlapped: GPU busy time per frame (from
 // timestamps at the start and end of each submission), GPU idle time
 // between frames and between a frame's submissions, the CPU's waits for
-// the GPU by place, wall time per frame and submissions per frame.
+// the GPU by place, wall time per frame and submissions per frame, and the
+// longest a submitted command buffer of the frame thread ran.
 
 #include <algorithm>
 #include <array>
@@ -64,7 +65,9 @@ public:
         };
         if (pairs != 0u) {
             for (std::uint32_t index = 0u; index < pairs; ++index) {
-                busyMs_ += ms(times[2u * index], times[2u * index + 1u]);
+                const double part = ms(times[2u * index], times[2u * index + 1u]);
+                busyMs_ += part;
+                longestMs_ = std::max(longestMs_, part);
                 if (index != 0u) insideMs_ += ms(times[2u * index - 1u], times[2u * index]);
             }
             if (haveLast_) {
@@ -90,13 +93,13 @@ public:
                      "vk submit: %.0f frames, wall %.3f ms (%.1f fps) gpu busy %.3f idle-between %.3f "
                      "idle-inside %.3f latency %.3f | cpu waits begin %.3f flush %.3f waitfor %.3f query %.3f "
                      "acquire %.3f, submitting %.3f present %.3f | per frame %.2f submits %.0f passes %.0f "
-                     "segments\n",
+                     "segments | longest part %.3f ms\n",
                      n, wallMs, 1000.0 / wallMs, busyMs_ / n, betweenMs_ / n, insideMs_ / n,
                      latencies_ != 0u ? latencyMs_ / static_cast<double>(latencies_) : -1.0,
                      wait(GpuWait::BeginFrame), wait(GpuWait::Flush), wait(GpuWait::WaitFor), wait(GpuWait::Query),
                      wait(GpuWait::Acquire), wait(GpuWait::Submit), wait(GpuWait::Present),
                      static_cast<double>(submissions_) / n, static_cast<double>(passes_) / n,
-                     static_cast<double>(segments_) / n);
+                     static_cast<double>(segments_) / n, longestMs_);
         const SubmitStats kept = *this;
         *this = SubmitStats{};
         haveLast_ = kept.haveLast_;
@@ -109,7 +112,7 @@ private:
     std::uint64_t submissions_ = 0u;
     std::uint64_t passes_ = 0u, segments_ = 0u;
     double startMs_ = 0.0;
-    double busyMs_ = 0.0, betweenMs_ = 0.0, insideMs_ = 0.0;
+    double busyMs_ = 0.0, betweenMs_ = 0.0, insideMs_ = 0.0, longestMs_ = 0.0;
     std::array<double, static_cast<std::size_t>(GpuWait::Count)> waitMs_{};
     bool haveLast_ = false;
     bool calibrated_ = false;

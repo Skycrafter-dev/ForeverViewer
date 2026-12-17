@@ -248,6 +248,37 @@ void TestNativeCompilePolicy() {
           "Native definition ownership bypassed");
 }
 
+void TestVaryingWidths() {
+    // The ps_2_0 input register is float4; the game only passes and
+    // consumes .xy. The SPIR-V interface must not claim four lanes.
+    const auto vs2 = Source(false,
+        "struct O { float4 p:POSITION; float2 v:TEXCOORD0; };"
+        "O vsMain(float4 p:POSITION){ O o; o.p=p; o.v=p.xy; return o; }", "vs_2_0");
+    const auto ps2 = Source(true,
+        "float4 psMain(float4 v:TEXCOORD0):COLOR0 { return float4(v.xy,0,1); }", "ps_2_0");
+    std::string error;
+    const auto wide = CompileAuthoredShaderPair(vs2, ps2, &error);
+    if (!wide) throw std::runtime_error(error);
+    Check(wide->pixel.glsl.find("in vec2 fv_link_") != std::string::npos &&
+          wide->pixel.glsl.find(" = vec4(fv_link_") != std::string::npos, "Pixel input read unwritten lanes");
+
+    // The opposite direction must not depend on VK_KHR_maintenance4.
+    const auto vs3 = Source(false,
+        "struct O { float4 p:POSITION; float4 v:TEXCOORD0; };"
+        "O vsMain(float4 p:POSITION){ O o; o.p=p; o.v=p; return o; }", "vs_3_0");
+    const auto ps3 = Source(true,
+        "float4 psMain(float3 v:TEXCOORD0):COLOR0 { return float4(v,1); }", "ps_3_0");
+    const auto narrow = CompileAuthoredShaderPair(vs3, ps3, &error);
+    if (!narrow) throw std::runtime_error(error);
+    Check(narrow->pixel.glsl.find("in vec4 fv_link_") != std::string::npos &&
+          narrow->pixel.glsl.find(".xyz;") != std::string::npos, "Vertex output and pixel input disagree");
+    const auto missing = Source(false,
+        "struct O { float4 p:POSITION; float2 v:TEXCOORD0; };"
+        "O vsMain(float4 p:POSITION){ O o; o.p=p; o.v=p.xy; return o; }", "vs_3_0");
+    Check(!CompileAuthoredShaderPair(missing, ps3, &error) && error.find("Unwritten SM3") != std::string::npos,
+          "The width adapter hid a genuinely missing SM3 component");
+}
+
 void TestIndependentStages() {
     auto vertex = Source(false, R"hlsl(
 #include <shared.h>
@@ -382,6 +413,7 @@ int main() {
         TestCompilation();
         TestLegacyConstantArithmetic();
         TestNativeCompilePolicy();
+        TestVaryingWidths();
         TestIndependentStages();
         TestNativeEntryPointFallback();
         std::cout << "Authored shader profile, compilation, binding and failure controls passed\n";

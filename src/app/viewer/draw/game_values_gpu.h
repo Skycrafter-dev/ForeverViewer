@@ -100,11 +100,9 @@ public:
     bool AddJob(VkDeviceAddress tasks, std::uint32_t count, std::uint32_t tableWord);
     // The frame thread: words for this frame's table (~0u: no room).
     std::uint32_t AddWords(const std::uint32_t *words, std::uint32_t count);
-    // The frame thread, once the tasks given are all in (before anything is
-    // submitted): the live dispatch's count.
+    // The frame thread, after all workers joined: publish the live
+    // dispatch's count and flush its inputs before the next submission.
     void Publish();
-    // Before the frame is submitted: the count and tables, flushed.
-    void Finish();
 
 private:
     vk::Gpu &gpu_;
@@ -120,6 +118,7 @@ private:
     bool live_ = false;
     std::atomic<std::uint32_t> taskCount_{0u};
     std::uint32_t viewCount_ = 0u, matrixCount_ = 0u;
+    std::uint32_t firstView_ = 0u, firstMatrix_ = 0u;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
 };
 

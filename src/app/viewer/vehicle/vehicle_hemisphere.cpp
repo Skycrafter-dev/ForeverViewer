@@ -23,21 +23,10 @@ namespace foreverviewer {
 
 namespace sandbox = forevervalidator::experimental;
 
-// The vehicle's hemisphere specular: the sun and the scene's hemisphere
-// lights rendered into the hemisphere texture as seen from the vehicle's
-// material camera. Returns the world-to-hemisphere rotation the vehicle
-// materials sample it with; leaves the scene target bound.
-glm::mat3 Renderer::RenderVehicleHemisphere(vk::DrawState &ds, const forevervalidator::experimental::PhysicsSandboxStateView &state,
-                                            const forevervalidator::camera::RaceCameraOutput *vehicleCamera,
-                                            const RenderDiagnostics &diagnostics, const FrameCamera &frameCamera,
-                                            const VehicleCameraView &vehicleCameraView, const VehicleFrame &vehicleFrame,
-                                            glm::vec3 sunDirection, int width, int height) {
-    constexpr std::size_t MaximumHemiLights = 32u;
-    std::array<glm::vec4, MaximumHemiLights> hemiLightColors{};
-    std::array<glm::vec3, MaximumHemiLights> hemiLightDirections{};
-    std::size_t hemiLightCount = 0u;
-    // The lights that may light it: the scene's, in order, but those
-    // these per-scene tests leave out.
+// The lights that may light a car's hemisphere: the scene's, in order, but
+// those these per-scene tests leave out (found again when the scene or the
+// night changes).
+const std::vector<std::uint32_t> &Renderer::HemisphereLights() {
     if (hemi_.lightsScene != scene_.get() || hemi_.lightsCount != scene_->lights.size() ||
         hemi_.lightsNight != mood_.isNight) {
         hemi_.lights.clear();
@@ -53,7 +42,48 @@ glm::mat3 Renderer::RenderVehicleHemisphere(vk::DrawState &ds, const forevervali
         hemi_.lightsCount = scene_->lights.size();
         hemi_.lightsNight = mood_.isNight;
     }
-    for (const std::uint32_t lightIndex : hemi_.lights) {
+    return hemi_.lights;
+}
+
+// The first hemisphere bitmap's parameters, the scene's own (its diffuse
+// and alpha exponents): found once per scene.
+const std::array<float, 2> &Renderer::HemisphereParameters() {
+    if (hemi_.parametersScene != scene_.get() || hemi_.parametersMaterials != scene_->materials.size()) {
+        hemi_.parameters = {1.0f, 50.0f};
+        bool foundHemisphereParameters = false;
+        for (const auto &material : scene_->materials) {
+            for (const auto &bitmap : material.bitmaps) {
+                if (bitmap.renderClassId !=
+                            TMNF_CLASS_CPlugBitmapRenderHemisphere ||
+                    !bitmap.hemisphereRadius || !bitmap.hemisphereUnderBlend) {
+                    continue;
+                }
+                hemi_.parameters = {*bitmap.hemisphereRadius, *bitmap.hemisphereUnderBlend};
+                foundHemisphereParameters = true;
+                break;
+            }
+            if (foundHemisphereParameters) break;
+        }
+        hemi_.parametersScene = scene_.get();
+        hemi_.parametersMaterials = scene_->materials.size();
+    }
+    return hemi_.parameters;
+}
+
+// The vehicle's hemisphere specular: the sun and the scene's hemisphere
+// lights rendered into the hemisphere texture as seen from the vehicle's
+// material camera. Returns the world-to-hemisphere rotation the vehicle
+// materials sample it with; leaves the scene target bound.
+glm::mat3 Renderer::RenderVehicleHemisphere(vk::DrawState &ds, const forevervalidator::experimental::PhysicsSandboxStateView &state,
+                                            const forevervalidator::camera::RaceCameraOutput *vehicleCamera,
+                                            const RenderDiagnostics &diagnostics, const FrameCamera &frameCamera,
+                                            const VehicleCameraView &vehicleCameraView, const VehicleFrame &vehicleFrame,
+                                            glm::vec3 sunDirection, int width, int height) {
+    constexpr std::size_t MaximumHemiLights = 32u;
+    std::array<glm::vec4, MaximumHemiLights> hemiLightColors{};
+    std::array<glm::vec3, MaximumHemiLights> hemiLightDirections{};
+    std::size_t hemiLightCount = 0u;
+    for (const std::uint32_t lightIndex : HemisphereLights()) {
         const auto &light = scene_->lights[lightIndex];
         if (hemiLightCount >= MaximumHemiLights) continue;
         const glm::vec3 delta = glm::vec3(
@@ -149,29 +179,8 @@ glm::mat3 Renderer::RenderVehicleHemisphere(vk::DrawState &ds, const forevervali
     ds.Set(hemiProgram_.passInverseTargetSizeSlot, 1.0f / static_cast<float>(HemiTargetSize));
     ds.SetTexture(hemiProgram_.normalTextureSlot, hemi_.normalTexture);
     ds.SetMatrix3(hemiProgram_.passWorldToHemiSlot, glm::value_ptr(worldToHemi), 1, false);
-    // The first hemisphere bitmap's parameters, the scene's own: found
-    // once per scene.
-    if (hemi_.parametersScene != scene_.get() || hemi_.parametersMaterials != scene_->materials.size()) {
-        hemi_.parameters = {1.0f, 50.0f};
-        bool foundHemisphereParameters = false;
-        for (const auto &material : scene_->materials) {
-            for (const auto &bitmap : material.bitmaps) {
-                if (bitmap.renderClassId !=
-                            TMNF_CLASS_CPlugBitmapRenderHemisphere ||
-                    !bitmap.hemisphereRadius || !bitmap.hemisphereUnderBlend) {
-                    continue;
-                }
-                hemi_.parameters = {*bitmap.hemisphereRadius, *bitmap.hemisphereUnderBlend};
-                foundHemisphereParameters = true;
-                break;
-            }
-            if (foundHemisphereParameters) break;
-        }
-        hemi_.parametersScene = scene_.get();
-        hemi_.parametersMaterials = scene_->materials.size();
-    }
-    const float hemiDiffuseExponent = hemi_.parameters[0];
-    const float hemiAlphaExponent = hemi_.parameters[1];
+    const float hemiDiffuseExponent = HemisphereParameters()[0];
+    const float hemiAlphaExponent = HemisphereParameters()[1];
     ds.Set(hemiProgram_.passDiffuseExponentSlot, hemiDiffuseExponent);
     ds.Set(hemiProgram_.passAlphaExponentSlot, hemiAlphaExponent);
     ds.DepthTest(false);

@@ -196,6 +196,20 @@ if (ghostTrailActive) {
     ghostTransform = glm::translate(glm::mat4(1.0f), position) *
             glm::mat4_cast(rotation);
 }
+// A MediaTracker trails block (CGameCtnMediaBlockTrails 0x74edb0) turns
+// light trails on for the cars of the clip: the race's own car draws them
+// when no ghost does.
+if (!ghostTrailActive && mediaEffects_ && mediaEffects_->lightTrails &&
+    state.racePresentationTimeMs >= 0) {
+    ghostTrailActive = true;
+    // The car's own pose, as the ghost trail takes it from its trajectory.
+    const glm::quat rotation = glm::normalize(glm::quat(state.car.rotationW, state.car.rotationX,
+                                                        state.car.rotationY, state.car.rotationZ));
+    ghostBasis = glm::mat3_cast(rotation);
+    ghostTransform = glm::translate(glm::mat4(1.0f), glm::vec3(state.car.position.x, state.car.position.y,
+                                                               state.car.position.z)) *
+            glm::mat4_cast(rotation);
+}
 const glm::mat4 previousGhostTransform =
         vehicleParticle_.previousGhostTransformValid
         ? glm::make_mat4(

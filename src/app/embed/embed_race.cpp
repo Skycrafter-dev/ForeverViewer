@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "format/pack/installed/installed_pack_session.h"
+#include "app/assets/game_files.h"
 #include "app/embed/embed_internal.h"
 #include "app/viewer/presentation_state.h"
 #include "app/viewer/replay_ghost_wheel_pose.h"
@@ -27,6 +28,7 @@
 #include "app/viewer/starting_vehicle_pose.h"
 #include "app/viewer/vehicle_flare_composition.h"
 #include "app/viewer/vehicle_particle_presentation_history.h"
+#include "app/viewer/crowd/crowd_runs.h"
 #include "app/vk/load_profile.h"
 #include "format/archive/mw_deprecated.h"
 #include "format/replay/replay_file.h"
@@ -789,6 +791,12 @@ const std::vector<ControlEvent> &Race::Controls() const {
     return impl_->controls;
 }
 
+std::array<float, 2> Race::BlockGrid() const {
+    if (impl_->renderScene && *impl_->renderScene)
+        return {(*impl_->renderScene)->collectionSquareSize, (*impl_->renderScene)->collectionSquareHeight};
+    return {32.0f, 8.0f};
+}
+
 std::optional<float> Race::CastSegment(const Vec3 &from,
                                        const Vec3 &to) const {
     return impl_->sandbox.IntersectStaticSegment({from.x, from.y, from.z},
@@ -894,7 +902,8 @@ float Dot(const GhostVector &a, const GhostVector &b) { return a.x * b.x + a.y *
 
 // The race at timeMs as the ghost shows it (see Race::FollowGhost).
 sandbox::PhysicsSandboxStateView GhostState(const sandbox::PhysicsSandboxStateView &base,
-                                            const ReplayGhostTrajectory &trajectory, std::uint32_t timeMs) {
+                                            const ReplayGhostTrajectory &trajectory, std::uint32_t timeMs,
+                                            bool smooth = false) {
     sandbox::PhysicsSandboxStateView view = base;
     view.timeMs = timeMs;
     view.tick = timeMs / TickMs;
@@ -902,6 +911,36 @@ sandbox::PhysicsSandboxStateView GhostState(const sandbox::PhysicsSandboxStateVi
     view.raceCompleted = false;
     view.finishTimeMs.reset();
     ApplyReplayGhostVehiclePose(view, trajectory, timeMs);
+    if (smooth && trajectory.SampleCount() > 1u) {
+        // Between the samples around timeMs (sample n at n steps): the position on a Catmull-Rom curve through
+        // the four around (straight lines next to a jump: 30 m between samples), the rotation blended.
+        const std::uint32_t step = trajectory.FixedStepMs();
+        const std::size_t last = trajectory.SampleCount() - 1u;
+        const std::size_t i = std::min<std::size_t>(timeMs / step, last), j = std::min(i + 1u, last);
+        const float k = i == j ? 0.0f : static_cast<float>(timeMs - i * step) / static_cast<float>(step);
+        const GmVec3 &a = trajectory.PositionAt(i > 0u ? i - 1u : i), &b = trajectory.PositionAt(i),
+                     &c = trajectory.PositionAt(j), &d = trajectory.PositionAt(std::min(j + 1u, last));
+        const auto apart = [](const GmVec3 &x, const GmVec3 &y) {
+            return std::sqrt((x.x - y.x) * (x.x - y.x) + (x.y - y.y) * (x.y - y.y) + (x.z - y.z) * (x.z - y.z));
+        };
+        const bool jumpNear = apart(a, b) > 30.0f || apart(b, c) > 30.0f || apart(c, d) > 30.0f;
+        const auto curve = [&](float pa, float pb, float pc, float pd) {
+            if (jumpNear) return pb + (pc - pb) * k;
+            const float k2 = k * k, k3 = k2 * k;
+            return 0.5f * (2 * pb + (pc - pa) * k + (2 * pa - 5 * pb + 4 * pc - pd) * k2 + (3 * pb - pa - 3 * pc + pd) * k3);
+        };
+        view.car.position = {curve(a.x, b.x, c.x, d.x), curve(a.y, b.y, c.y, d.y), curve(a.z, b.z, c.z, d.z)};
+        const GmQuat &qa = trajectory.RotationAt(i), &qb = trajectory.RotationAt(j);
+        const float sign = qa.w * qb.w + qa.x * qb.x + qa.y * qb.y + qa.z * qb.z < 0.0f ? -1.0f : 1.0f;
+        float w = qa.w + (sign * qb.w - qa.w) * k, x = qa.x + (sign * qb.x - qa.x) * k;
+        float y = qa.y + (sign * qb.y - qa.y) * k, z = qa.z + (sign * qb.z - qa.z) * k;
+        const float n = std::sqrt(w * w + x * x + y * y + z * z);
+        if (n > 0.0f) { w /= n; x /= n; y /= n; z /= n; }
+        view.car.rotationW = w;
+        view.car.rotationX = x;
+        view.car.rotationY = y;
+        view.car.rotationZ = z;
+    }
     // Speeds from the samples around: one step either side.
     const std::uint32_t step = trajectory.FixedStepMs();
     const auto positionAt = [&](std::uint32_t at) {
@@ -941,7 +980,7 @@ sandbox::PhysicsSandboxStateView GhostState(const sandbox::PhysicsSandboxStateVi
 
 bool Race::LoadGhost(const std::vector<std::uint8_t> &replay, std::string *error) {
     auto file = std::make_shared<ReplayFile>();
-    if (ReadReplayBytes(replay.data(), replay.size(), file.get()) != ReplayFileReadError::Success ||
+    if (ReadReplayGhostBytes(replay.data(), replay.size(), file.get()) != ReplayFileReadError::Success ||
         file->GhostTrajectory().Empty() || file->GhostTrajectory().FixedStepMs() == 0u) {
         if (error != nullptr) *error = "the replay has no ghost to follow";
         return false;
@@ -949,6 +988,8 @@ bool Race::LoadGhost(const std::vector<std::uint8_t> &replay, std::string *error
     impl_->ghost = std::move(file);
     return true;
 }
+
+void Race::SetGhostSmoothing(bool on) { impl_->smoothGhost = on; }
 
 std::uint32_t Race::GhostDurationMs() const {
     if (!impl_->ghost) return 0u;
@@ -965,9 +1006,9 @@ bool Race::FollowGhost(std::uint32_t timeMs, bool jump, std::string *error) {
     const ReplayGhostTrajectory &trajectory = impl.ghost->GhostTrajectory();
     timeMs = timeMs / TickMs * TickMs;
     if (jump) {
-        impl.preceding = GhostState(impl.start, trajectory, timeMs >= 2u * TickMs ? timeMs - 2u * TickMs : 0u);
-        impl.previous = GhostState(impl.start, trajectory, timeMs >= TickMs ? timeMs - TickMs : 0u);
-        impl.current = GhostState(impl.start, trajectory, timeMs);
+        impl.preceding = GhostState(impl.start, trajectory, timeMs >= 2u * TickMs ? timeMs - 2u * TickMs : 0u, impl.smoothGhost);
+        impl.previous = GhostState(impl.start, trajectory, timeMs >= TickMs ? timeMs - TickMs : 0u, impl.smoothGhost);
+        impl.current = GhostState(impl.start, trajectory, timeMs, impl.smoothGhost);
         impl.jumped = true;
         impl.unobserved.clear();
         impl.unobserved.push_back(impl.current);
@@ -976,7 +1017,7 @@ bool Race::FollowGhost(std::uint32_t timeMs, bool jump, std::string *error) {
         // Every tick up to timeMs, as Step would show them.
         for (std::uint32_t at = static_cast<std::uint32_t>(impl.current.timeMs) + TickMs; at <= timeMs; at += TickMs) {
             AdvanceVehiclePresentationStateHistory(impl.preceding, impl.previous, impl.current,
-                                                   GhostState(impl.start, trajectory, at));
+                                                   GhostState(impl.start, trajectory, at, impl.smoothGhost));
             if (impl.unobserved.size() < 64u) {
                 impl.unobserved.push_back(impl.current);
                 ++impl.unobservedTicks;
@@ -1595,6 +1636,7 @@ bool Renderer::LoadRace(Race &race, const std::string &vehicleSkin, std::string 
     impl_->renderer.reset();
     LoadMarks marks("load-race");
     const TrackInfo &info = raceImpl.info;
+    impl_->vehicle = info.vehicle;
     const char *vehiclePack = VehiclePackName(info.vehicle);
     // The race cameras load from the packs while the scene uploads.
     auto camerasLoad = std::async(std::launch::async, [files = raceImpl.files, vehiclePack] {
@@ -1728,6 +1770,58 @@ void Renderer::ResetRacePresentation() {
     if (impl_->race) impl_->race->race->impl_->jumped = true;
 }
 
+struct Renderer::RaceCameras {
+    struct One {
+        RaceCameraPresentation::State state;
+        std::optional<RenderCameraOutput> finish;
+        double finishClockMs = 0.0;
+        std::optional<double> evaluatedClockMs;
+        RenderCameraOutput evaluated;
+    };
+    std::array<One, 3u> cameras;
+    int cameraKey = 1;
+    std::optional<double> previousClockMs;
+    std::optional<RenderCameraOutput> lastCamera;
+};
+
+std::shared_ptr<const Renderer::RaceCameras> Renderer::SaveRaceCameras() const {
+    if (!impl_->race) return nullptr;
+    const RacePresentation &presentation = *impl_->race;
+    auto saved = std::make_shared<RaceCameras>();
+    for (std::size_t i = 0; i < presentation.cameras.size(); ++i) {
+        const RaceCamera &camera = presentation.cameras[i];
+        RaceCameras::One &one = saved->cameras[i];
+        one.state = camera.controller->Save();
+        one.finish = camera.finish;
+        one.finishClockMs = camera.finishClockMs;
+        one.evaluatedClockMs = camera.evaluatedClockMs;
+        one.evaluated = camera.evaluated;
+    }
+    saved->cameraKey = presentation.cameraKey;
+    saved->previousClockMs = presentation.previousClockMs;
+    saved->lastCamera = presentation.lastCamera;
+    return saved;
+}
+
+void Renderer::RestoreRaceCameras(const RaceCameras &saved) {
+    if (!impl_->race) return;
+    RacePresentation &presentation = *impl_->race;
+    for (std::size_t i = 0; i < presentation.cameras.size(); ++i) {
+        RaceCamera &camera = presentation.cameras[i];
+        const RaceCameras::One &one = saved.cameras[i];
+        camera.controller->Restore(one.state);
+        camera.finish = one.finish;
+        camera.finishClockMs = one.finishClockMs;
+        camera.evaluatedClockMs = one.evaluatedClockMs;
+        camera.evaluated = one.evaluated;
+    }
+    presentation.cameraKey = saved.cameraKey;
+    presentation.previousClockMs = saved.previousClockMs;
+    presentation.lastCamera = saved.lastCamera;
+    presentation.rewound = false;
+    presentation.camerasRestored = true;
+}
+
 namespace {
 
 std::vector<RacePathOverlay::Point> ConvertRacePath(
@@ -1793,6 +1887,91 @@ void Renderer::DestroyHologramMesh(std::uint32_t mesh) {
     if (impl_->renderer && mesh != 0u) impl_->renderer->DestroyHologramMesh(mesh);
 }
 
+void Renderer::SetRaceOverlays(std::vector<Overlay> overlays) {
+    if (!impl_->renderer) return;
+    std::vector<foreverviewer::Renderer::Overlay> converted;
+    converted.reserve(overlays.size());
+    for (const Overlay &t : overlays) {
+        foreverviewer::Renderer::Overlay out;
+        out.text = t.text;
+        out.image = t.image;
+        out.x = t.x;
+        out.y = t.y;
+        out.height = t.height;
+        out.scaleX = t.scaleX;
+        out.scaleY = t.scaleY;
+        out.rotation = t.rotation;
+        out.color = {{t.color[0], t.color[1], t.color[2], t.color[3]}};
+        out.centered = t.centered;
+        out.anchor = t.anchor;
+        out.world = {t.world[0], t.world[1], t.world[2]};
+        converted.push_back(std::move(out));
+    }
+    impl_->renderer->SetOverlays(std::move(converted));
+}
+
+std::uint32_t Renderer::AddRaceImage(const std::uint8_t *rgba, std::uint32_t width, std::uint32_t height) {
+    return impl_->renderer ? impl_->renderer->AddOverlayImage(rgba, width, height) : 0u;
+}
+
+void Renderer::SetRaceHudParts(const HudParts &parts) {
+    if (!impl_->renderer) return;
+    foreverviewer::Renderer::HudParts out;
+    out.challengeInfo = parts.challengeInfo;
+    out.music = parts.music;
+    out.countdown = parts.countdown;
+    out.raceTime = parts.raceTime;
+    out.speed = parts.speed;
+    out.checkpoints = parts.checkpoints;
+    out.stunts = parts.stunts;
+    impl_->renderer->SetHudParts(out);
+}
+
+void Renderer::SetRaceTriangles(std::vector<Triangles> batches) {
+    if (!impl_->renderer) return;
+    std::vector<foreverviewer::MediaTriangles::Batch> out;
+    out.reserve(batches.size());
+    for (Triangles &b : batches) {
+        foreverviewer::MediaTriangles::Batch batch;
+        batch.screen = b.screen;
+        batch.vertices.reserve(b.vertices.size());
+        for (const TriangleVertex &v : b.vertices)
+            batch.vertices.push_back({{v.position[0], v.position[1], v.position[2]}, {v.color[0], v.color[1], v.color[2], v.color[3]}});
+        batch.indices = std::move(b.indices);
+        out.push_back(std::move(batch));
+    }
+    impl_->renderer->SetTriangles(std::move(out));
+}
+
+void Renderer::SetRaceMediaEffects(const MediaEffects *effects) {
+    if (!impl_->renderer) return;
+    if (effects == nullptr) {
+        impl_->renderer->SetMediaEffects(std::nullopt);
+        return;
+    }
+    foreverviewer::Renderer::MediaEffects out;
+    out.bloom = effects->bloom;
+    out.colors = effects->colors;
+    out.colorsIntensity = effects->colorsIntensity;
+    out.colorsFarIntensity = effects->colorsFarIntensity;
+    out.colorsDistance = effects->colorsDistance;
+    out.colorsFarDistance = effects->colorsFarDistance;
+    for (std::size_t i = 0; i < 12u; ++i) {
+        out.colorsNear[i] = effects->colorsNear[i];
+        out.colorsFar[i] = effects->colorsFar[i];
+    }
+    out.depthOfField = effects->depthOfField;
+    out.lensSize = effects->lensSize;
+    out.forceFocus = effects->forceFocus;
+    out.focusZ = effects->focusZ;
+    out.lightTrails = effects->lightTrails;
+    impl_->renderer->SetMediaEffects(out);
+}
+
+void Renderer::RemoveRaceImage(std::uint32_t image) {
+    if (impl_->renderer) impl_->renderer->RemoveOverlayImage(image);
+}
+
 void Renderer::SetRaceHolograms(std::vector<Hologram> holograms) {
     if (!impl_->renderer) return;
     std::vector<RaceHologramOverlay::Instance> converted;
@@ -1813,6 +1992,19 @@ void Renderer::SetRaceHolograms(std::vector<Hologram> holograms) {
         converted.push_back(out);
     }
     impl_->renderer->SetRaceHolograms(std::move(converted));
+}
+
+std::optional<Renderer::FrameView> Renderer::LastRaceFrameView() const {
+    if (!impl_->renderer) return std::nullopt;
+    const auto last = impl_->renderer->LastFrameCamera();
+    if (!last) return std::nullopt;
+    FrameView v;
+    const float *m = &last->viewProjection[0][0];
+    for (int i = 0; i < 16; ++i) v.viewProjection[static_cast<std::size_t>(i)] = m[i];
+    v.eye = {last->eye.x, last->eye.y, last->eye.z};
+    v.width = last->size.x;
+    v.height = last->size.y;
+    return v;
 }
 
 std::optional<std::array<float, 2u>> Renderer::ProjectRacePoint(
@@ -1871,6 +2063,89 @@ void Renderer::HoldRaceGhost(std::optional<GhostPose> pose) {
     impl_->renderer->HoldGhost(held);
 }
 
+bool Renderer::SetRaceCrowd(CrowdRuns runs, std::vector<CrowdCar> cars, std::vector<std::string> skins,
+                            std::string *error) {
+    if (!impl_->renderer) {
+        if (error) *error = "no renderer";
+        return false;
+    }
+    if (!cars.empty()) {
+        if (!ValidCrowdRuns(runs, error)) return false;
+        if (cars.size() > 0xffffffu) {
+            if (error) *error = "more than 16777215 cars";
+            return false;
+        }
+        for (std::size_t car = 0u; car < cars.size(); ++car)
+            if (cars[car].run >= runs.runs || cars[car].skin > skins.size()) {
+                if (error)
+                    *error = "car " + std::to_string(car) +
+                            (cars[car].run >= runs.runs
+                                     ? " follows run " + std::to_string(cars[car].run) + " of " + std::to_string(runs.runs)
+                                     : " has skin " + std::to_string(cars[car].skin) + " of " + std::to_string(skins.size()));
+                return false;
+            }
+    }
+    // The skins' car images (each skin zip's Diffuse.dds).
+    std::vector<std::vector<std::uint8_t>> images(cars.empty() ? 0u : skins.size());
+    for (std::size_t skin = 0u; skin < images.size(); ++skin) {
+        std::vector<std::uint8_t> zip;
+        if (!ReadSkinZip(impl_->files.get(), skins[skin], &zip, error)) return false;
+        if (!assets::ExtractZipEntry(zip, "Diffuse.dds", &images[skin])) {
+            if (error) *error = "the skin " + skins[skin] + " has no car image (Diffuse.dds)";
+            return false;
+        }
+    }
+    // Skin 0: the car's Default.zip, as TMUF dresses a ghost that names no
+    // skin (else, where the installation has none, the car's own image).
+    std::uint32_t shift = 0u;
+    if (!cars.empty() && impl_->vehicle) {
+        std::vector<std::uint8_t> zip, image;
+        std::string ignored;
+        if (ReadSkinZip(impl_->files.get(), DefaultSkinPath(*impl_->vehicle), &zip, &ignored) &&
+            assets::ExtractZipEntry(zip, "Diffuse.dds", &image)) {
+            images.insert(images.begin(), std::move(image));
+            shift = 1u;
+        }
+    }
+    std::vector<std::uint32_t> words;
+    words.reserve(cars.size() * 4u);
+    for (const CrowdCar &car : cars)
+        words.insert(words.end(), {car.run, static_cast<std::uint32_t>(car.startMs), car.skin + shift, 0u});
+    impl_->renderer->SetCrowd(CrowdRunsToRenderer(std::move(runs)), std::move(words), std::move(images));
+    return true;
+}
+
+bool Renderer::MoveRaceCrowd(const std::vector<GhostPose> &poses, const std::vector<float> &rolled) {
+    if (!impl_->renderer || poses.empty() || poses.size() != rolled.size()) return false;
+    std::vector<std::vector<GhostPose>> runs;
+    runs.reserve(poses.size());
+    for (const GhostPose &pose : poses) runs.push_back({pose});
+    return impl_->renderer->MoveCrowd(CrowdRunsToRenderer(PackCrowdRuns(runs, 10u)), rolled);
+}
+
+void Renderer::SetRaceCrowdOptions(const CrowdOptions &options) {
+    if (!impl_->renderer) return;
+    foreverviewer::Renderer::CrowdOptions made;
+    made.shadows = options.shadows;
+    made.ownReflections = options.ownReflections;
+    made.ownLightFromMap = options.ownLightFromMap;
+    made.flares = options.flares;
+    made.glass = options.glass;
+    made.wheels = options.wheels;
+    made.detailPixels = std::max(options.detailPixels, 0.01f);
+    made.rays = options.rays;
+    made.shadowDepthFromRays = options.shadowDepthFromRays;
+    impl_->renderer->SetCrowdOptions(made);
+}
+
+void Renderer::SetRaceFlaresHiddenByCarGlass(bool hidden) {
+    if (impl_->renderer) impl_->renderer->SetFlaresHiddenByCarGlass(hidden);
+}
+
+void Renderer::SetRaceGhostOwnLighting(bool enabled) {
+    if (impl_->renderer) impl_->renderer->SetGhostOwnLighting(enabled);
+}
+
 void Renderer::SetRaceGhost(std::vector<GhostPose> poses) {
     if (!impl_->renderer) return;
     std::vector<std::array<float, 3u>> positions;
@@ -1892,8 +2167,8 @@ void Renderer::SetRaceGhost(std::vector<GhostPose> poses) {
 }
 
 void Renderer::RenderRace(const RaceFrame &frame, const Target &target) {
-    if (!impl_->renderer || !impl_->race || target.width <= 0 ||
-        target.height <= 0) {
+    if (!impl_->renderer || !impl_->race ||
+        (!frame.cameraOnly && (target.width <= 0 || target.height <= 0))) {
         return;
     }
     ::foreverviewer::Renderer &renderer = *impl_->renderer;
@@ -1902,8 +2177,10 @@ void Renderer::RenderRace(const RaceFrame &frame, const Target &target) {
     RaceHistory &history = presentation.history;
     const std::uint32_t prestartMs =
             sandbox::PhysicsSandboxOptions{}.prestartDurationMs;
-    // The game's clock counts whole milliseconds (NativeRaceClockUs).
-    const double clockMs = std::floor(std::max(0.0, frame.clockMs));
+    // The game's clock counts whole milliseconds (NativeRaceClockUs), unless
+    // the host asks for its own exact time.
+    const double clockMs = frame.exactClock ? std::max(0.0, frame.clockMs)
+                                            : std::floor(std::max(0.0, frame.clockMs));
     // Every camera ran all along: switching only changes the one shown.
     presentation.cameraKey = std::clamp(frame.camera, 1, 3);
     RaceCamera &shown = presentation.cameras[presentation.cameraKey - 1];
@@ -1919,7 +2196,7 @@ void Renderer::RenderRace(const RaceFrame &frame, const Target &target) {
         }
         race.changedFromMs.reset();
     }
-    if (presentation.rewound && !frame.rewinding) {
+    if (presentation.rewound && !frame.rewinding && !presentation.camerasRestored) {
         for (RaceCamera &camera : presentation.cameras) {
             ResumeCamera(camera, clockMs);
             camera.evaluatedClockMs.reset();
@@ -1929,8 +2206,9 @@ void Renderer::RenderRace(const RaceFrame &frame, const Target &target) {
     }
     if (race.jumped) {
         renderer.ResetRacePresentation();
-        // A rewind keeps the cameras on their recorded paths.
-        if (!frame.rewinding) {
+        // A rewind keeps the cameras on their recorded paths; cameras just
+        // restored stay as they were put.
+        if (!frame.rewinding && !presentation.camerasRestored) {
             for (RaceCamera &camera : presentation.cameras) {
                 camera.controller->Reset();
                 camera.evaluatedClockMs.reset();
@@ -1945,6 +2223,7 @@ void Renderer::RenderRace(const RaceFrame &frame, const Target &target) {
             race.unobservedTicks = 1u;
         }
     }
+    presentation.camerasRestored = false;
     if (!race.ObservePending([&](const auto &observed) {
         renderer.ObserveState(observed);
         // A tick seen before shows the HUD it had then; a new one is kept.
@@ -1972,7 +2251,8 @@ void Renderer::RenderRace(const RaceFrame &frame, const Target &target) {
                              : std::max(0.0, clockStepMs)) /
             1000.0);
     presentation.previousClockMs = clockMs;
-    const float blend = NativeTickBlend(frame.tickBlend);
+    const float blend = frame.exactBlend || frame.exactClock ? std::clamp(frame.tickBlend, 0.0f, 1.0f)
+                                                             : NativeTickBlend(frame.tickBlend);
 
     sandbox::PhysicsSandboxStateView visible;
     sandbox::PhysicsSandboxStateView particleEmitter;
@@ -2076,12 +2356,15 @@ void Renderer::RenderRace(const RaceFrame &frame, const Target &target) {
         }
     }
     presentation.lastCamera = camera;
+    if (frame.cameraOnly) return;
     // The host's own view shows the race from elsewhere, the car always in
     // it.
     if (frame.viewCamera) camera = ToRenderCamera(*frame.viewCamera);
     renderer.SetLocalVehicleVisible(frame.vehicle &&
                                     (frame.viewCamera.has_value() ||
                                      !shown.internal));
+    // A race without its car (the host shows none): no shadow of it either.
+    renderer.SetLocalVehicleShadowVisible(frame.vehicle);
 
     renderer.SetExternalTarget(target.image, target.width,
                                target.height);

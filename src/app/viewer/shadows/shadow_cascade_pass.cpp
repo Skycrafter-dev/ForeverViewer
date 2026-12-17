@@ -74,6 +74,107 @@ bool Renderer::ClearlyOutsideShadowVolume(ShadowCascadePass &pass, const std::ar
 }
 
 
+// A candidate as a cascade draws it, but for its visibility and the
+// cascade's tests of its level (casterKept); false when it draws nothing
+// whatever the view and the mip levels. The same for every PSSM cascade.
+bool Renderer::BuildShadowCaster(const ShadowCascadePass &pass, bool nativePackedShadowPass, std::uint32_t candidate,
+                                 ShadowCaster &caster) {
+    const sandbox::PhysicsSandboxRenderInstance &instance =
+            scene_->instances[candidate];
+    const auto shadowInstanceIndex = static_cast<std::size_t>(candidate);
+    const auto &material =
+            scene_->materials[instance.materialIndex];
+    const auto &shadowMesh = scene_->meshes[instance.meshIndex];
+    const auto shadowShader = materials_.shadowShaders[instance.materialIndex];
+    const auto &retainedPose = nativePackedShadowPass
+            ? instance.highMipVisualPose : instance.corpusVisualPose;
+    const auto *physicalSource = nativePackedShadowPass && instance.staticVisionCorpus &&
+            !instance.dynamicVehicle && !instance.dynamicCloud &&
+            instance.renderLayer == sandbox::PhysicsSandboxRenderLayer::World &&
+            shadowInstanceIndex < worldShadowPhysicalSources_.size() &&
+            worldShadowPhysicalSources_[shadowInstanceIndex]
+            ? &*worldShadowPhysicalSources_[shadowInstanceIndex] : nullptr;
+    const bool packedShadowGeometry = physicalSource && physicalSource->packed &&
+            !shadowMesh.sprite && !shadowMesh.hasPosition1 &&
+            worldPacked_.positionBuffer != 0u &&
+            shadowInstanceIndex < worldPacked_.positionOffsets.size() &&
+            worldPacked_.positionOffsets[shadowInstanceIndex] != NativePackedVisualPositions::Missing;
+    const bool physicalShadowGeometry = physicalSource &&
+            (packedShadowGeometry || (!physicalSource->packed && instance.corpusVisualPose));
+    const auto shadowSourceShaderFlags = physicalShadowGeometry
+            ? physicalSource->shaderFlags : instance.sourceShaderFlags.value_or(material.shaderFlags);
+    // The draw builds the retained location; whether it exists is
+    // known here. BuildNativeWorldVisualLocation refuses only an
+    // unlocated visual with local transforms, and a retained pose
+    // always supplies a world location.
+    const bool retainedShadowLocation =
+            (physicalShadowGeometry || (retainedPose && instance.sourceShaderFlags)) &&
+            !instance.dynamicVehicle && !instance.dynamicCloud &&
+            instance.renderLayer == sandbox::PhysicsSandboxRenderLayer::World &&
+            (!physicalShadowGeometry || physicalSource->visual.world ||
+             physicalSource->visual.localTransforms.empty());
+    const bool preparedShadowSprite = (nativePackedShadowPass || retainedShadowLocation) && instance.staticVisionCorpus &&
+            !instance.dynamicVehicle && !instance.dynamicCloud && shadowMesh.sprite &&
+            shadowMesh.spriteRecordStride == 28u &&
+            geometry_.meshes[instance.meshIndex].spritePositionStream &&
+            NativeHighQualityWorldSpriteShader(material.shaderPath);
+    if (shadowMesh.sprite && shadowMesh.spriteRecordStride == 28u && !preparedShadowSprite) return false;
+    caster.instance = &instance;
+    caster.physicalSource = physicalShadowGeometry ? physicalSource : nullptr;
+    caster.sourceShaderFlags = shadowSourceShaderFlags;
+    caster.packed = packedShadowGeometry;
+    caster.retained = retainedShadowLocation;
+    caster.sprite = preparedShadowSprite;
+    caster.cullDisabled = shadowShader.kind != NativeShadowShaderKind::Unknown
+            ? shadowShader.doubleSided
+            : NativeDirectionalShadowDisablesFaceCulling(material.shaderRequirementFlags);
+    caster.sourcesVisibility = nativePackedShadowPass && instance.staticVisionCorpus &&
+            !instance.dynamicVehicle && !instance.dynamicCloud;
+    caster.planeTested = !instance.dynamicVehicle && !instance.dynamicCloud &&
+            instance.materialIndex < materials_.modes.size() &&
+            materials_.modes[instance.materialIndex] != 37 &&
+            shadowInstanceIndex < staticLightInteractions_.size() &&
+            staticLightInteractions_[shadowInstanceIndex].valid;
+    caster.sceneIndex = static_cast<std::uint32_t>(shadowInstanceIndex);
+    caster.meshIndex = instance.meshIndex;
+    if (caster.planeTested) {
+        const auto &bounds = staticLightInteractions_[shadowInstanceIndex];
+        caster.planeBox = {bounds.boundsCenter[0], bounds.boundsCenter[1], bounds.boundsCenter[2],
+                           bounds.boundsHalfExtent[0], bounds.boundsHalfExtent[1], bounds.boundsHalfExtent[2]};
+    }
+    const Mesh &casterMesh = geometry_.meshes[instance.meshIndex];
+    const std::int32_t casterTexture =
+            shadowShader.kind == NativeShadowShaderKind::Alpha
+            ? materials_.shadowTextureIndices[instance.materialIndex]
+            : instance.materialIndex < materials_.textureIndices.size()
+            ? materials_.textureIndices[instance.materialIndex] : -1;
+    const bool casterHasTexture = casterTexture >= 0 &&
+            static_cast<std::size_t>(casterTexture) < textures_.size();
+    const NativeAlphaState casterAlpha =
+            shadowShader.kind == NativeShadowShaderKind::Opaque ? NativeAlphaState{} :
+            shadowShader.kind == NativeShadowShaderKind::Alpha
+            ? NativeForcedShadowAlphaTest(*materials_.effectiveShaderApplyFields[instance.materialIndex],
+                                         material.shaderApplyField2)
+            : NativeShadowAlphaTest(material, casterHasTexture);
+    caster.opaque = casterAlpha.compare == 6;
+    // An Alpha shader samples through its own sampler object; other
+    // alpha tests read whatever parameters the texture holds, which
+    // earlier frames' world passes change.
+    const bool sampledThroughTexture = casterAlpha.compare != 6 &&
+            shadowShader.kind != NativeShadowShaderKind::Alpha;
+    const bool animated = materials_.modes[instance.materialIndex] == 37 &&
+            casterMesh.subVisualCount > 1u && casterMesh.subVisualVertexCount > 0u;
+    caster.staticEligible = pass.shadowStaticCacheEnabled &&
+            !instance.dynamicVehicle && !instance.dynamicCloud && !instance.funcTreeAnimation &&
+            instance.mipBindings.empty() && !preparedShadowSprite && !animated &&
+            !sampledThroughTexture;
+    caster.baseKind = instance.dynamicCloud || animated ? ShadowCaster::BaseRedraw
+            : instance.dynamicVehicle || instance.funcTreeAnimation || sampledThroughTexture
+            ? ShadowCaster::BaseMoving
+            : ShadowCaster::BaseStable;
+    return true;
+}
+
 // Everything drawing a caster computes but draw state. A list's casters
 // are distinct instances and touch only their own instances' cached
 // locations and rasters, so they prepare in parallel.
@@ -763,104 +864,8 @@ void Renderer::SelectCascadeCasters(ShadowCascadePass &pass, std::size_t cascade
             return false;
         return true;
     };
-    // A candidate as this cascade draws it, but for its visibility and
-    // the tests of casterKept; false when it draws nothing whatever the
-    // view and the mip levels. The same for every PSSM cascade.
     const auto buildCaster = [&](std::uint32_t candidate, ShadowCaster &caster) {
-        const sandbox::PhysicsSandboxRenderInstance &instance =
-                scene_->instances[candidate];
-        const auto shadowInstanceIndex = static_cast<std::size_t>(candidate);
-        const auto &material =
-                scene_->materials[instance.materialIndex];
-        const auto &shadowMesh = scene_->meshes[instance.meshIndex];
-        const auto shadowShader = materials_.shadowShaders[instance.materialIndex];
-        const auto &retainedPose = nativePackedShadowPass
-                ? instance.highMipVisualPose : instance.corpusVisualPose;
-        const auto *physicalSource = nativePackedShadowPass && instance.staticVisionCorpus &&
-                !instance.dynamicVehicle && !instance.dynamicCloud &&
-                instance.renderLayer == sandbox::PhysicsSandboxRenderLayer::World &&
-                shadowInstanceIndex < worldShadowPhysicalSources_.size() &&
-                worldShadowPhysicalSources_[shadowInstanceIndex]
-                ? &*worldShadowPhysicalSources_[shadowInstanceIndex] : nullptr;
-        const bool packedShadowGeometry = physicalSource && physicalSource->packed &&
-                !shadowMesh.sprite && !shadowMesh.hasPosition1 &&
-                worldPacked_.positionBuffer != 0u &&
-                shadowInstanceIndex < worldPacked_.positionOffsets.size() &&
-                worldPacked_.positionOffsets[shadowInstanceIndex] != NativePackedVisualPositions::Missing;
-        const bool physicalShadowGeometry = physicalSource &&
-                (packedShadowGeometry || (!physicalSource->packed && instance.corpusVisualPose));
-        const auto shadowSourceShaderFlags = physicalShadowGeometry
-                ? physicalSource->shaderFlags : instance.sourceShaderFlags.value_or(material.shaderFlags);
-        // The draw builds the retained location; whether it exists is
-        // known here. BuildNativeWorldVisualLocation refuses only an
-        // unlocated visual with local transforms, and a retained pose
-        // always supplies a world location.
-        const bool retainedShadowLocation =
-                (physicalShadowGeometry || (retainedPose && instance.sourceShaderFlags)) &&
-                !instance.dynamicVehicle && !instance.dynamicCloud &&
-                instance.renderLayer == sandbox::PhysicsSandboxRenderLayer::World &&
-                (!physicalShadowGeometry || physicalSource->visual.world ||
-                 physicalSource->visual.localTransforms.empty());
-        const bool preparedShadowSprite = (nativePackedShadowPass || retainedShadowLocation) && instance.staticVisionCorpus &&
-                !instance.dynamicVehicle && !instance.dynamicCloud && shadowMesh.sprite &&
-                shadowMesh.spriteRecordStride == 28u &&
-                geometry_.meshes[instance.meshIndex].spritePositionStream &&
-                NativeHighQualityWorldSpriteShader(material.shaderPath);
-        if (shadowMesh.sprite && shadowMesh.spriteRecordStride == 28u && !preparedShadowSprite) return false;
-        caster.instance = &instance;
-        caster.physicalSource = physicalShadowGeometry ? physicalSource : nullptr;
-        caster.sourceShaderFlags = shadowSourceShaderFlags;
-        caster.packed = packedShadowGeometry;
-        caster.retained = retainedShadowLocation;
-        caster.sprite = preparedShadowSprite;
-        caster.cullDisabled = shadowShader.kind != NativeShadowShaderKind::Unknown
-                ? shadowShader.doubleSided
-                : NativeDirectionalShadowDisablesFaceCulling(material.shaderRequirementFlags);
-        caster.sourcesVisibility = nativePackedShadowPass && instance.staticVisionCorpus &&
-                !instance.dynamicVehicle && !instance.dynamicCloud;
-        caster.planeTested = !instance.dynamicVehicle && !instance.dynamicCloud &&
-                instance.materialIndex < materials_.modes.size() &&
-                materials_.modes[instance.materialIndex] != 37 &&
-                shadowInstanceIndex < staticLightInteractions_.size() &&
-                staticLightInteractions_[shadowInstanceIndex].valid;
-        caster.sceneIndex = static_cast<std::uint32_t>(shadowInstanceIndex);
-        caster.meshIndex = instance.meshIndex;
-        if (caster.planeTested) {
-            const auto &bounds = staticLightInteractions_[shadowInstanceIndex];
-            caster.planeBox = {bounds.boundsCenter[0], bounds.boundsCenter[1], bounds.boundsCenter[2],
-                               bounds.boundsHalfExtent[0], bounds.boundsHalfExtent[1], bounds.boundsHalfExtent[2]};
-        }
-        const Mesh &casterMesh = geometry_.meshes[instance.meshIndex];
-        const std::int32_t casterTexture =
-                shadowShader.kind == NativeShadowShaderKind::Alpha
-                ? materials_.shadowTextureIndices[instance.materialIndex]
-                : instance.materialIndex < materials_.textureIndices.size()
-                ? materials_.textureIndices[instance.materialIndex] : -1;
-        const bool casterHasTexture = casterTexture >= 0 &&
-                static_cast<std::size_t>(casterTexture) < textures_.size();
-        const NativeAlphaState casterAlpha =
-                shadowShader.kind == NativeShadowShaderKind::Opaque ? NativeAlphaState{} :
-                shadowShader.kind == NativeShadowShaderKind::Alpha
-                ? NativeForcedShadowAlphaTest(*materials_.effectiveShaderApplyFields[instance.materialIndex],
-                                             material.shaderApplyField2)
-                : NativeShadowAlphaTest(material, casterHasTexture);
-        caster.opaque = casterAlpha.compare == 6;
-        // An Alpha shader samples through its own sampler object; other
-        // alpha tests read whatever parameters the texture holds, which
-        // earlier frames' world passes change.
-        const bool sampledThroughTexture = casterAlpha.compare != 6 &&
-                shadowShader.kind != NativeShadowShaderKind::Alpha;
-        const bool animated = materials_.modes[instance.materialIndex] == 37 &&
-                casterMesh.subVisualCount > 1u && casterMesh.subVisualVertexCount > 0u;
-        caster.staticEligible = pass.shadowStaticCacheEnabled &&
-                !instance.dynamicVehicle && !instance.dynamicCloud && !instance.funcTreeAnimation &&
-                instance.mipBindings.empty() && !preparedShadowSprite && !animated &&
-                !sampledThroughTexture;
-        caster.baseKind = instance.dynamicCloud || animated ? ShadowCaster::BaseRedraw
-                : instance.dynamicVehicle || instance.funcTreeAnimation || sampledThroughTexture
-                ? ShadowCaster::BaseMoving
-                : ShadowCaster::BaseStable;
-        return true;
+        return BuildShadowCaster(pass, nativePackedShadowPass, candidate, caster);
     };
     // Whether a caster this cascade's view may show is in it, by the
     // native plane sources, the high-MIP trees and the light
@@ -1759,6 +1764,7 @@ void Renderer::RecordShadowCascades(vk::DrawState &ds, DrawProfile *const profil
             casterViewport();
         }
         RecordShadowCasters(pass, plan.casters);
+        CrowdShadows(pass, cascade, shadowSize, plan.casters.lightViewProjection);
     }
     if (profile != nullptr) {
         profile->Count("draw us", static_cast<long>(std::chrono::duration_cast<std::chrono::microseconds>(

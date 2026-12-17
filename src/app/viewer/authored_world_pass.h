@@ -72,6 +72,13 @@ public:
     // Whether the layer a texture-coordinate builtin's usage names generates
     // projected-cloud coordinates (generation 12).
     bool ProjectsClouds(std::uint32_t usage) const;
+    // The texture coordinate generation of the layer a builtin's usage
+    // names (its UV state's low byte; none: no such layer).
+    std::optional<std::uint32_t> UvGeneration(std::uint32_t usage) const;
+    // Whether generations 7 and 9 of that layer take the [0, 1] half
+    // transform (NativeWorldShaderConstants::TextureProjection's: not of a
+    // cube bitmap flagged 0x80000).
+    bool UvHalfTransform(std::uint32_t usage) const;
     // Any builtin from the draw's retained state, with this pass's layers
     // (and, for a CPlugShaderGeneric, its material colours) added.
     // (`draw` takes the pass's layers and material colours.)

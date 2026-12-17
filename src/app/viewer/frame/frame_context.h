@@ -59,6 +59,8 @@ struct FrameContext {
     const InstanceVisibility &visibility;
     const VehicleFrame &vehicle;
     const VehicleLights &vehicleLights;
+    // The ghost car's (around its own light box).
+    const VehicleLights *ghostLights;  // Null when own ghost lighting is off.
     // The pass being drawn and its fog, which the passes set as they go.
     PassState &pass;
     FogState &fog;

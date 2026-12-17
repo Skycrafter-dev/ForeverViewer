@@ -1,5 +1,6 @@
 #include "app/viewer/authored_shader_pipeline.h"
 #include "app/viewer/authored_std_gpu_pass.h"
+#include "app/viewer/crowd/crowd_capture.h"
 #include "app/viewer/game_batch.h"
 #include "app/viewer/native_world_resources.h"
 
@@ -80,8 +81,9 @@ bool AuthoredStdGpuPass::DrawElements(const Draw &draw, std::string *error) {
     vertex.value = pixel.value = draw.value;
     pixel.alphaTest = draw.alphaTest;
     pixel.texture = draw.texture;
-    // In a batch when draws batch (else the batch draws first).
-    if (draw.batchable && !pipeline_->Pulled()) {
+    // In a batch when draws batch (else the batch draws first; a crowd's
+    // capture keeps the batched form of every draw).
+    if ((draw.batchable || CrowdCapturing() != nullptr) && !pipeline_->Pulled()) {
         std::string batchError;
         if (pipeline_->AddBatched(vertex_->CompiledProgram()->bindings, vertex, pixel_->CompiledProgram()->bindings,
                                   pixel, draw.streams, draw.streamCount, draw.indices, draw.count,

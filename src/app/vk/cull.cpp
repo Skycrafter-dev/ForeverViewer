@@ -474,6 +474,31 @@ HiZ::~HiZ() {
     if (texture_ != 0u) gpu_.DestroyTexture(texture_);
 }
 
+bool HiZ::Fits(TextureId depth) const {
+    Image &source = gpu_.ImageOf(depth);
+    return texture_ != 0u && width_ == PowerOfTwoAtLeast((source.Width() + 1u) / 2u) &&
+           height_ == PowerOfTwoAtLeast((source.Height() + 1u) / 2u);
+}
+
+void HiZ::Reserve(TextureId depth) {
+    Image &source = gpu_.ImageOf(depth);
+    const std::uint32_t width = PowerOfTwoAtLeast((source.Width() + 1u) / 2u);
+    const std::uint32_t height = PowerOfTwoAtLeast((source.Height() + 1u) / 2u);
+    if (texture_ != 0u && width == width_ && height == height_) return;
+    if (texture_ != 0u) gpu_.DestroyTexture(texture_);
+    levels_ = 1u;
+    while ((std::max(width, height) >> (levels_ - 1u)) > 1u) ++levels_;
+    ImageDesc desc;
+    desc.format = VK_FORMAT_R32_SFLOAT;
+    desc.width = width;
+    desc.height = height;
+    desc.mipLevels = levels_;
+    desc.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    texture_ = gpu_.CreateTexture(desc, "hi-z");
+    width_ = width;
+    height_ = height;
+}
+
 void HiZ::Build(TextureId depth) {
     Image &source = gpu_.ImageOf(depth);
     const std::uint32_t sourceWidth = source.Width(), sourceHeight = source.Height();

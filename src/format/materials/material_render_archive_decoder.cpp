@@ -18,6 +18,8 @@
 #include <limits>
 #include <iterator>
 #include <map>
+#include <tuple>
+#include <mutex>
 #include <memory>
 #include <new>
 #include <string>
@@ -1339,6 +1341,14 @@ bool DecodeExternalBitmap(
     return true;
 }
 
+namespace {
+// Images already resolved, by pack and path: many materials use one texture, and each took a copy of its file.
+// Held weakly: an image lives as long as a material uses it, as before.
+std::mutex resolvedImagesMutex;
+std::map<std::tuple<const void *, std::string, std::string>, std::weak_ptr<const MaterialRenderImageDefinition>>
+        resolvedImages;
+}  // namespace
+
 bool ResolveBitmapImage(const CPlugFilePack &pack, MaterialRenderBitmapDefinition *out) {
     auto &bitmap = *out;
     const auto &plainPath = bitmap.plainPath;
@@ -1382,6 +1392,18 @@ bool ResolveBitmapImage(const CPlugFilePack &pack, MaterialRenderBitmapDefinitio
             }
         }
             return true;
+        }
+        const auto cacheKey = std::make_tuple(static_cast<const void *>(&pack), imagePlainPath,
+                                              std::string(imageSelectedPath));
+        {
+            const std::lock_guard<std::mutex> lock(resolvedImagesMutex);
+            const auto found = resolvedImages.find(cacheKey);
+            if (found != resolvedImages.end()) {
+                if (auto alive = found->second.lock()) {
+                    bitmap.image = std::move(alive);
+                    return true;
+                }
+            }
         }
         const CPlugFileFidContainer_SFileDesc *imageDescriptor =
                 pack.FindFileDescByPath(imageSelectedPath);
@@ -1437,6 +1459,14 @@ bool ResolveBitmapImage(const CPlugFilePack &pack, MaterialRenderBitmapDefinitio
                     image->encoded = std::make_shared<const std::vector<std::uint8_t>>(
                             imageBytes.Data(), imageBytes.Data() + imageBytes.Size());
                     image->encodedKind = static_cast<std::uint8_t>(kind);
+                    {
+                        const std::lock_guard<std::mutex> lock(resolvedImagesMutex);
+                        static std::size_t inserted = 0u;
+                        if (++inserted % 256u == 0u)  // (now and then: the images no material uses any more)
+                            for (auto entry = resolvedImages.begin(); entry != resolvedImages.end();)
+                                entry = entry->second.expired() ? resolvedImages.erase(entry) : std::next(entry);
+                        resolvedImages[cacheKey] = image;
+                    }
                     bitmap.image = std::move(image);
                 } catch (const std::bad_alloc &) {
                     return false;

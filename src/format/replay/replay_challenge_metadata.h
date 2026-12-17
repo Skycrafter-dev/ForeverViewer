@@ -77,6 +77,9 @@ ReplayVehicleModel DefaultReplayVehicleModel(
         ReplayMapEnvironment environment);
 const char *ReplayMapEnvironmentName(ReplayMapEnvironment environment);
 const char *ReplayVehicleModelName(ReplayVehicleModel vehicle);
+// The game's own identifier of a vehicle model (a replay's or a skin
+// folder's: "American" for the desert car); null for none.
+const char *ReplayVehicleGameIdentifier(ReplayVehicleModel vehicle);
 const char *EChallengePlayModeName(EChallengePlayMode playMode);
 
 #endif

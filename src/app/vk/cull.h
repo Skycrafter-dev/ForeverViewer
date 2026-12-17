@@ -81,6 +81,10 @@ public:
     HiZ &operator=(const HiZ &) = delete;
     // Outside passes. `depth` is any depth format; it is left shader-read.
     void Build(TextureId depth);
+    // Makes the pyramid's image for `depth`'s size now (where making GPU
+    // objects is safe), records nothing; whether one fits it already.
+    void Reserve(TextureId depth);
+    bool Fits(TextureId depth) const;
     TextureId Texture() const { return texture_; }
     std::uint32_t Width() const { return width_; }     // level 0
     std::uint32_t Height() const { return height_; }

@@ -35,7 +35,9 @@
 #include <mutex>
 #include <map>
 #include <chrono>
+#if !defined(_WIN32)
 #include <dlfcn.h>
+#endif
 #include <glm/gtc/type_ptr.hpp>
 
 #include <algorithm>
@@ -404,14 +406,18 @@ void Renderer::ReportDrawListSites() {
     DrawListSiteTimes &times = DrawListSites();
     std::lock_guard<std::mutex> lock(times.mutex);
     if (++times.frames % 100u != 0u) return;
+#if !defined(_WIN32)
     Dl_info info{};
+#endif
     std::vector<std::pair<double, const void *>> order;
     for (const auto &[site, t] : times.sites) order.push_back({t[2], site});
     std::sort(order.rbegin(), order.rend());
     for (const auto &[ms, site] : order) {
         const auto &t = times.sites[site];
         std::uintptr_t offset = reinterpret_cast<std::uintptr_t>(site);
+#if !defined(_WIN32)
         if (dladdr(site, &info) != 0 && info.dli_fbase != nullptr) offset -= reinterpret_cast<std::uintptr_t>(info.dli_fbase);
+#endif
         std::fprintf(stderr, "draw-list site 0x%zx: %.1f calls %.0f instances %.3f ms per frame\n", static_cast<std::size_t>(offset),
                      t[0] / 100.0, t[1] / 100.0, t[2] / 100.0);
     }

@@ -57,8 +57,9 @@ built() { [[ -f $PREFIX/.stamps/$1 ]]; }
 stamp() { touch "$PREFIX/.stamps/$1"; }
 license() { install -Dm644 "$2" "$PREFIX/licenses/$1.txt"; }
 # The licenses of what the module includes beyond the dependencies built here:
-# the shader compiler's (vkd3d, SPIRV-Cross, SPIR-V headers, MojoShader) and
-# code taken from DXVK.
+# the shader compiler's (vkd3d, SPIRV-Cross, SPIR-V headers, MojoShader), the
+# Vulkan layer's (glslang, Vulkan Memory Allocator, Vulkan headers),
+# meshoptimizer, code taken from DXVK and the debug overlay's DejaVu font.
 module_licenses() {
     local licenses=$1/licenses compiler
     compiler=("$BUILD"/native-shader-compiler/*/source/COPYING)
@@ -75,6 +76,12 @@ module_licenses() {
     install -m644 "$BUILD/_deps/fv_mojoshader-src/LICENSE.txt" "$licenses/MojoShader.txt"
     install -m644 "$BUILD/_deps/fv_mojoshader_assembler-src/LICENSE.txt" \
         "$licenses/MojoShader-assembler.txt"
+    install -m644 "$BUILD/_deps/fv_glslang-src/LICENSE.txt" "$licenses/glslang.txt"
+    install -m644 "$BUILD/_deps/fv_vma-src/LICENSE.txt" "$licenses/VulkanMemoryAllocator.txt"
+    cat "$BUILD/_deps/fv_vulkan_headers-src/LICENSE.md" \
+        "$BUILD/_deps/fv_vulkan_headers-src/LICENSES/MIT.txt" >"$licenses/Vulkan-Headers.txt"
+    install -m644 "$BUILD/_deps/fv_meshoptimizer-src/LICENSE.md" "$licenses/meshoptimizer.txt"
+    install -m644 "$ROOT/LICENSES/DejaVu.txt" "$licenses/DejaVu.txt"
 }
 
 FFMPEG_ARCHIVE=ffmpeg-7.1.2.tar.xz
@@ -85,8 +92,29 @@ FFMPEG_BINK=(--disable-programs --disable-doc --disable-everything
              --enable-swscale --enable-demuxer=bink --enable-decoder=bink
              --enable-protocol=file)
 
-# Video export: the OpenH264 encoder (BSD, built static) and the minimp4
-# muxer (public domain, one header) instead of a video-capable FFmpeg.
+# Video export: the SVT-AV1 encoder (BSD, built static; AV1 files, muxed by
+# the module itself), the OpenH264 encoder (BSD, built static; H.264 files)
+# and the minimp4 muxer (public domain, one header) instead of a
+# video-capable FFmpeg.
+SVTAV1_ARCHIVE=SVT-AV1-v3.1.2.tar.gz
+SVTAV1_SHA=d0d73bfea42fdcc1222272bf2b0e2319e9df5574721298090c3d28315586ecb1
+SVTAV1_OPTIONS=(-DBUILD_APPS=OFF -DBUILD_TESTING=OFF -DBUILD_SHARED_LIBS=OFF
+                -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON)
+# $1: a command that configures, builds and installs a CMake source (its
+# folder, then the options)
+svt_av1_dependency() {
+    if ! built svt-av1-3.1.2; then
+        say "SVT-AV1 (encoder, static)"
+        fetch $SVTAV1_ARCHIVE \
+            https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v3.1.2/$SVTAV1_ARCHIVE \
+            $SVTAV1_SHA
+        unpack $SVTAV1_ARCHIVE SVT-AV1-v3.1.2
+        "$1" SVT-AV1-v3.1.2 "${SVTAV1_OPTIONS[@]}"
+        license SVT-AV1 "$SOURCES/SVT-AV1-v3.1.2/LICENSE.md"
+        license SVT-AV1-patents "$SOURCES/SVT-AV1-v3.1.2/PATENTS.md"
+        stamp svt-av1-3.1.2
+    fi
+}
 OPENH264_ARCHIVE=openh264-2.7.0.tar.gz
 OPENH264_SHA=5178775c8b440073e70920e97d195efff721c0e56d0a78cc82c919e95d54924d
 MINIMP4_COMMIT=2a3014a7753cfcba4442adeb469431967238fe6a
@@ -113,8 +141,17 @@ video_dependencies() {
     fi
 }
 
+linux_cmake_dependency() {
+    local source=$1; shift
+    cmake -S "$SOURCES/$source" -B "$SOURCES/$source/build-linux" -G Ninja \
+        -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib "${LAUNCHER[@]}" "$@"
+    cmake --build "$SOURCES/$source/build-linux" --parallel "$JOBS"
+    cmake --install "$SOURCES/$source/build-linux"
+}
+
 if [[ $TARGET == linux ]]; then
     video_dependencies OS=linux ARCH=x86_64 CFLAGS_OPT="-O3 -fPIC"
+    svt_av1_dependency linux_cmake_dependency
     if ! built ffmpeg-7.1.2-bink-static; then
         say "FFmpeg (Bink only, static)"
         fetch $FFMPEG_ARCHIVE https://ffmpeg.org/releases/$FFMPEG_ARCHIVE $FFMPEG_SHA
@@ -135,10 +172,11 @@ if [[ $TARGET == linux ]]; then
         -DFOREVERVALIDATOR_BUILD_BENCHMARKS=OFF -DFOREVERVALIDATOR_ENABLE_CUDA=OFF \
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_PREFIX_PATH="$PREFIX" \
         "${LAUNCHER[@]}"
-    cmake --build "$BUILD" --parallel "$JOBS" --target forevertas-render-module forevertas-render-module-probe
+    cmake --build "$BUILD" --parallel "$JOBS" --target forevertas-render-module forevertas-render-module-probe forevertas-video-writer-check
     # (the probe beside the outputs, for checks; never shipped)
     mkdir -p "${FVM_WORK:-$BUILD}/probe/linux"
-    cp "$BUILD/forevertas/forevertas-render-module-probe" "${FVM_WORK:-$BUILD}/probe/linux/"
+    cp "$BUILD/forevertas/forevertas-render-module-probe" "$BUILD/forevertas/forevertas-video-writer-check" \
+        "${FVM_WORK:-$BUILD}/probe/linux/"
     rm -rf "$OUT/linux"
     mkdir -p "$OUT/linux"
     strip -o "$OUT/linux/forevertas-render-module.so" \
@@ -292,6 +330,7 @@ fi
 
 video_dependencies OS=mingw_nt ARCH=x86_64 CC=$TRIPLE-gcc CXX=$TRIPLE-g++ \
     AR=$TRIPLE-ar
+svt_av1_dependency cmake_dependency
 
 say "Module"
 cmake -S "$ROOT" -B "$BUILD" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
@@ -301,10 +340,11 @@ cmake -S "$ROOT" -B "$BUILD" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
     -DFOREVERVALIDATOR_BUILD_CLI=OFF -DFOREVERVALIDATOR_BUILD_TESTS=OFF \
     -DFOREVERVALIDATOR_BUILD_BENCHMARKS=OFF -DFOREVERVALIDATOR_ENABLE_CUDA=OFF \
     "${LAUNCHER[@]}"
-cmake --build "$BUILD" --parallel "$JOBS" --target forevertas-render-module forevertas-render-module-probe
+cmake --build "$BUILD" --parallel "$JOBS" --target forevertas-render-module forevertas-render-module-probe forevertas-video-writer-check
 # (the probe beside the outputs, for checks; never shipped)
 mkdir -p "${FVM_WORK:-$BUILD}/probe/windows"
-cp "$BUILD/forevertas/forevertas-render-module-probe.exe" "${FVM_WORK:-$BUILD}/probe/windows/"
+cp "$BUILD/forevertas/forevertas-render-module-probe.exe" "$BUILD/forevertas/forevertas-video-writer-check.exe" \
+    "${FVM_WORK:-$BUILD}/probe/windows/"
 rm -rf "$OUT/windows"
 mkdir -p "$OUT/windows"
 $TRIPLE-strip -o "$OUT/windows/forevertas-render-module.dll" \

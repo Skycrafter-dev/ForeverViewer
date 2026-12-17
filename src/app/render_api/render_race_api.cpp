@@ -161,11 +161,19 @@ FVR_API fvr_result fvr_race_step(fvr_race race, std::uint32_t ticks) {
     });
 }
 
+namespace {
+fvr_result WriteRaceState(const fe::RaceState &state, fvr_race_state *out);
+}
+
 FVR_API fvr_result fvr_race_get_state(fvr_race race, fvr_race_state *out) {
     if (race == nullptr || out == nullptr) {
         return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_get_state: null argument");
     }
-    const fe::RaceState &state = race->race->State();
+    return WriteRaceState(race->race->State(), out);
+}
+
+namespace {
+fvr_result WriteRaceState(const fe::RaceState &state, fvr_race_state *out) {
     fvr_race_state value{};
     value.size = sizeof value;
     value.time_ms = state.timeMs;
@@ -198,6 +206,7 @@ FVR_API fvr_result fvr_race_get_state(fvr_race race, fvr_race_state *out) {
     if (!WriteInfo(value, out)) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_get_state: unsized output");
     return Ok();
 }
+}  // namespace
 
 FVR_API fvr_result fvr_race_save(fvr_race race, fvr_snapshot *out) {
     return Guard([&]() -> fvr_result {
@@ -228,14 +237,43 @@ FVR_API std::uint32_t fvr_snapshot_time_ms(fvr_snapshot snapshot) {
 
 FVR_API void fvr_snapshot_destroy(fvr_snapshot snapshot) { delete snapshot; }
 
+struct fvr_cameras_t {
+    std::uint64_t raceId = 0u;
+    std::shared_ptr<const fe::Renderer::RaceCameras> cameras;
+};
+
+FVR_API fvr_result fvr_race_save_cameras(fvr_race race, fvr_cameras *out) {
+    return Guard([&]() -> fvr_result {
+        if (race == nullptr || out == nullptr) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_save_cameras: null argument");
+        auto saved = race->renderer ? race->renderer->SaveRaceCameras() : nullptr;
+        if (!saved) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_save_cameras: no race shown");
+        *out = new fvr_cameras_t{race->id, std::move(saved)};
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_race_restore_cameras(fvr_race race, fvr_cameras cameras) {
+    return Guard([&]() -> fvr_result {
+        if (race == nullptr || cameras == nullptr || !cameras->cameras) {
+            return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_restore_cameras: null argument");
+        }
+        if (cameras->raceId != race->id) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_restore_cameras: another race's");
+        if (race->renderer) race->renderer->RestoreRaceCameras(*cameras->cameras);
+        return Ok();
+    });
+}
+
+FVR_API void fvr_cameras_destroy(fvr_cameras cameras) { delete cameras; }
+
 FVR_API fvr_result fvr_race_render(fvr_race race, fvr_target target, const fvr_race_view *in,
                                    const fvr_submit *submitIn) {
     return Guard([&]() -> fvr_result {
         fvr_race_view view;
-        if (race == nullptr || target == nullptr || !ReadDesc(in, &view)) {
+        if (race == nullptr || !ReadDesc(in, &view) ||
+            (target == nullptr && (view.flags & FVR_RACE_VIEW_CAMERA_ONLY) == 0u)) {
             return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_render: null argument or unsized view");
         }
-        if (race->context != target->context) {
+        if (target != nullptr && race->context != target->context) {
             return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_render: race and target of different contexts");
         }
         if (view.camera > 3u) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_render: camera is 1, 2 or 3");
@@ -245,9 +283,11 @@ FVR_API fvr_result fvr_race_render(fvr_race race, fvr_target target, const fvr_r
         frame.camera = view.camera == 0u ? 1 : static_cast<int>(view.camera);
         frame.clockMs = view.clock_ms;
         frame.tickBlend = view.tick_blend;
+        frame.exactBlend = (view.flags & FVR_RACE_VIEW_EXACT_BLEND) != 0u;
         frame.hud = (view.flags & FVR_RACE_VIEW_HUD) != 0u;
         frame.rewinding = (view.flags & FVR_RACE_VIEW_REWINDING) != 0u;
         frame.vehicle = (view.flags & FVR_RACE_VIEW_NO_CAR) == 0u;
+        frame.exactClock = (view.flags & FVR_RACE_VIEW_EXACT_CLOCK) != 0u;
         if ((view.flags & FVR_RACE_VIEW_INTERFACE_TIME) != 0u) frame.interfaceTimeMs = view.interface_time_ms;
         fvr_camera c;
         if (view.view_camera != nullptr && !ReadDesc(view.view_camera, &c)) {
@@ -262,6 +302,13 @@ FVR_API fvr_result fvr_race_render(fvr_race race, fvr_target target, const fvr_r
             if (c.near_clip > 0.0f) camera.nearClip = c.near_clip;
             if (c.far_clip > 0.0f) camera.farClip = c.far_clip;
             frame.viewCamera = camera;
+        }
+        if ((view.flags & FVR_RACE_VIEW_CAMERA_ONLY) != 0u) {
+            // The cameras moved on to the frame; nothing drawn.
+            frame.cameraOnly = true;
+            if ((view.flags & FVR_RACE_VIEW_RESET) != 0u) race->renderer->ResetRacePresentation();
+            race->renderer->RenderRace(frame, {nullptr, 0, 0});
+            return Ok();
         }
         if (const fvr_result ready = CheckReady(*target, submit); ready != FVR_OK) return ready;
         if ((view.flags & FVR_RACE_VIEW_RESET) != 0u) race->renderer->ResetRacePresentation();
@@ -298,6 +345,103 @@ struct fvr_replay_t {
     std::vector<std::uint8_t> challenge;
 };
 
+FVR_API fvr_result fvr_race_move_crowd(fvr_race race, const fvr_ghost_pose *poses, const float *rolled,
+                                       std::uint32_t count) {
+    return Guard([&]() -> fvr_result {
+        if (race == nullptr || poses == nullptr || rolled == nullptr || count == 0u) {
+            return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_move_crowd: null argument");
+        }
+        std::vector<fe::GhostPose> moved;
+        moved.reserve(count);
+        for (std::uint32_t index = 0u; index < count; ++index) {
+            fvr_ghost_pose pose;
+            if (!ReadElement(poses, index, &pose)) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_move_crowd: unsized pose");
+            moved.push_back(Ghost(pose));
+        }
+        if (!race->renderer->MoveRaceCrowd(moved, std::vector<float>(rolled, rolled + count))) {
+            return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_move_crowd: the crowd is not one single-pose run per car");
+        }
+        return Ok();
+    });
+}
+
+struct fvr_sim_t {
+    std::uint64_t raceId = 0u;
+    std::unique_ptr<fe::RaceSimulation> sim;
+};
+
+FVR_API fvr_result fvr_sim_create(fvr_race race, fvr_sim *out) {
+    return Guard([&]() -> fvr_result {
+        if (race == nullptr || out == nullptr) return Fail(FVR_ERROR_INVALID_ARGUMENT, "sim_create: null argument");
+        std::string error;
+        auto sim = std::make_unique<fvr_sim_t>();
+        sim->raceId = race->id;
+        sim->sim = fe::RaceSimulation::Create(*race->race, &error);
+        if (!sim->sim) return Fail(FVR_ERROR_INTERNAL, error);
+        *out = sim.release();
+        return Ok();
+    });
+}
+
+FVR_API void fvr_sim_destroy(fvr_sim sim) { delete sim; }
+
+FVR_API fvr_result fvr_sim_restore(fvr_sim sim, fvr_snapshot snapshot) {
+    return Guard([&]() -> fvr_result {
+        if (sim == nullptr || snapshot == nullptr || snapshot->raceId != sim->raceId) {
+            return Fail(FVR_ERROR_INVALID_ARGUMENT, "sim_restore: null or another race's snapshot");
+        }
+        std::string error;
+        if (!sim->sim->Restore(snapshot->snapshot, &error)) return Fail(FVR_ERROR_INTERNAL, error);
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_sim_save(fvr_sim sim, fvr_snapshot *out) {
+    return Guard([&]() -> fvr_result {
+        if (sim == nullptr || out == nullptr) return Fail(FVR_ERROR_INVALID_ARGUMENT, "sim_save: null argument");
+        auto snapshot = std::make_unique<fvr_snapshot_t>();
+        snapshot->raceId = sim->raceId;
+        snapshot->snapshot = sim->sim->Save();
+        if (!snapshot->snapshot.Valid()) return Fail(FVR_ERROR_INTERNAL, "sim_save: no snapshot");
+        *out = snapshot.release();
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_sim_set_controls(fvr_sim sim, const fvr_control_event *events, std::uint32_t count) {
+    return Guard([&]() -> fvr_result {
+        if (sim == nullptr || (count > 0u && events == nullptr)) {
+            return Fail(FVR_ERROR_INVALID_ARGUMENT, "sim_set_controls: null argument");
+        }
+        std::vector<fe::ControlEvent> controls;
+        controls.reserve(count);
+        for (std::uint32_t index = 0u; index < count; ++index) {
+            fvr_control_event event;
+            if (!ReadElement(events, index, &event)) return Fail(FVR_ERROR_INVALID_ARGUMENT, "sim_set_controls: unsized event");
+            if (event.control > FVR_CONTROL_RESPAWN) return Fail(FVR_ERROR_INVALID_ARGUMENT, "sim_set_controls: unknown control");
+            controls.push_back({event.time_ms, static_cast<fe::Control>(event.control), event.value});
+        }
+        std::string error;
+        if (!sim->sim->SetControls(controls, &error)) return Fail(FVR_ERROR_INVALID_ARGUMENT, error);
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_sim_step(fvr_sim sim, std::uint32_t ticks) {
+    return Guard([&]() -> fvr_result {
+        if (sim == nullptr) return Fail(FVR_ERROR_INVALID_ARGUMENT, "sim_step: null simulation");
+        std::string error;
+        for (std::uint32_t tick = 0u; tick < ticks; ++tick)
+            if (!sim->sim->Step(&error)) return Fail(FVR_ERROR_INTERNAL, error);
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_sim_get_state(fvr_sim sim, fvr_race_state *out) {
+    if (sim == nullptr || out == nullptr) return Fail(FVR_ERROR_INVALID_ARGUMENT, "sim_get_state: null argument");
+    return WriteRaceState(sim->sim->State(), out);
+}
+
 FVR_API fvr_result fvr_race_set_ghost(fvr_race race, const fvr_ghost_pose *poses, std::uint32_t count) {
     return Guard([&]() -> fvr_result {
         if (race == nullptr || (count > 0u && poses == nullptr)) {
@@ -325,6 +469,206 @@ FVR_API fvr_result fvr_race_hold_ghost(fvr_race race, const fvr_ghost_pose *pose
         race->renderer->HoldRaceGhost(pose != nullptr ? std::optional<fe::GhostPose>(Ghost(held)) : std::nullopt);
         return Ok();
     });
+}
+
+FVR_API fvr_result fvr_race_set_crowd(fvr_race race, const fvr_ghost_pose *poses,
+                                      const std::uint32_t *run_counts, std::uint32_t run_count,
+                                      std::uint32_t step_ms, const fvr_crowd_car *cars,
+                                      std::uint32_t car_count, const char *const *skins,
+                                      std::uint32_t skin_count) {
+    return Guard([&]() -> fvr_result {
+        if (race == nullptr || (run_count > 0u && (poses == nullptr || run_counts == nullptr)) ||
+            (car_count > 0u && cars == nullptr) || (skin_count > 0u && skins == nullptr)) {
+            return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_set_crowd: null argument");
+        }
+        if (car_count == 0u) {
+            race->renderer->SetRaceCrowd({}, {});
+            return Ok();
+        }
+        if (step_ms == 0u || step_ms % 10u != 0u) {
+            return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_set_crowd: step_ms must be a multiple of 10");
+        }
+        std::vector<std::vector<fe::GhostPose>> runs(run_count);
+        std::uint32_t at = 0u;
+        for (std::uint32_t r = 0u; r < run_count; ++r) {
+            runs[r].reserve(run_counts[r]);
+            for (std::uint32_t k = 0u; k < run_counts[r]; ++k, ++at) {
+                fvr_ghost_pose pose;
+                if (!ReadElement(poses, at, &pose)) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_set_crowd: unsized pose");
+                runs[r].push_back(Ghost(pose));
+            }
+        }
+        std::vector<fe::CrowdCar> crowd;
+        crowd.reserve(car_count);
+        for (std::uint32_t index = 0u; index < car_count; ++index) {
+            fvr_crowd_car car;
+            if (!ReadElement(cars, index, &car)) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_set_crowd: unsized car");
+            crowd.push_back({car.run, car.start_ms, car.skin});
+        }
+        std::vector<std::string> names;
+        for (std::uint32_t index = 0u; index < skin_count; ++index) names.emplace_back(skins[index] ? skins[index] : "");
+        std::string error;
+        if (!race->renderer->SetRaceCrowd(fe::PackCrowdRuns(runs, step_ms), std::move(crowd), std::move(names), &error)) {
+            return Fail(FVR_ERROR_INVALID_ARGUMENT, error);
+        }
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_race_set_overlays(fvr_race race, const fvr_overlay *overlays, std::uint32_t count) {
+    return Guard([&]() -> fvr_result {
+        if (race == nullptr || (count > 0u && overlays == nullptr)) {
+            return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_set_overlays: null argument");
+        }
+        std::vector<fe::Renderer::Overlay> converted;
+        converted.reserve(count);
+        for (std::uint32_t index = 0u; index < count; ++index) {
+            fvr_overlay t;
+            if (!ReadElement(overlays, index, &t)) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_set_overlays: unsized overlay");
+            fe::Renderer::Overlay out;
+            out.text = t.text != nullptr ? t.text : "";
+            out.image = t.image;
+            out.x = t.x;
+            out.y = t.y;
+            out.height = t.height;
+            out.scaleX = t.scale_x;
+            out.scaleY = t.scale_y;
+            out.rotation = t.rotation;
+            for (int k = 0; k < 4; ++k) out.color[k] = t.color[k];
+            out.centered = t.centered != 0u;
+            out.anchor = static_cast<int>(t.anchor);
+            for (int k = 0; k < 3; ++k) out.world[k] = t.world[k];
+            converted.push_back(std::move(out));
+        }
+        race->renderer->SetRaceOverlays(std::move(converted));
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_race_add_image(fvr_race race, const std::uint8_t *rgba, std::uint32_t width,
+                                      std::uint32_t height, std::uint32_t *image) {
+    return Guard([&]() -> fvr_result {
+        if (race == nullptr || rgba == nullptr || image == nullptr || width == 0u || height == 0u) {
+            return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_add_image: null or empty argument");
+        }
+        *image = race->renderer->AddRaceImage(rgba, width, height);
+        if (*image == 0u) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_add_image: the picture could not be made");
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_race_set_hud_parts(fvr_race race, std::uint32_t parts) {
+    if (race == nullptr) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_set_hud_parts: null race");
+    fe::Renderer::HudParts p;
+    p.challengeInfo = (parts & FVR_HUD_CHALLENGE_INFO) != 0u;
+    p.music = (parts & FVR_HUD_MUSIC) != 0u;
+    p.countdown = (parts & FVR_HUD_COUNTDOWN) != 0u;
+    p.raceTime = (parts & FVR_HUD_RACE_TIME) != 0u;
+    p.speed = (parts & FVR_HUD_SPEED) != 0u;
+    p.checkpoints = (parts & FVR_HUD_CHECKPOINTS) != 0u;
+    p.stunts = (parts & FVR_HUD_STUNTS) != 0u;
+    race->renderer->SetRaceHudParts(p);
+    return Ok();
+}
+
+FVR_API fvr_result fvr_race_set_triangles(fvr_race race, const fvr_triangles *batches, std::uint32_t count) {
+    return Guard([&]() -> fvr_result {
+        if (race == nullptr || (count > 0u && batches == nullptr)) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_set_triangles: null argument");
+        std::vector<fe::Renderer::Triangles> out;
+        for (std::uint32_t i = 0u; i < count; ++i) {
+            fvr_triangles b;
+            if (!ReadElement(batches, i, &b)) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_set_triangles: unsized batch");
+            if ((b.vertex_count > 0u && b.vertices == nullptr) || (b.index_count > 0u && b.indices == nullptr))
+                return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_set_triangles: null vertices or indices");
+            fe::Renderer::Triangles t;
+            t.screen = b.screen != 0u;
+            for (std::uint32_t v = 0u; v < b.vertex_count; ++v) {
+                fvr_triangle_vertex vertex;
+                if (!ReadElement(b.vertices, v, &vertex)) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_set_triangles: unsized vertex");
+                fe::Renderer::TriangleVertex out;
+                for (int k = 0; k < 3; ++k) out.position[k] = vertex.position[k];
+                for (int k = 0; k < 4; ++k) out.color[k] = vertex.color[k];
+                t.vertices.push_back(out);
+            }
+            t.indices.assign(b.indices, b.indices + b.index_count);
+            out.push_back(std::move(t));
+        }
+        race->renderer->SetRaceTriangles(std::move(out));
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_race_set_media_effects(fvr_race race, const fvr_media_effects *effects) {
+    return Guard([&]() -> fvr_result {
+        if (race == nullptr) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_set_media_effects: null race");
+        if (effects == nullptr) {
+            race->renderer->SetRaceMediaEffects(nullptr);
+            return Ok();
+        }
+        fvr_media_effects e;
+        if (!ReadElement(effects, 0u, &e)) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_set_media_effects: unsized");
+        fe::Renderer::MediaEffects out;
+        out.bloom = e.bloom != 0u;
+        out.colors = e.colors != 0u;
+        out.colorsIntensity = e.colors_intensity;
+        out.colorsFarIntensity = e.colors_far_intensity;
+        out.colorsDistance = e.colors_distance;
+        out.colorsFarDistance = e.colors_far_distance;
+        for (int i = 0; i < 12; ++i) {
+            out.colorsNear[i] = e.colors_near[i];
+            out.colorsFar[i] = e.colors_far[i];
+        }
+        out.depthOfField = e.depth_of_field != 0u;
+        out.lensSize = e.lens_size;
+        out.forceFocus = e.force_focus != 0u;
+        out.focusZ = e.focus_z;
+        out.lightTrails = e.light_trails != 0u;
+        race->renderer->SetRaceMediaEffects(&out);
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_race_remove_image(fvr_race race, std::uint32_t image) {
+    return Guard([&]() -> fvr_result {
+        if (race == nullptr) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_remove_image: null race");
+        race->renderer->RemoveRaceImage(image);
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_race_load_ghost(fvr_race race, const void *replay, std::size_t byte_count) {
+    return Guard([&]() -> fvr_result {
+        if (race == nullptr || replay == nullptr || byte_count == 0u) {
+            return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_load_ghost: null argument");
+        }
+        const auto *begin = static_cast<const std::uint8_t *>(replay);
+        std::string error;
+        if (!race->race->LoadGhost(std::vector<std::uint8_t>(begin, begin + byte_count), &error)) {
+            return Fail(FVR_ERROR_LOAD, error);
+        }
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_race_follow_ghost(fvr_race race, std::uint32_t time_ms, std::int32_t jump) {
+    return Guard([&]() -> fvr_result {
+        if (race == nullptr) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_follow_ghost: null race");
+        std::string error;
+        if (!race->race->FollowGhost(time_ms, jump != 0, &error)) return Fail(FVR_ERROR_INTERNAL, error);
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_race_set_ghost_smoothing(fvr_race race, std::int32_t on) {
+    return Guard([&]() -> fvr_result {
+        if (race == nullptr) return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_set_ghost_smoothing: null race");
+        race->race->SetGhostSmoothing(on != 0);
+        return Ok();
+    });
+}
+
+FVR_API std::uint32_t fvr_race_ghost_duration(fvr_race race) {
+    return race != nullptr ? race->race->GhostDurationMs() : 0u;
 }
 
 FVR_API fvr_result fvr_race_set_routes(fvr_race race, const fvr_route *routes, std::uint32_t count) {
@@ -437,6 +781,45 @@ FVR_API fvr_result fvr_race_project(fvr_race race, const float point[3], float p
         if (!projected) return Fail(FVR_ERROR_NOT_READY, "race_project: behind the camera or no frame yet");
         pixel[0] = (*projected)[0];
         pixel[1] = (*projected)[1];
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_race_last_frame_view(fvr_race race, float viewProjection[16], float eye[3], float size[2]) {
+    return Guard([&]() -> fvr_result {
+        if (race == nullptr || viewProjection == nullptr || eye == nullptr || size == nullptr) {
+            return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_last_frame_view: null argument");
+        }
+        const auto view = race->renderer->LastRaceFrameView();
+        if (!view) return Fail(FVR_ERROR_NOT_READY, "race_last_frame_view: no frame yet");
+        for (int i = 0; i < 16; ++i) viewProjection[i] = view->viewProjection[static_cast<std::size_t>(i)];
+        eye[0] = view->eye.x;
+        eye[1] = view->eye.y;
+        eye[2] = view->eye.z;
+        size[0] = view->width;
+        size[1] = view->height;
+        return Ok();
+    });
+}
+
+FVR_API fvr_result fvr_race_get_grid(fvr_race race, float *squareSize, float *squareHeight) {
+    if (race == nullptr || squareSize == nullptr || squareHeight == nullptr) {
+        return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_get_grid: null argument");
+    }
+    const auto grid = race->race->BlockGrid();
+    *squareSize = grid[0];
+    *squareHeight = grid[1];
+    return Ok();
+}
+
+FVR_API fvr_result fvr_race_cast(fvr_race race, const float from[3], const float to[3], float *fraction) {
+    return Guard([&]() -> fvr_result {
+        if (race == nullptr || from == nullptr || to == nullptr || fraction == nullptr) {
+            return Fail(FVR_ERROR_INVALID_ARGUMENT, "race_cast: null argument");
+        }
+        const auto hit = race->race->CastSegment({from[0], from[1], from[2]}, {to[0], to[1], to[2]});
+        if (!hit) return Fail(FVR_ERROR_NOT_READY, "race_cast: meets no surface");
+        *fraction = *hit;
         return Ok();
     });
 }

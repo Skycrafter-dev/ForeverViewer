@@ -413,6 +413,8 @@ public:
     // How far along a segment it first meets the track's surfaces, from 0
     // at its start to 1 at its end; nothing when it meets none.
     std::optional<float> CastSegment(const Vec3 &from, const Vec3 &to) const;
+    // The track's block grid: a block's width (and depth) and height in metres (Stadium 32 x 8).
+    std::array<float, 2> BlockGrid() const;
 
     // Ghost-driven races, for measuring what a race costs to show anywhere
     // along a long replay without simulating up to there: the car follows
@@ -426,6 +428,10 @@ public:
     // slides, turbo, water and collisions are not in the samples.
     bool LoadGhost(const std::vector<std::uint8_t> &replay, std::string *error);
     bool FollowGhost(std::uint32_t timeMs, bool jump, std::string *error);
+    // On: the followed ghost's car moves along a curve through its samples
+    // (Catmull-Rom; straight at a jump) instead of holding each one until
+    // the next, as the game's own state does (a 10 Hz step a viewer shows).
+    void SetGhostSmoothing(bool on);
     // The loaded ghost's length (0 without one).
     std::uint32_t GhostDurationMs() const;
 
@@ -527,6 +533,71 @@ struct GhostPose {
     float brake = 0.0f;
 };
 
+// A crowd's runs: the poses of many runs of one track, every `stepMs`
+// from each run's start, packed for the GPU (about 16 bytes a pose; see
+// docs/crowds.md). The first run is the base: every other run is stored
+// from the first pose where it differs from it.
+struct CrowdRuns {
+    std::uint32_t runs = 0u, samples = 0u, stepMs = 100u;
+    // Where the run table starts in `words` (after the base run's poses).
+    std::uint32_t tableWord = 0u;
+    // Positions: origin + n * scale per axis (n 21 bits).
+    Vec3 origin;
+    float scale = 0.0f;
+    std::vector<std::uint32_t> words;
+};
+
+// Packs runs of poses (each taken every stepMs from its start, a multiple
+// of 10 ms); poses past a run's end repeat its last one. Empty runs are
+// left out. Brake values are not kept.
+FOREVERVIEWER_API CrowdRuns PackCrowdRuns(const std::vector<std::vector<GhostPose>> &runs, std::uint32_t stepMs);
+// A crowd's runs as a file (.fvcp); false (and `error`) when it is not one.
+FOREVERVIEWER_API bool ReadCrowdRuns(const std::string &path, CrowdRuns *runs, std::string *error = nullptr);
+FOREVERVIEWER_API bool WriteCrowdRuns(const std::string &path, const CrowdRuns &runs, std::string *error = nullptr);
+// Whether runs are well formed (every run's poses within `words`); `error`
+// says why not.
+FOREVERVIEWER_API bool ValidCrowdRuns(const CrowdRuns &runs, std::string *error = nullptr);
+
+// A car of a crowd: the run it follows, the race time its run starts at
+// (negative: it is that far along its run when the race starts) and its
+// skin (0: the car's Default.zip; k: the crowd's skins[k - 1]).
+struct CrowdCar {
+    std::uint32_t run = 0u;
+    std::int32_t startMs = 0;
+    std::uint32_t skin = 0u;
+};
+
+// A crowd's fidelity against its cost. By default each is as the game draws
+// its ghosts.
+struct CrowdOptions {
+    // The cars cast shadows (the crowd's largest GPU cost).
+    bool shadows = true;
+    // Each car's own hemisphere specular (its reflections of the sun and the
+    // lights near it), else the local car's for all (up to 256 MB of GPU
+    // memory and ~1 ms at 100k cars saved).
+    bool ownReflections = true;
+    // Each car's own light from the map (Stadium), else the local car's for
+    // all (up to 768 MB of GPU memory and the captures' time saved).
+    bool ownLightFromMap = true;
+    // The cars' lens flares, and their glass.
+    bool flares = true;
+    bool glass = true;
+    // The wheels spin and steer with each car's motion, else stay at rest
+    // (the car is made again when this changes).
+    bool wheels = true;
+    // A coarser level of detail stands in where its measured deviation from
+    // the car projects below this many pixels (shadow casters: texels).
+    float detailPixels = 0.5f;
+    // Rays find the visible cars where the device has ray queries, else the
+    // raster (both exact; the car is made again when this changes).
+    bool rays = true;
+    // With rays: the cars' depth in the sun's shadow maps written from the
+    // rays the light casts (each texel's first surface, its depth and the
+    // casters' depth bias computed from its triangle) instead of drawn by
+    // the ghost car's caster programs: faster, a depth step apart at times.
+    bool shadowDepthFromRays = false;
+};
+
 // One point of a route drawn over a race, one per 10 ms tick, such as a
 // RacePredictor gives.
 struct RacePathPoint {
@@ -621,10 +692,20 @@ struct RaceFrame {
     // How far the race is between its last tick and the next, from 0 to 1,
     // so that motion stays smooth between 10 ms ticks.
     float tickBlend = 0.0f;
+    // True: only moves the race cameras on to this frame (as drawing it
+    // would), without drawing it; the target is not used.
+    bool cameraOnly = false;
+    // True: tickBlend as given, not in whole milliseconds (the game's clock).
+    bool exactBlend = false;
     bool hud = true;
     // False leaves the race's car out of the frame, for hosts that draw
     // their own.
     bool vehicle = true;
+    // True draws the race at clockMs and tickBlend as given. False (the
+    // game's way) counts whole milliseconds, as TmForever's race clock does:
+    // a host that draws its own camera or runs between ticks from its exact
+    // time wants true, or the car is up to a millisecond away from them.
+    bool exactClock = false;
     // True while the host shows an earlier moment of the race than it last
     // played forward to, as it rewinds, steps back, or returns to a saved
     // state. The camera then retraces the path it took through that moment
@@ -707,6 +788,8 @@ public:
     // As SetVehicleSkin, from a skin zip's bytes (empty: the car's own
     // material).
     bool SetVehicleSkinBytes(const std::vector<std::uint8_t> &zip, std::string *error);
+    // As SetVehicleSkin, for the ghost car.
+    bool SetGhostSkin(const std::string &skin, std::string *error);
     // Whether LoadRace bakes nothing for this race: the cache directory holds
     // its light map, or TMUF's installed cache for the track serves it.
     bool HasCachedLighting(const Race &race) const;
@@ -723,12 +806,49 @@ public:
     // and car effects start afresh instead of sweeping across the jump.
     void ResetRacePresentation();
 
+    // The race cameras' state (all three: where they stand, their springs
+    // and timers), to carry on from later. After RestoreRaceCameras the
+    // next RenderRace keeps them through a jump instead of starting them
+    // afresh: a host that ran the cameras along its timeline before shows,
+    // after a jump, what playing up to there would have shown.
+    struct RaceCameras;
+    std::shared_ptr<const RaceCameras> SaveRaceCameras() const;
+    void RestoreRaceCameras(const RaceCameras &cameras);
+
     // A ghost car following poses taken every 10 ms from race time 0, as
     // Race::State gives them; empty hides it.
     void SetRaceGhost(std::vector<GhostPose> poses);
     // Holds the ghost car at a pose instead, as when pointing at a moment
     // of a route; nothing lets it follow its poses again.
     void HoldRaceGhost(std::optional<GhostPose> pose);
+    // Opt in, after loading a race, to selecting local lights around the
+    // ghost's pose rather than the player's. Off by default.
+    void SetRaceGhostOwnLighting(bool enabled);
+    // A crowd of ghost cars, each following its run of `runs` (see
+    // CrowdCar), drawn as the ghost car is; no cars remove it. `skins` are
+    // the crowd's skins, as SetVehicleSkin takes one (a game path or a zip
+    // on the local disk): a car's skin k > 0 is skins[k - 1]; skin 0 is the
+    // car's Default.zip, as TMUF dresses a ghost that names no skin (the
+    // car's own image where the installation has none). False (and
+    // `error`) when the runs are not well formed, a car's run or skin is
+    // not one of them or a skin cannot be read: the crowd is then left as
+    // it was.
+    bool SetRaceCrowd(CrowdRuns runs, std::vector<CrowdCar> cars, std::vector<std::string> skins = {},
+                      std::string *error = nullptr);
+    // Live cars: after SetRaceCrowd with one single-pose run per car (car k
+    // following run k), each frame's poses and rolled distances (metres
+    // each car's wheels have rolled, for their turn), in the same order;
+    // the crowd is not made again. False when there is no such crowd.
+    bool MoveRaceCrowd(const std::vector<GhostPose> &poses, const std::vector<float> &rolled);
+    // The crowd's fidelity against its cost, for whatever crowd is set (see
+    // CrowdOptions).
+    void SetRaceCrowdOptions(const CrowdOptions &options);
+    // Whether the cars' glass hides the lens flares behind it: a car's rear
+    // lights seen through another car's window. By default it does not
+    // (the flares' depth-tested points see through glass, which writes no
+    // depth); TMUF hides them. Hiding them costs a copy of the depth and
+    // the cars' glass drawn again, depth only.
+    void SetRaceFlaresHiddenByCarGlass(bool hidden);
 
     // A route drawn on the race from the car on: a band the car's width
     // under it, marked every 0.1 s, colored by its motion, with light at
@@ -745,8 +865,69 @@ public:
     // Holograms standing in the race's world, drawn with its routes: faint
     // where the track hides them, hidden behind cars. Empty hides them all.
     void SetRaceHolograms(std::vector<Hologram> holograms);
+    // Text and pictures over the race frame, in drawing order, as
+    // MediaTracker text and image blocks show them. Text: the game's United
+    // font with TrackMania formatting codes ($fff, $o, $i, $w, $n, $s, $t,
+    // $z...), `height` tall. Image: a picture from AddRaceImage, its longest
+    // side 0.5 units. x and y are interface units (the game's interface: x
+    // points left, y up, the frame 1.5 tall); scale, then rotation (radians).
+    struct Overlay {
+        std::string text;
+        std::uint32_t image = 0;  // AddRaceImage id; 0: text
+        float x = 0.0f, y = 0.0f, height = 0.1f;
+        float scaleX = 1.0f, scaleY = 1.0f, rotation = 0.0f;
+        float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        bool centered = true;
+        // 1: x, y offset from where `world` shows in this frame; 2: from the race car's drawn position + `world`.
+        int anchor = 0;
+        float world[3] = {0.0f, 0.0f, 0.0f};
+    };
+    void SetRaceOverlays(std::vector<Overlay> overlays);
+    // An RGBA8 picture (rows top first) for overlays; 0 when it is empty.
+    std::uint32_t AddRaceImage(const std::uint8_t *rgba, std::uint32_t width, std::uint32_t height);
+    void RemoveRaceImage(std::uint32_t image);
+    // MediaTracker scene effects (nullptr: none). Each turns the game's own
+    // effect on as the clip player does: bloom; colours (near parameters
+    // scaled by intensity, far ones blended in by farIntensity * intensity
+    // from distance to farDistance; parameters: inverse, hue, saturation,
+    // brightness, contrast, modulate rgb, blend rgb, blend alpha); depth of
+    // field (lens size, and focusZ when forceFocus).
+    struct MediaEffects {
+        bool bloom = false;
+        bool colors = false;
+        float colorsIntensity = 1.0f, colorsFarIntensity = 0.0f;
+        float colorsDistance = 100.0f, colorsFarDistance = 1000.0f;
+        float colorsNear[12] = {0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0};
+        float colorsFar[12] = {0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0};
+        bool depthOfField = false;
+        float lensSize = 3.0f;
+        bool forceFocus = false;
+        float focusZ = 10.0f;
+        bool lightTrails = false;  // trails: the race's car draws light trails
+    };
+    void SetRaceMediaEffects(const MediaEffects *effects);
+    // Coloured triangles over the race, as MediaTracker Triangles blocks show them: each batch in
+    // the world (hidden behind the scene) or on the screen (-1..1, x to the left, y up), each vertex
+    // with its own colour and opacity, three indices a triangle.
+    struct TriangleVertex { float position[3]; float color[4]; };
+    struct Triangles {
+        bool screen = false;
+        std::vector<TriangleVertex> vertices;
+        std::vector<std::uint32_t> indices;
+    };
+    void SetRaceTriangles(std::vector<Triangles> batches);
+    // Which parts of the race HUD show when it does (all by default).
+    struct HudParts {
+        bool challengeInfo = true, music = true, countdown = true, raceTime = true, speed = true;
+        bool checkpoints = true, stunts = true;
+    };
+    void SetRaceHudParts(const HudParts &parts);
     // Where a world point showed in the last race frame, in pixels from the
     // target's top left; nothing when it was behind the camera.
+    // The last race frame's view-projection (column-major), eye and size in pixels: a host projects and casts
+    // rays with it on its own thread. Nothing before a first frame.
+    struct FrameView { std::array<float, 16> viewProjection{}; Vec3 eye; float width = 0, height = 0; };
+    std::optional<FrameView> LastRaceFrameView() const;
     std::optional<std::array<float, 2u>> ProjectRacePoint(
             const Vec3 &point) const;
     // The ray from the eye through a pixel of the last race frame, given

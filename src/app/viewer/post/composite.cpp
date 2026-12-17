@@ -58,11 +58,19 @@ void Renderer::DrawFinalComposite(vk::DrawState &ds, const FrameContext &frame, 
                    frame.width, frame.height);
     raceHolograms_.Draw(frame.camera.view, frame.camera.projection, targets_.sceneDepthTexture, frame.camera.nearDistance,
                         frame.camera.farDistance, frame.width, frame.height);
+    mediaTriangles_.Draw(false, frame.camera.projection * frame.camera.view, targets_.sceneDepthTexture,
+                         frame.camera.nearDistance, frame.camera.farDistance, frame.width, frame.height);
     if (hud_.enabled &&
         !frame.diagnostics.instanceIds &&
         CACHED_GETENV("FOREVERVIEWER_NO_HUD") == nullptr) {
         DrawHud(frame.state, frame.width, frame.height);
     }
+    mediaTriangles_.Draw(true, glm::mat4(1.0f), targets_.sceneDepthTexture, frame.camera.nearDistance,
+                         frame.camera.farDistance, frame.width, frame.height);
+    overlayCar_.reset();
+    if (vehicle_.localVehicleVisible)
+        overlayCar_ = glm::vec3(frame.state.car.position.x, frame.state.car.position.y, frame.state.car.position.z);
+    DrawOverlays(frame.width, frame.height);
     host_.debugOverlay.Draw(ds, frame.width, frame.height);
 }
 

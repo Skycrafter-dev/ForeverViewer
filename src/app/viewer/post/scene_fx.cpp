@@ -43,15 +43,19 @@ SceneFxOutput Renderer::DrawSceneFx(vk::DrawState &ds, const FrameContext &frame
             return sceneFxRuntime_.Node(index)->effectKind == kind;
         });
     };
-    const bool renderColors = rendersSceneFx(NativeSceneFxEffectKind::Colors);
-    const bool renderBloom = rendersSceneFx(NativeSceneFxEffectKind::Bloom);
-    if (rendersSceneFx(NativeSceneFxEffectKind::DepthOfField)) {
+    const MediaEffects *media = mediaEffects_ ? &*mediaEffects_ : nullptr;
+    const bool renderColors = rendersSceneFx(NativeSceneFxEffectKind::Colors) || (media && media->colors);
+    const bool renderBloom = rendersSceneFx(NativeSceneFxEffectKind::Bloom) || (media && media->bloom);
+    const bool mediaDepthOfField = media && media->depthOfField;
+    if (rendersSceneFx(NativeSceneFxEffectKind::DepthOfField) || mediaDepthOfField) {
         // FxRender refreshes FocusZ from CHmsCamera+356 whenever the
         // effect's override flag is clear. CHmsCamera::SetCamVal copies
         // GmLensVal::parameter1 into that field.
-        const float focusDistance = std::max(
-                camera.lens.parameter1, frame.camera.nearDistance * 1.01f);
-        const float focalBlur = std::max(depthOfField_.focalBlur, 0.01f);
+        // A MediaTracker depth blur forces FocusZ and sets the lens size
+        // (CGameCtnMediaBlockFxBlurDepth 0x738a00).
+        const float wantedFocus = mediaDepthOfField && media->forceFocus ? media->focusZ : camera.lens.parameter1;
+        const float focusDistance = std::max(wantedFocus, frame.camera.nearDistance * 1.01f);
+        const float focalBlur = std::max(mediaDepthOfField ? media->lensSize : depthOfField_.focalBlur, 0.01f);
         const float focalScale = focalBlur / std::max(
                 std::abs(frame.camera.frustum[4] / focalBlur -
                          1.0f / focusDistance),
@@ -92,7 +96,8 @@ SceneFxOutput Renderer::DrawSceneFx(vk::DrawState &ds, const FrameContext &frame
         ds.Draw(3u);
         sceneFxTexture = depthOfField_.texture;
     }
-    const bool runColorsComposite = options_.postEffectsEnabled &&
+    const bool mediaPost = media && (media->bloom || media->colors);
+    const bool runColorsComposite = (options_.postEffectsEnabled || mediaPost) &&
             (renderBloom || renderColors);
     if (runColorsComposite) {
         ds.UseProgram(postProgram_.bloomProgram.get());
@@ -140,10 +145,25 @@ SceneFxOutput Renderer::DrawSceneFx(vk::DrawState &ds, const FrameContext &frame
         const std::array<std::uint8_t, 4> tilePixel = FilterWrappedPixel(
                 colorsTile_.pixels, colorsTile_.width, colorsTile_.height,
                 tileU, tileV);
+        // SFxColorParams Set (0x7e9b50) and Add (0x7e9c00): every value
+        // scaled by w, the modulate channels about 1.
+        const auto setParams = [](const std::array<float, 12> &source, float w) {
+            std::array<float, 12> out{};
+            for (std::size_t i = 0; i < 12u; ++i)
+                out[i] = (i >= 5u && i <= 7u) ? (source[i] - 1.0f) * w + 1.0f : source[i] * w;
+            return out;
+        };
+        const auto addParams = [](std::array<float, 12> &target, const std::array<float, 12> &source, float w) {
+            for (std::size_t i = 0; i < 12u; ++i)
+                target[i] += (i >= 5u && i <= 7u) ? (source[i] - 1.0f) * w : source[i] * w;
+        };
+        // The block's near parameters, scaled by its intensity, under the
+        // map's colour tile (CSceneFxColors 0x7eab00).
         std::array<float, 12> colorsParameter{{
                 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
                 1.0f, 1.0f, 1.0f,
                 0.0f, 0.0f, 0.0f, 0.0f}};
+        if (media && media->colors) colorsParameter = setParams(media->colorsNear, media->colorsIntensity);
         const float tileWeight = colorsTile_.weight;
         if (renderColors) {
             colorsParameter[2] += NativeColorsMapChannel(
@@ -170,6 +190,18 @@ SceneFxOutput Renderer::DrawSceneFx(vk::DrawState &ds, const FrameContext &frame
         }
         const ColorsShaderValues colorsValues =
                 ComputeColorsShaderValues(colorsParameter);
+        // The far set (0x7ebd10): the near one weighed by 1 - k plus the
+        // block's far parameters by k = farIntensity * intensity.
+        ColorsShaderValues colorsFarValues = colorsValues;
+        float depthStart = 100.0f, depthEnd = 1000.0f;
+        if (media && media->colors) {
+            const float k = media->colorsFarIntensity * media->colorsIntensity;
+            std::array<float, 12> far = setParams(colorsParameter, 1.0f - k);
+            addParams(far, media->colorsFar, k);
+            colorsFarValues = ComputeColorsShaderValues(far);
+            depthStart = media->colorsDistance;
+            depthEnd = media->colorsFarDistance;
+        }
         if (frame.diagnostics.diagnostics) {
             static bool reportedColors = false;
             if (!reportedColors) {
@@ -192,11 +224,11 @@ SceneFxOutput Renderer::DrawSceneFx(vk::DrawState &ds, const FrameContext &frame
         ds.SetTexture(postProgram_.colorsBloomTextureSlot, targets_.bloomTextures[0]);
         ds.SetTexture(postProgram_.colorsDepthTextureSlot, targets_.sceneDepthTexture);
         ds.Set(postProgram_.colorsNearFarSlot, frame.camera.nearDistance, frame.camera.farDistance);
-        ds.Set(postProgram_.colorsDepthRangeSlot, 100.0f, 1000.0f);
+        ds.Set(postProgram_.colorsDepthRangeSlot, depthStart, depthEnd);
         ds.SetFloats(postProgram_.colorsContrastSlot, colorsValues.contrast.data(), 3u, 1);
-        ds.SetFloats(postProgram_.colorsContrastFarSlot, colorsValues.contrast.data(), 3u, 1);
+        ds.SetFloats(postProgram_.colorsContrastFarSlot, colorsFarValues.contrast.data(), 3u, 1);
         ds.SetFloats(postProgram_.colorsLinearRowsSlot, colorsValues.linearRows.data(), 4u, 3);
-        ds.SetFloats(postProgram_.colorsLinearFarRowsSlot, colorsValues.linearRows.data(), 4u, 3);
+        ds.SetFloats(postProgram_.colorsLinearFarRowsSlot, colorsFarValues.linearRows.data(), 4u, 3);
         ds.Draw(3u);
     }
     return {sceneFxTexture, runColorsComposite};

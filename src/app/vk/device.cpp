@@ -44,10 +44,14 @@ void Chain(Root &root, Next &next) {
 VKAPI_ATTR VkBool32 VKAPI_CALL Device::Debug(
         VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT,
         const VkDebugUtilsMessengerCallbackDataEXT *data, void *user) {
-    if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
+    const bool error = (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0;
+    if (error) {
         static_cast<Device *>(user)->validationErrors_.fetch_add(1u);
     }
-    std::fprintf(stderr, "vulkan: %s\n", data != nullptr && data->pMessage != nullptr ? data->pMessage : "");
+    // Keep an error prefix independent of the validation-layer version.
+    // The test runner must not miss an error when the layer changes its text.
+    std::fprintf(stderr, "vulkan: %s%s\n", error ? "Validation Error: " : "",
+                 data != nullptr && data->pMessage != nullptr ? data->pMessage : "");
     return VK_FALSE;
 }
 
@@ -242,6 +246,26 @@ std::unique_ptr<DeviceRequirements> Requirements(VkPhysicalDevice physical, std:
             required->deviceExtensions.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
         }
     }
+    // Ray queries against acceleration structures (the crowd's visibility), when the device has them.
+    if (has(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && has(VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+        has(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) && supported12.bufferDeviceAddress) {
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR supportedStructure{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+        VkPhysicalDeviceRayQueryFeaturesKHR supportedQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+        VkPhysicalDeviceFeatures2 rayFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        rayFeatures.pNext = &supportedStructure;
+        supportedStructure.pNext = &supportedQuery;
+        vkGetPhysicalDeviceFeatures2(physical, &rayFeatures);
+        if (supportedStructure.accelerationStructure && supportedQuery.rayQuery) {
+            required->accelerationStructure.accelerationStructure = VK_TRUE;
+            required->rayQuery.rayQuery = VK_TRUE;
+            Chain(required->features2, required->accelerationStructure);
+            Chain(required->features2, required->rayQuery);
+            required->deviceExtensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+            required->deviceExtensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+            required->deviceExtensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+        }
+    }
     // Heap budgets and usage as the driver counts them (memory reports).
     if (has(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) required->deviceExtensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     // Lets a device loss say what faulted (the address, the vendor's codes).
@@ -363,6 +387,53 @@ bool Device::CreateInstance(const DeviceOptions &options) {
     return validation;
 }
 
+namespace {
+
+// The queue family that encodes AV1, with what it needs added to `required`
+// (the video extensions, synchronization2, the AV1 encode feature), or ~0u
+// when the GPU or driver has none.
+std::uint32_t VideoEncodeAv1Family(VkPhysicalDevice physical, bool core13, DeviceRequirements *required) {
+    const auto extensions = DeviceExtensions(physical);
+    for (const char *name : {VK_KHR_VIDEO_QUEUE_EXTENSION_NAME, VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME,
+                             VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME}) {
+        if (!HasExtension(extensions, name)) return ~0u;
+    }
+    if (!core13 && !HasExtension(extensions, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) return ~0u;
+    VkPhysicalDeviceVideoEncodeAV1FeaturesKHR av1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_AV1_FEATURES_KHR};
+    VkPhysicalDeviceSynchronization2FeaturesKHR sync2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR};
+    av1.pNext = &sync2;
+    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    features.pNext = &av1;
+    vkGetPhysicalDeviceFeatures2(physical, &features);
+    if (!av1.videoEncodeAV1 || !sync2.synchronization2) return ~0u;
+    std::uint32_t count = 0u;
+    vkGetPhysicalDeviceQueueFamilyProperties2(physical, &count, nullptr);
+    std::vector<VkQueueFamilyProperties2> families(count, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2});
+    std::vector<VkQueueFamilyVideoPropertiesKHR> video(count, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR});
+    for (std::uint32_t i = 0u; i < count; ++i) families[i].pNext = &video[i];
+    vkGetPhysicalDeviceQueueFamilyProperties2(physical, &count, families.data());
+    for (std::uint32_t i = 0u; i < count; ++i) {
+        if ((families[i].queueFamilyProperties.queueFlags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR) == 0u ||
+            families[i].queueFamilyProperties.queueCount == 0u ||
+            (video[i].videoCodecOperations & VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR) == 0u) {
+            continue;
+        }
+        for (const char *name : {VK_KHR_VIDEO_QUEUE_EXTENSION_NAME, VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME,
+                                 VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME}) {
+            required->deviceExtensions.push_back(name);
+        }
+        if (!core13) required->deviceExtensions.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+        required->synchronization2.synchronization2 = VK_TRUE;
+        Chain(required->features2, required->synchronization2);
+        required->videoEncodeAv1.videoEncodeAV1 = VK_TRUE;
+        Chain(required->features2, required->videoEncodeAv1);
+        return i;
+    }
+    return ~0u;
+}
+
+}  // namespace
+
 Device::Device(const DeviceOptions &options) : host_(options.host) {
     bool validation = false;
     if (host_) {
@@ -430,14 +501,19 @@ Device::Device(const DeviceOptions &options) : host_(options.host) {
             }
             if (calibrated) required->deviceExtensions.push_back(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
         }
+        if (options.videoEncode) videoEncodeFamily_ = VideoEncodeAv1Family(physical_, core13, required.get());
         VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         deviceInfo.pNext = &required->features2;
         // The frames' queue first; the background queue below it.
         const std::array<float, 2> priorities{1.0f, 0.25f};
-        std::array<VkDeviceQueueCreateInfo, 3> queueInfos{};
+        std::array<VkDeviceQueueCreateInfo, 4> queueInfos{};
         std::uint32_t queueInfoCount = 0u;
-        for (const std::uint32_t queueFamily : {family_, computeFamily, transferFamily}) {
+        for (const std::uint32_t queueFamily : {family_, computeFamily, transferFamily, videoEncodeFamily_}) {
             if (queueInfoCount != 0u && queueFamily == family_) continue;
+            if (queueFamily == ~0u) continue;
+            bool listed = false;
+            for (std::uint32_t i = 0u; i < queueInfoCount; ++i) listed |= queueInfos[i].queueFamilyIndex == queueFamily;
+            if (listed) continue;
             VkDeviceQueueCreateInfo &queueInfo = queueInfos[queueInfoCount++];
             queueInfo = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
             queueInfo.queueFamilyIndex = queueFamily;
@@ -464,6 +540,7 @@ Device::Device(const DeviceOptions &options) : host_(options.host) {
         queues_[3] = {VK_NULL_HANDLE, family_, &backgroundMutex_};
         vkGetDeviceQueue(device_, family_, 1u, &queues_[3].queue);
     }
+    if (videoEncodeFamily_ != ~0u) vkGetDeviceQueue(device_, videoEncodeFamily_, 0u, &videoEncodeQueue_);
     capabilities_.timelineSemaphores = required->features12.timelineSemaphore == VK_TRUE;
     if (calibrated) {
         getCalibratedTimestamps = reinterpret_cast<PFN_vkGetCalibratedTimestampsEXT>(
@@ -485,6 +562,8 @@ Device::Device(const DeviceOptions &options) : host_(options.host) {
     capabilities_.memoryBudget = required->HasExtension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     capabilities_.samplerAnisotropy = features.samplerAnisotropy == VK_TRUE;
     capabilities_.maxAnisotropy = properties_.limits.maxSamplerAnisotropy;
+    capabilities_.maxStorageBufferRange = properties_.limits.maxStorageBufferRange;
+    capabilities_.maxImageDimension2D = properties_.limits.maxImageDimension2D;
     capabilities_.fillModeNonSolid = features.fillModeNonSolid == VK_TRUE;
     capabilities_.depthBiasClamp = features.depthBiasClamp == VK_TRUE;
     capabilities_.multiDrawIndirect = features.multiDrawIndirect == VK_TRUE;
@@ -509,8 +588,11 @@ Device::Device(const DeviceOptions &options) : host_(options.host) {
     // web's, for comparisons.)
     capabilities_.bufferDeviceAddress = required->features12.bufferDeviceAddress == VK_TRUE &&
             std::getenv("FOREVERVIEWER_NO_DEVICE_ADDRESS") == nullptr;
+    capabilities_.rayQuery = capabilities_.bufferDeviceAddress && required->rayQuery.rayQuery == VK_TRUE &&
+            required->accelerationStructure.accelerationStructure == VK_TRUE;
     capabilities_.textureCompressionBC = features.textureCompressionBC == VK_TRUE;
-    capabilities_.shaderFloat64 = features.shaderFloat64 == VK_TRUE;
+    capabilities_.shaderFloat64 = features.shaderFloat64 == VK_TRUE && !options.noFloat64 &&
+            std::getenv("FOREVERVIEWER_NO_FLOAT64") == nullptr;
     capabilities_.externalMemoryFd = required->HasExtension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
     capabilities_.externalSemaphoreFd = required->HasExtension(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
     capabilities_.externalMemoryWin32 = required->HasExtension("VK_KHR_external_memory_win32");
@@ -634,6 +716,15 @@ VkResult Device::Submit(const VkSubmitInfo &submit, VkFence fence) {
     LockQueue();
     const VkResult result = vkQueueSubmit(queue_, 1u, &submit, fence);
     UnlockQueue();
+    return Observe(result);
+}
+
+VkResult Device::SubmitVideoEncode(const VkSubmitInfo &submit, VkFence fence) {
+    if (videoEncodeQueue_ == VK_NULL_HANDLE) return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (lost_.load()) return VK_ERROR_DEVICE_LOST;
+    std::unique_lock<std::mutex> lock(videoEncodeMutex_);
+    const VkResult result = vkQueueSubmit(videoEncodeQueue_, 1u, &submit, fence);
+    lock.unlock();
     return Observe(result);
 }
 

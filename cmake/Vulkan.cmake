@@ -71,6 +71,7 @@ add_library(foreverviewer_vk STATIC
     "${CMAKE_CURRENT_LIST_DIR}/../src/app/vk/frame.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/app/vk/gpu.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/app/vk/kernels.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/app/vk/video_encoder.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/app/vk/cull.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/app/vk/resident.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../src/app/vk/gpu_profile.cpp"

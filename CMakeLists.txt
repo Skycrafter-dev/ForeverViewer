@@ -409,8 +409,12 @@ if(FOREVERVIEWER_BUILD_RENDERER)
         src/app/assets/game_files.cpp
         src/app/assets/pack_source.cpp
         src/app/embed/embed.cpp
+        src/app/embed/embed_crowd.cpp
         src/app/embed/embed_skins.cpp
         src/app/render_api/render_api.cpp
+        src/app/render_api/flat_map.cpp
+        src/app/render_api/share_test.cpp
+        src/app/render_api/video_encode_api.cpp
         src/app/render_api/render_api_window.cpp
         src/app/viewer/block_skin_images.cpp
         src/app/viewer/debug_overlay.cpp
@@ -425,6 +429,18 @@ if(FOREVERVIEWER_BUILD_RENDERER)
         src/app/viewer/draw/world_frame_uniforms.cpp
         src/app/viewer/shadows/shadow_dump.cpp
         src/app/viewer/vehicle/ghost_pose.cpp
+        src/app/viewer/crowd/crowd.cpp
+        src/app/viewer/crowd/crowd_mesh.cpp
+        src/app/viewer/crowd/crowd_raster.cpp
+        src/app/viewer/crowd/crowd_rays.cpp
+        src/app/viewer/crowd/crowd_shading.cpp
+        src/app/viewer/crowd/crowd_shadows.cpp
+        src/app/viewer/crowd/crowd_glass.cpp
+        src/app/viewer/crowd/crowd_flares.cpp
+        src/app/viewer/crowd/crowd_light.cpp
+        src/app/viewer/crowd/crowd_local_lights.cpp
+        src/app/viewer/crowd/crowd_hemi.cpp
+        src/app/viewer/crowd/crowd_wheels.cpp
         src/app/viewer/vehicle/vehicle_hemisphere.cpp
         src/app/viewer/water/vdep_capture.cpp
         src/app/viewer/water/water_captures.cpp
@@ -587,6 +603,30 @@ if(FOREVERVIEWER_BUILD_RENDERER)
         "${fv_world_shaders}/world_frag.h")
     target_include_directories(foreverviewer-world-occluder-rule-tests PRIVATE "${fv_world_shaders}")
     add_test(NAME foreverviewer-world-occluder-rule COMMAND foreverviewer-world-occluder-rule-tests)
+    # The crowd's packed runs.
+    add_executable(foreverviewer-crowd-runs-tests tests/crowd_runs_tests.cpp)
+    target_include_directories(foreverviewer-crowd-runs-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_include_directories(foreverviewer-crowd-runs-tests SYSTEM PRIVATE "${FOREVERVIEWER_GLM_INCLUDE_DIR}")
+    add_test(NAME foreverviewer-crowd-runs COMMAND foreverviewer-crowd-runs-tests)
+    add_executable(foreverviewer-crowd-value-bounds-tests tests/crowd_value_bounds_tests.cpp)
+    target_include_directories(foreverviewer-crowd-value-bounds-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME foreverviewer-crowd-value-bounds COMMAND foreverviewer-crowd-value-bounds-tests)
+    add_executable(foreverviewer-crowd-mesh-cache-tests tests/crowd_mesh_cache_tests.cpp)
+    target_include_directories(foreverviewer-crowd-mesh-cache-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_include_directories(foreverviewer-crowd-mesh-cache-tests SYSTEM PRIVATE "${FOREVERVIEWER_GLM_INCLUDE_DIR}")
+    add_test(NAME foreverviewer-crowd-mesh-cache COMMAND foreverviewer-crowd-mesh-cache-tests)
+    # The crowd's levels of detail are simplified with meshoptimizer (MIT).
+    include(FetchContent)
+    FetchContent_Declare(fv_meshoptimizer
+        URL https://codeload.github.com/zeux/meshoptimizer/tar.gz/refs/tags/v0.22
+        URL_HASH SHA256=e296cf0685b6421f84bd8a44d0a3cca82a219500f11c793dfbb6087ec86bb1a3
+        SOURCE_SUBDIR unused)
+    FetchContent_MakeAvailable(fv_meshoptimizer)
+    file(GLOB fv_meshoptimizer_sources "${fv_meshoptimizer_SOURCE_DIR}/src/*.cpp")
+    add_library(foreverviewer_meshoptimizer STATIC ${fv_meshoptimizer_sources})
+    target_include_directories(foreverviewer_meshoptimizer PUBLIC "${fv_meshoptimizer_SOURCE_DIR}/src")
+    set_target_properties(foreverviewer_meshoptimizer PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(foreverviewer_render PRIVATE foreverviewer_meshoptimizer)
     target_link_libraries(foreverviewer_render PUBLIC
         foreverviewer_native
         foreverviewer_scene
@@ -655,6 +695,13 @@ if(FOREVERVIEWER_BUILD_RENDERER)
             FOREVERVIEWER_LONG_RUN_PENDING_TEST=1)
         target_link_libraries(foreverviewer-long-run-race-tests PRIVATE foreverviewer_race)
         forevervalidator_configure_target(foreverviewer-long-run-race-tests)
+        # Written replays read as TMUF reads them (run by hand: a map and a
+        # replay TMUF saved, neither in the repository).
+        add_executable(foreverviewer-replay-writer-tests tests/replay_writer_tests.cpp)
+        target_include_directories(foreverviewer-replay-writer-tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(foreverviewer-replay-writer-tests PRIVATE foreverviewer_race)
+        forevervalidator_configure_target(foreverviewer-replay-writer-tests)
     endif()
 
     if(FOREVERVALIDATOR_BUILD_BENCHMARKS AND FOREVERVIEWER_BUILD_RACE)
@@ -1072,6 +1119,12 @@ if(FOREVERVALIDATOR_BUILD_BENCHMARKS)
 endif()
 
 if(FOREVERVALIDATOR_BUILD_TOOLS)
+    # Heavy drawing: crowd runs made on the GPU (a CUDA build), packed.
+    add_executable(foreverviewer-crowd-generate tools/crowd_generate.cpp)
+    target_include_directories(foreverviewer-crowd-generate PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(foreverviewer-crowd-generate PRIVATE forevervalidator_native forevervalidator_core)
+    forevervalidator_configure_target(foreverviewer-crowd-generate)
+
     add_executable(forevervalidator-installed-pack-inspect
         tools/installed_pack_inspect.cpp)
     target_include_directories(forevervalidator-installed-pack-inspect PRIVATE

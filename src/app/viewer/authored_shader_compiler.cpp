@@ -1,4 +1,6 @@
 #include "app/viewer/authored_shader_compiler.h"
+#include "app/vk/load_profile.h"
+#include "app/vk/program_cache.h"
 
 #include <vkd3d_shader.h>
 #include <spirv_glsl.hpp>
@@ -13,6 +15,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 
 namespace foreverviewer {
@@ -175,6 +178,11 @@ struct Includes {
     const AuthoredShaderSource &source;
     std::map<const void *, std::unique_ptr<std::string>> open;
     std::string error;
+    // Every include opened, in order (name, local, its parent: -1 the source, else an earlier one), with a hash
+    // of its text: a compile taken from the cache is valid only while they read the same.
+    struct Opened { std::string name; bool local = false; int parent = -1; vk::ProgramKey hash{}; };
+    std::vector<Opened> opened;
+    std::map<const void *, int> openedIndex;
 };
 
 int OpenInclude(const char *name, bool local, const char *parent, void *context,
@@ -197,6 +205,18 @@ int OpenInclude(const char *name, bool local, const char *parent, void *context,
         }
         auto storage = std::make_unique<std::string>(std::move(*text));
         *output = {storage->data(), storage->size()};
+        Includes::Opened record;
+        record.name = name;
+        record.local = local;
+        if (parent) {
+            const auto at = includes.openedIndex.find(parent);
+            record.parent = at == includes.openedIndex.end() ? -1 : at->second;
+        }
+        vk::ProgramKeyHasher hasher;
+        hasher.Text(*storage);
+        record.hash = hasher.Value();
+        includes.openedIndex[output->code] = static_cast<int>(includes.opened.size());
+        includes.opened.push_back(std::move(record));
         includes.open.emplace(output->code, std::move(storage));
         return VKD3D_OK;
     } catch (const std::exception &error) {
@@ -407,6 +427,88 @@ void DumpAuthoredSource(const AuthoredShaderSource &source) {
     }
 }
 
+// A cache entry: the includes opened (count; then each: name, local, parent, hash), the outcome (status, a
+// diagnostic), the bytecode.
+void PutText(std::vector<std::uint8_t> &out, const std::string &text) {
+    const std::uint32_t size = static_cast<std::uint32_t>(text.size());
+    out.insert(out.end(), reinterpret_cast<const std::uint8_t *>(&size), reinterpret_cast<const std::uint8_t *>(&size) + 4);
+    out.insert(out.end(), text.begin(), text.end());
+}
+template <class T> void PutPlain(std::vector<std::uint8_t> &out, const T &value) {
+    out.insert(out.end(), reinterpret_cast<const std::uint8_t *>(&value), reinterpret_cast<const std::uint8_t *>(&value) + sizeof value);
+}
+
+void StoreBytecode(const vk::ProgramKey &key, const Includes &includes, const vkd3d_shader_code *code,
+        const std::string &diagnostic) {
+    std::vector<std::uint8_t> out;
+    PutPlain(out, static_cast<std::uint32_t>(includes.opened.size()));
+    for (const auto &opened : includes.opened) {
+        PutText(out, opened.name);
+        PutPlain(out, static_cast<std::uint8_t>(opened.local));
+        PutPlain(out, static_cast<std::int32_t>(opened.parent));
+        PutPlain(out, opened.hash);
+    }
+    PutPlain(out, static_cast<std::uint8_t>(code != nullptr));
+    PutText(out, diagnostic);
+    const std::uint64_t size = code ? code->size : 0u;
+    PutPlain(out, size);
+    if (code && size) out.insert(out.end(), static_cast<const std::uint8_t *>(code->code), static_cast<const std::uint8_t *>(code->code) + size);
+    vk::program_cache::Store(key, std::move(out));
+}
+
+bool UseCachedBytecode(const std::vector<std::uint8_t> &entry, const AuthoredShaderSource &source,
+        StageCompilation &compiled, PlugGpuCompileResponse *response) {
+    std::size_t at = 0;
+    auto take = [&](void *to, std::size_t size) {
+        if (at + size > entry.size()) return false;
+        std::memcpy(to, entry.data() + at, size);
+        at += size;
+        return true;
+    };
+    auto text = [&](std::string &out) {
+        std::uint32_t size = 0;
+        if (!take(&size, 4) || at + size > entry.size()) return false;
+        out.assign(reinterpret_cast<const char *>(entry.data() + at), size);
+        at += size;
+        return true;
+    };
+    std::uint32_t count = 0;
+    if (!take(&count, 4)) return false;
+    // The includes read again, in order: each must hash as it did.
+    std::vector<std::string> read;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        std::string name;
+        std::uint8_t local = 0;
+        std::int32_t parent = -1;
+        vk::ProgramKey hash{};
+        if (!text(name) || !take(&local, 1) || !take(&parent, 4) || !take(&hash, sizeof hash)) return false;
+        if (!source.include || parent >= static_cast<std::int32_t>(read.size())) return false;
+        const std::string_view parentText = parent < 0 ? std::string_view(source.text) : std::string_view(read[static_cast<std::size_t>(parent)]);
+        auto again = source.include(name.c_str(), local != 0, parentText);
+        if (!again) return false;
+        vk::ProgramKeyHasher hasher;
+        hasher.Text(*again);
+        if (hasher.Value() != hash) return false;
+        read.push_back(std::move(*again));
+    }
+    std::uint8_t ok = 0;
+    std::string diagnostic;
+    std::uint64_t size = 0;
+    if (!take(&ok, 1) || !text(diagnostic) || !take(&size, 8) || at + size != entry.size()) return false;
+    if (response) {
+        response->status = ok ? 0 : -1;
+        response->hasCode = ok && size != 0;
+        if (!diagnostic.empty()) response->diagnostic = diagnostic;
+    }
+    if (!ok) throw CompileError(diagnostic.empty() ? "Shader compiler failed without a diagnostic" : diagnostic);
+    // (vkd3d frees shader code with free())
+    void *code = std::malloc(size ? size : 1);
+    if (!code) return false;
+    std::memcpy(code, entry.data() + at, size);
+    compiled.bytecode.value = {code, static_cast<size_t>(size)};
+    return true;
+}
+
 void CompileStageBytecode(const AuthoredShaderSource &source, StageCompilation &compiled,
         PlugGpuCompileResponse *response = nullptr) {
     DumpAuthoredSource(source);
@@ -444,11 +546,43 @@ void CompileStageBytecode(const AuthoredShaderSource &source, StageCompilation &
     info.target_type = VKD3D_SHADER_TARGET_D3D_BYTECODE;
     info.log_level = VKD3D_SHADER_LOG_INFO;
     info.source_name = source.name.c_str();
+    // The compile depends on the text, its entry point, profile and definitions, and on the includes it opens:
+    // a result kept in the program cache (failures too: the native policy tries several targets) is used when
+    // its includes still read the same.
+    vk::ProgramKeyHasher keyHasher;
+    keyHasher.Text("authored-hlsl-bytecode-1");
+    keyHasher.Text(text);
+    keyHasher.Text(source.name);
+    keyHasher.Text(source.entryPoint);
+    keyHasher.Text(source.profile);
+    for (const auto &definition : source.definitions) {
+        keyHasher.Text(definition.first);
+        keyHasher.Text(definition.second);
+    }
+    const vk::ProgramKey key = keyHasher.Value();
+    const auto lookup = LoadProfile::Clock::now();
+    if (const auto cached = vk::program_cache::Find(key)) {
+        const bool used = UseCachedBytecode(*cached, source, compiled, response);
+        LoadProfile::Add(used ? "authored/hlsl cached" : "authored/hlsl stale", LoadProfile::Since(lookup));
+        if (used) {
+            compiled.output.stage = source.stage;
+            compiled.output.constants = ConstantTable(compiled.bytecode.value).Read();
+            if (response) response->hasConstants = true;
+            return;
+        }
+    }
+    const auto compileStart = LoadProfile::Clock::now();
+    struct Timed {
+        LoadProfile::Clock::time_point from;
+        ~Timed() { LoadProfile::Add("authored/hlsl compiled", LoadProfile::Since(from)); }
+    } timed{compileStart};
     try { Compile(info, compiled.bytecode, response); }
     catch (const CompileError &error) {
+        if (includes.error.empty()) StoreBytecode(key, includes, nullptr, error.what());
         throw CompileError(includes.error.empty() ? error.what() : includes.error + "\n" + error.what());
     }
     Require(includes.open.empty(), "Unclosed shader include");
+    StoreBytecode(key, includes, &compiled.bytecode.value, response && response->diagnostic ? *response->diagnostic : std::string());
     compiled.output.stage = source.stage;
     compiled.output.constants = ConstantTable(compiled.bytecode.value).Read();
     if (response) response->hasConstants = true;
@@ -524,7 +658,9 @@ void PrepareStage(StageCompilation &compiled, const std::string &sourceName) {
 void CompileStage(const AuthoredShaderSource &source, StageCompilation &compiled) {
     compiled.projectedTextureMask = source.projectedTextureMask;
     CompileStageBytecode(source, compiled);
+    const auto start = LoadProfile::Clock::now();
     PrepareStage(compiled, source.name);
+    LoadProfile::Add("authored/spirv", LoadProfile::Since(start));
 }
 
 class DesktopCompiler : public spirv_cross::CompilerGLSL {
@@ -560,6 +696,39 @@ public:
             statement("}");
         });
     }
+    // The D3D stages were compiled separately. E.g. a ps_2_0 input
+    // register may be a float4 even though only .xy were written and
+    // read, or a ps_3_0 may read three lanes of a four-lane output.
+    // Vulkan must see matching actual widths (not the D3D use masks).
+    // Link at the vertex width, and reconstruct the pixel register in
+    // the prologue. Keep exactly the same interpolated components.
+    void LinkInput(std::uint32_t id, unsigned location, unsigned produced, unsigned consumed) {
+        Require(produced > 0 && produced <= 4 && consumed > 0 && consumed <= 4, "Invalid varying width");
+        if (produced == consumed) return;
+        const auto type = [](unsigned n) { return n == 1 ? std::string("float") : "vec" + std::to_string(n); };
+        const std::string input = "fv_link_" + std::to_string(location);
+        std::string qualifiers;
+        if (has_decoration(id, spv::DecorationFlat)) qualifiers += "flat ";
+        if (has_decoration(id, spv::DecorationNoPerspective)) qualifiers += "noperspective ";
+        if (has_decoration(id, spv::DecorationCentroid)) qualifiers += "centroid ";
+        if (has_decoration(id, spv::DecorationSample)) qualifiers += "sample ";
+        set_remapped_variable_state(id, true);
+        add_header_line("layout(location = " + std::to_string(location) + ") " + qualifiers + "in " +
+                        type(produced) + " " + input + ";");
+        const std::string reg = "fv_varying_" + std::to_string(location);
+        add_header_line(type(consumed) + " " + reg + ";");
+        std::string value = input;
+        if (produced > consumed) {
+            value += "." + std::string("xyzw", consumed);
+        } else {
+            for (unsigned lane = produced; lane < consumed; ++lane) value += lane == 3 ? ", 1.0" : ", 0.0";
+            value = type(consumed) + "(" + value + ")";
+        }
+        get<spirv_cross::SPIRFunction>(get_entry_point().self).fixup_hooks_in.push_back([this, reg, value] {
+            statement(reg, " = ", value, ";");
+        });
+    }
+
     // After the alpha test: D3D9 fog from the vertex program's FOG output
     // (location, components), then the night output-alpha rule.
     void PostShader(std::uint32_t color, std::optional<std::pair<unsigned, unsigned>> fog) {
@@ -625,7 +794,8 @@ private:
 };
 
 void Translate(const StageCompilation &stage, CompiledAuthoredShader &output,
-        const std::map<unsigned, unsigned> &inputLocations, std::optional<std::pair<unsigned, unsigned>> fog = std::nullopt) {
+        const std::map<unsigned, unsigned> &inputLocations, std::map<unsigned, unsigned> &varyingWidths,
+        std::optional<std::pair<unsigned, unsigned>> fog = std::nullopt) {
     const bool vertex = output.stage == AuthoredShaderStage::Vertex;
     const auto &spirv = stage.spirv.value;
     Require(spirv.size != 0 && spirv.size % 4 == 0, "Invalid compiled SPIR-V length");
@@ -683,6 +853,9 @@ void Translate(const StageCompilation &stage, CompiledAuthoredShader &output,
             Require(found != inputLocations.end(), "Unmatched fragment input location");
             location = found->second;
             compiler.set_decoration(resource.id, spv::DecorationLocation, location);
+            const auto width = varyingWidths.find(location);
+            Require(width != varyingWidths.end(), "Missing vertex output for fragment input");
+            compiler.LinkInput(resource.id, location, width->second, compiler.get_type(resource.type_id).vecsize);
         }
         compiler.set_name(resource.id, std::string(vertex ? "fv_attribute_" : "fv_varying_") + std::to_string(location));
     }
@@ -699,6 +872,7 @@ void Translate(const StageCompilation &stage, CompiledAuthoredShader &output,
         const auto location = compiler.get_decoration(resource.id, spv::DecorationLocation);
         compiler.set_name(resource.id, std::string(vertex ? "fv_varying_" : "fv_color_") + std::to_string(location));
         const auto &type = compiler.get_type(resource.type_id);
+        if (vertex) varyingWidths[location] = type.vecsize;
         if (!vertex && location == 0 && type.basetype == spirv_cross::SPIRType::Float &&
                 type.width == 32 && type.vecsize == 4 && type.columns == 1 && type.array.empty()) {
             compiler.AlphaTest(resource.id);
@@ -746,8 +920,12 @@ CompiledAuthoredShaderPair LinkStages(const StageCompilation &vs, const StageCom
         if (components != 0u) fog = std::pair<unsigned, unsigned>{output.location, components};
     }
     CompiledAuthoredShaderPair linked{vs.output, ps.output};
-    Translate(vs, linked.vertex, {});
-    Translate(ps, linked.pixel, locations, fog);
+    const auto start = LoadProfile::Clock::now();
+    std::map<unsigned, unsigned> varyingWidths;
+    Translate(vs, linked.vertex, {}, varyingWidths);
+    if (fog && varyingWidths.count(fog->first)) fog->second = varyingWidths.at(fog->first);
+    Translate(ps, linked.pixel, locations, varyingWidths, fog);
+    LoadProfile::Add("authored/glsl", LoadProfile::Since(start));
     for (auto &input : linked.pixel.inputs)
         if (!input.systemValue) input.location = locations.at(input.location);
     return linked;
@@ -781,7 +959,9 @@ std::unique_ptr<StageCompilation> CompileNativeStage(const AuthoredShaderSource 
     };
     const bool success = CompilePlugGpu(vertex, source.text, state, callbacks);
     Require(success && compiled, diagnostic.empty() ? "No valid/supported native shader target" : diagnostic);
+    const auto start = LoadProfile::Clock::now();
     PrepareStage(*compiled, source.name);
+    LoadProfile::Add("authored/spirv", LoadProfile::Since(start));
     return compiled;
 }
 } // namespace
@@ -903,7 +1083,27 @@ std::optional<CompiledAuthoredShaderPair> LinkAuthoredShaderStages(
         Require(vertex.Reflection().stage == AuthoredShaderStage::Vertex &&
                 pixel.Reflection().stage == AuthoredShaderStage::Pixel,
                 "An authored draw requires a vertex stage and a pixel stage");
-        return LinkStages(*vertex.state_->compiled, *pixel.state_->compiled, vertex.Profile(), pixel.Profile());
+        // Many material passes share a pair of programs: each pair is linked (and translated) once per run.
+        // (The pair's bytecode and SPIR-V decide everything the link reads.)
+        const StageCompilation &vs = *vertex.state_->compiled, &ps = *pixel.state_->compiled;
+        vk::ProgramKeyHasher hasher;
+        for (const StageCompilation *stage : {&vs, &ps}) {
+            hasher.Bytes(stage->bytecode.value.code, stage->bytecode.value.size);
+            hasher.Bytes(stage->spirv.value.code, stage->spirv.value.size);
+        }
+        hasher.Text(std::string(vertex.Profile()));
+        hasher.Text(std::string(pixel.Profile()));
+        const vk::ProgramKey key = hasher.Value();
+        static std::mutex linkedMutex;
+        static std::map<vk::ProgramKey, CompiledAuthoredShaderPair> linkedPairs;
+        {
+            std::lock_guard<std::mutex> lock(linkedMutex);
+            if (const auto found = linkedPairs.find(key); found != linkedPairs.end()) return found->second;
+        }
+        CompiledAuthoredShaderPair linked = LinkStages(vs, ps, vertex.Profile(), pixel.Profile());
+        std::lock_guard<std::mutex> lock(linkedMutex);
+        linkedPairs.emplace(key, linked);
+        return linked;
     } catch (const std::exception &failure) {
         if (error) *error = failure.what();
         return std::nullopt;

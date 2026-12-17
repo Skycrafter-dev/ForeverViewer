@@ -12,24 +12,29 @@
 // The cache directory is $FTRM_PROBE_CACHE, or ftrm-cache.
 
 #include "render_module_api.h"
+#include "render_module_skin.h"
 
 #if defined(_WIN32)
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 #if defined(__linux__)
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #endif
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <type_traits>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -447,6 +452,232 @@ int ProbeFrame(Library library, const char *packs, const char *map, const char *
 }
 #endif
 
+// The flat map (the Simplified view's): triangles, meshes and a picture of
+// it from above (orthographic, z-buffered, the host's fixed light).
+#if defined(__linux__)
+// check: on each GPU, a test frame of one colour (ftrm_share_test),
+// imported into OpenGL on the first hardware EGL device and read back.
+int ProbeCheck(Library library) {
+    const auto gpuCount = reinterpret_cast<FtrmGpuCountFunction>(Symbol(library, "ftrm_gpu_count"));
+    const auto gpuInfo = reinterpret_cast<FtrmGpuInfoFunction>(Symbol(library, "ftrm_gpu_info"));
+    const auto shareTest = reinterpret_cast<FtrmShareTestFunction>(Symbol(library, "ftrm_share_test"));
+    const auto shareTestEnd = reinterpret_cast<FtrmShareTestEndFunction>(Symbol(library, "ftrm_share_test_end"));
+    if (!gpuCount || !gpuInfo || !shareTest || !shareTestEnd) {
+        std::fprintf(stderr, "the module has no share test\n");
+        return 1;
+    }
+    const unsigned char colour[4] = {37, 142, 201, 255};
+    int passed = 0;
+    for (int gpu = 1; gpu <= gpuCount(); ++gpu) {
+        FtrmGpuInfo info{};
+        gpuInfo(gpu, &info);
+        char error[1024] = {};
+        FtrmSharedFrames frame{};
+        FtrmShareTest *test = shareTest(gpu, 64, 64, colour, 0, &frame, error, sizeof error);
+        if (test == nullptr) {
+            std::printf("GPU %d %s%s: no test frame: %s\n", gpu, info.name, info.software ? " (CPU)" : "", error);
+            continue;
+        }
+        Gl gl{};
+        if (!MakeContext() || !gl.Load()) {
+            std::fprintf(stderr, "no OpenGL 4.5 context (EGL)\n");
+            return 1;
+        }
+        GLuint memory = 0u, texture = 0u, ready = 0u, framebuffer = 0u;
+        gl.createMemoryObjects(1, &memory);
+        const GLint dedicated = 1;
+        gl.memoryObjectParameteriv(memory, kDedicatedMemory, &dedicated);
+        gl.importMemoryFd(memory, frame.memorySize, kHandleOpaqueFd, static_cast<GLint>(frame.memory[0]));
+        gl.genTextures(1, &texture);
+        gl.bindTexture(kTexture2D, texture);
+        gl.texParameteri(kTexture2D, kTextureTiling, kOptimalTiling);
+        gl.texStorageMem2D(kTexture2D, 1, kRgba8, frame.width, frame.height, memory, 0);
+        gl.genSemaphores(1, &ready);
+        gl.importSemaphoreFd(ready, kHandleOpaqueFd, static_cast<GLint>(frame.ready[0]));
+        close(static_cast<int>(frame.released[0]));
+        const GLenum layout = kLayoutShaderReadOnly;
+        gl.waitSemaphore(ready, 0, nullptr, 1, &texture, &layout);
+        gl.genFramebuffers(1, &framebuffer);
+        gl.bindFramebuffer(0x8D40, framebuffer);  // GL_FRAMEBUFFER
+        gl.framebufferTexture2D(0x8D40, 0x8CE0, kTexture2D, texture, 0);  // COLOR_ATTACHMENT0
+        unsigned char pixel[4] = {};
+        gl.readPixels(32, 32, 1, 1, 0x1908, 0x1401, pixel);  // RGBA, UNSIGNED_BYTE
+        const GLenum glError = gl.getError();
+        bool arrived = glError == 0u;
+        for (int c = 0; c < 4; ++c) arrived = arrived && std::abs(int(pixel[c]) - int(colour[c])) <= 2;
+        std::printf("GPU %d %s%s: read %d %d %d %d (wrote %d %d %d %d), GL error 0x%x: frames %s\n", gpu, info.name,
+                    info.software ? " (CPU)" : "", pixel[0], pixel[1], pixel[2], pixel[3], colour[0], colour[1],
+                    colour[2], colour[3], glError, arrived ? "arrive" : "DO NOT arrive");
+        passed += arrived ? 1 : 0;
+        gl.deleteTextures(1, &texture);
+        gl.deleteSemaphores(1, &ready);
+        gl.deleteMemoryObjects(1, &memory);
+        gl.finish();
+        DropContext();
+        shareTestEnd(test);
+    }
+    return passed > 0 ? 0 : 1;
+}
+#endif
+
+// maps: the device kept for the run (ftrm_open_device, as ForeverTAS opens
+// it), then each map in turn, the next one prepared on another thread while
+// the previous one is released and destroyed (a second map's load), a few
+// frames of each drawn into memory.
+int ProbeMaps(Library library, const char *packs, int count, char **maps) {
+    const auto openDevice = reinterpret_cast<FtrmOpenDeviceFunction>(Symbol(library, "ftrm_open_device"));
+    const auto create = reinterpret_cast<FtrmCreateFunction>(Symbol(library, "ftrm_create"));
+    const auto prepare = reinterpret_cast<FtrmPrepareFunction>(Symbol(library, "ftrm_prepare"));
+    const auto upload = reinterpret_cast<FtrmUploadFunction>(Symbol(library, "ftrm_upload"));
+    const auto setControls = reinterpret_cast<FtrmSetControlsFunction>(Symbol(library, "ftrm_set_controls"));
+    const auto drawPixels = reinterpret_cast<FtrmDrawPixelsFunction>(Symbol(library, "ftrm_draw_pixels"));
+    const auto release = reinterpret_cast<FtrmReleaseFunction>(Symbol(library, "ftrm_release"));
+    const auto destroy = reinterpret_cast<FtrmDestroyFunction>(Symbol(library, "ftrm_destroy"));
+    const unsigned char zeros[16] = {};
+    if (openDevice == nullptr || openDevice(zeros, zeros) == 0) {
+        std::fprintf(stderr, "no kept device\n");
+        return 1;
+    }
+    char error[1024] = {};
+    FtrmModule *previous = nullptr;
+    std::vector<unsigned char> pixels(320u * 180u * 4u);
+    for (int index = 0; index < count; ++index) {
+        FtrmModule *module = nullptr;
+        bool prepared = false;
+        // the next map made and prepared on a loader thread while the
+        // previous one goes on this one
+        std::thread loader([&] {
+            module = create(packs, CacheDirectory(), error, sizeof error);
+            prepared = module != nullptr && prepare(module, maps[index], 0, error, sizeof error);
+        });
+        if (previous != nullptr) {
+            release(previous);
+            destroy(previous);
+            previous = nullptr;
+        }
+        loader.join();
+        if (!prepared || !upload(module, error, sizeof error)) {
+            std::fprintf(stderr, "map %d: %s\n", index, error);
+            return 1;
+        }
+        const FtrmControl controls[] = {{0, FTRM_ACCELERATE, 1}};
+        setControls(module, controls, 1);
+        bool varied = false;
+        for (int frame = 0; frame < 10; ++frame) {
+            FtrmFrame view{};
+            view.camera = {{0.0f, 200.0f, 0.0f}, {500.0f, 9.0f, 500.0f}, {0.0f, 1.0f, 0.0f}, 60.0f, 0.2f, 50000.0f};
+            view.raceTimeMs = 500.0 + frame * 100.0;
+            int drawn = drawPixels(module, &view, 320, 180, pixels.data(), 320 * 4, error, sizeof error);
+            if (drawn == FTRM_DRAW_FRAMES_REPLACED)
+                drawn = drawPixels(module, &view, 320, 180, pixels.data(), 320 * 4, error, sizeof error);
+            if (drawn != 1) {
+                std::fprintf(stderr, "map %d frame %d: %s\n", index, frame, error);
+                return 1;
+            }
+        }
+        for (std::size_t pixel = 1; pixel < pixels.size() / 4 && !varied; ++pixel)
+            varied = std::memcmp(&pixels[0], &pixels[pixel * 4], 3) != 0;
+        std::printf("map %d (%s): drawn%s\n", index, maps[index], varied ? "" : " (blank)");
+        previous = module;
+    }
+    if (previous != nullptr) {
+        release(previous);
+        destroy(previous);
+    }
+    return 0;
+}
+
+int ProbeFlat(Library library, const char *packs, const char *map, const char *out, int size) {
+    const auto create = reinterpret_cast<FtrmFlatMapCreateFunction>(Symbol(library, "ftrm_flat_map_create"));
+    const auto count = reinterpret_cast<FtrmFlatMapMeshCountFunction>(Symbol(library, "ftrm_flat_map_mesh_count"));
+    const auto mesh = reinterpret_cast<FtrmFlatMapMeshFunction>(Symbol(library, "ftrm_flat_map_mesh"));
+    const auto destroy = reinterpret_cast<FtrmFlatMapDestroyFunction>(Symbol(library, "ftrm_flat_map_destroy"));
+    if (!create || !count || !mesh || !destroy) {
+        std::fprintf(stderr, "the module has no flat map\n");
+        return 1;
+    }
+    char error[1024] = {};
+    const auto start = std::chrono::steady_clock::now();
+    FtrmFlatMap *flat = create(packs, map, error, sizeof error);
+    if (flat == nullptr) {
+        std::fprintf(stderr, "flat map: %s\n", error);
+        return 1;
+    }
+    std::printf("flat map: %.0f ms, %d meshes\n", Ms(start), count(flat));
+    float minimum[3] = {1e30f, 1e30f, 1e30f}, maximum[3] = {-1e30f, -1e30f, -1e30f};
+    std::size_t triangles = 0u;
+    for (int i = 0; i < count(flat); ++i) {
+        const FtrmFlatVertex *vertices = nullptr;
+        int vertexCount = 0, flags = 0;
+        if (!mesh(flat, i, &vertices, &vertexCount, &flags)) continue;
+        std::printf("  mesh %d: %d triangles%s\n", i, vertexCount / 3, (flags & FTRM_FLAT_TRANSLUCENT) ? ", translucent" : "");
+        triangles += static_cast<std::size_t>(vertexCount / 3);
+        for (int v = 0; v < vertexCount; ++v)
+            for (int a = 0; a < 3; ++a) {
+                minimum[a] = std::min(minimum[a], vertices[v].position[a]);
+                maximum[a] = std::max(maximum[a], vertices[v].position[a]);
+            }
+    }
+    std::printf("  %zu triangles, x %.0f..%.0f, y %.0f..%.0f, z %.0f..%.0f\n", triangles, minimum[0], maximum[0],
+                minimum[1], maximum[1], minimum[2], maximum[2]);
+    // from above: x right, z down; nearer (higher y) wins
+    const float extent = std::max(maximum[0] - minimum[0], maximum[2] - minimum[2]);
+    const float scale = (size - 1) / std::max(extent, 1.0f);
+    std::vector<float> depth(static_cast<std::size_t>(size) * size, -1e30f);
+    std::vector<unsigned char> image(static_cast<std::size_t>(size) * size * 3, 40);
+    const float light[3] = {0.35f, 0.85f, 0.4f};
+    for (int pass = 0; pass < 2; ++pass)   // opaque, then translucent blended over
+        for (int i = 0; i < count(flat); ++i) {
+            const FtrmFlatVertex *vertices = nullptr;
+            int vertexCount = 0, flags = 0;
+            if (!mesh(flat, i, &vertices, &vertexCount, &flags)) continue;
+            if (((flags & FTRM_FLAT_TRANSLUCENT) != 0) != (pass == 1)) continue;
+            for (int t = 0; t + 2 < vertexCount; t += 3) {
+                float sx[3], sy[3], sz[3];
+                for (int c = 0; c < 3; ++c) {
+                    sx[c] = (vertices[t + c].position[0] - minimum[0]) * scale;
+                    sy[c] = (vertices[t + c].position[2] - minimum[2]) * scale;
+                    sz[c] = vertices[t + c].position[1];
+                }
+                const float area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
+                if (std::fabs(area) < 1e-6f) continue;
+                const int x0 = std::max(0, static_cast<int>(std::floor(std::min({sx[0], sx[1], sx[2]}))));
+                const int x1 = std::min(size - 1, static_cast<int>(std::ceil(std::max({sx[0], sx[1], sx[2]}))));
+                const int y0 = std::max(0, static_cast<int>(std::floor(std::min({sy[0], sy[1], sy[2]}))));
+                const int y1 = std::min(size - 1, static_cast<int>(std::ceil(std::max({sy[0], sy[1], sy[2]}))));
+                const float *n = vertices[t].normal;
+                const float shade = 0.55f + 0.45f * std::max(0.0f, n[0] * light[0] + n[1] * light[1] + n[2] * light[2]);
+                for (int y = y0; y <= y1; ++y)
+                    for (int x = x0; x <= x1; ++x) {
+                        const float px = x + 0.5f, py = y + 0.5f;
+                        const float w0 = ((sx[1] - px) * (sy[2] - py) - (sx[2] - px) * (sy[1] - py)) / area;
+                        const float w1 = ((sx[2] - px) * (sy[0] - py) - (sx[0] - px) * (sy[2] - py)) / area;
+                        const float w2 = 1.0f - w0 - w1;
+                        if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
+                        const float z = w0 * sz[0] + w1 * sz[1] + w2 * sz[2];
+                        const std::size_t at = static_cast<std::size_t>(y) * size + x;
+                        if (z < depth[at]) continue;
+                        const unsigned char *rgba = vertices[t].color;
+                        const float alpha = rgba[3] / 255.0f;
+                        if (pass == 0) depth[at] = z;
+                        for (int c = 0; c < 3; ++c) {
+                            const float value = std::min(255.0f, rgba[c] * shade);
+                            image[at * 3 + c] = static_cast<unsigned char>(pass == 0 ? value
+                                    : image[at * 3 + c] * (1.0f - alpha) + value * alpha);
+                        }
+                    }
+            }
+        }
+    destroy(flat);
+    std::FILE *file = std::fopen(out, "wb");
+    if (file == nullptr) return 1;
+    std::fprintf(file, "P6\n%d %d\n255\n", size, size);
+    std::fwrite(image.data(), 1, image.size(), file);
+    std::fclose(file);
+    std::printf("wrote %s\n", out);
+    return 0;
+}
+
 int ProbeVideo(Library library, const char *packs, const char *map, const char *out,
                int argc, char **argv) {
     const auto exportVideo = reinterpret_cast<FtrmExportVideoFunction>(
@@ -465,6 +696,7 @@ int ProbeVideo(Library library, const char *packs, const char *map, const char *
     settings.width = argc > 8 ? std::atoi(argv[8]) : 1280;
     settings.height = argc > 9 ? std::atoi(argv[9]) : 720;
     settings.framesPerSecond = argc > 10 ? std::atoi(argv[10]) : 30;
+    settings.codec = argc > 11 && std::string(argv[11]) == "h264" ? FTRM_VIDEO_H264 : FTRM_VIDEO_AV1;
     // Accelerate from the start.
     const FtrmControl controls[] = {{0, FTRM_ACCELERATE, 1}};
     settings.controls = controls;
@@ -519,9 +751,13 @@ int ProbePixels(Library library, const char *packs, const char *map, const char 
     }
     std::printf("prepare: %.0f ms\n", Ms(start));
     if (!ApplyProbeSkin(library, module)) return 1;
-    const FtrmControl controls[] = {{0, FTRM_ACCELERATE, 1}};
+    // FTRM_PROBE_STEER_AT=ms: full left from then (what FTRM_PROBE_EDIT
+    // changes to, from the start).
+    const char *steerAt = std::getenv("FTRM_PROBE_STEER_AT");
+    const FtrmControl controls[] = {{0, FTRM_ACCELERATE, 1},
+                                    {steerAt != nullptr ? std::atoi(steerAt) : 0, FTRM_STEER, -65536}};
     // FTRM_PROBE_NO_INPUT: the car stays at the start (as a race left alone).
-    if (std::getenv("FTRM_PROBE_NO_INPUT") == nullptr) setControls(module, controls, 1);
+    if (std::getenv("FTRM_PROBE_NO_INPUT") == nullptr) setControls(module, controls, steerAt != nullptr ? 2 : 1);
     std::vector<unsigned char> pixels(static_cast<std::size_t>(width) * height * 4);
     start = std::chrono::steady_clock::now();
     for (int frame = 0; frame < frames; ++frame) {
@@ -551,6 +787,36 @@ int ProbePixels(Library library, const char *packs, const char *map, const char 
         }
     }
     std::printf("%d frames: %.2f ms each (draw and copy)\n", frames, Ms(start) / frames);
+    if (steerAt != nullptr) {
+        FtrmCarState car{};
+        carState(module, &car);
+        std::printf("car at %.4f %.4f %.4f\n", car.position[0], car.position[1], car.position[2]);
+    }
+    // FTRM_PROBE_EDIT: then an input change halfway back, drawn at the same
+    // moment (as when the run changes while the view stays).
+    if (std::getenv("FTRM_PROBE_EDIT") != nullptr && raceTimeMs > 0.0) {
+        FtrmCarState before{};
+        carState(module, &before);
+        const int halfway = static_cast<int>(raceTimeMs / 2.0) / 10 * 10;
+        const FtrmControl edited[] = {{0, FTRM_ACCELERATE, 1}, {halfway, FTRM_STEER, -65536}};
+        setControls(module, edited, 2);
+        FtrmFrame view{};
+        view.camera = {{before.position[0] - 12.0f, before.position[1] + 6.0f, before.position[2] - 12.0f},
+                       {before.position[0], before.position[1], before.position[2]},
+                       {0.0f, 1.0f, 0.0f}, 60.0f, 0.2f, 50000.0f};
+        view.raceTimeMs = raceTimeMs;
+        view.showCar = 1;
+        if (drawPixels(module, &view, width, height, pixels.data(), width * 4, error, sizeof error) != 1) {
+            std::fprintf(stderr, "edit: draw: %s\n", error);
+            return 1;
+        }
+        FtrmCarState after{};
+        carState(module, &after);
+        const float dx = after.position[0] - before.position[0];
+        const float dz = after.position[2] - before.position[2];
+        std::printf("edit at %d ms: drawn, the car moved %.1f m, now at %.4f %.4f %.4f\n", halfway,
+                    std::sqrt(dx * dx + dz * dz), after.position[0], after.position[1], after.position[2]);
+    }
     // (A blank frame means nothing drew: every pixel the same.)
     bool varied = false;
     for (std::size_t pixel = 1; pixel < pixels.size() / 4 && !varied; ++pixel) {
@@ -600,12 +866,15 @@ int main(int argc, char **argv) {
     std::printf("mode: %s, API %d\n", label(), version());
     const std::string mode = argv[4];
     if (mode == "video") return ProbeVideo(library, argv[2], argv[3], argv[5], argc, argv);
+    if (mode == "flat") return ProbeFlat(library, argv[2], argv[3], argv[5], argc > 6 ? std::atoi(argv[6]) : 1024);
+    if (mode == "maps") return ProbeMaps(library, argv[2], argc - 5, argv + 5);
     if (mode == "pixels") {
         return ProbePixels(library, argv[2], argv[3], argv[5], argc > 6 ? std::atof(argv[6]) : 3000.0,
                            argc > 7 ? std::atoi(argv[7]) : 640, argc > 8 ? std::atoi(argv[8]) : 360,
                            argc > 9 ? std::atoi(argv[9]) : 30);
     }
 #if defined(__linux__)
+    if (mode == "check") return ProbeCheck(library);
     if (mode == "frame") {
         return ProbeFrame(library, argv[2], argv[3], argv[5], argc > 6 ? std::atof(argv[6]) : 3000.0,
                           argc > 7 ? std::atoi(argv[7]) : 1280, argc > 8 ? std::atoi(argv[8]) : 720,

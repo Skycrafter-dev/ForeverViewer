@@ -281,6 +281,8 @@ void Renderer::DrawTransparent(TransparentFrame &frame) {
         DrawInstances(context, lists_.drawFrameLists.windowInstances);
     }
     context.pass.localVehicleCamera = true;
+    // (The crowd's glass, sorted among itself, before the vehicles' own.)
+    CrowdGlass(MainState(), context);
     for (const sandbox::PhysicsSandboxRenderInstance *instance :
          lists_.drawFrameLists.vehicleDistance) {
         if (lists_.mainRealSelected[instance - scene_->instances.data()]) continue;

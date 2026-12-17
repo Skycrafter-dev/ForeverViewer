@@ -300,6 +300,14 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
         vehicle_.lastVehicleFlareFrameTime = flareFrameTime;
         vehicle_.prestartFlareHistoryPending = false;
 
+        // Where the cars' glass hides flares: the points test a copy of the
+        // scene's depth with the glass drawn in (the scene's own is left
+        // as the passes after these read it).
+        std::optional<vk::PassTarget> flareSceneTarget;
+        if (flaresHiddenByCarGlass_ && targets_.flareGlassDepthTexture != 0u) {
+            flareSceneTarget = gpu_->CurrentTarget();
+            FlareGlassDepth(ds, context);
+        }
         // CDx9FlareOcc renders a single depth-tested point at the light
         // position, moved toward the camera by GxLightPoint::FlareZBias.
         // Its four-query wheel consumes completed results without stalling,
@@ -554,6 +562,9 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
                 }
             }
         }
+        // The crowd's cars' flares, queried after the ghost car's.
+        CrowdFlares(ds, frame, flareDelta, NativeVehicleFlareSynchronizeInitialQuery(firstFlareFrame,
+                                                                                    frame.synchronizeInitialFlareQuery));
         // LensFlareAdd (00959260) takes the sun's flare from the scene's
         // directional light: only while its flags have 0x10 and its
         // Intensity x FlareIntensity (a float product) exceeds 0.01, which
@@ -632,8 +643,49 @@ void Renderer::UpdateFlares(FlareFrame &frame) {
                 read.finish();
             }
         }
+        if (flareSceneTarget) gpu_->SetTarget(*flareSceneTarget);
         ds.ColorMask(true, true, true, true);
     }
+}
+
+// The flares' depth with every car's glass in it (SetFlaresHiddenByCarGlass):
+// the scene's depth copied, then the vehicles' glass and the crowd's drawn
+// into it, depth only (as each draws in the transparent pass, but writing
+// depth); the flares' points are then tested against it.
+void Renderer::FlareGlassDepth(vk::DrawState &ds, const FrameContext &frame) {
+    const vk::PassTarget scene = gpu_->CurrentTarget();
+    vk::Image &glass = gpu_->ImageOf(targets_.flareGlassDepthTexture);
+    if (scene.depth == nullptr || scene.depth->Width() != glass.Width() || scene.depth->Height() != glass.Height() ||
+        scene.depth->Desc().format != glass.Desc().format)
+        return;
+    VkCommandBuffer commands = gpu_->Outside();
+    scene.depth->Transition(commands, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    glass.Transition(commands, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy copy{};
+    const VkImageAspectFlags aspects = vk::FormatAspect(glass.Desc().format);
+    copy.srcSubresource = {aspects, 0u, 0u, 1u};
+    copy.dstSubresource = {aspects, 0u, 0u, 1u};
+    copy.extent = {glass.Width(), glass.Height(), 1u};
+    vkCmdCopyImage(commands, scene.depth->Handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, glass.Handle(),
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &copy);
+    vk::PassTarget target = scene;
+    target.depth = &glass;
+    gpu_->SetTarget(target);
+    const vk::DrawState::Saved saved = ds.Save();
+    const vk::VertexInputState input = ds.Vertices();
+    const bool nativeWorld = frame.pass.nativeWorld, localVehicleCamera = frame.pass.localVehicleCamera;
+    // (As DrawTransparent draws the vehicles' glass.)
+    frame.pass.nativeWorld = true;
+    frame.pass.localVehicleCamera = true;
+    glassDepthOnly_ = true;
+    for (const sandbox::PhysicsSandboxRenderInstance *instance : lists_.drawFrameLists.vehicleDistance)
+        DrawInstance(*instance, ds, frame);
+    CrowdGlassDraws(ds, true);
+    glassDepthOnly_ = false;
+    frame.pass.nativeWorld = nativeWorld;
+    frame.pass.localVehicleCamera = localVehicleCamera;
+    ds.Vertices() = input;
+    ds.Restore(saved);
 }
 
 // A lens flare through the game's programs: CDx9Flare's camera-facing quad
@@ -774,6 +826,8 @@ void Renderer::DrawFlares(const FlareFrame &frame) {
         ds.DepthWrite(false);
         ds.Vertices() = vehicleFlare_.vertexInput;
         ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+        // (The crowd's cars' paints first, as the ghost car's are.)
+        CrowdPaintFlares(ds);
         for (std::size_t lightIndex = 0u;
              lightIndex < scene_->lights.size(); ++lightIndex) {
             const sandbox::PhysicsSandboxRenderLight &light =

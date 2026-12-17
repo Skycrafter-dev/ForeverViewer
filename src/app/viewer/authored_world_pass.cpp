@@ -1,5 +1,6 @@
 #include "app/viewer/authored_shader_pipeline.h"
 #include "app/viewer/authored_world_pass.h"
+#include "app/viewer/crowd/crowd_capture.h"
 #include "app/viewer/game_batch.h"
 #include "app/vk/load_profile.h"
 #include "app/viewer/native_shader_pass_samplers.h"
@@ -69,7 +70,9 @@ std::unique_ptr<AuthoredWorldPass> AuthoredWorldPass::Create(vk::Gpu &gpu,
                 }
             }
         }
+        const auto pipelineStart = LoadProfile::Clock::now();
         result->pipeline_ = AuthoredShaderPipeline::Create(gpu, *result->pass_, error, true);
+        LoadProfile::Add("authored/pipeline", LoadProfile::Since(pipelineStart));
         if (!result->pipeline_) return {};
         const auto offset = NativeShaderPassSamplerOffset(*shader, result->pass_, {}, error);
         if (!offset) return {};
@@ -306,13 +309,32 @@ bool AuthoredWorldPass::LoadUvConstants(const NativeAuthoredValueRequest &reques
 }
 
 bool AuthoredWorldPass::ProjectsClouds(std::uint32_t usage) const {
+    return UvGeneration(usage) == 12u;
+}
+
+bool AuthoredWorldPass::UvHalfTransform(std::uint32_t usage) const {
     if (!HasCurrentPass()) return false;
     const auto offset = NativeShaderPassSamplerOffset(*shader_, pass_);
     if (!offset) return false;
     const auto layer = static_cast<u32>(usage + *offset);
     if (layer >= shader_->GetBitmapAdrToRenderCount()) return false;
     const auto *address = shader_->GetBitmapAdrToRenderFromId(layer);
-    return address && (address->UvState() & 0xffu) == 12u;
+    if (address == nullptr) return false;
+    const auto *bitmap = address->Bitmap();
+    const std::uint32_t flags = bitmap != nullptr ? bitmap->NativeFlags()[0] : 0u;
+    const auto *image = bitmap != nullptr ? bitmap->Image() : nullptr;
+    return !(flags & 0x80000u) || (image != nullptr && image->NativeLayout().Type() != 5u);
+}
+
+std::optional<std::uint32_t> AuthoredWorldPass::UvGeneration(std::uint32_t usage) const {
+    if (!HasCurrentPass()) return std::nullopt;
+    const auto offset = NativeShaderPassSamplerOffset(*shader_, pass_);
+    if (!offset) return std::nullopt;
+    const auto layer = static_cast<u32>(usage + *offset);
+    if (layer >= shader_->GetBitmapAdrToRenderCount()) return std::nullopt;
+    const auto *address = shader_->GetBitmapAdrToRenderFromId(layer);
+    if (address == nullptr) return std::nullopt;
+    return address->UvState() & 0xffu;
 }
 
 void AuthoredWorldPass::NewDrawValues() { ++drawSerial; }
@@ -416,7 +438,8 @@ bool AuthoredWorldPass::DrawElements(const Draw &draw, std::string *error) {
     static std::atomic<std::uint64_t> bindNs{0}, geometryNs{0}, drawNs{0}, draws{0};
     const auto now = [] { return static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()); };
     const std::uint64_t t0 = traceTimes ? now() : 0u;
-    if (draw.batchable && !pipeline_->Pulled()) {
+    // (A crowd's capture keeps the batched form of every draw.)
+    if ((draw.batchable || CrowdCapturing() != nullptr) && !pipeline_->Pulled()) {
         std::string batchError;
         if (pipeline_->AddBatched(*pass_, vertex, pixel, draw.streams, draw.streamCount, draw.indices, draw.count,
                                   static_cast<std::uint32_t>(draw.indexByteOffset / sizeof(std::uint32_t)),

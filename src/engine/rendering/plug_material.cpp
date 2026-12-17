@@ -146,15 +146,15 @@ CPlugMaterial::~CPlugMaterial(void) {
 void CPlugMaterial::SetReplayRenderDefinition(
         const MaterialRenderDefinition &definition) {
     try {
-        MaterialRenderDefinition nextDefinition = definition;
+        // One copy, shared by the material, its shaders and its bitmaps.
+        std::shared_ptr<const MaterialRenderDefinition> nextDefinition =
+                std::make_shared<const MaterialRenderDefinition>(definition);
         std::vector<SDeviceMat> nextDeviceMaterials;
         CMwNodRef<CPlugShader> nextArchiveShader(
                 static_cast<CPlugShaderApply *>(
                         CPlugShaderApply::MwNewCPlugShaderApply()));
-        nextArchiveShader->SetReplayRenderDefinition(definition);
+        nextArchiveShader->SetReplayRenderDefinition(nextDefinition);
         if (definition.Bitmaps().empty()) {
-            static_assert(std::is_nothrow_move_assignable_v<
-                          MaterialRenderDefinition>);
             replayRenderDefinition_ = std::move(nextDefinition);
             replayArchiveShader_ = nextArchiveShader;
             deviceMaterials.swap(nextDeviceMaterials);
@@ -178,9 +178,9 @@ void CPlugMaterial::SetReplayRenderDefinition(
 
         CMwNodRef<CPlugShaderApply> shader =
                 MakeMwNod<CPlugShaderApply>();
-        shader->SetReplayRenderDefinition(definition);
+        shader->SetReplayRenderDefinition(nextDefinition);
         for (const MaterialRenderBitmapDefinition &bitmapDefinition :
-             definition.Bitmaps()) {
+             nextDefinition->Bitmaps()) {
             CMwNodRef<CPlugBitmapRender> render =
                     CreateReplayBitmapRender(bitmapDefinition.renderClassId);
             if (!render) {
@@ -190,7 +190,9 @@ void CPlugMaterial::SetReplayRenderDefinition(
                 return;
             }
             CMwNodRef<CPlugBitmap> bitmap = MakeMwNod<CPlugBitmap>();
-            bitmap->SetReplayRenderDefinition(bitmapDefinition);
+            // (pointing into the shared definition, kept alive with it)
+            bitmap->SetReplayRenderDefinition(
+                    std::shared_ptr<const MaterialRenderBitmapDefinition>(nextDefinition, &bitmapDefinition));
             bitmap->SetPixelUpdate(CPlugBitmap::PixelUpdate_Render,
                                    render.Get());
             shader->AddTextureApply(bitmap.Get(), 1u, 0u);
@@ -215,7 +217,8 @@ void CPlugMaterial::SetReplayRenderDefinition(
 
 const MaterialRenderDefinition &
 CPlugMaterial::ReplayRenderDefinition(void) const {
-    return replayRenderDefinition_;
+    static const MaterialRenderDefinition none;
+    return replayRenderDefinition_ ? *replayRenderDefinition_ : none;
 }
 
 CPlugShader *CPlugMaterial::ReplayArchiveShader(void) const {

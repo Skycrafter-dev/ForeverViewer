@@ -2139,6 +2139,16 @@ void DrawState::DrawIndexedIndirect(VkBuffer buffer, VkDeviceSize offset, std::u
     ++draws_;
 }
 
+void DrawState::DrawIndirect(VkBuffer buffer, VkDeviceSize offset, std::uint32_t count, std::uint32_t stride) {
+    if (program_ == nullptr || count == 0u) return;
+    SetDerived();
+    AuditDraw();
+    FlushBatch();
+    Prepare();
+    recorder_->DrawIndirect(buffer, offset, count, stride);
+    ++draws_;
+}
+
 void DrawState::DrawIndexedIndirectCount(VkBuffer buffer, VkDeviceSize offset, VkBuffer countBuffer,
                                          VkDeviceSize countOffset, std::uint32_t maxCount, std::uint32_t stride) {
     if (program_ == nullptr || maxCount == 0u) return;

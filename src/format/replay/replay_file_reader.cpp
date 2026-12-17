@@ -2105,7 +2105,8 @@ bool ScanGhostNode(
         std::size_t firstChunkOffset,
         ArchiveIdentifierTable *identifiers,
         GhostSections *out,
-        std::size_t *outNext) {
+        std::size_t *outNext,
+        bool requireInput = true) {
     if (identifiers == nullptr || out == nullptr || outNext == nullptr) {
         return false;
     }
@@ -2117,7 +2118,7 @@ bool ScanGhostNode(
             return false;
         }
         if (archivedChunkId == ArchiveFacade) {
-            if (!out->hasValidationInputChunk) {
+            if (requireInput && !out->hasValidationInputChunk) {
                 return false;
             }
             *outNext = offset + 4u;
@@ -2155,7 +2156,8 @@ bool ScanGhostNode(
 
 ReplayFileReadError ScanGhostArchive(
         Bytes ghostBytes,
-        GhostSections *out) {
+        GhostSections *out,
+        bool requireInput = true) {
     if (out == nullptr) {
         return ReplayFileReadError::InvalidRequest;
     }
@@ -2187,7 +2189,8 @@ ReplayFileReadError ScanGhostArchive(
                     offset,
                     &identifiers,
                     &candidate,
-                    &offset)) {
+                    &offset,
+                    requireInput)) {
             return ReplayFileReadError::MissingInputStream;
         }
         if (ghostIndex == 0u) {
@@ -2751,7 +2754,8 @@ ReplayFileReadError ReadReplayChallengeBody(const std::uint8_t *bytes, std::size
 
 ReplayFileReadError ParseReplayStorage(
         const std::vector<Byte> &fileStorage,
-        ReplayFile *out) {
+        ReplayFile *out,
+        bool samplesOnly) {
     std::vector<Byte> replayBodyStorage;
     ReplayFileReadError error =
             DecompressReplayBody(fileStorage, &replayBodyStorage);
@@ -2776,7 +2780,7 @@ ReplayFileReadError ParseReplayStorage(
     }
 
     GhostSections ghostSections;
-    error = ScanGhostArchive(sections.ghostBuffer, &ghostSections);
+    error = ScanGhostArchive(sections.ghostBuffer, &ghostSections, !samplesOnly);
     if (error != ReplayFileReadError::Success) {
         return error;
     }
@@ -2784,7 +2788,7 @@ ReplayFileReadError ParseReplayStorage(
     error = DecodeInputTimeline(
             sections.ghostBuffer,
             ghostSections,
-            challengeMetadata.playMode == EChallengePlayMode::Puzzle,
+            samplesOnly || challengeMetadata.playMode == EChallengePlayMode::Puzzle,
             &inputTimeline);
     if (error != ReplayFileReadError::Success) {
         return error;
@@ -2829,7 +2833,22 @@ ReplayFileReadError ReadReplayBytes(
     }
     try {
         const std::vector<Byte> fileStorage(bytes, bytes + byteCount);
-        return ParseReplayStorage(fileStorage, out);
+        return ParseReplayStorage(fileStorage, out, false);
+    } catch (const std::bad_alloc &) {
+        return ReplayFileReadError::AllocationFailed;
+    }
+}
+
+ReplayFileReadError ReadReplayGhostBytes(
+        const std::uint8_t *bytes,
+        std::size_t byteCount,
+        ReplayFile *out) {
+    if (out == nullptr || bytes == nullptr || byteCount == 0u) {
+        return ReplayFileReadError::InvalidRequest;
+    }
+    try {
+        const std::vector<Byte> fileStorage(bytes, bytes + byteCount);
+        return ParseReplayStorage(fileStorage, out, true);
     } catch (const std::bad_alloc &) {
         return ReplayFileReadError::AllocationFailed;
     }

@@ -257,6 +257,15 @@ VehicleFrame MakeVehicleFrame(const forevervalidator::experimental::PhysicsSandb
     result.lightFromMapLocalHalf = lightFromMapLocalHalf;
     result.lightLocalHalf = vehicleLightLocalHalf;
     result.lightPosition = vehicleLightPosition;
+    result.lightLocalCenter = vehicleLightLocalCenter;
+    result.hemiLocalCenter = vehicleHemiLocalCenter;
+    // (The ghost car's parts share its own light box, as the car's share
+    // the car's: InstancePoses poses them so.)
+    const GhostCarPose &ghost = poses.Ghost();
+    result.ghostLightPosition = ghost.present
+            ? glm::vec3((glm::translate(glm::mat4(1.0f), ghost.position) * glm::mat4_cast(ghost.rotation)) *
+                        glm::vec4(vehicleLightLocalCenter, 1.0f))
+            : vehicleLightPosition;
     result.hemiPosition = vehicleHemiPosition;
     return result;
 }

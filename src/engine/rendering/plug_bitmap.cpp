@@ -28,6 +28,10 @@ void CPlugBitmap::SetReplayRenderDefinition(const MaterialRenderBitmapDefinition
     replayRenderDefinition_ = std::make_shared<const MaterialRenderBitmapDefinition>(definition);
 }
 
+void CPlugBitmap::SetReplayRenderDefinition(std::shared_ptr<const MaterialRenderBitmapDefinition> definition) {
+    replayRenderDefinition_ = std::move(definition);
+}
+
 const MaterialRenderBitmapDefinition *CPlugBitmap::ReplayRenderDefinition(void) const {
     return replayRenderDefinition_.get();
 }

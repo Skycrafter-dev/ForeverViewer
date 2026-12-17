@@ -22,6 +22,9 @@ namespace forevervalidator::experimental {
 namespace static_scene_test {
 struct PhysicsSandboxStaticSceneTestAccess;
 }
+namespace batch_poses {
+struct PhysicsSandboxBatchPoses;
+}
 namespace cuda_test {
 struct PhysicsSandboxCudaTestAccess;
 }
@@ -320,6 +323,7 @@ private:
                     std::uint32_t count) noexcept;
     friend struct static_scene_test::PhysicsSandboxStaticSceneTestAccess;
     friend struct cuda_test::PhysicsSandboxCudaTestAccess;
+    friend struct batch_poses::PhysicsSandboxBatchPoses;
     friend class PhysicsSandboxCudaSearchSession;
     friend PhysicsSandboxResult<PhysicsSandboxCudaSearchSession>
             CreatePhysicsSandboxCudaSearchSession(

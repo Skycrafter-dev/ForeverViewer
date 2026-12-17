@@ -2,6 +2,7 @@
 #include "app/viewer/draw/game_values_gpu.h"
 
 #include "app/viewer/cloud_composition.h"
+#include "app/viewer/crowd/crowd.h"
 #include "app/viewer/draw/material_helpers.h"
 #include "app/viewer/draw/material_samplers.h"
 #include "app/viewer/draw/render_targets.h"
@@ -224,7 +225,7 @@ bool Renderer::BuildAllPrograms(std::string *error) {
             BuildVehicleParticleProgram(error) && BuildFogProgram(error) &&
             BuildVDepGutterProgram(error) && BuildDepthResetProgram(error) &&
             BuildPostProgram(error) && racePath_.Build(*gpu_, error) &&
-            raceHolograms_.Build(*gpu_, error) && BuildDebugOverlay(error);
+            raceHolograms_.Build(*gpu_, error) && mediaTriangles_.Build(*gpu_, error) && BuildDebugOverlay(error);
 }
 
 bool Renderer::BuildDebugOverlay(std::string *error) {
@@ -387,7 +388,8 @@ bool Renderer::EnsureFrameTargets(int width, int height) {
         return true;
     }
     const auto w = static_cast<std::uint32_t>(width), h = static_cast<std::uint32_t>(height);
-    for (vk::TextureId *texture : {&targets_.sceneColorTexture, &targets_.sceneDepthTexture, &targets_.backgroundDepthTexture, &targets_.fogTexture,
+    for (vk::TextureId *texture : {&targets_.sceneColorTexture, &targets_.sceneDepthTexture, &targets_.backgroundDepthTexture,
+                                   &targets_.flareGlassDepthTexture, &targets_.fogTexture,
                                    &depthOfField_.texture, &targets_.depthBlurTexture, &targets_.colorsTexture, &targets_.bloomTextures[0],
                                    &targets_.bloomTextures[1], &deferred_.depthTexture, &deferred_.normalTexture,
                                    &deferred_.depthStencil, &deferred_.shadowTextures[0], &deferred_.shadowTextures[1],
@@ -404,6 +406,7 @@ bool Renderer::EnsureFrameTargets(int width, int height) {
     };
     targets_.sceneColorTexture = color("scene color", w, h);
     targets_.sceneDepthTexture = CreateNativeSceneDepthTexture(*gpu_, w, h, "scene depth");
+    targets_.flareGlassDepthTexture = 0u;
     targets_.backgroundDepthTexture = CreateNativeSceneDepthTexture(*gpu_, w, h, "background depth");
     targets_.fogTexture = color("fog", w, h);
     depthOfField_.texture = color("depth of field", w, h);
@@ -542,6 +545,8 @@ void Renderer::ApplyInstalledTextureFiltering() {
     apply(ghost_.vehicleSkinTexture);
     apply(sceneTextures_.vehicleSkinNativeTexture);
     apply(ghost_.vehicleSkinNativeTexture);
+    if (crowd_)
+        for (const std::uint32_t texture : CrowdSkinTextures()) apply(texture);
     apply(sceneTextures_.ledFontTexture);
     for (const std::uint32_t texture : sceneTextures_.unitedFontTextures) {
         apply(texture);
@@ -970,6 +975,12 @@ void Renderer::Draw(
         sideWorkers_ = std::make_unique<RenderWorkers>(drawThreads, false);
     if (!drawRecording) sideWorkers_.reset();
     UpdateDrawFacts();
+    if (crowd_) {
+        const FrameCamera crowdCamera = MakeFrameCamera(camera, width, height);
+        // (Pixels per metre at 1 m: the projection's vertical scale times half the height.)
+        CrowdCull(crowdCamera.viewProjection, crowdCamera.position, state.racePresentationTimeMs,
+                  std::abs(crowdCamera.projection[1][1]) * 0.5f * static_cast<float>(height));
+    }
     gpu_->SetTarget(TextureTarget(*gpu_, targets_.sceneColorTexture, targets_.sceneDepthTexture));
     ds.Viewport(static_cast<float>(0), static_cast<float>(0), static_cast<float>(width), static_cast<float>(height));
     ClearNativeSceneTarget(ds, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height));
@@ -1045,6 +1056,12 @@ void Renderer::Draw(
     std::deque<WaterCapture> waterCaptures;
     std::vector<std::array<WaterCapture *, 2>> materialWaterCaptures(scene_->materials.size());
     if (!CollectWaterCaptures(frameCamera, waterPlane, waterCaptures, materialWaterCaptures)) return;
+    if (crowd_) {
+        crowd_->captureViews.clear();
+        for (const WaterCapture &capture : waterCaptures)
+            if (capture.target != nullptr && capture.standIn == 0u) crowd_->captureViews.push_back(capture.viewProjection);
+        crowd_->captureViewsKnown = true;
+    }
 
     const float vehicleBodyPitch = VehicleTurboBodyPitch(effectsState, vehicleParticle_.randomState);
 
@@ -1120,6 +1137,26 @@ void Renderer::Draw(
             diagnostics.forceMipLevel, mainBranchFilter, scheduler, mips, instancePoses, visibility, activeVehicleLod,
             vehicleFrame, lightFromMapCamera, hasLightFromMap, lightFromMapAtlasGrid, shadowCascades,
             gpu_->GetDevice().VendorId(), offSceneSaved, offSceneMode != OffSceneMode::Inline, liveVehicleShadows};
+    // The crowd's work before the off-scene passes, which may record on
+    // their own thread (crowd/crowd_shadows.cpp, crowd_light.cpp): its
+    // casters' programs made, each listed car's light from the map.
+    if (crowd_) {
+        EnsureGameShadowPrograms();
+        CrowdCasterPrograms();
+        CrowdRaysLightFrame(offSceneFrame.shadows);
+        // (The light from the map's captures after the crowd's visibility:
+        // CrowdVisibility; FOREVERVIEWER_CROWD_LIGHT_EARLY: here, every
+        // listed car's.)
+        CrowdLightLater(ds, offSceneFrame);
+        CrowdLocalLights(offSceneFrame);
+        CrowdHemiLater(offSceneFrame, frameCamera.position, frameCamera.up, sunDirection);
+    }
+    // The flares' depth when the cars' glass hides them (made here: no
+    // texture is made while the off-scene passes may record).
+    if (flaresHiddenByCarGlass_ && targets_.flareGlassDepthTexture == 0u)
+        targets_.flareGlassDepthTexture = CreateNativeSceneDepthTexture(
+                *gpu_, static_cast<std::uint32_t>(targets_.frameTargetWidth),
+                static_cast<std::uint32_t>(targets_.frameTargetHeight), "flare glass depth");
     // (Waits for the side thread when it goes, before what it reads.)
     OffSceneRun offScene;
     StartOffScene(offScene, ds, profile, offSceneFrame, offSceneMode);
@@ -1140,6 +1177,11 @@ void Renderer::Draw(
     const VehicleLights vehicleLightSet = SelectVehicleLights(
             *scene_, !lists_.vehicleInstances.empty(), vehicleFrame.lightPosition, vehicleFrame.lightLocalHalf,
             diagnostics.localLightSubset, mood_.isNight);
+    const std::optional<VehicleLights> ghostLightSet = ghostOwnLighting_ && instancePoses.Ghost().present
+            ? std::make_optional(SelectVehicleLights(*scene_, !lists_.vehicleInstances.empty(),
+                    vehicleFrame.ghostLightPosition, vehicleFrame.lightLocalHalf,
+                    diagnostics.localLightSubset, mood_.isNight))
+            : std::nullopt;
     // An implementation limit: one query serves every draw.
     float maximumAnisotropy = 1.0f;
     if (anisotropicFilteringSupported) maximumAnisotropy = gpu_->GetDevice().Capabilities().maxAnisotropy;
@@ -1160,7 +1202,8 @@ void Renderer::Draw(
     FrameContext frame{diagnostics, profile, width, height, spriteFrame, state, effectsState, particleEmitterState,
                        vehicleCamera, frameTimes, frameCamera,
                        vehicleCameraView,
-                       instancePoses, mips, visibility, vehicleFrame, vehicleLightSet, passState, fogState,
+                       instancePoses, mips, visibility, vehicleFrame, vehicleLightSet,
+                       ghostLightSet ? &*ghostLightSet : nullptr, passState, fogState,
                        sunDirection, specularLightRotation, cloudPhase, hasLightFromMap, lightFromMapAtlasGrid,
                        nativeVdepProjection, vdepProjection, vdepViewProjection,
                        cloudLightOccWorldProjection, legacyCloudLightOccProjection,
@@ -1245,7 +1288,17 @@ void Renderer::Draw(
     }
     if (profile != nullptr) profile->Mark("water-captures");
     MainViewCulling mainCulling;
+    if (crowd_ && crowd_->sunLate) {
+        // The pre-pass extends the world cascades in CrowdShadowsLate.
+        // Their recorder is joined just before (CrowdVisibility), before
+        // either lane changes the same images' tracked layout or the base
+        // cascade's cache state; the world's pre-pass records meanwhile
+        // (its slot is earlier in GPU order whenever it is joined).
+        crowd_->sunLateOffScene = &offScene;
+        crowd_->sunLateProfile = frame.profile;
+    }
     DrawOpaqueWorld(ds, frame, residentFrame, mainCulling, shadowCascades, fullQuality, reorderBackground);
+    if (crowd_) crowd_->sunLateOffScene = nullptr;
     // The leaves update once per scene render: this frame's and each water
     // texture render's (known once the main view is culled).
     if (!scene_->leaves.empty()) {
@@ -1280,7 +1333,6 @@ void Renderer::Draw(
     if (profile != nullptr) profile->Mark("scenefx");
     DrawFinalComposite(ds, frame, sceneFx);
     FinishTimedUpdates();
-    if (gameValues_) gameValues_->Finish();
     ReportDrawListSites();
     ReportGameValueCounts();
     if (profile != nullptr) profile->Mark("composite+hud");
@@ -1865,8 +1917,8 @@ void Renderer::ReserveGameValues() {
 }
 
 void Renderer::DestroyGpuResources() {
+    CrowdRelease();
     timedUpdates_.reset();
-    gameValues_.reset();
     pendingLightMapBake_.reset();
     lightMap_.bakeJob.reset();
     geometry_.deferredClassicDynamicVertices.clear();
@@ -1876,6 +1928,7 @@ void Renderer::DestroyGpuResources() {
     // The frames in flight finish first: their command buffers may run the
     // windows' kept commands, which are freed with their pool.
     gpu_->Vulkan().Drain();
+    gameValues_.reset();
     if (gameWindowPool_ != VK_NULL_HANDLE) {
         vkDestroyCommandPool(gpu_->GetDevice().Handle(), gameWindowPool_, nullptr);
         gameWindowPool_ = VK_NULL_HANDLE;
@@ -2115,6 +2168,8 @@ void Renderer::DestroyGpuResources() {
     vehicleParticle_.emitterBirthSequences.clear();
     gpu_->DestroyTexture(targets_.sceneDepthTexture);
     targets_.sceneDepthTexture = 0u;
+    if (targets_.flareGlassDepthTexture != 0u) gpu_->DestroyTexture(targets_.flareGlassDepthTexture);
+    targets_.flareGlassDepthTexture = 0u;
     gpu_->DestroyTexture(targets_.backgroundDepthTexture);
     targets_.backgroundDepthTexture = 0u;
     gpu_->DestroyTexture(targets_.sceneColorTexture);
@@ -2138,6 +2193,7 @@ void Renderer::DestroyGpuResources() {
     depthResetProgram_.reset();
     racePath_.Release();
     raceHolograms_.Release();
+    mediaTriangles_.Release();
     vdep_.depthTexture = 0u;
     vdep_.colorTexture = 0u;
     vdep_.gutterTexture = 0u;

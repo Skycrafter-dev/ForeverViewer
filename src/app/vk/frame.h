@@ -116,8 +116,8 @@ public:
     std::byte *Data() const {
         return device_ ? copy_.get() : recordOnly_ ? const_cast<std::byte *>(staging_.data()) : buffer_->Mapped();
     }
-    void Flush() const {
-        if (!device_ && !recordOnly_) buffer_->Flush();
+    void Flush(VkDeviceSize offset = 0u, VkDeviceSize size = VK_WHOLE_SIZE) const {
+        if (!device_ && !recordOnly_ && size != 0u) buffer_->Flush(offset, size);
     }
     void Invalidate() const {
         if (!device_ && !recordOnly_) buffer_->Invalidate();
@@ -485,6 +485,9 @@ public:
     std::uint32_t OcclusionQuery();
     std::uint32_t TimestampQuery();
     void WriteTimestamp(std::uint32_t query, VkPipelineStageFlagBits stage);
+    // An optional timestamp: ~0u when the frame has none to spare (the last
+    // few are kept for its end).
+    std::uint32_t SpareTimestamp();
 
 private:
     friend class Context;
@@ -561,7 +564,6 @@ private:
     bool timestampsReset_ = false;
     bool profileOverflow_ = false;  // the profile ran out of queries
     double gpuBusyMs_ = 0.0;
-    std::uint32_t SpareTimestamp();
     std::vector<GpuProfile::Event> profileEvents_;
     std::vector<std::unique_ptr<Slot>> slots_;
     std::size_t slotsUsed_ = 0u;
@@ -656,11 +658,14 @@ public:
     // continues in a new command buffer. Its fence is its own; no
     // semaphore goes with it.
     void FlushSlot(Frame &frame, Frame::Slot &slot);
+    void SubmitSlotPart(Frame &frame, Frame::Slot &slot, bool wait);
     // Waits for every submitted frame.
     void Drain();
     // Submits what the current frame recorded so far without waiting, so
     // the GPU starts on it; the frame continues in a new command buffer.
-    // Not inside a pass.
+    // Not inside a pass. On a thread recording into a slot: what comes
+    // before the slot and the slot's commands so far (as FlushSlot, not
+    // waited for).
     void Kick();
     // Kicks when the frame has recorded for a while since its last
     // submission (FOREVERVIEWER_VK_KICK_US, default 1000; 0: never).

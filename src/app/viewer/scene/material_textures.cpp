@@ -533,18 +533,24 @@ int Renderer::NativeRowsTexture(MaterialUpload &materials, const sandbox::Physic
     return index;
 }
 
-int Renderer::NativeRowsCopy(vk::TextureId texture) {
-    if (texture == 0u) return -1;
+vk::TextureId Renderer::ReversedRowsTexture(vk::TextureId texture) {
+    if (texture == 0u) return 0u;
     auto &source = gpu_->ImageOf(texture);
     const auto format = source.Desc().format;
     if (source.Desc().kind != vk::ImageKind::Tex2D ||
-            (format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && format <= VK_FORMAT_BC7_SRGB_BLOCK)) return -1;
+            (format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && format <= VK_FORMAT_BC7_SRGB_BLOCK)) return 0u;
+    const vk::TextureId copy = gpu_->CreateTexture(source.Desc(), "native rows");
+    gpu_->Tex(copy).sampling = gpu_->Tex(texture).sampling;
+    gpu_->Tex(copy).baseLevel = gpu_->Tex(texture).baseLevel;
+    gpu_->Tex(copy).maxLevel = gpu_->Tex(texture).maxLevel;
+    gpu_->CopyReversedRows(source, gpu_->ImageOf(copy));
+    return copy;
+}
+
+int Renderer::NativeRowsCopy(vk::TextureId texture) {
     Texture copy;
-    copy.name = gpu_->CreateTexture(source.Desc(), "native rows");
-    gpu_->Tex(copy.name).sampling = gpu_->Tex(texture).sampling;
-    gpu_->Tex(copy.name).baseLevel = gpu_->Tex(texture).baseLevel;
-    gpu_->Tex(copy.name).maxLevel = gpu_->Tex(texture).maxLevel;
-    gpu_->CopyReversedRows(source, gpu_->ImageOf(copy.name));
+    copy.name = ReversedRowsTexture(texture);
+    if (copy.name == 0u) return -1;
     copy.nativeDxtRows = true;
     const auto index = static_cast<int>(textures_.size());
     textures_.push_back(std::move(copy));

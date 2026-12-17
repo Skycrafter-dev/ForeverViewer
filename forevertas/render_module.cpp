@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -31,6 +32,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -184,21 +186,30 @@ public:
             ++keep;
         }
         DropSnapshots(keep);
-        controls_ = std::move(controls);
-        if (fvr_race_set_controls(race_, controls_.data(),
-                                  static_cast<std::uint32_t>(controls_.size())) != FVR_OK) {
+        // The race takes changes only from its current tick on: a change
+        // at or before it goes back to the last snapshot before the change
+        // first (the inputs up to there are the same).
+        if (static_cast<std::int64_t>(tick_) * TickMs + TickMs >= changedMs) {
+            // A change at or after the last tick drawn (driving: the newest
+            // input) leaves what was drawn as it was: the race is stepped
+            // again to where it was, cameras and effects go on (a rewind's).
+            const bool unseen = static_cast<std::int64_t>(tick_) * TickMs <= changedMs;
+            if (fvr_race_restore(race_, snapshots_.back()) != FVR_OK) {
+                *error = LastError("the race could not be restored");
+                return false;
+            }
+            tick_ = static_cast<std::uint32_t>(keep - 1u) * SnapshotTicks;
+            stepped_ = 0u;
+            if (unseen) restepped_ = true;
+            else jumped_ = true;
+        }
+        if (fvr_race_set_controls(race_, controls.data(),
+                                  static_cast<std::uint32_t>(controls.size())) != FVR_OK) {
             *error = LastError("the run's controls were refused");
             return false;
         }
-        // Only coming ticks change: carry on from here.
-        if (static_cast<std::int64_t>(tick_) * TickMs + TickMs < changedMs) return true;
-        if (fvr_race_restore(race_, snapshots_.back()) != FVR_OK) {
-            *error = LastError("the race could not be restored");
-            return false;
-        }
-        tick_ = static_cast<std::uint32_t>(keep - 1u) * SnapshotTicks;
-        stepped_ = 0u;
-        jumped_ = true;
+        // (Kept only once taken: a refused change is tried again.)
+        controls_ = std::move(controls);
         return true;
     }
 
@@ -248,6 +259,13 @@ public:
         return jumped;
     }
 
+    // Stepped again after a change nothing drawn depended on (SetControls).
+    bool TakeRestepped() {
+        const bool restepped = restepped_;
+        restepped_ = false;
+        return restepped;
+    }
+
 private:
     void DropSnapshots(std::size_t keep) {
         while (snapshots_.size() > keep) {
@@ -264,6 +282,7 @@ private:
     // Ticks stepped since the last restore, up to HistoryTicks.
     std::uint32_t stepped_ = 0u;
     bool jumped_ = true;
+    bool restepped_ = false;
 };
 
 // The race tick to show and how far towards it, for a time in ms: the
@@ -343,15 +362,36 @@ std::uint32_t DeviceWithUuids(VkInstance instance, const unsigned char deviceUui
     return 0u;
 }
 
+// The Vulkan version the kept device's instance is made for.
+std::uint32_t KeptApiVersion() {
+    std::uint32_t loader = VK_API_VERSION_1_2;
+    vkEnumerateInstanceVersion(&loader);
+    return loader >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3 : VK_API_VERSION_1_2;
+}
+
+// An instance with the extensions the library needs of a host's.
 VkInstance CreateInstance() {
     VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    application.apiVersion = VK_API_VERSION_1_2;
+    application.apiVersion = KeptApiVersion();
+    fvr_vulkan_requirements requirements = FVR_INIT(fvr_vulkan_requirements);
+    requirements.api_version = application.apiVersion;
+    const bool known = fvr_vulkan_requirements_get(nullptr, &requirements) == FVR_OK;
     VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     info.pApplicationInfo = &application;
+    if (known) {
+        info.enabledExtensionCount = requirements.instance_extension_count;
+        info.ppEnabledExtensionNames = requirements.instance_extensions;
+    }
     VkInstance instance = VK_NULL_HANDLE;
-    if (vkCreateInstance(&info, nullptr, &instance) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (vkCreateInstance(&info, nullptr, &instance) != VK_SUCCESS) {
+        // (an instance without them still serves the GPU's matching)
+        info.enabledExtensionCount = 0u;
+        info.ppEnabledExtensionNames = nullptr;
+        if (vkCreateInstance(&info, nullptr, &instance) != VK_SUCCESS) return VK_NULL_HANDLE;
+    }
     return instance;
 }
+
 
 // The device ftrm_open_device keeps for the run: OpenGL contexts created
 // after it share semaphores with Vulkan (NVIDIA's do not otherwise). Never
@@ -361,6 +401,28 @@ struct KeptDevice {
     VkDevice device = VK_NULL_HANDLE;
     // fvr_context_desc::physical_device of its GPU; 0: none kept.
     std::uint32_t physicalDevice = 0u;
+    // How frames are shared (ftrm_use_gpu): FTRM_HANDLE_*, 0: the platform's.
+    int handleType = 0;
+    // Made with all the library needs (fvr_vulkan_requirements): every
+    // module's context draws on it (fvr_host_vulkan), so loading or letting
+    // go of a map never makes or destroys a device (some drivers crashed
+    // destroying one while the next map's was made). Otherwise each context
+    // makes its own.
+    bool shared = false;
+    fvr_host_vulkan host{};
+    // (recursive: a host may hold it for a whole frame, and the module's
+    // draws on that thread take it again)
+    std::recursive_mutex queueLock;
+    // ftrm_vulkan_open: the instance is the host's (its window draws on the
+    // device too).
+    bool hostInstance = false;
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    // What ftrm_vulkan_open made it with, for ftrm_vulkan_reopen.
+    std::vector<std::string> hostExtensions;
+    std::uint32_t apiVersion = 0u;
+    // Devices lost and replaced (ftrm_vulkan_reopen): what was made on them
+    // still lets go of its part; never destroyed.
+    std::vector<VkDevice> lost;
 };
 
 KeptDevice &Kept() {
@@ -368,12 +430,100 @@ KeptDevice &Kept() {
     return kept;
 }
 
+void LockKeptQueue(void *user) { static_cast<std::recursive_mutex *>(user)->lock(); }
+void UnlockKeptQueue(void *user) { static_cast<std::recursive_mutex *>(user)->unlock(); }
+
+// The kept device on physical (index: fvr_context_desc::physical_device),
+// made for the library to draw on when it can be, else a bare one.
+VkDevice MakeKeptDevice(VkInstance instance, VkPhysicalDevice physical, std::uint32_t index,
+                        const std::vector<const char *> &hostExtensions = {}, std::uint32_t apiVersion = 0u) {
+    KeptDevice &kept = Kept();
+    const float priority = 1.0f;
+    std::uint32_t familyCount = 0u;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, nullptr);
+    std::vector<VkQueueFamilyProperties> families(familyCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, families.data());
+    std::uint32_t family = 0u;
+    for (std::uint32_t candidate = 0u; candidate < familyCount; ++candidate) {
+        const VkQueueFlags wanted = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        if ((families[candidate].queueFlags & wanted) == wanted) {
+            family = candidate;
+            break;
+        }
+    }
+    VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    queue.queueFamilyIndex = family;
+    queue.queueCount = 1u;
+    queue.pQueuePriorities = &priority;
+    VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    info.queueCreateInfoCount = 1u;
+    info.pQueueCreateInfos = &queue;
+    VkDevice device = VK_NULL_HANDLE;
+    fvr_vulkan_requirements requirements = FVR_INIT(fvr_vulkan_requirements);
+    requirements.api_version = apiVersion != 0u ? apiVersion : KeptApiVersion();
+    if ((!hostExtensions.empty() || std::getenv("FOREVERTAS_MODULE_OWN_DEVICES") == nullptr) &&
+        fvr_vulkan_requirements_get(physical, &requirements) == FVR_OK) {
+        std::vector<const char *> extensions(requirements.device_extensions,
+                                             requirements.device_extensions + requirements.device_extension_count);
+        for (const char *name : hostExtensions) {
+            if (std::none_of(extensions.begin(), extensions.end(),
+                             [name](const char *have) { return std::strcmp(have, name) == 0; })) {
+                extensions.push_back(name);
+            }
+        }
+        VkDeviceCreateInfo full = info;
+        full.pNext = requirements.features_chain;
+        full.enabledExtensionCount = static_cast<std::uint32_t>(extensions.size());
+        full.ppEnabledExtensionNames = extensions.data();
+        if (vkCreateDevice(physical, &full, nullptr, &device) == VK_SUCCESS) {
+            kept.shared = true;
+            kept.host = FVR_INIT(fvr_host_vulkan);
+            kept.host.instance = instance;
+            kept.host.physical_device = physical;
+            kept.host.device = device;
+            kept.host.queue_family = family;
+            kept.host.queue_index = 0u;
+            kept.host.get_instance_proc_addr = reinterpret_cast<void *>(&vkGetInstanceProcAddr);
+            kept.host.lock_queue = &LockKeptQueue;
+            kept.host.unlock_queue = &UnlockKeptQueue;
+            kept.host.queue_user = &kept.queueLock;
+            kept.host.api_version = requirements.api_version;
+            kept.physical = physical;
+            return device;
+        }
+    }
+    static_cast<void>(index);
+    if (!hostExtensions.empty()) return VK_NULL_HANDLE;   // (a host's window needs the library's device)
+    if (vkCreateDevice(physical, &info, nullptr, &device) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return device;
+}
+
+// ftrm_allow_float64's: whether the contexts made from now on may compute in
+// binary64 on the GPU.
+std::atomic<bool> &Float64Allowed() {
+    static std::atomic<bool> allowed{true};
+    return allowed;
+}
+
 fvr_context CreateContext(const std::string &packs, const std::string &cache,
-                          std::uint32_t physicalDevice, std::string *error) {
+                          std::uint32_t physicalDevice, std::string *error, bool videoEncode = false) {
     fvr_context_desc desc = FVR_INIT(fvr_context_desc);
+    if (videoEncode) desc.flags |= FVR_CONTEXT_VIDEO_ENCODE;
+    if (!Float64Allowed().load()) desc.flags |= FVR_CONTEXT_NO_FLOAT64;
     desc.packs_directory = packs.c_str();
     desc.cache_directory = cache.empty() ? nullptr : cache.c_str();
     desc.physical_device = physicalDevice;
+    // the device kept for the run, when the library can draw on it
+    // (a video export makes its own, with the GPU's video encoder); read
+    // under the queue lock (ftrm_vulkan_reopen replaces it)
+    fvr_host_vulkan host = FVR_INIT(fvr_host_vulkan);
+    {
+        std::lock_guard<std::recursive_mutex> lock(Kept().queueLock);
+        if (Kept().shared && physicalDevice == Kept().physicalDevice && !videoEncode) {
+            host = Kept().host;
+            desc.host_vulkan = &host;
+        }
+    }
     if (std::getenv("FOREVERVIEWER_VK_VALIDATION") != nullptr) {
         desc.flags |= FVR_CONTEXT_VALIDATION;
     }
@@ -412,6 +562,8 @@ struct FtrmModule {
     fvr_target frames = nullptr;
     // ftrm_draw_pixels' frame, read back to memory.
     fvr_target pixels = nullptr;
+    // The host's images this module has drawn into (each with its target).
+    std::vector<FtrmImage *> wrapped;
     std::uint32_t pixelsWidth = 0u, pixelsHeight = 0u;
     bool uploaded = false;
     std::vector<fvr_control_event> pendingControls;
@@ -430,7 +582,10 @@ struct FtrmModule {
     int controlCount = 0;
 
     // Frees the race, its frames and the device.
+    // Lets go of the targets on the host's images (their context goes).
+    void ReleaseImages();
     void Release() {
+        ReleaseImages();
         if (frames != nullptr) fvr_target_destroy(frames);
         frames = nullptr;
         if (pixels != nullptr) fvr_target_destroy(pixels);
@@ -444,6 +599,27 @@ struct FtrmModule {
         uploaded = false;
     }
 };
+
+// A host's frame image (ftrm_image_create): its memory, and the target of
+// the module that drew into it last.
+struct FtrmImage {
+    // the device it was made on (the kept one then)
+    VkDevice device = VK_NULL_HANDLE;
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    std::uint32_t width = 0u, height = 0u;
+    FtrmModule *module = nullptr;
+    fvr_target target = nullptr;
+};
+
+void FtrmModule::ReleaseImages() {
+    for (FtrmImage *image : wrapped) {
+        if (image->target != nullptr) fvr_target_destroy(image->target);
+        image->target = nullptr;
+        image->module = nullptr;
+    }
+    wrapped.clear();
+}
 
 FTRM_EXPORT int ftrm_api_version(void) { return FTRM_API_VERSION; }
 
@@ -503,21 +679,110 @@ FTRM_EXPORT int ftrm_open_device(const unsigned char deviceUuid[16],
         vkDestroyInstance(instance, nullptr);
         return 0;
     }
-    const float priority = 1.0f;
-    VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-    queue.queueCount = 1u;
-    queue.pQueuePriorities = &priority;
-    VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    info.queueCreateInfoCount = 1u;
-    info.pQueueCreateInfos = &queue;
-    VkDevice device = VK_NULL_HANDLE;
-    if (vkCreateDevice(physical, &info, nullptr, &device) != VK_SUCCESS) {
+    VkDevice device = MakeKeptDevice(instance, physical, index);
+    if (device == VK_NULL_HANDLE) {
         vkDestroyInstance(instance, nullptr);
         return 0;
     }
     kept.instance = instance;
     kept.device = device;
     kept.physicalDevice = index;
+    return 1;
+}
+
+FTRM_EXPORT int ftrm_gpu_count(void) {
+    return static_cast<int>(fvr_gpu_count());
+}
+
+FTRM_EXPORT int ftrm_gpu_info(int gpu, FtrmGpuInfo *info) {
+    if (gpu <= 0 || info == nullptr) return 0;
+    fvr_gpu_info value = FVR_INIT(fvr_gpu_info);
+    if (fvr_gpu_get_info(static_cast<std::uint32_t>(gpu), &value) != FVR_OK) return 0;
+    *info = FtrmGpuInfo{};
+    std::memcpy(info->name, value.name, sizeof info->name);
+    std::memcpy(info->deviceUuid, value.device_uuid, sizeof info->deviceUuid);
+    std::memcpy(info->driverUuid, value.driver_uuid, sizeof info->driverUuid);
+    std::memcpy(info->luid, value.device_luid, sizeof info->luid);
+    info->luidValid = value.device_luid_valid != 0u ? 1 : 0;
+    info->nodeMask = value.device_node_mask;
+    info->software = value.software != 0u ? 1 : 0;
+    return 1;
+}
+
+struct FtrmShareTest {
+    fvr_share_test test = nullptr;
+};
+
+FTRM_EXPORT FtrmShareTest *ftrm_share_test(int gpu, int width, int height, const unsigned char rgba[4],
+                                           int handleType, FtrmSharedFrames *frame, char *error,
+                                           int errorSize) {
+    if (gpu <= 0 || width <= 0 || height <= 0 || rgba == nullptr || frame == nullptr) {
+        Report(error, errorSize, "the test frame's settings are invalid");
+        return nullptr;
+    }
+    UseHostedThreadDefaults();
+    fvr_share_test_desc desc = FVR_INIT(fvr_share_test_desc);
+    desc.physical_device = static_cast<std::uint32_t>(gpu);
+    desc.width = static_cast<std::uint32_t>(width);
+    desc.height = static_cast<std::uint32_t>(height);
+    std::memcpy(desc.rgba, rgba, 4u);
+    desc.handle_type = static_cast<std::uint32_t>(handleType);
+    fvr_shared_slot_handles handles = FVR_INIT(fvr_shared_slot_handles);
+    auto test = std::make_unique<FtrmShareTest>();
+    if (fvr_share_test_create(&desc, &test->test, &handles) != FVR_OK) {
+        Report(error, errorSize, LastError("the test frame could not be made"));
+        return nullptr;
+    }
+    *frame = FtrmSharedFrames{};
+    frame->count = 1;
+    frame->width = width;
+    frame->height = height;
+    frame->memorySize = handles.memory_size;
+#if defined(_WIN32)
+    frame->handleType = handleType != 0 ? handleType : FTRM_HANDLE_OPAQUE_WIN32;
+    const auto handle = [](void *value) { return static_cast<long long>(reinterpret_cast<std::intptr_t>(value)); };
+    frame->memory[0] = handle(handles.memory_win32);
+    frame->ready[0] = handle(handles.ready_win32);
+    frame->released[0] = handle(handles.released_win32);
+#else
+    frame->handleType = FTRM_HANDLE_OPAQUE_FD;
+    frame->memory[0] = handles.memory_fd;
+    frame->ready[0] = handles.ready_fd;
+    frame->released[0] = handles.released_fd;
+#endif
+    return test.release();
+}
+
+FTRM_EXPORT void ftrm_share_test_end(FtrmShareTest *test) {
+    if (test == nullptr) return;
+    fvr_share_test_destroy(test->test);
+    delete test;
+}
+
+FTRM_EXPORT int ftrm_use_gpu(int gpu, int handleType) {
+    KeptDevice &kept = Kept();
+    if (kept.device != VK_NULL_HANDLE) return kept.physicalDevice == static_cast<std::uint32_t>(gpu) ? 1 : 0;
+    kept.handleType = handleType;
+    if (gpu <= 0) return 0;
+    VkInstance instance = CreateInstance();
+    if (instance == VK_NULL_HANDLE) return 0;
+    std::uint32_t count = 0u;
+    vkEnumeratePhysicalDevices(instance, &count, nullptr);
+    std::vector<VkPhysicalDevice> devices(count);
+    vkEnumeratePhysicalDevices(instance, &count, devices.data());
+    if (static_cast<std::uint32_t>(gpu) > count) {
+        vkDestroyInstance(instance, nullptr);
+        return 0;
+    }
+    VkDevice device = MakeKeptDevice(instance, devices[static_cast<std::uint32_t>(gpu) - 1u],
+                                     static_cast<std::uint32_t>(gpu));
+    if (device == VK_NULL_HANDLE) {
+        vkDestroyInstance(instance, nullptr);
+        return 0;
+    }
+    kept.instance = instance;
+    kept.device = device;
+    kept.physicalDevice = static_cast<std::uint32_t>(gpu);
     return 1;
 }
 
@@ -606,6 +871,49 @@ FTRM_EXPORT int ftrm_prepare(FtrmModule *module, const char *mapPath,
     return 1;
 }
 
+FTRM_EXPORT FtrmFlatMap *ftrm_flat_map_create(const char *packsDirectory, const char *mapPath, char *error,
+                                              int errorSize) {
+    if (packsDirectory == nullptr || mapPath == nullptr) {
+        Report(error, errorSize, "no Packs folder or map");
+        return nullptr;
+    }
+    UseHostedThreadDefaults();
+    fvr_flat_map_desc desc = FVR_INIT(fvr_flat_map_desc);
+    desc.packs_directory = packsDirectory;
+    desc.path = mapPath;
+    fvr_flat_map map = nullptr;
+    if (fvr_flat_map_create(&desc, &map) != FVR_OK) {
+        Report(error, errorSize, LastError("the map could not be loaded"));
+        return nullptr;
+    }
+    return reinterpret_cast<FtrmFlatMap *>(map);
+}
+
+FTRM_EXPORT int ftrm_flat_map_mesh_count(const FtrmFlatMap *map) {
+    return static_cast<int>(fvr_flat_map_mesh_count(
+            reinterpret_cast<fvr_flat_map>(const_cast<FtrmFlatMap *>(map))));
+}
+
+FTRM_EXPORT int ftrm_flat_map_mesh(const FtrmFlatMap *map, int index, const FtrmFlatVertex **vertices,
+                                   int *vertexCount, int *flags) {
+    if (map == nullptr || index < 0 || vertices == nullptr || vertexCount == nullptr || flags == nullptr) return 0;
+    fvr_flat_mesh mesh = FVR_INIT(fvr_flat_mesh);
+    if (fvr_flat_map_get_mesh(reinterpret_cast<fvr_flat_map>(const_cast<FtrmFlatMap *>(map)),
+                              static_cast<std::uint32_t>(index), &mesh) != FVR_OK) {
+        return 0;
+    }
+    static_assert(sizeof(FtrmFlatVertex) == sizeof(fvr_flat_vertex), "the two vertex layouts are the same");
+    *vertices = reinterpret_cast<const FtrmFlatVertex *>(mesh.vertices);
+    *vertexCount = static_cast<int>(mesh.vertex_count);
+    *flags = ((mesh.flags & FVR_FLAT_MESH_TRANSLUCENT) != 0u ? FTRM_FLAT_TRANSLUCENT : 0) |
+            ((mesh.flags & FVR_FLAT_MESH_DOUBLE_SIDED) != 0u ? FTRM_FLAT_DOUBLE_SIDED : 0);
+    return 1;
+}
+
+FTRM_EXPORT void ftrm_flat_map_destroy(FtrmFlatMap *map) {
+    fvr_flat_map_destroy(reinterpret_cast<fvr_flat_map>(map));
+}
+
 FTRM_EXPORT const char *ftrm_device_notice(FtrmModule *module) {
     if (module == nullptr || module->context == nullptr) return nullptr;
     fvr_vulkan_handles handles = FVR_INIT(fvr_vulkan_handles);
@@ -650,6 +958,7 @@ FTRM_EXPORT int ftrm_share_frames(FtrmModule *module, int width, int height,
     desc.height = static_cast<std::uint32_t>(height);
     desc.format = FVR_FORMAT_RGBA8;
     desc.slot_count = static_cast<std::uint32_t>(count);
+    desc.handle_type = static_cast<std::uint32_t>(Kept().handleType);
     if (fvr_target_create_shared(module->context, &desc, &module->frames) != FVR_OK) {
         Report(error, errorSize, LastError("the shared frames could not be made"));
         module->frames = nullptr;
@@ -660,7 +969,7 @@ FTRM_EXPORT int ftrm_share_frames(FtrmModule *module, int width, int height,
     frames->width = width;
     frames->height = height;
 #if defined(_WIN32)
-    frames->handleType = FTRM_HANDLE_OPAQUE_WIN32;
+    frames->handleType = Kept().handleType != 0 ? Kept().handleType : FTRM_HANDLE_OPAQUE_WIN32;
 #else
     frames->handleType = FTRM_HANDLE_OPAQUE_FD;
 #endif
@@ -727,8 +1036,9 @@ int DrawInto(FtrmModule *module, const FtrmFrame *frame, fvr_target target, char
 
         const fvr_camera camera = ToCamera(frame->camera);
         fvr_race_view view = FVR_INIT(fvr_race_view);
-        view.flags = (frame->showCar != 0 ? 0u : FVR_RACE_VIEW_NO_CAR) |
-                (movedBack ? FVR_RACE_VIEW_REWINDING : 0u) |
+        // (ForeverTAS draws its camera, runs and targets from its exact time)
+        view.flags = FVR_RACE_VIEW_EXACT_CLOCK | (frame->showCar != 0 ? 0u : FVR_RACE_VIEW_NO_CAR) |
+                (movedBack || module->clock->TakeRestepped() ? FVR_RACE_VIEW_REWINDING : 0u) |
                 (jumped ? FVR_RACE_VIEW_RESET : 0u);
         const bool gameCamera = frame->gameCamera >= 1 && frame->gameCamera <= 3;
         view.view_camera = gameCamera ? nullptr : &camera;
@@ -837,6 +1147,272 @@ FTRM_EXPORT void ftrm_frame_released(FtrmModule *module, int slot) {
     fvr_target_release_slot(module->frames, static_cast<std::uint32_t>(slot));
 }
 
+namespace {
+
+constexpr VkImageUsageFlags ImageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+// The GPU for a host's window: a discrete one the library can run on
+// first, else an integrated one, else any but a CPU (FOREVERTAS_VULKAN_GPU:
+// its number, 1 for the first). Its index (fvr_context_desc::physical_device).
+std::uint32_t PickGpu(VkInstance instance, std::uint32_t apiVersion, VkPhysicalDevice *picked) {
+    std::uint32_t count = 0u;
+    vkEnumeratePhysicalDevices(instance, &count, nullptr);
+    std::vector<VkPhysicalDevice> devices(count);
+    vkEnumeratePhysicalDevices(instance, &count, devices.data());
+    if (const char *forced = std::getenv("FOREVERTAS_VULKAN_GPU")) {
+        const unsigned long number = std::strtoul(forced, nullptr, 10);
+        if (number >= 1u && number <= count) {
+            *picked = devices[number - 1u];
+            return static_cast<std::uint32_t>(number);
+        }
+    }
+    const auto rank = [](VkPhysicalDeviceType type) {
+        switch (type) {
+        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return 0;
+        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return 1;
+        case VK_PHYSICAL_DEVICE_TYPE_CPU: return 3;
+        default: return 2;
+        }
+    };
+    std::uint32_t best = 0u;
+    int bestRank = 3;
+    for (std::uint32_t index = 0u; index < count; ++index) {
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(devices[index], &properties);
+        fvr_vulkan_requirements requirements = FVR_INIT(fvr_vulkan_requirements);
+        requirements.api_version = apiVersion;
+        if (rank(properties.deviceType) >= bestRank ||
+            fvr_vulkan_requirements_get(devices[index], &requirements) != FVR_OK) {
+            continue;
+        }
+        bestRank = rank(properties.deviceType);
+        best = index + 1u;
+        *picked = devices[index];
+    }
+    return best;
+}
+
+}  // namespace
+
+FTRM_EXPORT int ftrm_vulkan_instance_extensions(const char *const **names, int *count,
+                                                unsigned int *apiVersion) {
+    if (names == nullptr || count == nullptr || apiVersion == nullptr) return 0;
+    static fvr_vulkan_requirements requirements = FVR_INIT(fvr_vulkan_requirements);
+    requirements.api_version = KeptApiVersion();
+    if (fvr_vulkan_requirements_get(nullptr, &requirements) != FVR_OK) return 0;
+    *names = requirements.instance_extensions;
+    *count = static_cast<int>(requirements.instance_extension_count);
+    *apiVersion = requirements.api_version;
+    return 1;
+}
+
+FTRM_EXPORT int ftrm_vulkan_open(void *instance, unsigned int apiVersion,
+                                 const char *const *deviceExtensions, int deviceExtensionCount,
+                                 FtrmVulkanDevice *device, char *error, int errorSize) {
+    if (instance == nullptr || device == nullptr || deviceExtensionCount < 0 ||
+        (deviceExtensionCount > 0 && deviceExtensions == nullptr)) {
+        Report(error, errorSize, "no Vulkan instance");
+        return 0;
+    }
+    KeptDevice &kept = Kept();
+    const auto fill = [&]() {
+        *device = FtrmVulkanDevice{};
+        device->physicalDevice = kept.physical;
+        device->device = kept.device;
+        device->queueFamily = kept.host.queue_family;
+        device->queueIndex = kept.host.queue_index;
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(kept.physical, &properties);
+        std::snprintf(device->name, sizeof device->name, "%s", properties.deviceName);
+        return 1;
+    };
+    if (kept.device != VK_NULL_HANDLE) {
+        if (kept.hostInstance && kept.instance == static_cast<VkInstance>(instance) && kept.shared) return fill();
+        Report(error, errorSize, "the module already has a device of its own");
+        return 0;
+    }
+    const VkInstance host = static_cast<VkInstance>(instance);
+    const std::uint32_t version = apiVersion != 0u ? apiVersion : VK_API_VERSION_1_2;
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    const std::uint32_t index = PickGpu(host, version, &physical);
+    if (index == 0u) {
+        Report(error, errorSize, "no graphics card here can draw In-game (it needs Vulkan 1.2)");
+        return 0;
+    }
+    const std::vector<const char *> extensions(deviceExtensions, deviceExtensions + deviceExtensionCount);
+    const VkDevice made = MakeKeptDevice(host, physical, index, extensions, version);
+    if (made == VK_NULL_HANDLE || !kept.shared) {
+        Report(error, errorSize, "the graphics card's device could not be made");
+        return 0;
+    }
+    kept.instance = host;
+    kept.hostInstance = true;
+    kept.device = made;
+    kept.physicalDevice = index;
+    kept.hostExtensions.assign(deviceExtensions, deviceExtensions + deviceExtensionCount);
+    kept.apiVersion = version;
+    return fill();
+}
+
+FTRM_EXPORT int ftrm_vulkan_reopen(FtrmVulkanDevice *device, char *error, int errorSize) {
+    KeptDevice &kept = Kept();
+    if (device == nullptr || !kept.hostInstance || !kept.shared || kept.device == VK_NULL_HANDLE) {
+        Report(error, errorSize, "no device of the host's to make again");
+        return 0;
+    }
+    std::lock_guard<std::recursive_mutex> lock(kept.queueLock);
+    std::vector<const char *> extensions;
+    for (const std::string &name : kept.hostExtensions) extensions.push_back(name.c_str());
+    const fvr_host_vulkan before = kept.host;
+    const VkDevice made = MakeKeptDevice(kept.instance, kept.physical, kept.physicalDevice, extensions,
+                                         kept.apiVersion);
+    if (made == VK_NULL_HANDLE || !kept.shared) {
+        kept.host = before;
+        kept.shared = true;
+        Report(error, errorSize, "the graphics card's device could not be made again");
+        return 0;
+    }
+    kept.lost.push_back(kept.device);
+    kept.device = made;
+    std::fprintf(stderr, "forevertas-render-module: the device was lost; a new one is made\n");
+    *device = FtrmVulkanDevice{};
+    device->physicalDevice = kept.physical;
+    device->device = kept.device;
+    device->queueFamily = kept.host.queue_family;
+    device->queueIndex = kept.host.queue_index;
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(kept.physical, &properties);
+    std::snprintf(device->name, sizeof device->name, "%s", properties.deviceName);
+    return 1;
+}
+
+FTRM_EXPORT void ftrm_allow_float64(int allowed) { Float64Allowed().store(allowed != 0); }
+
+FTRM_EXPORT void ftrm_vulkan_lock_queue(void) { Kept().queueLock.lock(); }
+FTRM_EXPORT void ftrm_vulkan_unlock_queue(void) { Kept().queueLock.unlock(); }
+
+FTRM_EXPORT FtrmImage *ftrm_image_create(int width, int height, unsigned long long *image, char *error,
+                                         int errorSize) {
+    if (image == nullptr || width <= 0 || height <= 0) {
+        Report(error, errorSize, "the frame image's settings are invalid");
+        return nullptr;
+    }
+    *image = 0u;
+    KeptDevice &kept = Kept();
+    if (!kept.shared || !kept.hostInstance) {
+        Report(error, errorSize, "no device shared with the window");
+        return nullptr;
+    }
+    auto made = std::make_unique<FtrmImage>();
+    {
+        std::lock_guard<std::recursive_mutex> lock(kept.queueLock);
+        made->device = kept.device;
+    }
+    const VkDevice device = made->device;
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    info.extent = {static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height), 1u};
+    info.mipLevels = 1u;
+    info.arrayLayers = 1u;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = ImageUsage;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(device, &info, nullptr, &made->image) != VK_SUCCESS) {
+        Report(error, errorSize, "the frame image could not be made");
+        return nullptr;
+    }
+    VkMemoryRequirements needs{};
+    vkGetImageMemoryRequirements(device, made->image, &needs);
+    VkPhysicalDeviceMemoryProperties memory{};
+    vkGetPhysicalDeviceMemoryProperties(kept.physical, &memory);
+    std::uint32_t type = memory.memoryTypeCount;
+    for (std::uint32_t candidate = 0u; candidate < memory.memoryTypeCount && type == memory.memoryTypeCount;
+         ++candidate) {
+        if ((needs.memoryTypeBits & (1u << candidate)) != 0u &&
+            (memory.memoryTypes[candidate].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u) {
+            type = candidate;
+        }
+    }
+    VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocate.allocationSize = needs.size;
+    allocate.memoryTypeIndex = type;
+    if (type == memory.memoryTypeCount ||
+        vkAllocateMemory(device, &allocate, nullptr, &made->memory) != VK_SUCCESS ||
+        vkBindImageMemory(device, made->image, made->memory, 0u) != VK_SUCCESS) {
+        if (made->memory != VK_NULL_HANDLE) vkFreeMemory(device, made->memory, nullptr);
+        vkDestroyImage(device, made->image, nullptr);
+        Report(error, errorSize, "no graphics memory for the frame image");
+        return nullptr;
+    }
+    made->width = info.extent.width;
+    made->height = info.extent.height;
+    *image = reinterpret_cast<std::uintptr_t>(made->image);
+    return made.release();
+}
+
+FTRM_EXPORT void ftrm_image_destroy(FtrmImage *image) {
+    if (image == nullptr) return;
+    KeptDevice &kept = Kept();
+    std::lock_guard<std::recursive_mutex> lock(kept.queueLock);
+    if (image->module != nullptr) {
+        std::vector<FtrmImage *> &list = image->module->wrapped;
+        list.erase(std::remove(list.begin(), list.end(), image), list.end());
+    }
+    if (image->target != nullptr) fvr_target_destroy(image->target);
+    // (on the device it was made on: a lost one returns at once)
+    vkDeviceWaitIdle(image->device);
+    vkDestroyImage(image->device, image->image, nullptr);
+    vkFreeMemory(image->device, image->memory, nullptr);
+    delete image;
+}
+
+FTRM_EXPORT int ftrm_draw_image(FtrmModule *module, FtrmImage *image, const FtrmFrame *frame, char *error,
+                                int errorSize) {
+    if (module == nullptr || image == nullptr || frame == nullptr) return 0;
+    if (!module->uploaded || !module->clock || module->context == nullptr) {
+        Report(error, errorSize, "no map is loaded");
+        return 0;
+    }
+    // (no queue lock here: the device takes it for each use of the queue,
+    // not while pipelines compile)
+    if (image->module != module || image->target == nullptr) {
+        // (another module drew into it last: its target goes)
+        if (image->module != nullptr) {
+            std::vector<FtrmImage *> &list = image->module->wrapped;
+            list.erase(std::remove(list.begin(), list.end(), image), list.end());
+        }
+        if (image->target != nullptr) fvr_target_destroy(image->target);
+        image->target = nullptr;
+        image->module = nullptr;
+        // Each frame redraws all of it: whatever it held is discarded.
+        fvr_vulkan_image_desc desc = FVR_INIT(fvr_vulkan_image_desc);
+        desc.image = reinterpret_cast<std::uintptr_t>(image->image);
+        desc.format = VK_FORMAT_R8G8B8A8_UNORM;
+        desc.width = image->width;
+        desc.height = image->height;
+        desc.usage = ImageUsage;
+        desc.layout_before = VK_IMAGE_LAYOUT_UNDEFINED;
+        desc.layout_after = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (fvr_target_wrap_vulkan(module->context, &desc, &image->target) != FVR_OK) {
+            image->target = nullptr;
+            Report(error, errorSize, LastError("the frame image could not be drawn into"));
+            return 0;
+        }
+        image->module = module;
+        module->wrapped.push_back(image);
+    }
+    const int drawn = DrawInto(module, frame, image->target, error, errorSize);
+    if (drawn == -1) {
+        Report(error, errorSize, "the frame failed to render");
+        return 0;
+    }
+    return drawn;
+}
+
 FTRM_EXPORT int ftrm_car_state(FtrmModule *module, FtrmCarState *state) {
     if (module == nullptr || state == nullptr || module->carState.framesDrawn == 0u) return 0;
     *state = module->carState;
@@ -883,10 +1459,12 @@ FTRM_EXPORT void ftrm_destroy(FtrmModule *module) {
     delete module;
 }
 
-FTRM_EXPORT int ftrm_export_video(const FtrmVideoSettings *settings,
-                                  FtrmVideoProgress progress, void *user,
-                                  const volatile int *cancel, char *error,
-                                  int errorSize) {
+namespace {
+
+// One export; allowGpu: AV1 on the GPU's encoder when it has one.
+// *gpuFailed: the GPU's encoder failed (the export can go again on the CPU).
+int ExportVideo(const FtrmVideoSettings *settings, FtrmVideoProgress progress, void *user,
+                const volatile int *cancel, char *error, int errorSize, bool allowGpu, bool *gpuFailed) {
     if (settings == nullptr || settings->mapPath == nullptr ||
         settings->outputPath == nullptr || settings->width <= 0 ||
         settings->height <= 0 || settings->framesPerSecond <= 0 ||
@@ -898,8 +1476,10 @@ FTRM_EXPORT int ftrm_export_video(const FtrmVideoSettings *settings,
     fvr_context context = nullptr;
     fvr_race race = nullptr;
     fvr_target target = nullptr;
+    fvr_video_encoder gpuEncoder = nullptr;
     const auto fail = [&](const std::string &message) {
         Report(error, errorSize, message);
+        if (gpuEncoder != nullptr) fvr_video_encoder_destroy(gpuEncoder);
         if (target != nullptr) fvr_target_destroy(target);
         if (race != nullptr) fvr_race_destroy(race);
         if (context != nullptr) fvr_context_destroy(context);
@@ -907,9 +1487,13 @@ FTRM_EXPORT int ftrm_export_video(const FtrmVideoSettings *settings,
     };
     try {
         std::string message;
+        const bool av1 = settings->codec != FTRM_VIDEO_H264;
+        // AV1 on the GPU's own encoder when it has one (FOREVERTAS_VIDEO_CPU:
+        // on the CPU anyway)
+        const bool gpuWanted = allowGpu && av1 && std::getenv("FOREVERTAS_VIDEO_CPU") == nullptr;
         context = CreateContext(settings->packsDirectory,
                                 settings->cacheDirectory ? settings->cacheDirectory : "",
-                                Kept().physicalDevice, &message);
+                                Kept().physicalDevice, &message, gpuWanted);
         if (context == nullptr) return fail(message);
         std::vector<std::uint8_t> challenge;
         if (!ReadChallenge(context, settings->mapPath, &challenge, &message)) return fail(message);
@@ -921,7 +1505,7 @@ FTRM_EXPORT int ftrm_export_video(const FtrmVideoSettings *settings,
                                   static_cast<std::uint32_t>(controls.size())) != FVR_OK) {
             return fail(LastError("the run's controls were refused"));
         }
-        // Even sizes, as H.264 needs.
+        // Even sizes, as 4:2:0 video needs.
         const int width = settings->width & ~1;
         const int height = settings->height & ~1;
         fvr_target_desc targetDesc = FVR_INIT(fvr_target_desc);
@@ -931,17 +1515,55 @@ FTRM_EXPORT int ftrm_export_video(const FtrmVideoSettings *settings,
         if (fvr_target_create(context, &targetDesc, &target) != FVR_OK) {
             return fail(LastError("the video frame could not be allocated"));
         }
+        std::string encoderNote;
+        if (gpuWanted) {
+            fvr_video_encoder_desc encoderDesc = FVR_INIT(fvr_video_encoder_desc);
+            encoderDesc.codec = FVR_VIDEO_AV1;
+            encoderDesc.width = static_cast<std::uint32_t>(width);
+            encoderDesc.height = static_cast<std::uint32_t>(height);
+            encoderDesc.frames_per_second = static_cast<std::uint32_t>(settings->framesPerSecond);
+            if (const char *quality = std::getenv("FOREVERTAS_VIDEO_QUALITY")) {
+                encoderDesc.quality = static_cast<std::uint32_t>(std::atoi(quality));
+            }
+            if (fvr_video_encoder_create(context, &encoderDesc, &gpuEncoder) != FVR_OK) {
+                gpuEncoder = nullptr;
+                encoderNote = "AV1 on the CPU (" + LastError("the GPU has no AV1 encoder") + ")";
+            } else {
+                encoderNote = "AV1 on the GPU";
+            }
+        } else {
+            encoderNote = av1 ? "AV1 on the CPU" : "H.264 on the CPU";
+        }
         forevertas_module::VideoWriter writer;
-        if (!writer.Open(settings->outputPath, width, height,
-                         settings->framesPerSecond, settings->bitrateKbps,
-                         &message)) {
+        if (gpuEncoder != nullptr) {
+            const std::uint8_t *header = nullptr;
+            std::size_t headerSize = 0u;
+            if (fvr_video_encoder_sequence_header(gpuEncoder, &header, &headerSize) != FVR_OK ||
+                !writer.OpenEncoded(settings->outputPath, width, height, settings->framesPerSecond, header,
+                                    headerSize, &message)) {
+                *gpuFailed = true;
+                return fail(message.empty() ? LastError("the GPU encoder gave no sequence header") : message);
+            }
+        } else if (!writer.Open(settings->outputPath, width, height, settings->framesPerSecond,
+                                av1 ? forevertas_module::VideoCodec::Av1 : forevertas_module::VideoCodec::H264,
+                                settings->bitrateKbps, &message)) {
             return fail(message);
         }
+        // the GPU's encoded frames, written as they come
+        const auto writeEncoded = [&]() {
+            fvr_video_packet packet = FVR_INIT(fvr_video_packet);
+            fvr_result result = FVR_OK;
+            while ((result = fvr_video_encoder_next(gpuEncoder, &packet)) == FVR_OK) {
+                if (!writer.WriteEncoded(packet.bytes, packet.byte_count, packet.key != 0u, &message)) return false;
+            }
+            if (result != FVR_ERROR_NOT_READY) message = LastError("the GPU failed to encode a frame");
+            return result == FVR_ERROR_NOT_READY;
+        };
         // From the countdown to the run's end, then a second more.
         const double totalMs = CountdownMs + std::max(0, settings->durationMs) + 1000.0;
         const int frameCount = static_cast<int>(
                 std::ceil(totalMs * settings->framesPerSecond / 1000.0));
-        std::vector<unsigned char> rgba(static_cast<std::size_t>(width) * height * 4);
+        std::vector<unsigned char> rgba(gpuEncoder != nullptr ? 0u : static_cast<std::size_t>(width) * height * 4);
         std::uint32_t raceTick = 0u;
         for (int index = 0; index < frameCount; ++index) {
             if (cancel != nullptr && *cancel != 0) {
@@ -969,15 +1591,41 @@ FTRM_EXPORT int ftrm_export_video(const FtrmVideoSettings *settings,
                 }
                 view.tick_blend = blend;
             }
-            if (fvr_race_render(race, target, &view, nullptr) != FVR_OK ||
-                fvr_target_read_pixels(target, FVR_FORMAT_RGBA8, rgba.data(), rgba.size(), 0u) !=
-                        FVR_OK) {
+            if (fvr_race_render(race, target, &view, nullptr) != FVR_OK) {
                 return fail(LastError("the frame failed to render"));
             }
-            if (!writer.Write(rgba.data(), &message)) return fail(message);
+            if (gpuEncoder != nullptr) {
+                if (fvr_video_encoder_encode(gpuEncoder, target) != FVR_OK) {
+                    *gpuFailed = true;
+                    return fail(LastError("the GPU failed to encode a frame"));
+                }
+                if (!writeEncoded()) {
+                    *gpuFailed = true;
+                    return fail(message);
+                }
+            } else {
+                if (fvr_target_read_pixels(target, FVR_FORMAT_RGBA8, rgba.data(), rgba.size(), 0u) != FVR_OK) {
+                    return fail(LastError("the frame failed to render"));
+                }
+                if (!writer.Write(rgba.data(), &message)) return fail(message);
+            }
             if (progress != nullptr) progress(user, index + 1, frameCount);
         }
+        if (gpuEncoder != nullptr) {
+            if (fvr_video_encoder_finish(gpuEncoder) != FVR_OK) {
+                *gpuFailed = true;
+                return fail(LastError("the GPU failed to encode a frame"));
+            }
+            if (!writeEncoded()) {
+                *gpuFailed = true;
+                return fail(message);
+            }
+            fvr_video_encoder_destroy(gpuEncoder);
+            gpuEncoder = nullptr;
+        }
         if (!writer.Close(&message)) return fail(message);
+        // (said beside the success: which encoder made the file)
+        Report(error, errorSize, encoderNote);
         fvr_target_destroy(target);
         fvr_race_destroy(race);
         fvr_context_destroy(context);
@@ -987,4 +1635,20 @@ FTRM_EXPORT int ftrm_export_video(const FtrmVideoSettings *settings,
     } catch (...) {
         return fail("the video failed to render");
     }
+}
+
+}  // namespace
+
+FTRM_EXPORT int ftrm_export_video(const FtrmVideoSettings *settings,
+                                  FtrmVideoProgress progress, void *user,
+                                  const volatile int *cancel, char *error,
+                                  int errorSize) {
+    bool gpuFailed = false;
+    if (ExportVideo(settings, progress, user, cancel, error, errorSize, true, &gpuFailed) != 0) return 1;
+    if (!gpuFailed || (cancel != nullptr && *cancel != 0)) return 0;
+    // The GPU's encoder failed (a driver's): all of it again on the CPU.
+    const std::string why = error != nullptr ? std::string(error) : std::string();
+    if (ExportVideo(settings, progress, user, cancel, error, errorSize, false, &gpuFailed) == 0) return 0;
+    Report(error, errorSize, "AV1 on the CPU (the GPU's encoder failed: " + why + ")");
+    return 1;
 }

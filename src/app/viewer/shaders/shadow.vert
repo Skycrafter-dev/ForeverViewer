@@ -6,7 +6,9 @@
 // sprite), the sub-visual weight, a sprite's first axis word, the mesh's
 // first shared vertex, the packed positions' first float, the sprite atlas
 // grid and the remaining axis words. FV_SPRITE_EXPAND builds the programs
-// of the prepared sprites, which expand their points' quads.
+// of the prepared sprites, which expand their points' quads. FV_CROWD
+// builds a crowd's (crowd/crowd_shadows.cpp): each instance a car, whose
+// part's model its library's fvCrowdCasterModel makes.
 #version 330 core
 #extension GL_ARB_shader_draw_parameters : require
 #extension GL_ARB_shader_storage_buffer_object : require
@@ -42,11 +44,18 @@ float fvTowardZeroAdd(float a, float b) {
 }
 #endif
 void main() {
+#ifdef FV_CROWD
+    int base = 0;
+    mat4 model = fvCrowdCasterModel();
+    uvec4 words = uvec4(fvCrowdCasterFlags(), 0u, 0u, 0u);
+    uvec4 more = uvec4(0u);
+#else
     int base = (gl_BaseInstanceARB + gl_InstanceID) * 7;
     mat4 model = mat4(fvDrawData[base], fvDrawData[base + 1],
             fvDrawData[base + 2], fvDrawData[base + 3]);
     uvec4 words = floatBitsToUint(fvDrawData[base + 4]);
     uvec4 more = floatBitsToUint(fvDrawData[base + 5]);
+#endif
     bool spritePrepared = (words.x & 1u) != 0u;
     bool retainedProjection = (words.x & 2u) != 0u;
     bool packedPosition = (words.x & 4u) != 0u;

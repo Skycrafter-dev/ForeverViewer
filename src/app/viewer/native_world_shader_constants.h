@@ -111,6 +111,9 @@ struct NativeWorldShaderInputs {
     const NativeWorldFixedState *fixedState = nullptr;
     std::vector<NativeWorldShaderLight> lights;
     std::vector<NativeWorldShaderLocalLight> balls, spots;
+    // Whether balls and spots are the draw's corpus light set (not a draw
+    // made without lights).
+    bool localLights = false;
     std::optional<Bounds> bounds;
     std::optional<Mip> mip;
     std::optional<Material> material;

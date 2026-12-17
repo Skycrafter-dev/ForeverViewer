@@ -36,7 +36,22 @@ private:
 // The pack files read and still held (diagnostics).
 std::string LiveInstalledPackFiles();
 
-std::shared_ptr<const std::vector<unsigned char>> SharedInstalledPackFile(
+// A pack file's bytes: the file mapped from the disk when it is one (the
+// pages are the system's to drop and read again), else read into memory.
+class SharedPackBytes {
+public:
+    SharedPackBytes(const unsigned char *data, std::size_t size, std::shared_ptr<const void> owner)
+        : data_(data), size_(size), owner_(std::move(owner)) {}
+    const unsigned char *data() const { return data_; }
+    std::size_t size() const { return size_; }
+
+private:
+    const unsigned char *data_ = nullptr;
+    std::size_t size_ = 0u;
+    std::shared_ptr<const void> owner_;  // the mapping or the bytes
+};
+
+std::shared_ptr<const SharedPackBytes> SharedInstalledPackFile(
         const foreverviewer::assets::Provider &packs,
         const std::string &fileName);
 

@@ -274,6 +274,8 @@ public:
     void SetVisibleId(u32 visibleId);
     u32 VisibleId(void) const;
     void SetReplayRenderDefinition(const MaterialRenderDefinition &definition);
+    // The same, sharing the definition (its material's) instead of copying it.
+    void SetReplayRenderDefinition(std::shared_ptr<const MaterialRenderDefinition> definition);
     const MaterialRenderDefinition *ReplayRenderDefinition(void) const;
     CPlugBitmapRender *FindBitmapRenderByClassId(
             unsigned long classId,

@@ -66,6 +66,7 @@
 #include "app/viewer/authored_prelight.h"
 #include "app/viewer/authored_tselfi.h"
 #include "app/viewer/authored_world_pass.h"
+#include "app/viewer/crowd/crowd_capture.h"
 #include "app/viewer/draw/game_values_gpu.h"
 #include "app/viewer/authored_std_gpu_pass.h"
 #include "app/viewer/native_world_fixed_state.h"
@@ -113,6 +114,11 @@ bool ListedIndex(const char *list, std::size_t index) {
         cursor = *end == ',' ? end + 1 : end;
     }
     return false;
+}
+
+// Whether this part uses the separately posed ghost's own light box.
+bool GhostOwnLighting(const sandbox::PhysicsSandboxRenderInstance &instance, const FrameContext &frame) {
+    return frame.ghostLights != nullptr && instance.dynamicVehicleIndex == 1u && frame.poses.Ghost().present;
 }
 
 }  // namespace
@@ -168,15 +174,19 @@ NativeCaptureLighting Renderer::SetInstanceLights(vk::DrawState &ds, const sandb
                           glm::abs(corpusRotation[1]),
                           glm::abs(corpusRotation[2])) *
                 corpusLocalHalf;
-        const glm::vec3 corpusCenter = instance.dynamicVehicle
-                ? frame.vehicle.lightPosition : worldCenter;
+        // (A vehicle's parts: around its own light box, the ghost car's
+        // its own.)
+        const bool ghost = instance.dynamicVehicle && GhostOwnLighting(instance, frame);
+        const VehicleLights &vehicleLights = ghost ? *frame.ghostLights : frame.vehicleLights;
+        const glm::vec3 corpusCenter = !instance.dynamicVehicle ? worldCenter
+                : ghost ? frame.vehicle.ghostLightPosition : frame.vehicle.lightPosition;
         const float corpusRadius = glm::length(corpusLocalHalf);
         // The frame's vehicle lights (see VehicleLight) serve unscaled
         // parts; other parts test every light.
         const bool vehicleListed = instance.dynamicVehicle &&
-                glm::all(glm::lessThanEqual(corpusWorldHalf, glm::vec3(frame.vehicleLights.reach)));
+                glm::all(glm::lessThanEqual(corpusWorldHalf, glm::vec3(vehicleLights.reach)));
         if (vehicleListed) {
-            for (const VehicleLight &vehicleLight : frame.vehicleLights.lights) {
+            for (const VehicleLight &vehicleLight : vehicleLights.lights) {
                 const auto &light = *vehicleLight.candidate.light;
                 if (!frame.mips.BindingsActive(light.mipBindings)) continue;
                 if (glm::any(glm::greaterThan(vehicleLight.centerDelta,
@@ -875,8 +885,8 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
                      eyeModel[0][2], eyeModel[1][2],
                      eyeModel[2][2], eyeModel[3][2]);
     }
-    const glm::vec3 lightReference = instance.dynamicVehicle
-            ? frame.vehicle.lightPosition : worldCenter;
+    const glm::vec3 lightReference = !instance.dynamicVehicle ? worldCenter
+            : GhostOwnLighting(instance, frame) ? frame.vehicle.ghostLightPosition : frame.vehicle.lightPosition;
     const glm::vec3 localHalfExtent{
             (sourceMesh.boundsMax.x - sourceMesh.boundsMin.x) * 0.5f,
             (sourceMesh.boundsMax.y - sourceMesh.boundsMin.y) * 0.5f,
@@ -2275,6 +2285,7 @@ void Renderer::DrawInstance(const sandbox::PhysicsSandboxRenderInstance &instanc
         };
         std::string diagnostic;
         units.Apply(ds, worldSamplerUnits_);
+        if (CrowdCapture *capture = CrowdCapturing()) NoteCrowdDraw(*capture, inputs, gameSetup, frame, false, false);
         GameSlotRecorder recorder;
         recorder.fixed = fixedPass;
         draw.batchable = fixedKept != nullptr;
@@ -3067,6 +3078,73 @@ std::int32_t Renderer::TweenShift(const GameSlotEntry &entry, const sandbox::Phy
 
 // GbxVisualPw01Shadow0 of an own-map receiver: visual to the base
 // cascade's [0, 1] map coordinates (rows as the camera's).
+// GbxVPositionTo01LightFromMap's rows in world space (none without the
+// car's LightFromMap): world to the first atlas cell, the capture's box in
+// car space (x, z) to [-1, 1], then a quarter of the atlas around (0.25,
+// 0.75). A visual's rows are these times its visual-to-world matrix.
+std::optional<std::array<glm::vec4, 2>> Renderer::VehicleLightFromMapRows(const FrameContext &frame) const {
+    if (!frame.hasLightFromMap) return std::nullopt;
+    const LightFromMapCamera camera = MakeLightFromMapCamera(frame.vehicle, frame.lightFromMapAtlasGrid,
+                                                             lightFromMap_.objectYRange);
+    const glm::mat4 &toLocal = frame.vehicle.worldToLocal;
+    const glm::vec4 localX(toLocal[0][0], toLocal[1][0], toLocal[2][0], toLocal[3][0]);
+    const glm::vec4 localZ(toLocal[0][2], toLocal[1][2], toLocal[2][2], toLocal[3][2]);
+    const glm::vec4 &c = camera.centerHalf;
+    glm::vec4 u = localX * (-0.25f / c.z);
+    u.w += 0.25f * c.x / c.z + 0.25f;
+    glm::vec4 v = localZ * (0.25f / c.w);
+    v.w += -0.25f * c.y / c.w + 0.75f;
+    return std::array<glm::vec4, 2>{u, v};
+}
+
+std::optional<std::array<glm::vec4, 2>> Renderer::VehicleLightFromMapLocalRows(const FrameContext &frame) const {
+    if (!frame.hasLightFromMap) return std::nullopt;
+    const LightFromMapCamera camera = MakeLightFromMapCamera(frame.vehicle, frame.lightFromMapAtlasGrid,
+                                                             lightFromMap_.objectYRange);
+    const glm::vec4 &c = camera.centerHalf;
+    glm::vec4 u(-0.25f / c.z, 0.0f, 0.0f, 0.0f);
+    u.w += 0.25f * c.x / c.z + 0.25f;
+    glm::vec4 v(0.0f, 0.0f, 0.25f / c.w, 0.0f);
+    v.w += -0.25f * c.y / c.w + 0.75f;
+    return std::array<glm::vec4, 2>{u, v};
+}
+
+// A crowd's capture (crowd/crowd_capture.h): what the draw about to be made
+// makes its pose-dependent built-ins from.
+void Renderer::NoteCrowdDraw(CrowdCapture &capture, const NativeWorldShaderInputs &in, const GameDrawSetup &setup,
+                             const FrameContext &frame, bool maskReceiver, bool ownReceiver) const {
+    CrowdDrawValues values;
+    values.projection = in.projection;
+    values.view = NativeVisualViewPose(setup.instanceView);
+    values.eye = in.eye;
+    if (!in.lights.empty()) values.sun = in.lights[0].world;
+    values.fog = in.fog;
+    if (maskReceiver) values.maskSize = in.renderTargetSize;
+    values.screenProjection = in.screenProjection;
+    values.ownShadow = ownReceiver;
+    if (ownReceiver) {
+        NativeVisualTransform::Matrix camera{};
+        std::memcpy(camera.data(), glm::value_ptr(shadow_.baseTextureProjection), sizeof camera);
+        values.ownShadowCamera = camera;
+    }
+    values.cloudUv = setup.cloudUv != nullptr ? *setup.cloudUv : std::nullopt;
+    if (const auto rows = VehicleLightFromMapRows(frame))
+        values.lightFromMap = std::array<std::array<float, 4>, 2>{
+                std::array<float, 4>{(*rows)[0].x, (*rows)[0].y, (*rows)[0].z, (*rows)[0].w},
+                std::array<float, 4>{(*rows)[1].x, (*rows)[1].y, (*rows)[1].z, (*rows)[1].w}};
+    values.balls = in.balls;
+    values.spots = in.spots;
+    values.localLights = in.localLights;
+    values.cameraZ01Custom = in.cameraZ01Custom;
+    values.worldToClouds = in.worldToClouds;
+    values.fogHeight = in.fixedState != nullptr ? in.fixedState->FogHeight()
+                                                : std::optional<std::array<float, 2>>{{in.fog.heightScale, in.fog.heightTranslation}};
+    capture.pending = std::move(values);
+    capture.pendingClouds.clear();
+    capture.pendingGenerations.clear();
+    capture.pendingHalves.clear();
+}
+
 std::array<std::array<float, 4>, 4> Renderer::OwnShadowRows(const std::array<float, 12> &cloudWorld) const {
     glm::mat4 visualToWorld(1.0f);
     for (int row = 0; row < 3; ++row) {
@@ -3740,6 +3818,7 @@ bool Renderer::DrawGamePrepass(const GameDrawSetup &setup, const FrameContext &f
         draw.value = [&](const NativeAuthoredValueRequest &request, NativeAuthoredWords *words, std::size_t count) {
             return prepassConstants(request, words, count);
         };
+        if (CrowdCapture *capture = CrowdCapturing()) NoteCrowdDraw(*capture, prepassInputs, setup, frame, false, false);
         draw.texture = [&](const NativeAuthoredSampler &sampler) -> std::optional<AuthoredShaderTextureBinding> {
             if (sampler.name != "Alpha01" || alphaTexture == 0u) return {};
             return AuthoredShaderTextureBinding{0u, alphaTexture, alphaSampler};
@@ -3814,6 +3893,7 @@ NativeWorldShaderInputs Renderer::GameDrawInputs(const GameDrawSetup &setup, con
     // GbxPrelight_ScaleTrans: the collection's prelight range.
     const auto prelightScaleTrans = NativeVertexPrelightScaleTrans(scene_->collectionPrelightRange);
     inputs.prelightScaleTranslation = {prelightScaleTrans[0], prelightScaleTrans[1]};
+    inputs.localLights = !withoutLights;
     for (const LightCandidate &candidate : withoutLights ? std::vector<LightCandidate>{} : corpusLights) {
         const auto &light = *candidate.light;
         const bool spot = light.type == sandbox::PhysicsSandboxRenderLightType::Spot;
@@ -4183,26 +4263,15 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
             case 191u: {
                 if (count != 2u) return false;
                 // Without the car's LightFromMap the rows are (0, 0, 0, 0.5).
-                if (!frame.hasLightFromMap) {
+                const auto rows = VehicleLightFromMapRows(frame);
+                if (!rows) {
                     if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr)
                         std::fprintf(stderr, "vehicle-light-from-map none\n");
                     put(0, {0, 0, 0, 0.5f});
                     put(1, {0, 0, 0, 0.5f});
                     return true;
                 }
-                // World to the first atlas cell: the capture's box in car
-                // space (x, z) to [-1, 1], then a quarter of the atlas
-                // around (0.25, 0.75).
-                const LightFromMapCamera camera = MakeLightFromMapCamera(frame.vehicle, frame.lightFromMapAtlasGrid,
-                                                                         lightFromMap_.objectYRange);
-                const glm::mat4 &toLocal = frame.vehicle.worldToLocal;
-                const glm::vec4 localX(toLocal[0][0], toLocal[1][0], toLocal[2][0], toLocal[3][0]);
-                const glm::vec4 localZ(toLocal[0][2], toLocal[1][2], toLocal[2][2], toLocal[3][2]);
-                const glm::vec4 &c = camera.centerHalf;
-                glm::vec4 u = localX * (-0.25f / c.z);
-                u.w += 0.25f * c.x / c.z + 0.25f;
-                glm::vec4 v = localZ * (0.25f / c.w);
-                v.w += -0.25f * c.y / c.w + 0.75f;
+                const glm::vec4 u = (*rows)[0], v = (*rows)[1];
                 glm::mat4 visualToWorld(1.0f);
                 for (int row = 0; row < 3; ++row) {
                     for (int column = 0; column < 3; ++column) visualToWorld[column][row] = cloudWorld[row * 3 + column];
@@ -4211,8 +4280,8 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
                 const glm::vec4 uVisual = u * visualToWorld, vVisual = v * visualToWorld;
                 if (CACHED_GETENV("FOREVERVIEWER_TRACE_AUTHORED_SHADERS") != nullptr) {
                     const glm::vec4 center(frame.vehicle.hemiPosition, 1.0f);
-                    std::fprintf(stderr, "vehicle-light-from-map center-uv=%g,%g half=%g,%g grid=%u\n",
-                            glm::dot(u, center), glm::dot(v, center), c.z, c.w, frame.lightFromMapAtlasGrid);
+                    std::fprintf(stderr, "vehicle-light-from-map center-uv=%g,%g grid=%u\n",
+                            glm::dot(u, center), glm::dot(v, center), frame.lightFromMapAtlasGrid);
                 }
                 put(0, {uVisual.x, uVisual.y, uVisual.z, uVisual.w});
                 put(1, {vVisual.x, vVisual.y, vVisual.z, vVisual.w});
@@ -4581,7 +4650,8 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
                     }
                     const std::uint32_t nativeSkin = instance.dynamicVehicleIndex == 1u
                             ? ghost_.vehicleSkinNativeTexture : sceneTextures_.vehicleSkinNativeTexture;
-                    if (sampler.name == "Diffuse_Gloss" && useVehicleSkin && nativeSkin != 0u)
+                    // (A crowd's capture keeps the material's own: its cars' skins are their own.)
+                    if (sampler.name == "Diffuse_Gloss" && useVehicleSkin && nativeSkin != 0u && CrowdCapturing() == nullptr)
                         return AuthoredShaderTextureBinding{0u, nativeSkin, std::nullopt};
                 }
                 // The fences' camera render (CPlugBitmapRenderCamera): the VDep capture.
@@ -4710,6 +4780,12 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
                 const bool inverted = ((stateInput.passRenderState >> 8u) & 3u) == 1u;
                 ds.CullFace(inverted != instance.dynamicVehicle ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_FRONT_BIT);
             }
+            // (The cars' glass into the flares' depth: FlareGlassDepth.)
+            if (glassDepthOnly_) {
+                ds.BlendEnable(false);
+                ds.DepthWrite(true);
+                ds.ColorMask(false, false, false, false);
+            }
             draw.alphaTest.compare = state.alphaTestEnabled ? static_cast<std::uint32_t>(state.alpha.compare + 2) : 8u;
             draw.alphaTest.reference = static_cast<std::uint32_t>(std::lround(state.alpha.reference * 255.0f));
             // (FOREVERVIEWER_TRACE_GAME_VALUES: each pass's state too.)
@@ -4749,12 +4825,32 @@ bool Renderer::DrawGameWorld(const GameDrawSetup &setup, vk::DrawState &ds, cons
         }
         GameSlotRecorder *const slotRecorder = GameSlotRecording();
         if (slotRecorder != nullptr) slotRecorder->pass = activePass;
+        // A crowd's capture: what this draw's pose-dependent built-ins are
+        // made from (see crowd/crowd_capture.h).
+        CrowdCapture *const crowdCapture = CrowdCapturing();
+        const auto crowdClouds = [&](const AuthoredWorldPass &pass) {
+            if (crowdCapture == nullptr) return;
+            crowdCapture->pendingClouds.assign(16u, false);
+            crowdCapture->pendingGenerations.assign(16u, 0xffu);
+            crowdCapture->pendingHalves.assign(16u, false);
+            for (std::uint32_t usage = 0u; usage < 16u; ++usage) {
+                crowdCapture->pendingClouds[usage] = cloudUv.has_value() && pass.ProjectsClouds(usage);
+                if (const auto generation = pass.UvGeneration(usage))
+                    crowdCapture->pendingGenerations[usage] = static_cast<std::uint8_t>(*generation);
+                crowdCapture->pendingHalves[usage] = pass.UvHalfTransform(usage);
+            }
+        };
+        if (crowdCapture != nullptr) {
+            NoteCrowdDraw(*crowdCapture, inputsFor(), setup, frame, receiverVariant, ownReceiver);
+            crowdClouds(*activePass);
+        }
         authoredDrawn = (extraPasses.empty() || passState(0u)) &&
                 activePass->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, &diagnostic) &&
                 activePass->DrawElements(draw, &diagnostic);
         for (std::size_t extra = 0u; authoredDrawn && extra < extraPasses.size(); ++extra) {
             drawingPass = extraPasses[extra].get();
             if (slotRecorder != nullptr) slotRecorder->pass = extraPasses[extra];
+            crowdClouds(*extraPasses[extra]);
             if (!passState(extra + 1u) || !extraPasses[extra]->UpdateUvFunctions(shaderFunctionAdapterTimeMs_, &diagnostic) ||
                     !extraPasses[extra]->DrawElements(draw, &diagnostic))
                 std::fprintf(stderr, "World pass %zu of %s not drawn: %s\n", extra + 1u, instanceMaterial.sourcePath.c_str(),

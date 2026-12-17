@@ -21,6 +21,7 @@ VkExternalMemoryHandleTypeFlagBits MemoryHandleType(ExternalHandle type) {
     case ExternalHandle::OpaqueWin32: return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
     case ExternalHandle::D3D11Texture: return VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
     case ExternalHandle::D3D12Resource: return VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+    case ExternalHandle::OpaqueWin32Kmt: return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
     case ExternalHandle::D3D12Fence: break;
     }
     throw std::invalid_argument("Not a memory handle type");
@@ -31,6 +32,7 @@ VkExternalSemaphoreHandleTypeFlagBits SemaphoreHandleType(ExternalHandle type) {
     case ExternalHandle::OpaqueFd: return VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
     case ExternalHandle::OpaqueWin32: return VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
     case ExternalHandle::D3D12Fence: return VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
+    case ExternalHandle::OpaqueWin32Kmt: return VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
     default: break;
     }
     throw std::invalid_argument("Not a semaphore handle type");

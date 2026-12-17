@@ -104,17 +104,32 @@ bool Renderer::SetVehicleSkinBytes(const std::vector<std::uint8_t> &zip, std::st
     return true;
 }
 
+std::string DefaultSkinPath(Vehicle vehicle) {
+    return std::string("Skins\\Vehicles\\") + SkinModelName(vehicle) + "\\Default.zip";
+}
+
+bool ReadSkinZip(const assets::Provider *files, const std::string &skin, std::vector<std::uint8_t> *zip,
+                 std::string *error) {
+    const assets::GameFile file = files ? assets::FindUserContent(*files, skin) : assets::GameFile{};
+    if (!file.empty() && file.Read(zip)) return true;
+    // Else a zip on the local disk.
+    std::ifstream local(std::filesystem::u8path(skin), std::ios::binary);
+    if (!local) return Fail(error, "no skin " + skin + " in the game's files or on disk");
+    zip->assign(std::istreambuf_iterator<char>(local), std::istreambuf_iterator<char>());
+    return true;
+}
+
+bool Renderer::SetGhostSkin(const std::string &skin, std::string *error) {
+    if (!impl_->renderer) return Fail(error, "no scene or race is loaded");
+    std::vector<std::uint8_t> zip;
+    if (!skin.empty() && !ReadSkinZip(impl_->files.get(), skin, &zip, error)) return false;
+    if (!impl_->renderer->SetGhostSkin(zip)) return Fail(error, "the skin has no car image (Diffuse.dds)");
+    return true;
+}
+
 bool Renderer::SetVehicleSkin(const std::string &skin, std::string *error) {
     std::vector<std::uint8_t> zip;
-    if (!skin.empty()) {
-        const assets::GameFile file = impl_->files ? assets::FindUserContent(*impl_->files, skin) : assets::GameFile{};
-        if (file.empty() || !file.Read(&zip)) {
-            // Else a zip on the local disk.
-            std::ifstream local(std::filesystem::u8path(skin), std::ios::binary);
-            if (!local) return Fail(error, "no skin " + skin + " in the game's files or on disk");
-            zip.assign(std::istreambuf_iterator<char>(local), std::istreambuf_iterator<char>());
-        }
-    }
+    if (!skin.empty() && !ReadSkinZip(impl_->files.get(), skin, &zip, error)) return false;
     return SetVehicleSkinBytes(zip, error);
 }
 

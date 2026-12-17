@@ -173,6 +173,9 @@ struct RacePresentation {
     bool rewound = false;
     // The camera of the last frame.
     std::optional<RenderCameraOutput> lastCamera;
+    // Set by RestoreRaceCameras: the next frame keeps the cameras through a
+    // jump or a rewind's end.
+    bool camerasRestored = false;
 };
 
 // Compiled programs and the driver's pipelines persist in the cache
@@ -237,6 +240,8 @@ struct FOREVERVIEWER_EMBED_INTERNAL Race::Impl {
     std::vector<RaceGate> gates;
     // LoadGhost's replay ghost.
     std::shared_ptr<const ReplayFile> ghost;
+    // FollowGhost between the recorded samples: a curve through them (SetGhostSmoothing).
+    bool smoothGhost = false;
 
     bool ApplyControls(std::string *error);
     void Publish(const detail::sandbox::PhysicsSandboxStateView &view);
@@ -285,7 +290,18 @@ struct FOREVERVIEWER_EMBED_INTERNAL Renderer::Impl {
     std::optional<double> previousTimeSeconds;
 
     std::optional<detail::RacePresentation> race;
+    // The loaded race's car.
+    std::optional<Vehicle> vehicle;
 };
+
+// The skin TMUF gives a car whose ghost names none (its Default.zip).
+std::string DefaultSkinPath(Vehicle vehicle);
+// The renderer's packed runs of a crowd's (embed_crowd.cpp).
+::foreverviewer::CrowdRuns CrowdRunsToRenderer(CrowdRuns runs);
+// A skin zip's bytes by game path (in the player's folder or the
+// downloads) or as a zip file on the local disk (embed_skins.cpp).
+bool ReadSkinZip(const assets::Provider *files, const std::string &skin, std::vector<std::uint8_t> *zip,
+                 std::string *error);
 
 }  // namespace foreverviewer::embed
 

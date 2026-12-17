@@ -1,5 +1,6 @@
 #include "app/viewer/authored_shader_pipeline.h"
 #include "app/viewer/authored_fixed_pass.h"
+#include "app/viewer/crowd/crowd_capture.h"
 #include "app/viewer/game_batch.h"
 #include "app/vk/load_profile.h"
 #include "app/viewer/native_shader_uv.h"
@@ -252,7 +253,8 @@ bool AuthoredFixedPass::DrawElements(const Draw &draw, std::string *error) {
         }
         return {};
     };
-    if (draw.batchable) {
+    // (A crowd's capture keeps the batched form of every draw.)
+    if (draw.batchable || CrowdCapturing() != nullptr) {
         std::string batchError;
         if (programs_->pipeline->AddBatched(programs_->Vertex().CompiledProgram()->bindings, vertex,
                                             programs_->pixel->CompiledProgram()->bindings, pixel, draw.streams,

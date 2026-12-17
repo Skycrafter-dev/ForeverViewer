@@ -433,6 +433,8 @@ FVR_API fvr_result fvr_context_create(const fvr_context_desc *in, fvr_context *o
         try {
             fvk::DeviceOptions options;
             options.validation = (desc.flags & FVR_CONTEXT_VALIDATION) != 0u;
+            options.videoEncode = (desc.flags & FVR_CONTEXT_VIDEO_ENCODE) != 0u && desc.host_vulkan == nullptr;
+            options.noFloat64 = (desc.flags & FVR_CONTEXT_NO_FLOAT64) != 0u;
             context->fullQuality = (desc.flags & FVR_CONTEXT_FULL_QUALITY) != 0u;
             if (desc.physical_device != 0u) options.physicalDeviceIndex = desc.physical_device - 1u;
             if (desc.window != nullptr) {
@@ -1141,6 +1143,7 @@ FVR_API fvr_result fvr_target_create_shared(fvr_context context, const fvr_share
         fvk::ExternalHandle type = fvk::NativeExportHandle;
         if (desc.handle_type == FVR_HANDLE_OPAQUE_FD) type = fvk::ExternalHandle::OpaqueFd;
         else if (desc.handle_type == FVR_HANDLE_OPAQUE_WIN32) type = fvk::ExternalHandle::OpaqueWin32;
+        else if (desc.handle_type == FVR_HANDLE_OPAQUE_WIN32_KMT) type = fvk::ExternalHandle::OpaqueWin32Kmt;
         else if (desc.handle_type != 0u) return Fail(FVR_ERROR_INVALID_ARGUMENT, "create_shared: unknown handle type");
         fvk::Device &device = context->gpu->GetDevice();
         if (!fvk::SupportsSharedImage(device, format, type, false) || !fvk::SupportsSharedSemaphore(device, type)) {

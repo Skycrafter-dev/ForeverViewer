@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <numeric>
 #include <string>
 
 namespace foreverviewer {
@@ -14,18 +15,30 @@ namespace {
 // Room per frame: tasks, views and matrices.
 constexpr std::uint32_t MaxTasks = 1u << 17u;
 constexpr std::uint32_t TaskWords = 8u;
-// The dispatches' headers (first task, count), their jobs (each: the
-// indirect dispatch's group counts, then per job its tasks' address, count
-// and table word), then the tasks.
+// EndPass may submit several times in one frame. A new dispatch cannot
+// share a flush atom with one the device may already be reading: not the
+// dispatch header, nor a task, view or matrix. Vulkan's nonCoherentAtomSize
+// is a power of two, at most 256 bytes.
+constexpr std::uint32_t AtomWords = 256u / 4u;
+constexpr std::uint32_t NextAtom(std::uint32_t count, std::uint32_t words) {
+    const auto period = AtomWords / std::gcd(AtomWords, words);
+    return (count + period - 1u) / period * period;
+}
+// Each dispatch: first task and count, indirect x/y/z, then each job's
+// tasks address, count and table word. The tasks follow all the headers.
 constexpr std::uint32_t MaxReservations = 32u;
 constexpr std::uint32_t MaxJobs = 16u;
-constexpr std::uint32_t JobsWord = MaxReservations * 2u;
-constexpr std::uint32_t JobStride = 4u + MaxJobs * 4u;
-constexpr std::uint32_t HeaderWords = JobsWord + MaxReservations * JobStride;
+constexpr std::uint32_t JobsWord = 4u;
+constexpr std::uint32_t JobStride = NextAtom(JobsWord + 4u + MaxJobs * 4u, 1u);
+constexpr std::uint32_t HeaderWords = MaxReservations * JobStride;
 constexpr std::uint32_t MaxViews = 1024u;
 constexpr std::uint32_t ViewWords = 20u;
 constexpr std::uint32_t MaxMatrices = 16384u;
 constexpr std::uint32_t MatricesWord = MaxViews * ViewWords;
+static_assert(NextAtom(MaxTasks, TaskWords) == MaxTasks);
+static_assert(NextAtom(MaxViews, ViewWords) == MaxViews);
+static_assert(NextAtom(MaxMatrices, 16u) == MaxMatrices);
+static_assert(HeaderWords % AtomWords == 0u && MatricesWord % AtomWords == 0u);
 
 // The native arithmetic (NativeVisualTransform::Compose and Project,
 // NativeShaderTransform::Transform): binary32, in its order, no fused
@@ -170,8 +183,8 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Sta
 void main() {
     if (push.mode == 0u) {
         const uint id = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
-        if (id >= tasks.words[push.reservation * 2u + 1u]) return;
-        const uint at = TaskBase + (tasks.words[push.reservation * 2u] + id) * 8u;
+        if (id >= tasks.words[push.reservation * JobStride + 1u]) return;
+        const uint at = TaskBase + (tasks.words[push.reservation * JobStride] + id) * 8u;
         if (tasks.words[at + 4u] > 6u) return;
         Run(Words(uvec2(tasks.words[at], tasks.words[at + 1u])), Poses(uvec2(tasks.words[at + 2u], tasks.words[at + 3u])),
             tasks.words[at + 4u], tasks.words[at + 5u], tasks.words[at + 6u] * 20u,
@@ -238,27 +251,37 @@ bool GameValuesGpu::Reserve() {
         pipeline_ = gpu_.GetKernels().GetSource("game-values", source);
     }
     const std::uint32_t reservation = reservations_++;
-    first_ = taskCount_.load(std::memory_order_relaxed);
-    auto *header = reinterpret_cast<std::uint32_t *>(slots_[slot_].tasks->Data()) + reservation * 2u;
+    // A previous AddTasks that ran out of room may have advanced the
+    // counter past MaxTasks. A later reservation must still publish zero,
+    // never an unsigned underflow interpreted as a full dispatch.
+    first_ = NextAtom(std::min(taskCount_.load(std::memory_order_relaxed), MaxTasks), TaskWords);
+    taskCount_.store(first_, std::memory_order_relaxed);
+    firstView_ = viewCount_ = NextAtom(viewCount_, ViewWords);
+    firstMatrix_ = matrixCount_ = NextAtom(matrixCount_, 16u);
+    auto *header = reinterpret_cast<std::uint32_t *>(slots_[slot_].tasks->Data()) + reservation * JobStride;
     header[0] = first_;
     header[1] = 0u;
     VkCommandBuffer commands = gpu_.Outside();
     VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     before.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
-    before.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
     vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &before, 0u, nullptr, 0u, nullptr);
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                         0u, 1u, &before, 0u, nullptr, 0u, nullptr);
     const std::uint32_t push[3] = {MatricesWord, reservation, 0u};
     gpu_.GetKernels().Run(commands, pipeline_, {slots_[slot_].tasks->Handle(), VK_NULL_HANDLE, slots_[slot_].table->Handle()},
                           push, sizeof push, MaxTasks / 64u);
     // The windows' kept tasks (AddJob): as many groups as their longest
     // list, a row per job, written before the commands are submitted.
-    auto *jobs = reinterpret_cast<std::uint32_t *>(slots_[slot_].tasks->Data()) + JobsWord + reservation * JobStride;
+    auto *jobs = header + JobsWord;
     jobs[0] = 0u;
     jobs[1] = 0u;
     jobs[2] = 1u;
     jobs_ = jobGroups_ = 0u;
+    // A speculative reservation may be submitted without any window.
+    // Even in that case publish an empty header, not last frame's counts.
+    slots_[slot_].tasks->Flush(reservation * JobStride * 4u, (JobsWord + 4u) * 4u);
     const std::uint32_t jobPush[3] = {MatricesWord, reservation, 1u};
     gpu_.GetKernels().RunIndirect(commands, pipeline_,
                                   {slots_[slot_].tasks->Handle(), VK_NULL_HANDLE, slots_[slot_].table->Handle()}, jobPush,
@@ -303,7 +326,7 @@ std::uint32_t GameValuesGpu::AddMatrix(const std::array<float, 16> &matrix) {
 bool GameValuesGpu::AddTasks(const Task *tasks, std::uint32_t count) {
     if (count == 0u) return true;
     const std::uint32_t first = taskCount_.fetch_add(count, std::memory_order_relaxed);
-    if (first + count > MaxTasks) {
+    if (first >= MaxTasks || count > MaxTasks - first) {
         // (Those of them before the end: nothing.)
         auto *words = reinterpret_cast<std::uint32_t *>(slots_[slot_].tasks->Data()) + HeaderWords;
         for (std::uint32_t at = first; at < MaxTasks; ++at) words[static_cast<std::size_t>(at) * TaskWords + 4u] = None;
@@ -358,14 +381,15 @@ void GameValuesGpu::Publish() {
     if (!live_ || reservations_ == 0u) return;
     // (Stores only: the mapped memory is written, never read back.)
     const std::uint32_t count = std::min(taskCount_.load(std::memory_order_acquire), MaxTasks) - first_;
-    reinterpret_cast<std::uint32_t *>(slots_[slot_].tasks->Data())[(reservations_ - 1u) * 2u + 1u] = count;
-}
-
-void GameValuesGpu::Finish() {
-    const vk::Frame *current = gpu_.Vulkan().Current();
-    if (current == nullptr || reservedFrame_ != current->Number()) return;
-    slots_[slot_].tasks->Flush();
-    slots_[slot_].table->Flush();
+    const std::uint32_t base = (reservations_ - 1u) * JobStride;
+    const auto &slot = slots_[slot_];
+    reinterpret_cast<std::uint32_t *>(slot.tasks->Data())[base + 1u] = count;
+    // This is the last point known to precede a possible mid-frame kick.
+    // Flush this reservation only: earlier ones can be executing already.
+    slot.table->Flush(firstView_ * ViewWords * 4u, (viewCount_ - firstView_) * ViewWords * 4u);
+    slot.table->Flush((MatricesWord + firstMatrix_ * 16u) * 4u, (matrixCount_ - firstMatrix_) * 16u * 4u);
+    slot.tasks->Flush((HeaderWords + first_ * TaskWords) * 4u, count * TaskWords * 4u);
+    slot.tasks->Flush(base * 4u, (JobsWord + 4u + jobs_ * 4u) * 4u);
 }
 
 }  // namespace foreverviewer

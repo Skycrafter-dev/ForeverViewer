@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-#define FTRM_API_VERSION 3
+#define FTRM_API_VERSION 4
 
 typedef struct FtrmCamera {
     float position[3];
@@ -153,7 +153,7 @@ typedef int (*FtrmCarStateFunction)(FtrmModule *module, FtrmCarState *state);
 /* How the handles are passed: POSIX file descriptors
  * (GL_HANDLE_TYPE_OPAQUE_FD_EXT), or Windows NT handles
  * (GL_HANDLE_TYPE_OPAQUE_WIN32_EXT). */
-enum { FTRM_HANDLE_OPAQUE_FD = 1, FTRM_HANDLE_OPAQUE_WIN32 = 2 };
+enum { FTRM_HANDLE_OPAQUE_FD = 1, FTRM_HANDLE_OPAQUE_WIN32 = 2, FTRM_HANDLE_OPAQUE_WIN32_KMT = 5 };
 
 typedef struct FtrmSharedFrames {
     int count;
@@ -180,6 +180,39 @@ typedef struct FtrmSharedFrames {
  * has the device. Optional: older version 3 modules lack it. */
 typedef int (*FtrmOpenDeviceFunction)(const unsigned char deviceUuid[16],
                                       const unsigned char driverUuid[16]);
+
+/* Optional: which GPU's frames the host's OpenGL really reads. A PC with
+ * several GPUs can import a frame from one GPU into OpenGL on another with
+ * no error, reading nothing; so a host checks before choosing: on each GPU
+ * (numbered 1..ftrm_gpu_count()) one frame filled with a known colour,
+ * imported as a shared frame (frame->count 1, its ready semaphore
+ * signalled once filled; the handles are the host's), read back, and
+ * freed with ftrm_share_test_end. ftrm_use_gpu then keeps the GPU that
+ * passed for the run, in place of ftrm_open_device's match: every module
+ * draws on it, and ftrm_select_device is not needed. */
+typedef struct FtrmGpuInfo {
+    char name[256];
+    unsigned char deviceUuid[16];
+    unsigned char driverUuid[16];
+    unsigned char luid[8];
+    int luidValid;
+    unsigned nodeMask;
+    /* 1: a CPU implementation */
+    int software;
+} FtrmGpuInfo;
+typedef struct FtrmShareTest FtrmShareTest;
+typedef int (*FtrmGpuCountFunction)(void);
+typedef int (*FtrmGpuInfoFunction)(int gpu, FtrmGpuInfo *info);
+/* handleType: FTRM_HANDLE_*, 0 for the platform's (some NVIDIA drivers'
+ * OpenGL on Windows imports only FTRM_HANDLE_OPAQUE_WIN32_KMT). */
+typedef FtrmShareTest *(*FtrmShareTestFunction)(int gpu, int width, int height,
+                                                const unsigned char rgba[4],
+                                                int handleType,
+                                                FtrmSharedFrames *frame,
+                                                char *error, int errorSize);
+typedef void (*FtrmShareTestEndFunction)(FtrmShareTest *test);
+/* ... and frames are then shared with that handle type. */
+typedef int (*FtrmUseGpuFunction)(int gpu, int handleType);
 
 /* Picks the device the host's OpenGL context runs on, by its
  * GL_DEVICE_UUID_EXT and GL_DRIVER_UUID_EXT: frames only share between
@@ -222,38 +255,43 @@ typedef int (*FtrmDrawPixelsFunction)(FtrmModule *module, const FtrmFrame *frame
  * that no usable GPU was found and the CPU draws (slowly). Optional. */
 typedef const char *(*FtrmDeviceNoticeFunction)(FtrmModule *module);
 
-/* Optional (older modules lack them): the car's skin. */
-/* Car models, as the profile and skin calls take them. */
-#define FTRM_VEHICLE_SNOW_CAR 0
-#define FTRM_VEHICLE_DESERT_CAR 1
-#define FTRM_VEHICLE_RALLY_CAR 2
-#define FTRM_VEHICLE_ISLAND_CAR 3
-#define FTRM_VEHICLE_COAST_CAR 4
-#define FTRM_VEHICLE_BAY_CAR 5
-#define FTRM_VEHICLE_STADIUM_CAR 6
-/* The race car's skin from the next frame on, and for maps prepared later:
- * a skin zip by game path ("Skins\\Vehicles\\StadiumCar\\Red.zip", found
- * in the player's folder, GameData or the downloads), a zip file on the
- * local disk, or null or "" for the car's own material. Only the skin's car
- * image (its Diffuse.dds) applies. Returns 1 on success, 0 on failure
- * (*error). */
-typedef int (*FtrmSetVehicleSkinFunction)(FtrmModule *module, const char *skin,
-                                          char *error, int errorSize);
-/* The skin the player's TrackMania profile picks for a car
- * (FTRM_VEHICLE_*), written with a terminating NUL into `buffer`: returns
- * its length (0: the profile picks none), or -1 when it could not be read,
- * the buffer is too small, or no map is prepared. */
-typedef int (*FtrmProfileVehicleSkinFunction)(FtrmModule *module, int vehicle,
-                                              char *buffer, int bufferSize);
-/* The skins installed for a car (FTRM_VEHICLE_*) in GameData, the player's
- * folder and the downloads: `each` gets every skin's game path, in order.
- * Returns how many, or -1 on failure or when no map is prepared. */
-typedef int (*FtrmVehicleSkinsFunction)(FtrmModule *module, int vehicle,
-                                        void (*each)(void *user, const char *skin),
-                                        void *user);
+/* Optional (Simplified view): the map as plain coloured triangles, three
+ * vertices a triangle, each with its face's normal and its material's
+ * colour (its main texture's average; alpha is the texture's coverage of
+ * see-through materials). Loaded on the CPU alone, no GPU or OpenGL, on any
+ * thread: ftrm_flat_map_create with the Packs folder and the map (a
+ * Challenge.Gbx, or a replay and its map). Null on failure (*error). The
+ * meshes stay valid until ftrm_flat_map_destroy. */
+typedef struct FtrmFlatVertex {
+    float position[3];
+    float normal[3];
+    unsigned char color[4];
+} FtrmFlatVertex;
+
+/* A mesh's colours are see-through: draw it blended, after the others. */
+#define FTRM_FLAT_TRANSLUCENT 1
+/* Both sides of its triangles show; otherwise only the side its normals
+ * point to (counter-clockwise seen from there), as the game culls. */
+#define FTRM_FLAT_DOUBLE_SIDED 2
+
+typedef struct FtrmFlatMap FtrmFlatMap;
+typedef FtrmFlatMap *(*FtrmFlatMapCreateFunction)(const char *packsDirectory, const char *mapPath,
+                                                  char *error, int errorSize);
+typedef int (*FtrmFlatMapMeshCountFunction)(const FtrmFlatMap *map);
+/* Returns 1 with the mesh's vertices, their count and its FTRM_FLAT_*
+ * flags, 0 for no such mesh. */
+typedef int (*FtrmFlatMapMeshFunction)(const FtrmFlatMap *map, int index, const FtrmFlatVertex **vertices,
+                                       int *vertexCount, int *flags);
+typedef void (*FtrmFlatMapDestroyFunction)(FtrmFlatMap *map);
 
 /* No OpenGL; frees the module. */
 typedef void (*FtrmDestroyFunction)(FtrmModule *module);
+
+/* ftrm_allow_float64: whether modules created from now on may compute in
+ * 64-bit floats on the graphics card where it supports them (the default).
+ * Some drivers' shader compilers crash on such code; with 0, those values
+ * are computed on the CPU instead (the same pictures). */
+typedef void (*FtrmAllowFloat64Function)(int allowed);
 
 /* Renders a run to an MP4 file as TMUF shows a replay: countdown, race
  * camera, HUD and the game's car. Any thread; blocks until done. Version 2
@@ -277,16 +315,91 @@ typedef struct FtrmVideoSettings {
     int width;
     int height;
     int framesPerSecond;
-    /* Video bit rate in kilobits per second; 0 picks one for the size. */
+    /* Video bit rate in kilobits per second (H.264 only); 0: constant
+     * quality, the codec's own good setting. */
     int bitrateKbps;
     int useCurrentContext;
+    /* FTRM_VIDEO_AV1 (smallest files for the quality) or FTRM_VIDEO_H264
+     * (plays on every device). */
+    int codec;
 } FtrmVideoSettings;
+
+#define FTRM_VIDEO_AV1 0
+#define FTRM_VIDEO_H264 1
 
 typedef void (*FtrmVideoProgress)(void *user, int framesDone, int frameCount);
 typedef int (*FtrmExportVideoFunction)(const FtrmVideoSettings *settings,
                                        FtrmVideoProgress progress, void *user,
                                        const volatile int *cancel,
                                        char *error, int errorSize);
+
+/* --- Version 4: the host's window draws on the module's own device -------
+ *
+ * No frames cross between graphics APIs. The host makes a VkInstance with
+ * the extensions ftrm_vulkan_instance_extensions lists (and its own window
+ * system's), ftrm_vulkan_open makes the module's device on it, and the
+ * host's window draws with that same device and queue. Each module draws
+ * into an image of that device (ftrm_frame_image) that the host samples
+ * like any texture of its own. Optional: hosts check for the symbols. */
+
+/* The instance extensions the module's device needs (names valid for the
+ * run) and the Vulkan version to make the instance for. 0 when this
+ * computer's Vulkan cannot run the module. */
+typedef int (*FtrmVulkanInstanceExtensionsFunction)(const char *const **names, int *count,
+                                                    unsigned int *apiVersion);
+
+typedef struct FtrmVulkanDevice {
+    void *physicalDevice; /* VkPhysicalDevice */
+    void *device;         /* VkDevice */
+    unsigned int queueFamily;
+    unsigned int queueIndex;
+    char name[256];
+} FtrmVulkanDevice;
+
+/* Makes the device every module draws on for the rest of the run, on the
+ * host's VkInstance (made for apiVersion), with the host's own device
+ * extensions too (a window's swapchain). The GPU: a discrete one first,
+ * else an integrated one. Its queue serves the host and the module: the
+ * host submits on it only while it holds ftrm_vulkan_lock_queue (the lock
+ * is recursive). Not while it calls ftrm_draw_image: the module's own
+ * threads submit parts of a frame during the draw, and the draw waits for
+ * them. Returns 1 with *device filled; 0 with *error. */
+typedef int (*FtrmVulkanOpenFunction)(void *instance, unsigned int apiVersion,
+                                      const char *const *deviceExtensions, int deviceExtensionCount,
+                                      FtrmVulkanDevice *device, char *error, int errorSize);
+typedef void (*FtrmVulkanLockQueueFunction)(void);
+typedef void (*FtrmVulkanUnlockQueueFunction)(void);
+
+/* After the device was lost (the GPU stopped and was reset): a new device on
+ * the same GPU, made as ftrm_vulkan_open made the first, for the host's
+ * window and every module made from now on. Modules and images made before
+ * keep the lost one and let go of their part of it when destroyed; it is
+ * never destroyed itself. Call it with no host frame in flight on the old
+ * device. Returns 1 with *device filled; 0 with *error (the GPU not back
+ * yet: try again a little later). Optional: hosts check for the symbol. */
+typedef int (*FtrmVulkanReopenFunction)(FtrmVulkanDevice *device, char *error, int errorSize);
+
+/* A frame image on the module's device: VK_FORMAT_R8G8B8A8_UNORM, sampled
+ * by the host, in VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL after each
+ * ftrm_draw_image into it. *image gets the VkImage. Any module may draw into
+ * it. Destroying it waits for the GPU (taking the queue lock); the host
+ * destroys an image only once its own frames no longer use it. */
+typedef struct FtrmImage FtrmImage;
+typedef FtrmImage *(*FtrmImageCreateFunction)(int width, int height, unsigned long long *image,
+                                              char *error, int errorSize);
+typedef void (*FtrmImageDestroyFunction)(FtrmImage *image);
+
+/* Draws a frame into the image and submits it on the queue, before the
+ * host's own use of the image in its next submission on the same queue
+ * (its barriers order the host's earlier reads and later ones). Call it
+ * without the queue lock, on any thread (a first frame that makes the map's
+ * pipelines, drawn on a loading thread, too): the module takes the lock
+ * only for its own uses of the queue, so the host's frames go on while it
+ * compiles. A module and an image are used by one thread at a time.
+ * Returns 1, 0 on failure (*error), or FTRM_DRAW_FRAMES_REPLACED after the
+ * device was lost and the map made again (draw again). */
+typedef int (*FtrmDrawImageFunction)(FtrmModule *module, FtrmImage *image, const FtrmFrame *frame,
+                                     char *error, int errorSize);
 
 #ifdef __cplusplus
 }

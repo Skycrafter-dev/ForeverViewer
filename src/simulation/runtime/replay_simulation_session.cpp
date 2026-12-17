@@ -1332,6 +1332,75 @@ ReplaySimulationSession::CudaTimelineMetricsForTesting(void) const {
 }
 
 forevervalidator::simulation::CudaTimelineBatchResult
+ReplaySimulationSession::ExecuteCudaTimelines(
+        const std::vector<std::vector<ReplayControlTick>> &ticks,
+        std::uint64_t initialControlCursor) {
+    forevervalidator::simulation::CudaTimelineBatchResult result;
+#if !FOREVERVALIDATOR_HAS_CUDA
+    (void)ticks;
+    (void)initialControlCursor;
+    result.status =
+            forevervalidator::simulation::CudaTimelineStatus::DeviceFailure;
+    result.diagnostic =
+            "CUDA support is not compiled into this build";
+    return result;
+#else
+    if (impl->backend != forevervalidator::SimulationBackend::Cuda ||
+        !impl->instance.runtime || ticks.empty() ||
+        !impl->cudaDeviceScene.Ready() ||
+        !impl->cudaDeviceConfiguration.Ready()) {
+        result.status = forevervalidator::simulation::
+                CudaTimelineStatus::InvalidArgument;
+        result.diagnostic = "CUDA timelines' prerequisites are not ready";
+        return result;
+    }
+    const auto runtime = impl->instance.runtime->CaptureRuntimeClone();
+    if (!runtime.has_value()) {
+        result.status = forevervalidator::simulation::
+                CudaTimelineStatus::InvalidArgument;
+        result.diagnostic = "CUDA timelines' state capture failed";
+        return result;
+    }
+    ReplaySimulationInstanceClone initial;
+    initial.race = impl->instance.race.CaptureRuntimeClone();
+    initial.runtime = *runtime;
+    initial.incrementalRespawnCount = impl->instance.incrementalRespawnCount;
+    try {
+        std::vector<forevervalidator::simulation::CudaCandidateTimelineInput>
+                candidates(ticks.size());
+        const std::uint32_t randomState =
+                tmnf::simulation::CaptureGameRandomState();
+        for (std::size_t candidate = 0u; candidate < ticks.size(); ++candidate) {
+            auto &destination = candidates[candidate];
+            if (forevervalidator::simulation::EncodeCudaCandidateState(
+                        initial, impl->incrementalValidationSeed,
+                        initialControlCursor, 0u, randomState,
+                        &destination.initialState) !=
+                forevervalidator::simulation::CudaStateConversionResult::Success) {
+                result.status = forevervalidator::simulation::
+                        CudaTimelineStatus::InvalidArgument;
+                result.diagnostic = "CUDA timelines' state conversion failed";
+                return result;
+            }
+            destination.ticks.reserve(ticks[candidate].size());
+            for (const ReplayControlTick &tick : ticks[candidate]) {
+                destination.ticks.push_back(
+                        forevervalidator::simulation::FlattenCudaControlTick(tick));
+            }
+        }
+        return forevervalidator::simulation::ExecuteCudaTimelineBatch(
+                impl->cudaDeviceScene.DeviceData(),
+                impl->cudaDeviceConfiguration.DeviceData(), candidates);
+    } catch (const std::bad_alloc &) {
+        result.status = forevervalidator::simulation::
+                CudaTimelineStatus::CapacityExceeded;
+        result.diagnostic = "CUDA timelines' host allocation failed";
+        return result;
+    }
+#endif
+}
+
+forevervalidator::simulation::CudaTimelineBatchResult
 ReplaySimulationSession::ExecuteCudaCandidateBatchForTesting(
         const std::vector<ReplayControlTick> &ticks,
         std::uint32_t candidateCount,

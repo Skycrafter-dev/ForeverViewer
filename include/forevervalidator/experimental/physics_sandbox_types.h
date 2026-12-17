@@ -1167,6 +1167,9 @@ struct PhysicsSandboxRenderScene {
     std::optional<PhysicsSandboxRenderDirectionalLight> directionalLight;
     // Raw collection endpoints; native light-map setup clamps each separately.
     std::array<float, 2> collectionPrelightRange{0.0f, 1.0f};
+    // The collection's block grid: a block's width/depth and height (Stadium 32 x 8).
+    float collectionSquareSize = 32.0f;
+    float collectionSquareHeight = 8.0f;
     bool nightLightsEnabled = false;
     std::optional<PhysicsSandboxRenderWater> water;
 };

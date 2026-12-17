@@ -26,12 +26,24 @@ struct PhysicsSandboxRenderInstance;
 
 namespace foreverviewer {
 
+// A crowd's variant of a batched program (crowd/crowd_shading.cpp): each
+// instance is a car of a crowd. The slot's units `carUnits` are the car's
+// own: values in a buffer from fvCrowdAt on, in their order (both programs
+// read them: `declarations` declare the buffer fvCrowdValues; the vertex
+// program's `library` defines uint fvCrowdValueBase(), the instance's
+// first value or ~0 for none); the other units are the slot's at
+// fvCrowdPart.x, the part's template.
+struct GameBatchCrowd {
+    std::vector<std::uint32_t> carUnits;  // ascending
+    std::string declarations, library;
+};
+
 class GameBatchProgram {
 public:
     // `vertexInputs`: the vertex program's inputs (their locations and
     // declarations), as AuthoredShaderGeometry routes them.
     static std::unique_ptr<GameBatchProgram> Create(vk::Gpu &gpu, const CompiledAuthoredShaderPair &shaders,
-                                                    std::string *error);
+                                                    std::string *error, const GameBatchCrowd *crowd = nullptr);
     ~GameBatchProgram();
 
     const vk::Program *Program() const { return program_.get(); }
@@ -70,6 +82,12 @@ public:
     int TableBinding() const { return tableBinding_; }
     VkBuffer Table() const { return table_; }
     VkDeviceSize TableBytes() const { return tableBytes_; }
+    // A crowd variant's blocks (the work, which a glass variant does not
+    // read: -1, and the draw lists) and values.
+    int CrowdWorkBinding() const { return crowdWorkBinding_; }
+    int CrowdListsBinding() const { return crowdListsBinding_; }
+    int CrowdValuesBinding() const { return crowdValuesBinding_; }
+    const vk::Constant &CrowdPart() const { return crowdPart_; }
 
 private:
     GameBatchProgram() = default;
@@ -82,6 +100,8 @@ private:
     int slotBinding_ = -1, tableBinding_ = -1;
     VkBuffer table_ = VK_NULL_HANDLE;
     VkDeviceSize tableBytes_ = 0u;
+    int crowdWorkBinding_ = -1, crowdListsBinding_ = -1, crowdValuesBinding_ = -1;
+    vk::Constant crowdPart_{};
 };
 
 // A draw state's pending run of batched draws (one per thread and state).

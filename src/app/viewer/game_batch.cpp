@@ -10,6 +10,10 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <cctype>
+#include <set>
+#include <optional>
+#include <map>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
@@ -110,12 +114,140 @@ const char *SlotDeclarations =
         "layout(std430, binding = 0) readonly buffer FvGameSlots { vec4 fvGameSlot[]; };\n"
         "uint fvSlotBase;\n";
 
+// A crowd variant's reads of the slot (fvGameSlot[fvSlotBase + E]) become
+// fvCrowdRead(E): the car's own units or the template's.
+std::string CrowdReads(const std::string &text) {
+    static const std::string from = "fvGameSlot[fvSlotBase + ";
+    std::string out;
+    std::size_t last = 0u;
+    for (std::size_t at = text.find(from); at != std::string::npos; at = text.find(from, last)) {
+        out.append(text, last, at - last);
+        out += "fvCrowdRead(";
+        // The read's closing bracket (brackets and parentheses nest within).
+        std::size_t end = at + from.size();
+        int depth = 0;
+        for (; end < text.size(); ++end) {
+            const char c = text[end];
+            if (c == '[' || c == '(') ++depth;
+            else if (c == ']' || c == ')') {
+                if (depth == 0) break;
+                --depth;
+            }
+        }
+        Require(end < text.size() && text[end] == ']', "Unclosed slot read");
+        out.append(text, at + from.size(), end - (at + from.size()));
+        out += ')';
+        last = end + 1u;
+    }
+    out.append(text, last, std::string::npos);
+    return out;
+}
+
+// A crowd variant's register arrays: vkd3d copies a constant bank into a
+// local array at the program's start (x0[i] = the bank's register i, a few
+// replaced by the program's literal constants) for relative addressing,
+// then reads the array. Each read becomes the register's read (or the
+// literal), and the copy goes: per vertex of a crowd it is most of the
+// work. Left as it is when the array is written anywhere else.
+std::string CrowdArrays(const std::string &text) {
+    static const std::regex declaration(R"((?:^|\n)\s*vec4 (x\d+)\[(\d+)\];)");
+    std::smatch match;
+    if (!std::regex_search(text, match, declaration)) return text;
+    const std::string name = match[1].str();
+    const std::uint32_t size = static_cast<std::uint32_t>(std::stoul(match[2].str()));
+    const std::regex copy("^\\s*" + name + "\\[(\\d+)u\\] = fvCrowdRead\\((\\d+)u \\+ (\\d+)u\\);\\s*$");
+    const std::regex literal("^\\s*" + name + "\\[(\\d+)u\\] = (vec4\\([^;]*\\));\\s*$");
+    const std::regex write("\\b" + name + "\\s*\\[[^\\]]*\\]\\s*(=[^=]|\\+=|-=|\\*=|/=|\\+\\+|--)");
+    std::istringstream lines(text);
+    std::string line, out;
+    std::optional<std::uint32_t> base;
+    std::map<std::uint32_t, std::string> literals;
+    std::set<std::uint32_t> copied;
+    bool declared = false;
+    while (std::getline(lines, line)) {
+        std::smatch parts;
+        if (!declared && std::regex_search(line, parts, declaration)) {
+            declared = true;
+            continue;
+        }
+        if (std::regex_match(line, parts, copy)) {
+            const std::uint32_t index = static_cast<std::uint32_t>(std::stoul(parts[1].str()));
+            const std::uint32_t at = static_cast<std::uint32_t>(std::stoul(parts[2].str()));
+            if (index != std::stoul(parts[3].str()) || (base && *base != at)) return text;
+            base = at;
+            copied.insert(index);
+            continue;
+        }
+        if (std::regex_match(line, parts, literal)) {
+            literals[static_cast<std::uint32_t>(std::stoul(parts[1].str()))] = parts[2].str();
+            continue;
+        }
+        if (std::regex_search(line, write)) return text;
+        out += line + "\n";
+    }
+    if (!base) return text;
+    // (Every element is the bank's or a literal, or the array is left.)
+    for (std::uint32_t index = 0u; index < size; ++index)
+        if (copied.count(index) == 0u && literals.count(index) == 0u) return text;
+    std::string function = "vec4 fvArray" + name + "(uint i) {\n";
+    for (const auto &[index, value] : literals)
+        function += "    if (i == " + std::to_string(index) + "u) return " + value + ";\n";
+    function += "    return i < " + std::to_string(size) + "u ? fvCrowdRead(" + std::to_string(*base) + "u + i) : vec4(0.0);\n}\n";
+    // The reads (whole bracketed indices).
+    std::string result;
+    const std::string from = name + "[";
+    std::size_t last = 0u;
+    for (std::size_t at = out.find(from); at != std::string::npos; at = out.find(from, last)) {
+        if (at > 0u && (std::isalnum(static_cast<unsigned char>(out[at - 1u])) || out[at - 1u] == '_')) {
+            result.append(out, last, at + from.size() - last);
+            last = at + from.size();
+            continue;
+        }
+        std::size_t end = at + from.size();
+        int depth = 0;
+        for (; end < out.size(); ++end) {
+            const char c = out[end];
+            if (c == '[' || c == '(') ++depth;
+            else if (c == ']' || c == ')') {
+                if (depth == 0) break;
+                --depth;
+            }
+        }
+        if (end >= out.size()) return text;
+        result.append(out, last, at - last);
+        result += "fvArray" + name + "(" + out.substr(at + from.size(), end - (at + from.size())) + ")";
+        last = end + 1u;
+    }
+    result.append(out, last, std::string::npos);
+    // (The function before the program's first function.)
+    const std::size_t first = result.find("\nvoid ");
+    if (first == std::string::npos) return text;
+    return result.substr(0u, first + 1u) + function + result.substr(first + 1u);
+}
+
+// fvCrowdRead: the car's units (its block's values from fvCrowdAt, in
+// carUnits' order; none: zero), else the template's.
+std::string CrowdReadFunction(const std::vector<std::uint32_t> &units) {
+    std::string text = "uint fvCrowdAt;\n"
+                       "vec4 fvCrowdRead(uint u) {\n";
+    for (std::size_t i = 0u; i < units.size();) {
+        std::size_t j = i + 1u;
+        while (j < units.size() && units[j] == units[j - 1u] + 1u) ++j;
+        text += "    if (u >= " + std::to_string(units[i]) + "u && u < " + std::to_string(units[j - 1u] + 1u) +
+                "u) return fvCrowdAt == 0xffffffffu ? vec4(0.0) : fvCrowdValues[fvCrowdAt + u - " + std::to_string(units[i]) +
+                "u + " + std::to_string(i) + "u];\n";
+        i = j;
+    }
+    text += "    return fvGameSlot[fvSlotBase + u];\n}\n";
+    return text;
+}
+
 }  // namespace
 
 GameBatchProgram::~GameBatchProgram() = default;
 
 std::unique_ptr<GameBatchProgram> GameBatchProgram::Create(vk::Gpu &gpu, const CompiledAuthoredShaderPair &shaders,
-                                                           std::string *error) {
+                                                           std::string *error, const GameBatchCrowd *crowd) {
     if (error) error->clear();
     try {
         Require(gpu.GetDevice().Capabilities().bufferDeviceAddress, "No buffer device address");
@@ -206,6 +338,10 @@ std::unique_ptr<GameBatchProgram> GameBatchProgram::Create(vk::Gpu &gpu, const C
         }
         result->slotUnits_ = next;
         const std::string units = std::to_string(next) + "u";
+        if (crowd != nullptr) {
+            vertex = CrowdArrays(CrowdReads(vertex));
+            pixel = CrowdArrays(CrowdReads(pixel));
+        }
         // The vertex program: the slot of its instance, the clip plane and
         // the inputs, then its own main.
         const bool vertexClip = TakeUniform(vertex, "vec4", "fv_clip_plane");
@@ -225,11 +361,27 @@ std::unique_ptr<GameBatchProgram> GameBatchProgram::Create(vk::Gpu &gpu, const C
             Require(slotLocation <= 30u, "No varying location left for the slot");
         }
         const std::string slotVarying = "layout(location = " + std::to_string(slotLocation) + ") flat ";
-        vertex = Insert(vertex, std::string(SlotDeclarations) + VertexFetchFunction() + slotVarying +
-                                "out uint fvSlotVarying;\n");
-        vertex += "void main() {\n"
-                  "    fvSlotBase = uint(gl_BaseInstanceARB + gl_InstanceID) * " + units + ";\n"
-                  "    fvSlotVarying = fvSlotBase;\n";
+        // (A crowd variant: the car's block's first value travels flat to
+        // the pixel program, at the location after the slot's.)
+        const std::string crowdVarying = "layout(location = " + std::to_string(slotLocation + 1u) + ") flat ";
+        if (crowd != nullptr) Require(slotLocation + 1u <= 31u, "No varying location left for the car's values");
+        std::string vertexDeclarations = std::string(SlotDeclarations) + VertexFetchFunction() + slotVarying +
+                "out uint fvSlotVarying;\n";
+        if (crowd != nullptr)
+            vertexDeclarations += crowdVarying + "out uint fvCrowdAtVarying;\n" + crowd->declarations + crowd->library +
+                    CrowdReadFunction(crowd->carUnits);
+        vertex = Insert(vertex, vertexDeclarations);
+        if (crowd == nullptr) {
+            vertex += "void main() {\n"
+                      "    fvSlotBase = uint(gl_BaseInstanceARB + gl_InstanceID) * " + units + ";\n"
+                      "    fvSlotVarying = fvSlotBase;\n";
+        } else {
+            vertex += "void main() {\n"
+                      "    fvCrowdAt = fvCrowdValueBase();\n"
+                      "    fvCrowdAtVarying = fvCrowdAt;\n"
+                      "    fvSlotBase = fvCrowdPart.x;\n"
+                      "    fvSlotVarying = fvSlotBase;\n";
+        }
         if (vertexClip) vertex += "    fv_clip_plane = fvGameSlot[fvSlotBase + " + std::to_string(result->clipUnit_) + "u];\n";
         vertex += fetches + "    fvGameMain();\n}\n";
         // The pixel program: the slot from the vertex's, the epilogue's values.
@@ -243,7 +395,13 @@ std::unique_ptr<GameBatchProgram> GameBatchProgram::Create(vk::Gpu &gpu, const C
         if (TakeUniform(pixel, "uint", "fv_fog_enabled")) setPixel += "    fv_fog_enabled = floatBitsToUint(" + fog + ".x);\n";
         if (TakeUniform(pixel, "vec3", "fv_fog_color")) setPixel += "    fv_fog_color = " + fog + ".yzw;\n";
         pixel = RenameMain(pixel);
-        pixel = Insert(pixel, std::string(SlotDeclarations) + slotVarying + "in uint fvSlotVarying;\n");
+        std::string pixelDeclarations = std::string(SlotDeclarations) + slotVarying + "in uint fvSlotVarying;\n";
+        if (crowd != nullptr) {
+            pixelDeclarations += crowdVarying + "in uint fvCrowdAtVarying;\n" + crowd->declarations +
+                    CrowdReadFunction(crowd->carUnits);
+            setPixel += "    fvCrowdAt = fvCrowdAtVarying;\n";
+        }
+        pixel = Insert(pixel, pixelDeclarations);
         pixel += "void main() {\n" + setPixel + "    fvGameMain();\n}\n";
 
         vk::ProgramSources sources;
@@ -257,6 +415,14 @@ std::unique_ptr<GameBatchProgram> GameBatchProgram::Create(vk::Gpu &gpu, const C
         Require(result->slotBinding_ >= 0, "Batched program without its slots");
         result->dsySign_ = result->program_->Uniform("fv_dsy_sign");
         result->tableBinding_ = result->program_->BlockBinding(VertexFetchTableBlock);
+        if (crowd != nullptr) {
+            result->crowdWorkBinding_ = result->program_->BlockBinding("FvCrowdWork");
+            result->crowdListsBinding_ = result->program_->BlockBinding("FvCrowdLists");
+            result->crowdValuesBinding_ = result->program_->BlockBinding("FvCrowdValues");
+            result->crowdPart_ = result->program_->Uniform("fvCrowdPart");
+            // (The glass variant reads no work.)
+            Require(result->crowdListsBinding_ >= 0 && result->crowdValuesBinding_ >= 0, "Crowd variant without its blocks");
+        }
         result->table_ = gpu.BufferTable();
         result->tableBytes_ = gpu.BufferTableBytes();
         Require(result->attributes_.empty() || (result->tableBinding_ >= 0 && gpu.BufferTable() != VK_NULL_HANDLE),

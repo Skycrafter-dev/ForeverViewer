@@ -92,6 +92,14 @@ struct DeviceRequirements {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executableProperties{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR accelerationStructure{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    VkPhysicalDeviceRayQueryFeaturesKHR rayQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    // DeviceOptions::videoEncode: what a video queue needs
+    VkPhysicalDeviceSynchronization2FeaturesKHR synchronization2{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR};
+    VkPhysicalDeviceVideoEncodeAV1FeaturesKHR videoEncodeAv1{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_AV1_FEATURES_KHR};
     bool HasExtension(const char *name) const;
 };
 
@@ -111,6 +119,15 @@ struct DeviceOptions {
     bool validation = false;
     // FOREVERVIEWER_VULKAN_DEVICE picks a physical device by index too.
     std::optional<std::uint32_t> physicalDeviceIndex;
+    // A video encode queue (AV1) when the GPU and driver have one: the
+    // device then encodes the frames it draws (VideoEncoder). Without one,
+    // the device is as if nothing was asked. Not for host devices.
+    bool videoEncode = false;
+    // Shaders never compute in binary64, even where the GPU can (some
+    // drivers' shader compilers crash on such code): those values are then
+    // computed on the CPU, with the same pictures. FOREVERVIEWER_NO_FLOAT64
+    // sets it too.
+    bool noFloat64 = false;
 };
 
 // What the renderer may use beyond Vulkan 1.2's core.
@@ -141,6 +158,12 @@ struct DeviceCapabilities {
     // indexed draws otherwise than uncounted ones (with the same commands).
     bool residentCountedDraws = false;
     bool bufferDeviceAddress = false;   // shaders read buffers by address (GPU culling)
+    // Acceleration structures and ray queries (the crowd's visibility).
+    bool rayQuery = false;
+    // The largest storage buffer range a shader can be given.
+    std::uint64_t maxStorageBufferRange = 0u;
+    // The largest 2D image's side.
+    std::uint32_t maxImageDimension2D = 4096u;
     bool textureCompressionBC = false;
     bool shaderFloat64 = false;
     bool byteStorage = false;           // 8-bit storage buffer access (texture kernels)
@@ -253,6 +276,10 @@ public:
     VkResult Observe(VkResult result);
     // The instance and device are a host's (DeviceOptions::host).
     bool HostOwned() const { return host_.has_value(); }
+    // The video encode queue (DeviceOptions::videoEncode), when there is one.
+    bool HasVideoEncodeAv1() const { return videoEncodeQueue_ != VK_NULL_HANDLE; }
+    std::uint32_t VideoEncodeFamily() const { return videoEncodeFamily_; }
+    VkResult SubmitVideoEncode(const VkSubmitInfo &submit, VkFence fence);
 
     // Extension entry points (null when the extension is absent).
     PFN_vkCmdBeginRenderingKHR cmdBeginRendering = nullptr;
@@ -294,6 +321,9 @@ private:
     std::mutex computeMutex_;
     std::mutex transferMutex_;
     std::mutex backgroundMutex_;
+    VkQueue videoEncodeQueue_ = VK_NULL_HANDLE;
+    std::uint32_t videoEncodeFamily_ = ~0u;
+    std::mutex videoEncodeMutex_;
     std::mutex immediateMutex_;
     VkCommandPool immediatePool_ = VK_NULL_HANDLE;
     VkFence immediateFence_ = VK_NULL_HANDLE;

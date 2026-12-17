@@ -493,19 +493,6 @@ const char *PackName(fv::MapEnvironment environment) {
     return nullptr;
 }
 
-const char *VehicleProfileModelName(ReplayVehicleModel vehicle) {
-    switch (vehicle) {
-    case ReplayVehicleModel::SnowCar: return "SnowCar";
-    case ReplayVehicleModel::DesertCar: return "American";
-    case ReplayVehicleModel::RallyCar: return "Rally";
-    case ReplayVehicleModel::IslandCar: return "SportCar";
-    case ReplayVehicleModel::CoastCar: return "CoastCar";
-    case ReplayVehicleModel::BayCar: return "BayCar";
-    case ReplayVehicleModel::StadiumCar: return "StadiumCar";
-    case ReplayVehicleModel::Unknown: break;
-    }
-    return nullptr;
-}
 
 const char *VehiclePackName(fv::VehicleModel vehicle) {
     switch (vehicle) {
@@ -583,7 +570,7 @@ ActiveProfileVehicleSettings ActiveProfileVehicle(
         const forevervalidator::config::SystemConfigDisplay &config,
         ReplayVehicleModel replayVehicleModel,
         bool diagnostics) {
-    const char *vehicleModel = VehicleProfileModelName(replayVehicleModel);
+    const char *vehicleModel = ReplayVehicleGameIdentifier(replayVehicleModel);
     if (vehicleModel == nullptr) {
         return {};
     }

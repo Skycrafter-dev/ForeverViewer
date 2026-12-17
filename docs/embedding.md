@@ -157,6 +157,16 @@ For deterministic recording, set `RaceFrame::interfaceTimeMs` to an
 independently advancing UI clock. Repeated frames do not restart a cue, nor
 does a restart while the same digit remains selected.
 
+## Crowds
+
+`Renderer::SetRaceCrowd` adds a crowd of ghost cars following packed runs:
+see [crowds.md](crowds.md). No crowd is drawn until a host supplies one.
+
+The ordinary ghost keeps selecting local lights around the player by
+default. After loading a race, call `Renderer::SetRaceGhostOwnLighting(true)`
+to select lights around the ghost instead. The option only affects a posed
+ghost, not the player or track. Use `false` to restore the default.
+
 ## Light-map cache
 
 Baking a full Stadium light map takes several seconds. With

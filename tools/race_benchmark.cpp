@@ -10,6 +10,12 @@
 //       [--device N] [--dump DIR --dump-every N] [--frame-ms MS] (--dump: also with --gameplay)
 //       [--window [--vsync]] [--load-only] [--lighting-background] [--figure-messages]
 //       [--gameplay N | --start S[,S...]] [--window-seconds S] [--warmup-frames N]
+//       [--crowd N --crowd-file F.fvcp [--crowd-scatter F] [--crowd-copy-ms M] [--crowd-skin S]...
+//        [--crowd-no-shadows] [--crowd-shared-reflections] [--crowd-shared-light-from-map] [--crowd-no-flares]
+//        [--crowd-no-glass] [--crowd-no-wheels] [--crowd-detail PIXELS] [--crowd-raster] [--crowd-shadow-rays]]
+//       [--flares-hidden-by-glass]
+//       [--ghost-pose X,Y,Z,W,QX,QY,QZ] [--ghost-skin S]
+//       [--crowd-generate --crowd-file F.fvcp [--crowd-runs K] [--crowd-seed S] [--crowd-step MS] [--crowd-ticks T]]
 //       REPLAY...
 //
 // --gameplay N measures N windows of --window-seconds (default 2) spread
@@ -21,6 +27,11 @@
 // frame-weighted fps over all windows. --physics simulates to the windows
 // instead (the race steps there; only practical near the start), to see
 // what the ghost-driven mode leaves out.
+//
+// --crowd N adds a crowd of N ghost cars following the runs of a packed
+// crowd file (see Arguments for how they are placed); --crowd-generate
+// makes such a file from the replay's controls, perturbed, simulated on the
+// CPU (tools/crowd_generate.cpp makes them on the GPU).
 //
 // --figure-messages detects the car's figures for the race HUD's figure
 // messages (Options::raceFigureMessages).
@@ -48,6 +59,10 @@
 #endif
 
 #include <algorithm>
+#include <memory>
+#include <thread>
+#include <random>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -108,6 +123,37 @@ struct Arguments {
     double windowSeconds = 2.0;
     int warmupFrames = 20;
     bool physics = false;     // windows reached by simulating, not by the ghost
+    // --crowd N: N ghost cars more, following the runs of --crowd-file
+    // (car i run i % runs); --crowd-scatter F: that share of the runs
+    // started before the race, anywhere along their first 11.7 s;
+    // --crowd-copy-ms M: a run's further cars start M ms after each other
+    // (else within 3 s after it, at random).
+    long crowd = 0;
+    std::string crowdFile;
+    // --crowd-skin S (each a skin, as SetVehicleSkin takes one): car i
+    // takes skin 1 + i % skins (none: the car's own).
+    std::vector<std::string> crowdSkins;
+    // The crowd's options (CrowdOptions): --crowd-no-shadows,
+    // --crowd-shared-reflections, --crowd-shared-light-from-map,
+    // --crowd-no-flares, --crowd-no-glass, --crowd-no-wheels, --crowd-detail
+    // PIXELS, --crowd-raster.
+    fe::CrowdOptions crowdOptions;
+    // --flares-hidden-by-glass: the cars' glass hides the flares behind it.
+    bool flaresHiddenByGlass = false;
+    // --ghost-pose X,Y,Z,W,QX,QY,QZ: the ghost car held at that pose;
+    // --ghost-skin S: its skin.
+    std::optional<fe::GhostPose> ghostPose;
+    std::string ghostSkin;
+    double crowdScatter = 0.0;
+    double crowdCopyMs = -1.0;
+    // --crowd-generate: K runs (--crowd-runs) of the replay's controls,
+    // perturbed (--crowd-seed), simulated for --crowd-ticks and kept every
+    // --crowd-step ms, written to --crowd-file; then stop.
+    bool crowdGenerateOnly = false;
+    int crowdRuns = 64;
+    std::uint32_t crowdSeed = 1u;
+    std::uint32_t crowdStepMs = 100u;
+    std::uint32_t crowdTicks = 1500u;
     std::vector<std::string> replays;
 };
 
@@ -161,6 +207,56 @@ std::optional<Arguments> Parse(int argc, char **argv) {
             }
         } else if (argument == "--window-seconds" && hasValue) {
             arguments.windowSeconds = std::max(0.1, std::atof(argv[++index]));
+        } else if (argument == "--crowd" && hasValue) {
+            arguments.crowd = std::atol(argv[++index]);
+        } else if (argument == "--crowd-runs" && hasValue) {
+            arguments.crowdRuns = std::atoi(argv[++index]);
+        } else if (argument == "--crowd-step" && hasValue) {
+            arguments.crowdStepMs = static_cast<std::uint32_t>(std::max(1, std::atoi(argv[++index]) / 10)) * 10u;
+        } else if (argument == "--crowd-ticks" && hasValue) {
+            arguments.crowdTicks = static_cast<std::uint32_t>(std::max(1, std::atoi(argv[++index])));
+        } else if (argument == "--crowd-file" && hasValue) {
+            arguments.crowdFile = argv[++index];
+        } else if (argument == "--crowd-scatter" && hasValue) {
+            arguments.crowdScatter = std::clamp(std::atof(argv[++index]), 0.0, 1.0);
+        } else if (argument == "--crowd-no-shadows") {
+            arguments.crowdOptions.shadows = false;
+        } else if (argument == "--crowd-shared-reflections") {
+            arguments.crowdOptions.ownReflections = false;
+        } else if (argument == "--crowd-shared-light-from-map") {
+            arguments.crowdOptions.ownLightFromMap = false;
+        } else if (argument == "--crowd-no-flares") {
+            arguments.crowdOptions.flares = false;
+        } else if (argument == "--crowd-no-glass") {
+            arguments.crowdOptions.glass = false;
+        } else if (argument == "--crowd-no-wheels") {
+            arguments.crowdOptions.wheels = false;
+        } else if (argument == "--crowd-detail" && hasValue) {
+            arguments.crowdOptions.detailPixels = static_cast<float>(std::atof(argv[++index]));
+        } else if (argument == "--crowd-raster") {
+            arguments.crowdOptions.rays = false;
+        } else if (argument == "--crowd-shadow-rays") {
+            arguments.crowdOptions.shadowDepthFromRays = true;
+        } else if (argument == "--flares-hidden-by-glass") {
+            arguments.flaresHiddenByGlass = true;
+        } else if (argument == "--crowd-skin" && hasValue) {
+            arguments.crowdSkins.push_back(argv[++index]);
+        } else if (argument == "--ghost-skin" && hasValue) {
+            arguments.ghostSkin = argv[++index];
+        } else if (argument == "--crowd-copy-ms" && hasValue) {
+            arguments.crowdCopyMs = std::max(0.0, std::atof(argv[++index]));
+        } else if (argument == "--ghost-pose" && hasValue) {
+            fe::GhostPose pose;
+            if (std::sscanf(argv[++index], "%f,%f,%f,%f,%f,%f,%f", &pose.position.x, &pose.position.y, &pose.position.z,
+                            &pose.rotation.w, &pose.rotation.x, &pose.rotation.y, &pose.rotation.z) != 7) {
+                std::fprintf(stderr, "--ghost-pose takes X,Y,Z,W,QX,QY,QZ\n");
+                return std::nullopt;
+            }
+            arguments.ghostPose = pose;
+        } else if (argument == "--crowd-generate") {
+            arguments.crowdGenerateOnly = true;
+        } else if (argument == "--crowd-seed" && hasValue) {
+            arguments.crowdSeed = static_cast<std::uint32_t>(std::atol(argv[++index]));
         } else if (argument == "--physics") {
             arguments.physics = true;
         } else if (argument == "--warmup-frames" && hasValue) {
@@ -403,11 +499,149 @@ void Print(const char *name, const Stats &stats) {
                 name, stats.mean, stats.p50, stats.p95, stats.p99, stats.max);
 }
 
+// Experiment: K runs made from the replay's controls, each perturbed by its
+// own random steering pulses, lifts and brake taps (run 0 unchanged), and
+// simulated from the start; their poses every 10 ms.
+// Experiment: a run's controls: the replay's with the run's own random
+// steering pulses, lifts and brake taps (run 0 unchanged).
+std::vector<fe::ControlEvent> PerturbedControls(const std::vector<fe::ControlEvent> &base, int run, std::uint32_t seed,
+                                                std::uint32_t ticks) {
+    const auto steerAt = [&](std::int32_t timeMs) {
+        std::int32_t value = 0;
+        for (const auto &event : base)
+            if (event.timeMs <= timeMs && event.control == fe::Control::Steer) value = event.value;
+        return value;
+    };
+    std::mt19937 random(seed * 1000003u + static_cast<std::uint32_t>(run));
+    std::vector<fe::ControlEvent> controls = base;
+    const auto at = [&](std::int32_t low, std::int32_t high) {
+        return std::uniform_int_distribution<std::int32_t>(low / 10, high / 10)(random) * 10;
+    };
+    const std::int32_t lastMs = static_cast<std::int32_t>(ticks) * 10 - 2000;
+    if (run > 0) {
+        const int pulses = std::uniform_int_distribution<int>(1, 6)(random);
+        for (int pulse = 0; pulse < pulses; ++pulse) {
+            const std::int32_t from = at(0, lastMs), width = at(20, 400);
+            const float amount = std::uniform_real_distribution<float>(0.05f, 1.0f)(random) *
+                    (random() & 1u ? 1.0f : -1.0f);
+            controls.push_back({from, fe::Control::Steer,
+                                std::clamp(steerAt(from) + static_cast<std::int32_t>(amount * 65536.0f), -65536, 65536)});
+            controls.push_back({from + width, fe::Control::Steer, steerAt(from + width)});
+        }
+        if (std::uniform_real_distribution<float>(0.0f, 1.0f)(random) < 0.3f) {
+            const std::int32_t from = at(0, lastMs);
+            controls.push_back({from, fe::Control::Accelerate, 0});
+            controls.push_back({from + at(100, 500), fe::Control::Accelerate, 1});
+        }
+        if (std::uniform_real_distribution<float>(0.0f, 1.0f)(random) < 0.2f) {
+            const std::int32_t from = at(0, lastMs);
+            controls.push_back({from, fe::Control::Brake, 1});
+            controls.push_back({from + at(50, 300), fe::Control::Brake, 0});
+        }
+        std::stable_sort(controls.begin(), controls.end(), [](const auto &a, const auto &b) { return a.timeMs < b.timeMs; });
+    }
+    return controls;
+}
+
+std::vector<std::vector<fe::GhostPose>> GenerateCrowdRuns(const fe::Race &race, int runs, std::uint32_t ticks,
+                                                         std::uint32_t seed, std::uint32_t every, std::string *error) {
+    const fe::Race::Snapshot start = race.Save();
+    const std::vector<fe::ControlEvent> base = race.Controls();
+    auto root = fe::RaceSimulation::Create(race, error);
+    if (!root) return {};
+    std::vector<std::vector<fe::GhostPose>> result(static_cast<std::size_t>(std::max(0, runs)));
+    const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
+    std::vector<std::unique_ptr<fe::RaceSimulation>> sims;
+    for (unsigned t = 0; t < threads; ++t) {
+        auto sim = root->Clone(error);
+        if (!sim) return {};
+        sims.push_back(std::move(sim));
+    }
+    std::atomic<int> next{0};
+    std::atomic<bool> failed{false};
+    const auto work = [&](unsigned thread) {
+        fe::RaceSimulation &sim = *sims[thread];
+        std::string localError;
+        for (int run; (run = next++) < runs && !failed;) {
+            const std::vector<fe::ControlEvent> controls = PerturbedControls(base, run, seed, ticks);
+            if (!sim.Restore(start, &localError) || !sim.SetControls(controls, &localError)) {
+                failed = true;
+                break;
+            }
+            auto &poses = result[static_cast<std::size_t>(run)];
+            const auto record = [&] {
+                const fe::RaceState &state = sim.State();
+                poses.push_back({state.position, state.rotation, state.brake});
+            };
+            poses.reserve(ticks / every + 2u);
+            record();
+            for (std::uint32_t tick = 1; tick <= ticks; ++tick) {
+                if (!sim.Step(&localError)) { failed = true; break; }
+                if (tick % every == 0u) record();
+            }
+        }
+        if (failed && error->empty()) *error = localError;
+    };
+    std::vector<std::thread> pool;
+    for (unsigned t = 0; t < threads; ++t) pool.emplace_back(work, t);
+    for (auto &thread : pool) thread.join();
+    if (failed) return {};
+    return result;
+}
+
+// The crowd's cars: car i follows run i % runs. A run's first car starts
+// with the race, or (--crowd-scatter, that share of the runs) up to 11.7 s
+// before it; its further cars start --crowd-copy-ms after each other, or
+// within 3 s after it at random.
+std::vector<fe::CrowdCar> CrowdCars(const Arguments &arguments, std::uint32_t runs) {
+    const auto mix = [](std::uint32_t h) {
+        h ^= h >> 15; h *= 2246822519u; h ^= h >> 13; h *= 3266489917u; h ^= h >> 16;
+        return h;
+    };
+    std::vector<fe::CrowdCar> cars(static_cast<std::size_t>(std::max(0l, arguments.crowd)));
+    for (std::size_t car = 0u; car < cars.size(); ++car) {
+        const std::uint32_t run = static_cast<std::uint32_t>(car % runs), copy = static_cast<std::uint32_t>(car / runs);
+        const std::uint32_t h = mix(run * 2654435761u + 0x9e3779b9u);
+        double start = 0.0;
+        if (arguments.crowdScatter > 0.0 && (h % 10000u) < arguments.crowdScatter * 10000.0)
+            start = -static_cast<double>(mix(h) % 1170u) * 10.0;
+        if (copy != 0u)
+            start += arguments.crowdCopyMs >= 0.0 ? static_cast<double>(copy) * arguments.crowdCopyMs
+                                                  : static_cast<double>((mix(static_cast<std::uint32_t>(car)) % 300u) * 10u);
+        const std::uint32_t skin = arguments.crowdSkins.empty()
+                ? 0u : 1u + static_cast<std::uint32_t>(car % arguments.crowdSkins.size());
+        cars[car] = {run, static_cast<std::int32_t>(std::lround(start)), skin};
+    }
+    return cars;
+}
+
 // --gameplay / --start: ghost-driven windows over the replay (see the top).
 bool RunGameplay(const Arguments &arguments, const std::string &stem, const std::vector<std::uint8_t> &replay,
                  fe::Race &race, fe::Renderer &renderer, foreverviewer::vk::Gpu &gpu,
                  foreverviewer::vk::TextureId color, int W, int H) {
     std::string error;
+    if (arguments.crowd > 0) {
+        const auto readStart = Clock::now();
+        fe::CrowdRuns runs;
+        if (!fe::ReadCrowdRuns(arguments.crowdFile, &runs, &error)) {
+            std::printf("%s: crowd: %s\n", stem.c_str(), error.c_str());
+            return false;
+        }
+        std::printf("%s: crowd: %u runs x %u samples (%u ms), %.0f MB, read in %.1f s; %ld cars\n", stem.c_str(),
+                    runs.runs, runs.samples, runs.stepMs, runs.words.size() * 4.0 / 1.0e6,
+                    std::chrono::duration<double>(Clock::now() - readStart).count(), arguments.crowd);
+        auto cars = CrowdCars(arguments, runs.runs);
+        renderer.SetRaceCrowdOptions(arguments.crowdOptions);
+        if (!renderer.SetRaceCrowd(std::move(runs), std::move(cars), arguments.crowdSkins, &error)) {
+            std::printf("%s: crowd: %s\n", stem.c_str(), error.c_str());
+            return false;
+        }
+    }
+    if (arguments.ghostPose) renderer.HoldRaceGhost(*arguments.ghostPose);
+    if (!arguments.ghostSkin.empty() && !renderer.SetGhostSkin(arguments.ghostSkin, &error)) {
+        std::printf("%s: ghost skin: %s\n", stem.c_str(), error.c_str());
+        return false;
+    }
     if (!race.LoadGhost(replay, &error)) {
         std::printf("%s: gameplay: %s\n", stem.c_str(), error.c_str());
         return false;
@@ -600,6 +834,22 @@ int Run(int argc, char **argv) {
             ++failures;
             continue;
         }
+        if (arguments.crowdGenerateOnly) {
+            const auto generateStart = Clock::now();
+            const auto runs = GenerateCrowdRuns(*race, arguments.crowdRuns, arguments.crowdTicks, arguments.crowdSeed,
+                                                arguments.crowdStepMs / 10u, &error);
+            const double seconds = std::chrono::duration<double>(Clock::now() - generateStart).count();
+            if (runs.empty() || arguments.crowdFile.empty() ||
+                !fe::WriteCrowdRuns(arguments.crowdFile, fe::PackCrowdRuns(runs, arguments.crowdStepMs), &error)) {
+                std::printf("%s: crowd: %s\n", stem.c_str(), error.empty() ? "no --crowd-file" : error.c_str());
+                ++failures;
+                continue;
+            }
+            std::printf("%s: crowd: %zu runs x %u ticks simulated in %.1f s (%.0f ticks/s), every %u ms to %s\n",
+                        stem.c_str(), runs.size(), arguments.crowdTicks, seconds, runs.size() * arguments.crowdTicks / seconds,
+                        arguments.crowdStepMs, arguments.crowdFile.c_str());
+            continue;
+        }
         const auto rendererStart = Clock::now();
         auto renderer = fe::Renderer::Create(options, &error);
         const double rendererMs = foreverviewer::LoadProfile::Since(rendererStart);
@@ -609,6 +859,7 @@ int Run(int argc, char **argv) {
             ++failures;
             continue;
         }
+        renderer->SetRaceFlaresHiddenByCarGlass(arguments.flaresHiddenByGlass);
         const double loadMs = std::chrono::duration<double, std::milli>(
                                       Clock::now() - loadStart)
                                       .count();

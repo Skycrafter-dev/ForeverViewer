@@ -2759,18 +2759,34 @@ bool Renderer::UploadVehicleSkin(const std::vector<std::uint8_t> &zip, bool ghos
             !UploadDdsBytes(*gpu_, diffuse, true, &uploaded, options_.textureMipSkipCount)) {
             return false;
         }
-        // The rows as the game's programs read them, when they differ.
-        bool nativeRows = false;
-        if (UploadDdsBytes(*gpu_, diffuse, true, &uploadedNative, options_.textureMipSkipCount, false, false, true,
-                           nullptr, &nativeRows) && !nativeRows) {
-            gpu_->DestroyTexture(uploadedNative);
-            uploadedNative = 0u;
-        }
+        // The rows as the game's programs read them.
+        uploadedNative = UploadSkinRows(diffuse);
     }
     if (texture != 0u) gpu_->DestroyTexture(texture);
     if (nativeTexture != 0u) gpu_->DestroyTexture(nativeTexture);
     texture = uploaded;
     nativeTexture = uploadedNative;
+    return true;
+}
+
+vk::TextureId Renderer::UploadSkinRows(const std::vector<std::uint8_t> &diffuse) {
+    // Block-compressed levels flip as they are uploaded; others are decoded
+    // as stored, then copied with their rows reversed (as a material's
+    // image: NativeRowsTexture).
+    vk::TextureId texture = 0u;
+    bool flipped = false;
+    if (!UploadDdsBytes(*gpu_, diffuse, true, &texture, options_.textureMipSkipCount, false, false, true, nullptr,
+                        &flipped))
+        return 0u;
+    if (flipped) return texture;
+    const vk::TextureId reversed = ReversedRowsTexture(texture);
+    gpu_->DestroyTexture(texture);
+    return reversed;
+}
+
+bool Renderer::SetGhostSkin(const std::vector<std::uint8_t> &zip) {
+    if (!UploadVehicleSkin(zip, true)) return false;
+    ApplyInstalledTextureFiltering();
     return true;
 }
 

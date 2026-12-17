@@ -151,6 +151,8 @@ __device__ void RecordObservation(
         CudaTimelineObservation &observation) {
     observation.simulatedPosition =
             state.body.current.position;
+    observation.simulatedRotation =
+            state.body.current.rotationQuat;
     observation.writePosition = state.body.write.position;
     observation.hasComparison = tick.hasComparisonTarget;
     observation.comparisonTarget = tick.comparisonTarget;

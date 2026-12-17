@@ -1840,10 +1840,16 @@ void Context::Flush() {
     frame.BeginPrimary();
 }
 
-void Context::FlushSlot(Frame &frame, Frame::Slot &slot) {
-    if (slot.pass_) throw std::runtime_error("A flush inside a pass");
+void Context::FlushSlot(Frame &frame, Frame::Slot &slot) { SubmitSlotPart(frame, slot, true); }
+
+// What comes before the slot (the frame thread's commands queued before it,
+// not submitted yet), then the slot's so far, in GPU order; waited for when
+// `wait` (on the slot's own fence). The slot continues in a new command
+// buffer.
+void Context::SubmitSlotPart(Frame &frame, Frame::Slot &slot, bool wait) {
+    if (slot.pass_) throw std::runtime_error(wait ? "A flush inside a pass" : "A kick inside a pass");
     VkDevice device = device_.Handle();
-    if (slot.fence_ == VK_NULL_HANDLE) {
+    if (wait && slot.fence_ == VK_NULL_HANDLE) {
         VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         Check(vkCreateFence(device, &info, nullptr, &slot.fence_), "Create slot fence");
     }
@@ -1852,28 +1858,28 @@ void Context::FlushSlot(Frame &frame, Frame::Slot &slot) {
     slot.ended_.push_back(slot.primary_);
     slot.primary_ = VK_NULL_HANDLE;
     {
-        // What comes before the slot (the frame thread's commands queued
-        // before it, not submitted yet), then the slot's: in GPU order.
         std::lock_guard<std::mutex> lock(frame.queueMutex_);
         std::vector<VkCommandBuffer> buffers;
         std::size_t before = 0u;
         for (; before < frame.queued_.size() && frame.queued_[before].slot != &slot; ++before) {
-            if (frame.queued_[before].slot != nullptr) throw std::runtime_error("A slot flushed behind another slot");
+            if (frame.queued_[before].slot != nullptr) throw std::runtime_error("A slot submitted behind another slot");
             buffers.push_back(frame.queued_[before].commands);
         }
-        if (before == frame.queued_.size()) throw std::runtime_error("A slot flushed after it was joined");
+        if (before == frame.queued_.size()) throw std::runtime_error("A slot submitted after it was joined");
         for (std::size_t at = slot.submitted_; at < slot.ended_.size(); ++at) buffers.push_back(slot.ended_[at]);
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submit.commandBufferCount = static_cast<std::uint32_t>(buffers.size());
         submit.pCommandBuffers = buffers.data();
-        const VkResult result = device_.Submit(submit, slot.fence_);
+        const VkResult result = device_.Submit(submit, wait ? slot.fence_ : VK_NULL_HANDLE);
         Check(result, "Submit slot part");
         frame.queued_.erase(frame.queued_.begin(), frame.queued_.begin() + static_cast<std::ptrdiff_t>(before));
         slot.submitted_ = slot.ended_.size();
     }
-    // (Not WaitFence: its wait statistics are the frame thread's.)
-    Check(device_.Observe(vkWaitForFences(device, 1u, &slot.fence_, VK_TRUE, UINT64_MAX)), "Wait for slot part");
-    Check(vkResetFences(device, 1u, &slot.fence_), "Reset slot fence");
+    if (wait) {
+        // (Not WaitFence: its wait statistics are the frame thread's.)
+        Check(device_.Observe(vkWaitForFences(device, 1u, &slot.fence_, VK_TRUE, UINT64_MAX)), "Wait for slot part");
+        Check(vkResetFences(device, 1u, &slot.fence_), "Reset slot fence");
+    }
     // The slot continues in a new command buffer.
     if (slot.used_ == slot.buffers_.size()) {
         VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -1892,6 +1898,10 @@ void Context::FlushSlot(Frame &frame, Frame::Slot &slot) {
 
 void Context::Kick() {
     Frame &frame = *current_;
+    if (Frame::Slot *slot = frame.RecordingSlot()) {
+        SubmitSlotPart(frame, *slot, false);
+        return;
+    }
     if (frame.pass_) throw std::runtime_error("A kick inside a pass");
     Submit(frame, false, VK_NULL_HANDLE, "Submit frame part");
     frame.BeginPrimary();

@@ -1353,7 +1353,7 @@ void Renderer::DrawHud(
     const AuthoredControlRect challengeQuad =
             authoredRect("QuadChallengeName");
     const float virtualRight = 2.0f * interfaceUnit;
-    drawAuthoredQuadScaledX(challengeQuad, hud_.challengeTexture,
+    if (hudParts_.challengeInfo) drawAuthoredQuadScaledX(challengeQuad, hud_.challengeTexture,
                             challengeHorizontalScale, virtualRight,
                             static_cast<float>(width));
     const float challengeRight = static_cast<float>(width) -
@@ -1402,16 +1402,18 @@ void Renderer::DrawHud(
                         run.shadowToggle, 1.0f, std::nullopt, labelColor.data());
         }
     };
-    drawFormattedChallengeText(
-            mapName, 3.0f * interfaceUnit / 64.0f, entryWidth("EntryChallengeName"));
-    drawFormattedChallengeText(
-            authorName, 3.0f * interfaceUnit / 32.0f, entryWidth("EntryChallengeAuthor"));
+    if (hudParts_.challengeInfo) {
+        drawFormattedChallengeText(
+                mapName, 3.0f * interfaceUnit / 64.0f, entryWidth("EntryChallengeName"));
+        drawFormattedChallengeText(
+                authorName, 3.0f * interfaceUnit / 32.0f, entryWidth("EntryChallengeAuthor"));
+    }
 
     // FramePackDescInfo / FrameMusicInfo: the custom music's panel at the
     // top center, shown for 10 s of the game's clock once the music plays
     // (here: until 7.4 s of race time, the countdown's 2.6 s before it).
     // Its entries take the music file's tags; none are shown here.
-    if (hud_.musicInfo && hud_.bgs1Texture != 0u && hud_.iconsTexture != 0u &&
+    if (hudParts_.music && hud_.musicInfo && hud_.bgs1Texture != 0u && hud_.iconsTexture != 0u &&
         state.racePresentationTimeMs < 7400) {
         const float white[4]{1.0f, 1.0f, 1.0f, 1.0f};
         // The interface program's clip: x mirrors the frame's own x, y is
@@ -1466,7 +1468,7 @@ void Renderer::DrawHud(
     NativeLocalRaceCountdownCueVisual countdownVisualState =
             hud_.countdownCueState.Visual(hudInterfaceTimeMs);
     const int countdownVisual = countdownVisualState.index;
-    if (countdownVisual >= 0 && hud_.countdownTexture != 0u) {
+    if (hudParts_.countdown && countdownVisual >= 0 && hud_.countdownTexture != 0u) {
         constexpr const char *CountdownIds[4]{
                 "Quad3", "Quad2", "Quad1", "QuadGo"};
         const AuthoredControlRect countdown = authoredRect(
@@ -1501,6 +1503,7 @@ void Renderer::DrawHud(
             state, clock_.stuntsTimeLimitMs);
     // FrameRaceTime / QuadBottom. The frame deliberately extends below the
     // viewport; the installed texture supplies the native clipped blue panel.
+    if (hudParts_.raceTime) {
     AuthoredControlRect timerBackground = authoredRect("QuadBottom");
     timerBackground.x -= dynamicRootOffset;
     drawAuthoredQuadScaledX(timerBackground, hud_.raceTimerTexture,
@@ -1515,9 +1518,11 @@ void Renderer::DrawHud(
                 screenY(raceTime.y), interfaceUnit, 4u,
                 white, width, height, interfaceHalfWidth);
 
+    }
     // FrameSpeed / QuadSpeed.
     // QuadSpeed resolves UiDriving_BgCard -> UIBgCard.Material.Gbx ->
     // UiBgCard.Texture.gbx. UiBgBottom is not part of this control's style.
+    if (hudParts_.speed) {
     const auto speedScreenX = [&](float interfaceX) {
         const float baseX = screenX(interfaceX);
         return static_cast<float>(width) -
@@ -1566,6 +1571,7 @@ void Renderer::DrawHud(
                 white, width, height, "TextRaceStaticSmall",
                 interfaceHalfWidth);
 
+    }
     // FrameCheckPointInfo is another center-anchored FrameRaceCommon child.
     // Like FrameRaceTime, AdaptFrameToRatio scales it on X around the screen
     // center at wider aspects, its text included; at 4:3 the scale is one.
@@ -1582,7 +1588,7 @@ void Renderer::DrawHud(
                      static_cast<unsigned long long>(state.timeMs), message.raceTimeMs, message.figure,
                      message.degree, message.chain, text ? text->c_str() : "-");
     }
-    const bool showSplit = hud_.split.timeMs.has_value() &&
+    const bool showSplit = hudParts_.checkpoints && hud_.split.timeMs.has_value() &&
             (hud_.split.isFinish ||
              RaceHudCheckpointSplitRemainsVisible(
                      hud_.split.observedAtMs, state.timeMs));
@@ -1640,7 +1646,7 @@ void Renderer::DrawHud(
     // label; 0x4bebd0 hides it once the interface clock reaches the message
     // time plus the race's combo window). A figure without a message
     // empties the label.
-    if (state.stuntMessage) {
+    if (hudParts_.stunts && state.stuntMessage) {
         const auto &message = *state.stuntMessage;
         const auto text = RaceHudStuntMessageText(message.figure, message.degree, message.straightLanding,
                                                   message.reverseLanding, message.masterJump, message.chain);
@@ -1659,6 +1665,252 @@ void Renderer::DrawHud(
     }
     ds.CullEnable(true);
     ds.DepthTest(true);
+}
+
+// --- host text over the race ------------------------------------------------
+
+namespace {
+
+// One run of a TrackMania-formatted string: characters sharing a style.
+struct FormattedRun {
+    std::vector<u32> characters;
+    std::array<float, 3> color{{1.0f, 1.0f, 1.0f}};
+    bool colored = false, bold = false, italic = false, shadow = false;
+    float width = 1.0f;  // narrow / normal / wide metric scale
+};
+
+int HexDigit(u32 c) {
+    if (c >= '0' && c <= '9') return static_cast<int>(c - '0');
+    if (c >= 'a' && c <= 'f') return static_cast<int>(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return static_cast<int>(c - 'A' + 10);
+    return -1;
+}
+
+// $RGB colours, $o bold, $i italic, $w wide, $n narrow, $m normal width,
+// $s shadow, $t upper case, $g default colour, $z reset, $< $> push/pop,
+// $$ a dollar, $l[...] / $h / $p links (their address is not shown).
+std::vector<FormattedRun> ParseTrackManiaText(const std::string &text) {
+    std::vector<FormattedRun> runs(1);
+    std::vector<FormattedRun> stack;
+    bool upper = false;
+    const std::vector<u32> cps = Utf8CodePoints(text);
+    auto style = [&]() -> FormattedRun & {
+        if (!runs.back().characters.empty()) {
+            FormattedRun next = runs.back();
+            next.characters.clear();
+            runs.push_back(next);
+        }
+        return runs.back();
+    };
+    for (std::size_t i = 0; i < cps.size(); ++i) {
+        u32 c = cps[i];
+        if (c != '$' || i + 1 >= cps.size()) {
+            if (upper && c < 0x80u) c = static_cast<u32>(std::toupper(static_cast<int>(c)));
+            runs.back().characters.push_back(c);
+            continue;
+        }
+        const u32 code = cps[++i];
+        if (code == '$') { runs.back().characters.push_back('$'); continue; }
+        if (HexDigit(code) >= 0) {
+            int digits[3] = {HexDigit(code), 0, 0};
+            for (int k = 1; k < 3; ++k) {
+                const int d = i + 1 < cps.size() ? HexDigit(cps[i + 1]) : -1;
+                if (d < 0) break;
+                digits[k] = d;
+                ++i;
+            }
+            FormattedRun &r = style();
+            for (int k = 0; k < 3; ++k) r.color[static_cast<std::size_t>(k)] = static_cast<float>(digits[k]) / 15.0f;
+            r.colored = true;
+            continue;
+        }
+        switch (std::tolower(static_cast<int>(code))) {
+        case 'o': style().bold = true; break;
+        case 'i': style().italic = true; break;
+        case 's': style().shadow = true; break;
+        case 'w': style().width = RaceHudWideMetricScale; break;
+        case 'n': style().width = RaceHudNarrowMetricScale; break;
+        case 'm': style().width = 1.0f; break;
+        case 't': upper = true; break;
+        case 'g': style().colored = false; break;
+        case 'z': { FormattedRun &r = style(); r = FormattedRun{}; upper = false; break; }
+        case '<': stack.push_back(runs.back()); break;
+        case '>':
+            if (!stack.empty()) { FormattedRun saved = stack.back(); stack.pop_back(); FormattedRun &r = style(); saved.characters.clear(); r = saved; }
+            break;
+        case 'l': case 'h': case 'p':
+            // [address] after the code is not shown.
+            if (i + 1 < cps.size() && cps[i + 1] == '[')
+                while (i + 1 < cps.size() && cps[++i] != ']') {}
+            break;
+        default: break;
+        }
+    }
+    return runs;
+}
+
+}  // namespace
+
+void Renderer::DrawHudQuadCorners(const std::array<std::array<float, 2>, 4> &corners,
+                                  float u0, float v0, float u1, float v1,
+                                  const float *color, std::uint32_t texture, bool font,
+                                  int framebufferWidth, int framebufferHeight) {
+    // corners: top left, bottom left, bottom right, top right, in pixels.
+    auto ndc = [&](const std::array<float, 2> &p) {
+        return std::array<float, 2>{{2.0f * p[0] / framebufferWidth - 1.0f,
+                                     1.0f - 2.0f * p[1] / framebufferHeight}};
+    };
+    const auto tl = ndc(corners[0]), bl = ndc(corners[1]), br = ndc(corners[2]), tr = ndc(corners[3]);
+    const std::array<HudVertex, 6> vertices{{
+            {{tl[0], tl[1]}, {u0, v0}}, {{bl[0], bl[1]}, {u0, v1}}, {{br[0], br[1]}, {u1, v1}},
+            {{tl[0], tl[1]}, {u0, v0}}, {{br[0], br[1]}, {u1, v1}}, {{tr[0], tr[1]}, {u1, v0}},
+    }};
+    vk::DrawState &ds = MainState();
+    const vk::RingSpan stream = ds.Stream(vertices.data(), sizeof(vertices));
+    ds.Vertices() = hud_.vertexInput;
+    ds.Vertices().Binding(0u, stream.buffer, stream.offset, sizeof(HudVertex));
+    ds.SetFloats(hudProgram_.colorSlot, color, 4u, 1);
+    ds.Set(hudProgram_.sizeSlot, 1.0f, 1.0f);
+    ds.Set(hudProgram_.radiusSlot, 0.0f);
+    ds.Set(hudProgram_.hasTextureSlot, texture != 0u ? true : false);
+    ds.Set(hudProgram_.fontSupersampleSlot, font);
+    ds.SetTexture(hudProgram_.textureSlot, texture);
+    ds.Topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    ds.Draw(6u);
+}
+
+void Renderer::DrawOverlays(int width, int height) {
+    if (overlays_.empty() || !hudProgram_.program || width <= 0 || height <= 0) return;
+    const StaticSolidArchiveControlNode *font = nullptr;
+    for (const StaticSolidArchiveControlNode &candidate : raceHudControlModel_.Nodes())
+        if (candidate.classId == TMNF_CLASS_CPlugFontBitmap && candidate.hasFontMetrics &&
+            candidate.fontGlyphs.size() >= 1000u && candidate.fontBase != 0u) {
+            font = &candidate;
+            break;
+        }
+    vk::DrawState &ds = MainState();
+    ds.DepthTest(false);
+    ds.CullEnable(false);
+    ds.BlendEnable(true);
+    ds.BlendFunc(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
+    ds.UseProgram(hudProgram_.program.get());
+    const float unit = RaceHudInterfaceUnit(height);
+    for (const Overlay &given : overlays_) {
+        if (given.color[3] <= 0.0f) continue;
+        Overlay t = given;
+        if (t.anchor != 0) {
+            // Where its point shows in this frame (the camera just drawn), in interface units.
+            if (t.anchor == 2 && !overlayCar_) continue;
+            const glm::vec3 point = t.anchor == 2 ? *overlayCar_ + t.world : t.world;
+            const auto pixel = ProjectToLastFrame(point);
+            if (!pixel) continue;
+            t.x += (0.5f * static_cast<float>(width) - pixel->x) / unit;
+            t.y += (0.5f * static_cast<float>(height) - pixel->y) / unit;
+        }
+        const float c = std::cos(t.rotation), s = std::sin(t.rotation);
+        // The control's 2D simi (CControlEffectSimi 0x78bf40) turns, then
+        // scales along the interface axes, then moves:
+        //   x' = sx (cos r x - sin r y) + tx,  y' = sy (sin r x + cos r y) + ty.
+        auto toScreen = [&](float lx, float ly) {
+            const float ix = t.scaleX * (c * lx - s * ly) + t.x;
+            const float iy = t.scaleY * (s * lx + c * ly) + t.y;
+            return std::array<float, 2>{{0.5f * width - ix * unit, 0.5f * height - iy * unit}};
+        };
+        if (t.image != 0u) {
+            // CControlQuad 0x76a060 with no authored size: the bitmap's
+            // longest side is 0.5 units, the other in proportion, centred.
+            const auto found = overlayImages_.find(t.image);
+            if (found == overlayImages_.end()) continue;
+            const OverlayImage &im = found->second;
+            const float longest = static_cast<float>(std::max(im.width, im.height));
+            const float hw = 0.25f * static_cast<float>(im.width) / longest;
+            const float hh = 0.25f * static_cast<float>(im.height) / longest;
+            const float ax = t.centered ? 0.0f : -hw;
+            // Interface x points left: the picture's left edge is at +hw.
+            DrawHudQuadCorners({toScreen(hw - ax, hh), toScreen(hw - ax, -hh), toScreen(-hw - ax, -hh),
+                                toScreen(-hw - ax, hh)},
+                               0.0f, 0.0f, 1.0f, 1.0f, t.color.data(), im.texture, false, width, height);
+            continue;
+        }
+        if (font == nullptr) continue;
+        const float px = t.height * unit;                       // font height in pixels
+        const float sy = px / static_cast<float>(font->fontBase);
+        const auto runs = ParseTrackManiaText(t.text);
+        // Lay the line out in text space (x right, y down from the baseline's top).
+        struct Placed { const StaticSolidArchiveFontGlyph *g; float x0, x1, y0, y1; float shear; const FormattedRun *run; };
+        std::vector<Placed> placed;
+        float pen = 0.0f, top = 0.0f, bottom = 0.0f;
+        for (const FormattedRun &run : runs) {
+            const float sx = sy * t.widthRatio * run.width * (run.bold ? RaceHudBoldMetricScale : 1.0f);
+            std::optional<u32> previous;
+            for (u32 ch : run.characters) {
+                const StaticSolidArchiveFontGlyph *glyph = nullptr;
+                u32 index = 0u;
+                for (u32 k = 0; k < font->fontGlyphs.size(); ++k)
+                    if (font->fontGlyphs[k].character == ch) { glyph = &font->fontGlyphs[k]; index = k; break; }
+                if (glyph == nullptr) continue;
+                if (previous) {
+                    const u32 pair = (*previous << 16u) | index;
+                    for (const auto &kern : font->fontKerning)
+                        if (kern.pair == pair) { pen += kern.adjustment * sx; break; }
+                }
+                previous = index;
+                const float x0 = pen + glyph->metrics[1] * sx, x1 = pen + glyph->metrics[2] * sx;
+                const float y0 = -glyph->metrics[4] * sy, y1 = -glyph->metrics[3] * sy;
+                if (ch != ' ' && x1 > x0 && y1 > y0)
+                    placed.push_back({glyph, x0, x1, y0, y1, run.italic ? 0.2f * px : 0.0f, &run});
+                top = std::min(top, y0);
+                bottom = std::max(bottom, y1);
+                pen += glyph->metrics[0] * sx;
+            }
+        }
+        // Anchor: the line's centre (centered) or its left middle. The text
+        // runs toward the interface's -x (its x axis points left, y up).
+        const float ox = t.centered ? 0.5f * pen : 0.0f, oy = 0.5f * (top + bottom);
+        auto place = [&](float x, float y) { return toScreen(-(x - ox) / unit, -(y - oy) / unit); };
+        const float shadowOffset = RaceHudTextShadowOffset(t.height, unit);
+        for (const Placed &q : placed) {
+            const float *rgb = q.run->colored ? q.run->color.data() : t.color.data();
+            const float color[4]{rgb[0], rgb[1], rgb[2], t.color[3]};
+            const std::uint32_t texture = q.g->page < sceneTextures_.unitedFontTextures.size()
+                    ? sceneTextures_.unitedFontTextures[q.g->page] : 0u;
+            const float u0 = q.g->textureRect[0], v0 = 1.0f - q.g->textureRect[1];
+            const float u1 = q.g->textureRect[2], v1 = 1.0f - q.g->textureRect[3];
+            if (q.run->shadow) {
+                const float shade = (rgb[0] >= 0.5f || rgb[1] >= 0.5f || rgb[2] >= 0.5f) ? 0.0f : 1.0f;
+                const float shadowColor[4]{shade, shade, shade, t.color[3]};
+                const float d = shadowOffset;
+                DrawHudQuadCorners({place(q.x0 + q.shear + d, q.y0 + d), place(q.x0 + d, q.y1 + d),
+                                    place(q.x1 + d, q.y1 + d), place(q.x1 + q.shear + d, q.y0 + d)},
+                                   u0, v0, u1, v1, shadowColor, texture, true, width, height);
+            }
+            DrawHudQuadCorners({place(q.x0 + q.shear, q.y0), place(q.x0, q.y1), place(q.x1, q.y1),
+                                place(q.x1 + q.shear, q.y0)},
+                               u0, v0, u1, v1, color, texture, true, width, height);
+        }
+    }
+}
+
+std::uint32_t Renderer::AddOverlayImage(const std::uint8_t *rgba, std::uint32_t width, std::uint32_t height) {
+    if (rgba == nullptr || width == 0u || height == 0u || !gpu_) return 0u;
+    vk::ImageDesc desc;
+    desc.width = width;
+    desc.height = height;
+    desc.mipLevels = 1u;
+    for (std::uint32_t side = std::max(width, height); side > 1u; side >>= 1u) ++desc.mipLevels;
+    const vk::TextureId texture = gpu_->CreateTexture(desc, "overlay image");
+    gpu_->Upload(texture, 0u, 0u, 0u, 0u, width, height, rgba, static_cast<std::size_t>(width) * height * 4u);
+    gpu_->GenerateMipmaps(texture);
+    const std::uint32_t id = nextOverlayImage_++;
+    overlayImages_[id] = {texture, width, height};
+    return id;
+}
+
+void Renderer::RemoveOverlayImage(std::uint32_t image) {
+    const auto found = overlayImages_.find(image);
+    if (found == overlayImages_.end()) return;
+    gpu_->DestroyTexture(found->second.texture);
+    overlayImages_.erase(found);
 }
 
 }  // namespace foreverviewer

@@ -266,7 +266,16 @@ showing an earlier moment; `FVR_RACE_VIEW_RESET` starts cameras and effects
 afresh after a jump.
 
 Over the race: a ghost car (`fvr_race_set_ghost` with poses every 10 ms, or
-`fvr_race_hold_ghost` at one pose), routes drawn on the road
+`fvr_race_hold_ghost` at one pose), a crowd of ghost cars
+(`fvr_race_set_crowd`: runs of poses every `step_ms`, cars that follow them
+from a start time, skins; see [crowds.md](crowds.md)), live crowds (`fvr_race_move_crowd`: one pose per car each frame),
+simulations of more cars on the same track (`fvr_sim_*`), coloured triangles in the world or on
+the screen (`fvr_race_set_triangles`), which HUD parts show (`fvr_race_set_hud_parts`), text and pictures over the frame
+(`fvr_race_set_overlays`, `fvr_race_add_image`: TrackMania formatting codes in
+the game's font, pictures sized as the game sizes them, placed, scaled and turned
+as MediaTracker text and image blocks), MediaTracker scene effects
+(`fvr_race_set_media_effects`: the game's bloom, colours, depth of field and light
+trails turned on and set as its clip player does), routes drawn on the road
 (`fvr_race_set_routes`: points per tick colored by motion, gates, rings;
 live, best, faint or thin styles), holograms (`fvr_race_create_hologram_mesh`
 + `fvr_race_set_holograms`: shell, solid, panel, car or glow looks), and
@@ -275,6 +284,10 @@ picking from the last frame (`fvr_race_project`, `fvr_race_ray`,
 view gives one (`FVR_RACE_VIEW_INTERFACE_TIME`), on wall time otherwise.
 `fvr_replay_read` reads a `.Replay.Gbx`: track, driver, finish and its
 controls on the race timeline, ready for `fvr_race_set_controls`.
+`fvr_race_load_ghost` + `fvr_race_follow_ghost` drive the race's car from a
+replay's recorded samples instead of the physics (replays without inputs
+play too; `fvr_race_ghost_duration` gives its length); stepping must not be
+mixed in.
 
 It is in the race library, which carries the simulation; a host that only
 renders links the render library and never loads it.

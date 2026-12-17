@@ -530,6 +530,11 @@ bool Renderer::RecordGameWindowLog(ResidentWindowRun &win, GameWindow &window, s
     vk::DrawState state(*gpu_);
     state.CopyStateFrom(win.main);
     state.DepthOnly(win.main.DepthOnlyMode());
+    // Unlike the lane's own DrawState, the logging state cannot open a
+    // pass in Target(). Prepare resolves the actual pipeline here, not
+    // when the secondary is executed. Supply its attachments even when
+    // the window is the first draw after an off-screen pass.
+    gpu_->EnsurePass();
     state.RecordInto(&recorder);
     state.Batch(false);
     for (std::size_t at = 0u; at < window.runs.size(); ++at) {
@@ -650,6 +655,35 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
         gameKeyState_ = &start;
         startKey = GamePassKey(win.main, frame, prepass, ~std::size_t(0));
         gameKeyState_ = nullptr;
+        // The log holds resolved pipelines and scissors. Replacing just
+        // the secondary on a change of attachment formats would replay
+        // the old log. Key by formats, samples and extent, never by image:
+        // the next image of the same swap chain keeps the same window.
+        const auto &target = gpu_->CurrentTarget();
+        const auto mix = [&](std::uint64_t word) { startKey = (startKey ^ word) * 0x100000001b3ull; };
+        const auto attachment = [&](const vk::Image *image, VkFormat external) {
+            mix(image != nullptr ? image->Desc().format : external);
+            mix(image != nullptr ? image->Desc().samples : VK_SAMPLE_COUNT_1_BIT);
+        };
+        // Texture targets usually leave their extent implicit. Match
+        // Frame::BeginPass: use the first internal color, then depth, at
+        // the attached mip, even when the host's viewport is unchanged.
+        std::uint32_t width = target.width, height = target.height;
+        const auto extent = [&](const vk::Image *image, std::uint32_t level) {
+            if (width == 0u && image != nullptr) {
+                width = image->Width(level);
+                height = image->Height(level);
+            }
+        };
+        mix(target.colorCount);
+        for (std::uint32_t i = 0u; i < target.colorCount; ++i) {
+            attachment(target.colors[i], target.externalFormats[i]);
+            extent(target.colors[i], target.colorLevels[i]);
+        }
+        attachment(target.depth, VK_FORMAT_UNDEFINED);
+        extent(target.depth, target.depthLevel);
+        mix(width);
+        mix(height);
     }
     // A game window per start the window begins from (a few: some alternate
     // from frame to frame), the least recently used one made again.
@@ -666,13 +700,12 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
             for (auto at = games.begin(); at != games.end(); ++at)
                 if (at->second->usedFrame < oldest->second->usedFrame) oldest = at;
             oldest->first = startKey;
-            // (Its arenas retired: the GPU may still read them.)
-            for (auto &slot : oldest->second->slots)
-                if (slot.arena) {
-                    auto retired = std::shared_ptr<vk::Arena>(std::move(slot.arena));
-                    gpu_->Vulkan().Retire([retired] {});
-                }
-            oldest->second = nullptr;
+            // The kept draws read their arena. The earlier compute dispatch
+            // also reads tasks and poses via device addresses. Retire them
+            // together; keeping only the draw arena leaves dangling pointers.
+            auto retired = std::move(oldest->second);
+            for (const auto &slot : retired->slots) RetireGameWindowCommands(slot.kept, slot.keptEpoch);
+            gpu_->Vulkan().Retire([retired] {});
             chosen = &oldest->second;
         }
         *chosen = std::make_shared<GameWindow>();
@@ -1067,6 +1100,9 @@ bool Renderer::DrawGameWindow(ResidentWindowRun &win) {
     std::vector<const sandbox::PhysicsSandboxRenderInstance *> &others = lists_.drawFrameLists.visibleInstances;
     for (const std::uint32_t index : window.visibleIndex)
         if (window.drawing[index] == 2u) others.push_back(win.master[index]);
+    if (TraceGameWindows() && &win.resident == &resident_.mainAlphaTest && slot.drawnFrame == ~std::uint64_t(0))
+        std::fprintf(stderr, "game-window cached alpha: slot %u, %zu instances, %zu runs\n",
+                     slotIndex, drawn.size(), window.runs.size());
     slot.drawnFrame = frameNumber;
     phase(5);
     // The recording, into segments of its own (main goes on after them),

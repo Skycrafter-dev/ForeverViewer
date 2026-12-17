@@ -67,6 +67,7 @@
 #include <forevervalidator/experimental/physics_sandbox_types.h>
 #include "app/viewer/hud_speed_distance.h"
 #include "app/viewer/race_hologram_overlay.h"
+#include "app/viewer/media_triangles.h"
 #include "app/viewer/race_path_overlay.h"
 #include "app/viewer/hud_split.h"
 #include "app/viewer/hud_timer.h"
@@ -84,6 +85,8 @@ class CPlugShader;
 class CPlugBitmap;
 
 namespace foreverviewer {
+
+struct CrowdRuns;
 
 class AuthoredPreLight;
 struct LightCandidate;
@@ -108,6 +111,8 @@ struct MainQueueLists;
 struct VehicleParticleVertex;
 struct VehicleParticleTextureAddress;
 struct ShadowCascadePass;
+struct CrowdPartDraw;
+struct CrowdPartSource;
 struct ShadowDrawState;
 struct ShadowCasterMaterial;
 struct ShadowCasterSet;
@@ -229,6 +234,43 @@ public:
     // visual or changing its topology/all-key bounds. Scheduling is external.
     bool UpdateClassicDynamicVertices(std::uint32_t meshIndex,
             const std::vector<forevervalidator::experimental::PhysicsSandboxRenderVertex> &vertices);
+    // A crowd of ghost cars (crowd/crowd.h): its runs, per car 4 words
+    // (run, start ms, skin, 0) and its skins' car images (Diffuse.dds: skin
+    // k is skins[k - 1], 0 the car's own); no cars remove it. Malformed
+    // runs or cars leave no crowd (and say why).
+    void SetCrowd(CrowdRuns runs, std::vector<std::uint32_t> cars, std::vector<std::vector<std::uint8_t>> skins = {});
+    // Live cars: a crowd set with one single-pose run per car moves to new
+    // poses (one run of one sample per car, in the same order) and rolled
+    // distances (its wheels' turn), without being made again. False when
+    // there is no such crowd.
+    bool MoveCrowd(CrowdRuns runs, const std::vector<float> &rolled);
+    // A crowd's fidelity against its cost (by default each as the game
+    // draws its ghosts): the cars cast shadows; each has its own
+    // hemisphere specular and light from the map (else the local car's,
+    // which takes neither memory nor time); its lens flares and glass draw;
+    // its wheels spin and steer (else they stay at rest); a level of detail
+    // stands in where its measured deviation projects below detailPixels
+    // (casters: as many shadow texels); rays find the visible clusters
+    // where the device has ray queries (else the raster). Changing the
+    // wheels or the rays makes the crowd's car again.
+    struct CrowdOptions {
+        bool shadows = true;
+        bool ownReflections = true;
+        bool ownLightFromMap = true;
+        bool flares = true;
+        bool glass = true;
+        bool wheels = true;
+        float detailPixels = 0.5f;
+        bool rays = true;
+        bool shadowDepthFromRays = false;
+    };
+    void SetCrowdOptions(const CrowdOptions &options);
+    // Whether the cars' glass hides the lens flares behind it (by default
+    // it does not, as the flares' depth-tested points see through glass,
+    // which writes no depth): their points then test a copy of the scene's
+    // depth with every car's glass drawn in (renderer_flares.cpp).
+    void SetFlaresHiddenByCarGlass(bool hidden) { flaresHiddenByCarGlass_ = hidden; }
+    void SetGhostOwnLighting(bool enabled) { ghostOwnLighting_ = enabled; }
     void ConfigureGhostTrajectory(
             std::vector<std::array<float, 3u>> positions,
             std::vector<std::array<float, 4u>> rotations,
@@ -278,6 +320,9 @@ public:
     // else mailbox); V toggles it in the window.
     void SetVsync(bool vsync);
     void SetLocalVehicleVisible(bool visible) { vehicle_.localVehicleVisible = visible; }
+    // The local car's own shadow (kept in the in-car view, where the car isn't drawn; off when a host leaves
+    // the car out of the race altogether).
+    void SetLocalVehicleShadowVisible(bool visible) { vehicle_.localVehicleShadowVisible = visible; }
     std::optional<std::uint32_t>
     ConsumeCameraSelection() {
         auto selection = host_.pendingCameraSelection;
@@ -349,8 +394,72 @@ public:
     void SetRaceHolograms(std::vector<RaceHologramOverlay::Instance> holograms) {
         raceHolograms_.SetInstances(std::move(holograms));
     }
+    // Host overlays over the race, in drawing order, as MediaTracker text
+    // and image blocks show them. Text: TrackMania formatting codes in the
+    // United font, `height` tall. Image: a host picture (AddOverlayImage)
+    // whose longest side is 0.5 units. Both are placed in interface units
+    // (the game's interface: x points left, y up, the frame 1.5 tall), then
+    // scaled and turned.
+    struct Overlay {
+        std::string text;
+        std::uint32_t image = 0u;  // AddOverlayImage id; 0: text
+        float x = 0.0f, y = 0.0f, height = 0.1f;
+        float scaleX = 1.0f, scaleY = 1.0f, rotation = 0.0f;
+        float widthRatio = 0.75f;
+        std::array<float, 4> color{{1.0f, 1.0f, 1.0f, 1.0f}};
+        bool centered = true;
+        int anchor = 0;  // 1: offset from where `world` shows this frame; 2: from the race car's drawn position + world
+        glm::vec3 world{0.0f};
+    };
+    void SetOverlays(std::vector<Overlay> overlays) { overlays_ = std::move(overlays); }
+    // Coloured triangles over the race (MediaTracker Triangles blocks): in the world or on the screen.
+    void SetTriangles(std::vector<MediaTriangles::Batch> batches) { mediaTriangles_.Set(std::move(batches)); }
+    // Which parts of the race HUD show (all by default): a MediaTracker UI events display shows the
+    // race's event messages alone.
+    struct HudParts {
+        bool challengeInfo = true, music = true, countdown = true, raceTime = true, speed = true;
+        bool checkpoints = true, stunts = true;
+    };
+    void SetHudParts(const HudParts &parts) { hudParts_ = parts; }
+    // MediaTracker scene effects for the next frames (nothing: none). Each
+    // turns its effect on whatever the display settings say, as the game's
+    // clip player does (CGameCtnMediaBlockFx 0x73bbd0).
+    struct MediaEffects {
+        // FxBloom: the scene's Bloom (its single Bloom.SceneFx preset has
+        // FakeHdrMin 0, so the block's intensity changes nothing further).
+        bool bloom = false;
+        // FxColors (0x737d90 / CSceneFxColors 0x7eab00, 0x7ebd10): near
+        // parameters scaled by intensity under the map's colour tile; far
+        // parameters blended in by farIntensity * intensity, from distance
+        // to farDistance. Parameters: inverse, hue, saturation, brightness,
+        // contrast, modulate rgb, blend rgb, blend alpha.
+        bool colors = false;
+        float colorsIntensity = 1.0f, colorsFarIntensity = 0.0f;
+        float colorsDistance = 100.0f, colorsFarDistance = 1000.0f;
+        std::array<float, 12> colorsNear{{0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0}};
+        std::array<float, 12> colorsFar{{0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0}};
+        // FxBlurDepth (0x738a00 / CSceneFxDepthOfField 0x80cbf0): the lens
+        // size is the focal blur; with forceFocus, focusZ replaces the
+        // camera's focus distance.
+        bool depthOfField = false;
+        float lensSize = 3.0f;
+        bool forceFocus = false;
+        float focusZ = 10.0f;
+        // Trails: the race's car draws the game's light trails.
+        bool lightTrails = false;
+    };
+    void SetMediaEffects(std::optional<MediaEffects> effects) { mediaEffects_ = std::move(effects); }
+    // An RGBA8 picture (rows top first) for overlays; 0 when it is empty.
+    std::uint32_t AddOverlayImage(const std::uint8_t *rgba, std::uint32_t width, std::uint32_t height);
+    void RemoveOverlayImage(std::uint32_t image);
     // Where a world point showed in the last frame drawn, in pixels from
     // its top left; nothing behind the camera or before a first frame.
+    // The last frame's camera as drawn: its view-projection, eye and size (none before a first frame).
+    struct LastFrameView { glm::mat4 viewProjection{1.0f}; glm::vec3 eye{0.0f}; glm::vec2 size{0.0f}; };
+    std::optional<LastFrameView> LastFrameCamera() const {
+        if (!lastFrame_.viewProjection) return std::nullopt;
+        return LastFrameView{*lastFrame_.viewProjection, lastFrame_.eye, lastFrame_.size};
+    }
     std::optional<glm::vec2> ProjectToLastFrame(const glm::vec3 &point) const;
     // The world ray through a pixel of the last frame drawn: its origin at
     // the eye and its unit direction; nothing before a first frame.
@@ -452,6 +561,7 @@ private:
     bool BuildHudProgram(std::string *error);
     bool BuildHemiProgram(std::string *error);
     bool BuildLightFromMapProgram(std::string *error);
+    std::array<std::uintptr_t, 6> UpdateLightFromMapCandidates();
     bool BuildLampReflectionProgram(std::string *error);
     void DrawLampReflections(const glm::mat4 &viewProjection, const glm::vec3 &eye, const glm::vec3 &right,
                              const glm::vec3 &up, const glm::vec3 &forward);
@@ -481,7 +591,14 @@ public:
     // The car's skin from now on: a skin zip's bytes, or none (empty: the
     // car's own material). False when the zip has no car image.
     bool SetVehicleSkin(const std::vector<std::uint8_t> &zip);
+    // As SetVehicleSkin, for the ghost car.
+    bool SetGhostSkin(const std::vector<std::uint8_t> &zip);
 private:
+    void DrawOverlays(int framebufferWidth, int framebufferHeight);
+    void DrawHudQuadCorners(const std::array<std::array<float, 2>, 4> &corners,
+                            float u0, float v0, float u1, float v1,
+                            const float *color, std::uint32_t texture, bool font,
+                            int framebufferWidth, int framebufferHeight);
     void DrawHudQuad(float x, float y, float width, float height,
                      float u0, float v0, float u1, float v1,
                      const float *color, std::uint32_t texture,
@@ -589,6 +706,9 @@ private:
                                        float configuredAnisotropy, float hardwareAnisotropy);
     void ApplyInstalledTextureFiltering();
     bool UploadVehicleSkin(const std::vector<std::uint8_t> &zip, bool ghost);
+    // A skin's car image (its Diffuse.dds) in the rows the game's programs
+    // read (0: it cannot be read).
+    vk::TextureId UploadSkinRows(const std::vector<std::uint8_t> &diffuse);
     void BuildStaticLightInteractions();
     void BuildInstanceFrustumBoxes();
     bool BuildWorldVertexPrelight(const assets::Provider &files,
@@ -991,6 +1111,8 @@ private:
     static bool NativeBitmapIsDds(const forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap);
     // A row-reversed copy of an uncompressed 2D texture (index into textures_).
     int NativeRowsCopy(vk::TextureId texture);
+    // The same as a texture of its own (0: block-compressed or not 2D).
+    vk::TextureId ReversedRowsTexture(vk::TextureId texture);
     // Replaces a bitmap's description by the mood skin's remap of it (false,
     // with the reason, when the remap cannot be read).
     bool ApplyMoodBitmapRemap(MaterialUpload &materials, forevervalidator::experimental::PhysicsSandboxMaterialBitmap &bitmap,
@@ -1038,6 +1160,10 @@ private:
     bool ClearlyOutsideShadowVolume(ShadowCascadePass &pass, const std::array<double, 6> &world, std::size_t cascade);
     void PrepareShadowCaster(ShadowCascadePass &pass, const ShadowCasterRecord &caster, std::size_t cascade, std::int32_t shadowSize, bool nativePackedShadowPass, PreparedShadowCaster &prepared);
     ShadowCasterMaterial ResolveShadowCasterMaterial(const ShadowCasterRecord &caster);
+    // A candidate as a cascade draws it, but for its visibility and the
+    // cascade's level tests; false when it draws nothing whatever the view.
+    bool BuildShadowCaster(const ShadowCascadePass &pass, bool nativePackedShadowPass, std::uint32_t candidate,
+                           ShadowCasterRecord &caster);
     void ApplyShadowCasterState(vk::DrawState &ds, ShadowDrawState &shadowGl, const ShadowCasterRecord &caster, const ShadowCasterMaterial &casterMaterial);
     void PrepareShadowCasters(ShadowCascadePass &pass, ShadowCasterSet &set, std::size_t cascade, std::int32_t shadowSize, bool nativePackedShadowPass, const glm::mat4 &casterLightViewProjection);
     void RecordShadowCasters(ShadowCascadePass &pass, const ShadowCasterSet &set);
@@ -1401,6 +1527,7 @@ private:
     std::unique_ptr<vk::Program> depthResetProgram_;
     RacePathOverlay racePath_;
     RaceHologramOverlay raceHolograms_;
+    MediaTriangles mediaTriangles_;
     // The last frame's camera and size.
     struct LastFrame {
         std::optional<glm::mat4> viewProjection;
@@ -1450,6 +1577,8 @@ private:
         std::uint32_t sceneColorTexture = 0u;
         std::uint32_t sceneDepthTexture = 0u;
         std::uint32_t backgroundDepthTexture = 0u;
+        // The flares' depth when the cars' glass hides them (made when it does).
+        std::uint32_t flareGlassDepthTexture = 0u;
         int frameTargetWidth = 0;
         int frameTargetHeight = 0;
         int bloomTargetWidth = 0;
@@ -2045,6 +2174,11 @@ private:
                          std::vector<std::array<float, 12>> &chain) const;
     std::uint64_t GamePassKey(vk::DrawState &ds, const FrameContext &frame, bool prepass, std::size_t instanceIndex) const;
     std::array<std::array<float, 4>, 4> OwnShadowRows(const std::array<float, 12> &cloudWorld) const;
+    std::optional<std::array<glm::vec4, 2>> VehicleLightFromMapRows(const FrameContext &frame) const;
+    // The same rows in the car's own frame (any car's of the local car's model).
+    std::optional<std::array<glm::vec4, 2>> VehicleLightFromMapLocalRows(const FrameContext &frame) const;
+    void NoteCrowdDraw(struct CrowdCapture &capture, const NativeWorldShaderInputs &in, const GameDrawSetup &setup,
+                       const FrameContext &frame, bool maskReceiver, bool ownReceiver) const;
     bool MeshTweens(const Mesh &mesh, std::uint32_t materialIndex) const;
     std::int32_t TweenShift(const struct GameSlotEntry &entry,
                             const forevervalidator::experimental::PhysicsSandboxRenderInstance &instance,
@@ -2243,6 +2377,13 @@ private:
     VehicleParticleState vehicleParticle_;
     StaticSolidArchiveControlModel raceHudControlModel_;
     std::array<float, 2> raceHudMasterTextScale_{{1.0f, 1.0f}};
+    std::vector<Overlay> overlays_;
+    std::optional<glm::vec3> overlayCar_;  // the race car as this frame draws it (anchored overlays)
+    std::optional<MediaEffects> mediaEffects_;
+    HudParts hudParts_;
+    struct OverlayImage { std::uint32_t texture = 0u, width = 0u, height = 0u; };
+    std::unordered_map<std::uint32_t, OverlayImage> overlayImages_;
+    std::uint32_t nextOverlayImage_ = 1u;
     std::vector<std::array<float, 4>> preLightMappings_;
     std::uint32_t cloudFileGenKind_ = ~0u;
     // The scene's own textures: sky, flares, environment cubes, vehicle skin, HUD fonts and medals, clouds and projectors.
@@ -2843,9 +2984,141 @@ private:
         std::uint32_t trajectoryStepMs = 0u;
     };
     GhostVehicleState ghost_;
+    // The crowd (crowd/): its state and steps.
+public:
+    struct Crowd;
+private:
+    std::shared_ptr<Crowd> crowd_;
+    // The last crowd car made (its levels take seconds): a new crowd of the same scene's car takes it again.
+    struct CrowdCarMade;
+    std::shared_ptr<CrowdCarMade> crowdCarMade_;
+    CrowdOptions crowdOptions_;
+    bool flaresHiddenByCarGlass_ = false;
+    bool ghostOwnLighting_ = false;
+    // While the cars' glass draws into the flares' depth: depth only.
+    bool glassDepthOnly_ = false;
+    void FlareGlassDepth(vk::DrawState &ds, const FrameContext &frame);
+    // This frame's crowd glass draws, again (depth only: the flares').
+    void CrowdGlassDraws(vk::DrawState &ds, bool depthOnly);
+    bool CrowdPrepare();
+    bool CrowdMakeCar();
+    void CrowdMakeLists();
+    void CrowdRelease();
+    // The crowd's animated parts and the runs' rolled distances (crowd_wheels.cpp).
+    void CrowdMakeWheels(std::vector<CrowdPartSource> &parts);
+    void CrowdWheelBoxes();
+    std::vector<std::uint32_t> CrowdRolledDistances(std::uint32_t firstWord);
+    // The crowd's cars as shadow casters in a cascade (crowd_shadows.cpp).
+    bool CrowdCasterParts();
+    void CrowdCasterPrograms();
+    void CrowdShadows(ShadowCascadePass &pass, std::size_t cascade, std::int32_t shadowSize,
+                      const glm::mat4 &lightViewProjection);
+    // The crowd's skins' textures (to filter as the car's skin).
+    std::vector<vk::TextureId> CrowdSkinTextures() const;
+    // (With `state`: the kernels' values in that draw state, not the
+    // crowd's: for a stage recorded while the off-scene passes, which use
+    // the crowd's, may record on their thread.)
+    void CrowdValues(vk::Program &program, std::uint32_t phase, vk::DrawState *state = nullptr);
+    void CrowdDispatch(vk::Program &program, std::uint32_t threads, std::uint32_t phase = 0u, bool valuesSet = false,
+                       vk::DrawState *state = nullptr);
+    void CrowdDispatchIndirect(vk::Program &program, std::uint32_t argumentsWord, std::uint32_t phase = 0u,
+                               bool valuesSet = false);
+    void CrowdCull(const glm::mat4 &viewProjection, const glm::vec3 &eye, double raceTimeMs, float pixelScale);
+    void CrowdShadeLists();
+    void CrowdOverflowBack();
+    void CrowdVisibility(vk::DrawState &ds, const FrameContext &frame, vk::TextureId depth);
+    bool CrowdKeepPart(vk::DrawState &ds, const FrameContext &frame, std::uint32_t instanceIndex, const glm::mat4 &rest,
+                       std::uint8_t environment, std::optional<bool> cull, bool glass, std::vector<CrowdPartDraw> &draws,
+                       std::uint32_t part = UINT32_MAX);
+    bool CrowdCaptureParts(vk::DrawState &ds, const FrameContext &frame);
+    // A pass's values table and the draws' slots (crowd_shading.cpp).
+    struct CrowdTable {
+        std::uint32_t parts = 0u, words = 0u, slotWords = 0u, skinWord = 0u, activeWord = 0u, valueUnits = 0u;
+        std::vector<std::uint32_t> slotBases;
+        vk::RingSpan table{}, slots{};
+    };
+    CrowdTable CrowdPassTable(vk::DrawState &ds, const std::vector<std::vector<CrowdPartDraw>> &parts);
+    // This frame's crowd glass table and draw order (CrowdGlass).
+    struct CrowdGlassFrame {
+        bool made = false;
+        CrowdTable table;
+        std::vector<std::size_t> leaders;
+        std::vector<std::uint32_t> firstSlot;
+    } crowdGlassFrame_;
+    bool CrowdBlockValues(const CrowdTable &table, vk::BufferId owners, std::uint32_t ownerWord, std::uint32_t blocks,
+                          std::uint32_t countWord, std::uint32_t firstUnit, std::uint32_t stride);
+    void CrowdShade(vk::DrawState &ds);
+    void CrowdSubmit();
+    // The crowd's glass (crowd_glass.cpp): its entries listed and sorted,
+    // then drawn where the vehicles' glass draws.
+    void CrowdGlassLists(vk::DrawState &ds, vk::TextureId backgroundDepth);
+    void CrowdGlass(vk::DrawState &ds, const FrameContext &frame);
+    // The crowd's lens flares (crowd_flares.cpp): updated where UpdateFlares
+    // queries, painted where DrawFlares paints.
+    void CrowdFlares(vk::DrawState &ds, const FlareFrame &frame, float delta, bool first);
+    void CrowdPaintFlares(vk::DrawState &ds);
+    // The cars' light from the map (crowd_light.cpp): each listed car's own
+    // capture, made before the off-scene passes start; the texture index its
+    // draws sample it by.
+    bool CrowdLightPrepare(const OffSceneFrame &frame);
+    void CrowdLight(vk::DrawState &ds, const OffSceneFrame &frame);
+    void CrowdLightLater(vk::DrawState &ds, const OffSceneFrame &frame);
+    void CrowdHemiLater(const OffSceneFrame &frame, const glm::vec3 &cameraPosition, const glm::vec3 &cameraUp,
+                        const glm::vec3 &sunDirection);
+    bool CrowdSunLatePlanned();
+    bool CrowdShadowsRead() const;
+    void CrowdShadowsLate(vk::DrawState &ds);
+    std::uint32_t CrowdLightIndex(vk::DrawState &ds) const;
+    void CrowdLightRelease();
+    bool CrowdLightRoom();
+    // The scene's local lights as each car selects its own
+    // (crowd_local_lights.cpp): made before the off-scene passes; this
+    // frame's active ones, as the pass's draws find them.
+    void CrowdLocalLights(const OffSceneFrame &frame);
+    // The cars' hemisphere specular (crowd_hemi.cpp): each listed car's own,
+    // drawn before the off-scene passes; the texture index its draws
+    // sample it by.
+    void CrowdHemi(vk::DrawState &ds, const OffSceneFrame &frame, const glm::vec3 &cameraPosition,
+                   const glm::vec3 &cameraUp, const glm::vec3 &sunDirection);
+    std::uint32_t CrowdHemiIndex(vk::DrawState &ds) const;
+    void CrowdHemiRelease();
+    // The scene's lights a car's hemisphere may take, and its exponents
+    // (vehicle_hemisphere.cpp).
+    const std::vector<std::uint32_t> &HemisphereLights();
+    const std::array<float, 2> &HemisphereParameters();
+    void CrowdLocalLightsActive(const FrameContext &frame);
+    void CrowdDraw(vk::DrawState &ds, const FrameContext &frame);
+    bool CrowdRaysPrepare();
+    void CrowdRaysRelease();
+    void CrowdRaysListValues();
+    void CrowdRaysCounts(const std::uint32_t *counts);
+    void CrowdRaysMemory(std::vector<std::pair<std::string, VkDeviceSize>> *out);
+    // The crowd's casters a cascade's light meets first (crowd_rays.cpp),
+    // marked in casterDeferred (1 + record); false: the rays cannot tell.
+    // Once a frame, before the off-scene passes: the light's top level of
+    // every car the cascades the rays take hold; whether they take one.
+    void CrowdRaysLightFrame(const ShadowCascades &cascades);
+    bool CrowdRaysLightTakes(std::size_t cascade, const glm::mat4 &lightViewProjection) const;
+    // (`marksBuffer`: per car a word set (1 + car), or with `wordsPerCar`
+    // its finest clusters met and the groups met.)
+    // (`depth`: each texel's depth with the casters' bias written to
+    // CrowdRaysLightDepth (a float per texel, row by row) instead.)
+    void CrowdRaysLightCasters(std::size_t cascade, const glm::mat4 &lightViewProjection, const glm::vec4 &viewport,
+                               bool flipRows, vk::BufferId marksBuffer, std::uint32_t wordsPerCar, bool depth = false,
+                               float biasUnits = 0.0f, float biasSlope = 0.0f);
+    vk::BufferId CrowdRaysLightDepth() const;
+    void CrowdRaysCull();
+    bool CrowdRaysNear(vk::DrawState &ds, vk::TextureId sceneDepth);
+    void CrowdRaysVisibility(vk::DrawState &ds, const glm::mat4 &viewProjection, vk::TextureId sceneDepth);
+    bool CrowdRasterPrepare();
+    void CrowdRasterRelease();
+    void CrowdRasterResize();
+    void CrowdRasterCull();
+    void CrowdRasterVisibility(vk::DrawState &ds, vk::TextureId sceneDepth);
     // The vehicle as presented: flare timing, deferred particle presentations, water contact, the visual drawn and the held ghost pose.
     struct VehiclePresentation {
         bool localVehicleVisible = true;
+        bool localVehicleShadowVisible = true;
         // The map's underground test and each vehicle's underground state
         // (the local car's, the ghost's): GbxGameUnder's blend and whether
         // the vehicle draws its underground environment.

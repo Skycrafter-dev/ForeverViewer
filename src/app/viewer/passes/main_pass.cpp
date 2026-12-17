@@ -603,6 +603,7 @@ ParticleDeferral Renderer::DrawQueuesAndTranslucents(vk::DrawState &ds, const Fr
     if (!vehicle_.hasVehicleVisual) {
         DrawVehicle(frame.state, glm::value_ptr(frame.camera.viewProjection));
     }
+    CrowdDraw(ds, frame);
     ds.DepthCompare(VK_COMPARE_OP_LESS_OR_EQUAL);
     // Preserve the depth field that transparent draws see. Sampling the
     // attached scene depth texture would form a framebuffer feedback loop;

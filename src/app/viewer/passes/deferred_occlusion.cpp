@@ -121,6 +121,9 @@ void Renderer::DrawDeferredOcclusion(vk::DrawState &ds, const FrameContext &fram
             frame.pass.nativeWorld = true;
             DrawInstances(frame, nativeOpaque);
             frame.pass.nativeWorld = false;
+            // The crowd's cars, over the world's depth (found visible on it).
+            if (mode == 1u) CrowdVisibility(ds, frame, deferred_.depthStencil);
+            CrowdDraw(ds, frame);
             deferred_.stdGpuMode = 0u;
             deferred_.prepassActive = false;
         };

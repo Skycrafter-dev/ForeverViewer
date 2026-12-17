@@ -356,12 +356,12 @@ bool WriteReplayFile(const std::vector<std::uint8_t> &challenge, const GhostReco
     body.U32(0x03092015u);
     body.Identifier("Nadeo");
     {
-        // The car's skin (the default one: no file, no address) and the
-        // driver's name and avatar.
+        // The car's skin (the default one: no file, so no address, which a
+        // file reference holds only after a path) and the driver's name and
+        // avatar.
         Bytes look;
         look.U32(1u);
         look.U8(2u);
-        look.String("");
         look.String("");
         look.String(driver.nickname);
         look.String("");
@@ -369,12 +369,15 @@ bool WriteReplayFile(const std::vector<std::uint8_t> &challenge, const GhostReco
     }
     body.U32(0x03092018u);
     {
+        // The car: the map's, else its environment's, by the game's own
+        // identifier (TMUF knows no "DesertCar").
         const ReplayArchiveIdentifier &vehicle = map.challengeVehicle;
         const ReplayVehicleModel model = track.VehicleModel();
-        body.Identifier(!vehicle.id.empty() ? vehicle.id
-                                            : ReplayVehicleModelName(model != ReplayVehicleModel::Unknown
-                                                                             ? model
-                                                                             : DefaultReplayVehicleModel(track.MapEnvironment())));
+        const char *game = ReplayVehicleGameIdentifier(model != ReplayVehicleModel::Unknown
+                                                               ? model
+                                                               : DefaultReplayVehicleModel(track.MapEnvironment()));
+        if (vehicle.id.empty() && game == nullptr) return fail("the map's car is not known");
+        body.Identifier(!vehicle.id.empty() ? vehicle.id : std::string(game));
         body.Identifier(!vehicle.collection.empty() ? vehicle.collection : std::string("Vehicles"));
         body.Identifier(!vehicle.author.empty() ? vehicle.author : std::string("Nadeo"));
     }

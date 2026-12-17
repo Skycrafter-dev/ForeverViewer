@@ -34,6 +34,8 @@ enum CudaControlActionFlag : std::uint32_t {
 
 struct CudaTimelineObservation {
     GmVec3 simulatedPosition{};
+    // The body's rotation with the simulated position (crowd generation).
+    GmQuat simulatedRotation{};
     GmVec3 writePosition{};
     bool hasComparison = false;
     GmVec3 comparisonTarget{};

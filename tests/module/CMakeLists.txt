@@ -129,6 +129,13 @@ endforeach()
 
 # The race layer: same controls, same states and frames.
 foreverviewer_module_test(fvr-race-determinism race-determinism ARGS tmuf-2787 LABELS race)
+foreverviewer_module_test(fvr-game-window game-window ARGS tmnf-67906 LABELS race VALIDATION)
+set_property(TEST fvr-game-window APPEND PROPERTY ENVIRONMENT
+    FOREVERVIEWER_TRACE_GAME_WINDOWS=1 FOREVERVIEWER_VK_KICK_US=1
+    FOREVERVIEWER_LIGHTMAP_CONSTANT=neutral FOREVERVIEWER_LIGHTMAP_NO_BAKE=1)
+foreverviewer_module_test(fvr-tracker-view tracker-view ARGS tmnf-67906 LABELS race VALIDATION)
+set_property(TEST fvr-tracker-view APPEND PROPERTY ENVIRONMENT
+    FOREVERVIEWER_LIGHTMAP_CONSTANT=neutral FOREVERVIEWER_LIGHTMAP_NO_BAKE=1)
 
 # Corpus maps: load, one frame, no validation error.
 foreach(map ${FOREVERVIEWER_TEST_MAPS})

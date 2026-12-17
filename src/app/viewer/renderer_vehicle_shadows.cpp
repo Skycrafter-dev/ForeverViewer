@@ -231,7 +231,7 @@ void Renderer::DrawVehicleShadowMaps(const OffSceneFrame &frame) {
     if (((options_.directionalVehicleShadowProjectorEnabled &&
           mood_.directionalLightCastsShadows) ||
          options_.positionalVehicleShadowProjectorsEnabled) &&
-        vehicleCorpus != nullptr &&
+        vehicleCorpus != nullptr && vehicle_.localVehicleShadowVisible &&
         CACHED_GETENV("FOREVERVIEWER_NO_LIVE_VEHICLE_SHADOWS") == nullptr) {
         const NativeShadowBox localCaster =
                 NativeVehicleShadowLocalBox(*vehicleCorpus);

@@ -154,6 +154,8 @@ public:
     CPlugBitmapRender *RenderPayload(void) const;
     CPlugBitmapShader *ShaderPayload(void) const;
     void SetReplayRenderDefinition(const MaterialRenderBitmapDefinition &definition);
+    // The same, sharing the definition (its material's) instead of copying it.
+    void SetReplayRenderDefinition(std::shared_ptr<const MaterialRenderBitmapDefinition> definition);
     const MaterialRenderBitmapDefinition *ReplayRenderDefinition(void) const;
 
 protected:

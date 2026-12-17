@@ -163,6 +163,53 @@ void Renderer::ResolveLightFromMapColors() {
                     mood_.pendingLightGenScaleTrans);
 }
 
+// The instances a LightFromMap capture may draw whatever the frame (those
+// RenderLightFromMap's tests keep but for visibility and mip level), found
+// once per scene and lighting: lightFromMap_.candidates. Returns their key.
+std::array<std::uintptr_t, 6> Renderer::UpdateLightFromMapCandidates() {
+    // CPlugBitmapRender chunk 0x09086003 archives two
+    // SPlugVisibleFilters as four Nat16 values held in u32 fields: the
+    // item filter (tested, selected), then the shader filter (the car's
+    // bitmap's own: Stadium's are (0x0338, 0) and (0x1338, 0x1000)).
+    // CHmsViewport::RenderItem applies the item filter here. Do not
+    // reinterpret the adjacent tested value as its selected mask.
+    const std::uint32_t LightFromMapTestedCategories = lightFromMap_.visibleFilters[0];
+    const std::uint32_t LightFromMapSelectedCategories = lightFromMap_.visibleFilters[1];
+    const std::uint32_t LightFromMapTestedShaderCategories = lightFromMap_.visibleFilters[2];
+    const std::uint32_t LightFromMapSelectedShaderCategories = lightFromMap_.visibleFilters[3];
+    const std::array<std::uintptr_t, 6> lightFromMapKey{
+            reinterpret_cast<std::uintptr_t>(scene_.get()), scene_->instances.size(), lightMap_.texture,
+            reinterpret_cast<std::uintptr_t>(preLightMappings_.data()), textures_.size(),
+            static_cast<std::uintptr_t>(lightFromMap_.visibleFilters[0]) |
+                    static_cast<std::uintptr_t>(lightFromMap_.visibleFilters[1]) << 16u |
+                    static_cast<std::uintptr_t>(lightFromMap_.visibleFilters[2]) << 32u |
+                    static_cast<std::uintptr_t>(lightFromMap_.visibleFilters[3]) << 48u};
+    if (lightFromMapKey != lightFromMap_.candidatesKey) {
+        lightFromMap_.candidates.clear();
+        for (std::size_t instanceIndex = 0u; instanceIndex < scene_->instances.size(); ++instanceIndex) {
+            const auto &instance = scene_->instances[instanceIndex];
+            if (instance.dynamicVehicle || instance.dynamicCloud ||
+                (instance.visibleId & LightFromMapTestedCategories) !=
+                        (LightFromMapSelectedCategories & LightFromMapTestedCategories) ||
+                instance.meshIndex >= geometry_.meshes.size() || instance.meshIndex >= scene_->meshes.size() ||
+                instance.materialIndex >= scene_->materials.size()) {
+                continue;
+            }
+            const auto &material = scene_->materials[instance.materialIndex];
+            if ((material.shaderVisibleId & LightFromMapTestedShaderCategories) !=
+                        (LightFromMapSelectedShaderCategories & LightFromMapTestedShaderCategories) ||
+                IsRaceHiddenMaterial(material) || !HasRaceColorMaterialDefinition(material) ||
+                material.shaderPath == "Effects\\Media\\Shader\\Invisible.Shader.Gbx" ||
+                material.transparent || material.additive) {
+                continue;
+            }
+            lightFromMap_.candidates.push_back(static_cast<std::uint32_t>(instanceIndex));
+        }
+        lightFromMap_.candidatesKey = lightFromMapKey;
+    }
+    return lightFromMapKey;
+}
+
 // Renders the vehicle's light from map: the nearby world seen from the
 // vehicle into the atlas, as at the vehicle pose `sampleVehicleWorldToLocal`.
 void Renderer::RenderLightFromMap(vk::DrawState &ds, DrawProfile *const profile, const OffSceneFrame &frame,
@@ -206,16 +253,6 @@ void Renderer::RenderLightFromMap(vk::DrawState &ds, DrawProfile *const profile,
     ds.CullFace(VK_CULL_MODE_BACK_BIT);
     // The native D3D9 generator and race viewport both keep LESSEQUAL.
     ds.DepthCompare(VK_COMPARE_OP_LESS_OR_EQUAL);
-    // CPlugBitmapRender chunk 0x09086003 archives two
-    // SPlugVisibleFilters as four Nat16 values held in u32 fields: the
-    // item filter (tested, selected), then the shader filter (the car's
-    // bitmap's own: Stadium's are (0x0338, 0) and (0x1338, 0x1000)).
-    // CHmsViewport::RenderItem applies the item filter here. Do not
-    // reinterpret the adjacent tested value as its selected mask.
-    const std::uint32_t LightFromMapTestedCategories = lightFromMap_.visibleFilters[0];
-    const std::uint32_t LightFromMapSelectedCategories = lightFromMap_.visibleFilters[1];
-    const std::uint32_t LightFromMapTestedShaderCategories = lightFromMap_.visibleFilters[2];
-    const std::uint32_t LightFromMapSelectedShaderCategories = lightFromMap_.visibleFilters[3];
     const bool lightFromMapCullingDisabled =
             CACHED_GETENV("FOREVERVIEWER_NO_LIGHT_FROM_MAP_CULLING") != nullptr;
     static bool reportedLightFromMapCandidates = false;
@@ -227,36 +264,7 @@ void Renderer::RenderLightFromMap(vk::DrawState &ds, DrawProfile *const profile,
     // The instances that may draw whatever the frame (those the tests
     // below keep but for visibility and mip level), found once per
     // scene and lighting.
-    const std::array<std::uintptr_t, 6> lightFromMapKey{
-            reinterpret_cast<std::uintptr_t>(scene_.get()), scene_->instances.size(), lightMap_.texture,
-            reinterpret_cast<std::uintptr_t>(preLightMappings_.data()), textures_.size(),
-            static_cast<std::uintptr_t>(lightFromMap_.visibleFilters[0]) |
-                    static_cast<std::uintptr_t>(lightFromMap_.visibleFilters[1]) << 16u |
-                    static_cast<std::uintptr_t>(lightFromMap_.visibleFilters[2]) << 32u |
-                    static_cast<std::uintptr_t>(lightFromMap_.visibleFilters[3]) << 48u};
-    if (lightFromMapKey != lightFromMap_.candidatesKey) {
-        lightFromMap_.candidates.clear();
-        for (std::size_t instanceIndex = 0u; instanceIndex < scene_->instances.size(); ++instanceIndex) {
-            const auto &instance = scene_->instances[instanceIndex];
-            if (instance.dynamicVehicle || instance.dynamicCloud ||
-                (instance.visibleId & LightFromMapTestedCategories) !=
-                        (LightFromMapSelectedCategories & LightFromMapTestedCategories) ||
-                instance.meshIndex >= geometry_.meshes.size() || instance.meshIndex >= scene_->meshes.size() ||
-                instance.materialIndex >= scene_->materials.size()) {
-                continue;
-            }
-            const auto &material = scene_->materials[instance.materialIndex];
-            if ((material.shaderVisibleId & LightFromMapTestedShaderCategories) !=
-                        (LightFromMapSelectedShaderCategories & LightFromMapTestedShaderCategories) ||
-                IsRaceHiddenMaterial(material) || !HasRaceColorMaterialDefinition(material) ||
-                material.shaderPath == "Effects\\Media\\Shader\\Invisible.Shader.Gbx" ||
-                material.transparent || material.additive) {
-                continue;
-            }
-            lightFromMap_.candidates.push_back(static_cast<std::uint32_t>(instanceIndex));
-        }
-        lightFromMap_.candidatesKey = lightFromMapKey;
-    }
+    const std::array<std::uintptr_t, 6> lightFromMapKey = UpdateLightFromMapCandidates();
     // The capture is an orthographic column around the vehicle. An
     // instance whose box lies wholly outside its X/Z extents (widened
     // by the raster offset and a margin) rasterizes nothing there: the

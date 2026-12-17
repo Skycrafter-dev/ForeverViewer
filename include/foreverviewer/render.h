@@ -241,6 +241,13 @@ FVR_API fvr_result fvr_vulkan_requirements_get(void *physical_device,
  * depth pre-pass (same image; faster GPU, slower CPU);
  * FOREVERVIEWER_QUALITY=full does the same as this. */
 #define FVR_CONTEXT_FULL_QUALITY 0x2u
+/* The device also gets the GPU's video encoder when it has one
+ * (fvr_video_encoder_create). Not with host_vulkan. */
+#define FVR_CONTEXT_VIDEO_ENCODE 0x4u
+/* Shaders never compute in 64-bit floats, even where the GPU can: for
+ * drivers whose shader compilers crash on such code. The CPU then computes
+ * those values, with the same pictures. */
+#define FVR_CONTEXT_NO_FLOAT64 0x8u
 
 /* A window of the host's the module presents to (fvr_target_create_window).
  * It is given at context creation, which makes the device for it. */
@@ -509,6 +516,49 @@ FVR_API fvr_result fvr_target_read_pixels(fvr_target target, uint32_t format,
                                           void *pixels, size_t pixels_size,
                                           size_t row_bytes);
 
+/* --- video encoding (FVR_CONTEXT_VIDEO_ENCODE) ---------------------------
+ * The GPU's own video encoder encodes the frames drawn into a target as
+ * AV1, without copying them to memory. Packets are AV1 temporal units
+ * without temporal delimiters, the sequence header in front of each key
+ * frame's: an MP4 (av01) sample each. */
+typedef struct fvr_video_encoder_t *fvr_video_encoder;
+
+#define FVR_VIDEO_AV1 1u
+
+typedef struct fvr_video_encoder_desc {
+    uint32_t size;
+    uint32_t codec; /* FVR_VIDEO_AV1 */
+    uint32_t width; /* even; the target's */
+    uint32_t height;
+    uint32_t frames_per_second;
+    uint32_t key_interval; /* frames between key frames; 0: 5 seconds */
+    uint32_t quality;      /* 1 (smallest) to 100 (finest); 0: the default */
+} fvr_video_encoder_desc;
+
+typedef struct fvr_video_packet {
+    uint32_t size;
+    const uint8_t *bytes; /* valid until the next call on the encoder */
+    size_t byte_count;
+    uint32_t key;
+    uint64_t frame;
+} fvr_video_packet;
+
+/* FVR_ERROR_UNSUPPORTED (fvr_last_error says why) when the GPU, its driver
+ * or the context's device cannot encode these settings. */
+FVR_API fvr_result fvr_video_encoder_create(fvr_context context, const fvr_video_encoder_desc *desc,
+                                            fvr_video_encoder *out);
+FVR_API void fvr_video_encoder_destroy(fvr_video_encoder encoder);
+/* The AV1 sequence header OBU (for an MP4's av1C). */
+FVR_API fvr_result fvr_video_encoder_sequence_header(fvr_video_encoder encoder, const uint8_t **bytes,
+                                                     size_t *byte_count);
+/* Queues the target's last frame (not a shared target's). */
+FVR_API fvr_result fvr_video_encoder_encode(fvr_video_encoder encoder, fvr_target target);
+/* Waits for every queued frame. */
+FVR_API fvr_result fvr_video_encoder_finish(fvr_video_encoder encoder);
+/* The next encoded frame, in order: FVR_OK with a packet, or
+ * FVR_ERROR_NOT_READY when none is ready yet. */
+FVR_API fvr_result fvr_video_encoder_next(fvr_video_encoder encoder, fvr_video_packet *packet);
+
 /* --- the context's window ---------------------------------------------------- */
 
 #define FVR_PRESENT_NO_VSYNC 0x1u /* present as fast as frames come */
@@ -543,6 +593,8 @@ FVR_API fvr_result fvr_target_resize(fvr_target target, uint32_t width, uint32_t
  * Rows stay in OpenGL order, so a GL host samples them upright. */
 #define FVR_HANDLE_OPAQUE_FD 1u    /* POSIX fds (Linux) */
 #define FVR_HANDLE_OPAQUE_WIN32 2u /* NT handles (Windows) */
+#define FVR_HANDLE_OPAQUE_WIN32_KMT 5u /* global (KMT) handles (Windows): not closed by the host; some NVIDIA
+                                        * drivers' OpenGL imports only these */
 
 typedef struct fvr_shared_target_desc {
     uint32_t size;
@@ -576,6 +628,47 @@ FVR_API fvr_result fvr_target_create_shared(fvr_context context,
 FVR_API uint32_t fvr_target_slot_count(fvr_target target);
 FVR_API fvr_result fvr_target_export_shared(fvr_target target, uint32_t slot,
                                             fvr_shared_slot_handles *handles);
+/* --- Checking a host's import of shared frames -------------------------
+ * The GPUs Vulkan offers here, and on one of them a single exported frame
+ * of one colour, so that a host can check it reads exactly what this
+ * library writes before drawing with that GPU (a PC with several GPUs can
+ * import memory from the wrong one without any error). */
+typedef struct fvr_gpu_info {
+    uint32_t size;
+    char name[256];
+    uint8_t device_uuid[16];
+    uint8_t driver_uuid[16];
+    uint8_t device_luid[8];
+    uint32_t device_luid_valid;
+    uint32_t device_node_mask;
+    uint32_t vendor_id;
+    uint32_t device_id;
+    uint32_t driver_version;
+    /* 1: a CPU implementation. */
+    uint32_t software;
+} fvr_gpu_info;
+/* The physical devices, numbered 1..count as fvr_context_desc::physical_device. */
+FVR_API uint32_t fvr_gpu_count(void);
+FVR_API fvr_result fvr_gpu_get_info(uint32_t physical_device, fvr_gpu_info *info);
+
+typedef struct fvr_share_test_t *fvr_share_test;
+typedef struct fvr_share_test_desc {
+    uint32_t size;
+    uint32_t physical_device; /* 1..fvr_gpu_count() */
+    uint32_t width;
+    uint32_t height;
+    uint8_t rgba[4];
+    uint32_t handle_type;     /* as fvr_shared_target_desc's */
+} fvr_share_test_desc;
+/* Makes one frame as fvr_target_create_shared makes them (R8G8B8A8, the
+ * native handle type), fills it with rgba by drawing (a cleared colour
+ * attachment), hands it to the host in shader-read layout and signals its
+ * ready semaphore; returns once the GPU is done. The handles are the
+ * caller's, as fvr_target_export_shared's (released is not waited on). */
+FVR_API fvr_result fvr_share_test_create(const fvr_share_test_desc *desc, fvr_share_test *out,
+                                         fvr_shared_slot_handles *handles);
+FVR_API void fvr_share_test_destroy(fvr_share_test test);
+
 /* The slot the last frame drew into. */
 FVR_API fvr_result fvr_target_last_slot(fvr_target target, uint32_t *slot);
 /* The host flushed its signal of the slot's released semaphore; the slot
@@ -705,6 +798,56 @@ typedef struct fvr_submit {
  * the signal semaphore tell when it is drawn. submit may be NULL. */
 FVR_API fvr_result fvr_render(fvr_scene scene, fvr_target target,
                               const fvr_view *view, const fvr_submit *submit);
+
+/* --- flat map ----------------------------------------------------------- */
+
+/* A map's world as plain coloured triangles, for a host that draws a
+ * simplified view itself. Each triangle carries its face's normal and its
+ * material's colour: the average of the material's main colour texture
+ * (weighted by the texels' coverage for see-through materials; alpha is
+ * that coverage), times the mesh's vertex colours. Loads on the CPU alone:
+ * no context, no GPU. Left out: the car, the sky, LODs other than the
+ * nearest, additive glows and what the game does not draw by default. */
+typedef struct fvr_flat_vertex {
+    float position[3];
+    float normal[3];
+    uint8_t color[4]; /* r, g, b, a */
+} fvr_flat_vertex;
+
+typedef struct fvr_flat_map_desc {
+    uint32_t size;
+    uint32_t flags; /* none yet */
+    /* As fvr_context_desc's. */
+    const char *packs_directory;
+    const char *game_data_directory;
+    /* A Challenge.Gbx or a replay (its map): its path, or its bytes. */
+    const char *path;
+    const void *bytes;
+    size_t byte_count;
+} fvr_flat_map_desc;
+
+/* The mesh's colours are see-through (alpha below 255): draw it blended,
+ * after the opaque ones. */
+#define FVR_FLAT_MESH_TRANSLUCENT 0x1u
+/* The mesh's materials show both sides of each triangle (the game culls
+ * no face of them); otherwise only the side a triangle's normal points to
+ * shows (its vertices turn counter-clockwise seen from there). */
+#define FVR_FLAT_MESH_DOUBLE_SIDED 0x2u
+
+typedef struct fvr_flat_mesh {
+    uint32_t size;
+    uint32_t flags; /* FVR_FLAT_MESH_* */
+    /* Three a triangle; valid until fvr_flat_map_destroy. */
+    const fvr_flat_vertex *vertices;
+    uint32_t vertex_count;
+} fvr_flat_mesh;
+
+typedef struct fvr_flat_map_t *fvr_flat_map;
+
+FVR_API fvr_result fvr_flat_map_create(const fvr_flat_map_desc *desc, fvr_flat_map *out);
+FVR_API uint32_t fvr_flat_map_mesh_count(fvr_flat_map map);
+FVR_API fvr_result fvr_flat_map_get_mesh(fvr_flat_map map, uint32_t index, fvr_flat_mesh *out);
+FVR_API void fvr_flat_map_destroy(fvr_flat_map map);
 
 #ifdef __cplusplus
 } /* extern "C" */

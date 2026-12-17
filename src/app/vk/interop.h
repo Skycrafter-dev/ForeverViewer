@@ -27,6 +27,8 @@ enum class ExternalHandle : std::uint8_t {
     D3D11Texture,   // memory: an ID3D11Texture2D's shared NT handle
     D3D12Resource,  // memory: an ID3D12Resource's shared NT handle
     D3D12Fence,     // semaphore (timeline): an ID3D12Fence's or ID3D11Fence's shared NT handle
+    OpaqueWin32Kmt, // memory or semaphore, global (KMT) handle (GL_HANDLE_TYPE_OPAQUE_WIN32_KMT_EXT):
+                    // some NVIDIA drivers' OpenGL imports only these
 };
 
 // The handle type native to this platform for exporting memory and semaphores.

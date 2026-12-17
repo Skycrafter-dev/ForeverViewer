@@ -157,6 +157,11 @@ public:
     std::optional<forevervalidator::simulation::
                           CudaTimelineExecutionMetrics>
             CudaTimelineMetricsForTesting(void) const;
+    // One timeline per candidate from the current state (crowds of runs).
+    forevervalidator::simulation::CudaTimelineBatchResult
+            ExecuteCudaTimelines(
+                    const std::vector<std::vector<ReplayControlTick>> &ticks,
+                    std::uint64_t initialControlCursor);
     forevervalidator::simulation::CudaTimelineBatchResult
             ExecuteCudaCandidateBatchForTesting(
                     const std::vector<ReplayControlTick> &ticks,

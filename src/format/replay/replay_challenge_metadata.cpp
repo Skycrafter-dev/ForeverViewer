@@ -76,6 +76,20 @@ const char *ReplayVehicleModelName(ReplayVehicleModel vehicle) {
     return "Unknown";
 }
 
+const char *ReplayVehicleGameIdentifier(ReplayVehicleModel vehicle) {
+    switch (vehicle) {
+    case ReplayVehicleModel::SnowCar: return "SnowCar";
+    case ReplayVehicleModel::DesertCar: return "American";
+    case ReplayVehicleModel::RallyCar: return "Rally";
+    case ReplayVehicleModel::IslandCar: return "SportCar";
+    case ReplayVehicleModel::CoastCar: return "CoastCar";
+    case ReplayVehicleModel::BayCar: return "BayCar";
+    case ReplayVehicleModel::StadiumCar: return "StadiumCar";
+    case ReplayVehicleModel::Unknown: break;
+    }
+    return nullptr;
+}
+
 const char *EChallengePlayModeName(EChallengePlayMode playMode) {
     switch (playMode) {
     case EChallengePlayMode::Race: return "Race";

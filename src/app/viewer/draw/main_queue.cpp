@@ -1,5 +1,6 @@
 #include "app/viewer/draw/main_queue.h"
 
+#include "app/viewer/crowd/crowd.h"
 #include "app/viewer/cloud_composition.h"
 #include "app/viewer/clouds/cloud_cull.h"
 #include "app/viewer/frame/frame_camera.h"
@@ -185,6 +186,11 @@ void Renderer::CheckRealSupport(const FrameContext &frame, const MainQueueLists 
     const auto &clouds = *lists.clouds;
     bool &mainRealSupported = *lists.supported;
     if (!mainRealSupported) return;
+    // (A crowd's glass is a ghost car's: the queue cannot order it either.)
+    if (crowd_ && !crowd_->glass.empty() && !crowd_->failed) {
+        mainRealSupported = false;
+        return;
+    }
     if (!AppendMainRealCorpus(frame, lists_.drawFrameLists.vehicleDistance, true, nullptr) || !AppendMainRealCorpus(frame, clouds, false, nullptr)) {
         mainRealSupported = false;
         return;

@@ -124,7 +124,8 @@ private:
             ReplayFile *out);
     friend ReplayFileReadError ParseReplayStorage(
             const std::vector<std::uint8_t> &fileStorage,
-            ReplayFile *out);
+            ReplayFile *out,
+            bool samplesOnly);
 
     ReplayFile(ReplayInputTimeline inputTimeline,
                ReplayGhostTrajectory ghostTrajectory,
@@ -154,6 +155,13 @@ private:
 };
 
 ReplayFileReadError ReadReplayBytes(
+        const std::uint8_t *bytes,
+        std::size_t byteCount,
+        ReplayFile *out);
+// As ReadReplayBytes for a ghost's recorded samples alone: a ghost without
+// recorded inputs (imported into a clip, or from an old replay) reads too,
+// with an empty input timeline.
+ReplayFileReadError ReadReplayGhostBytes(
         const std::uint8_t *bytes,
         std::size_t byteCount,
         ReplayFile *out);

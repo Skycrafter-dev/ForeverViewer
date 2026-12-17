@@ -29,6 +29,7 @@
 #include "simulation/control/replay_control_plan.h"
 #include "validation/evaluation/replay_validation_session.h"
 #include "validation/api/physics_sandbox_static_scene_test_access.h"
+#include "validation/api/physics_sandbox_batch_poses.h"
 #include "validation/api/physics_sandbox_cuda_test_access.h"
 #include "scene/replay_asset_route.h"
 #include "validation/planning/replay_challenge_map_preload.h"
@@ -3585,6 +3586,51 @@ cuda_test::PhysicsSandboxCudaTestAccess::RunCandidateBatch(
                 "sandbox CUDA candidate batch allocation failed";
         return result;
     }
+}
+
+bool batch_poses::PhysicsSandboxBatchPoses::Run(
+        PhysicsSandbox &sandbox,
+        const std::vector<std::vector<PhysicsSandboxInputEvent>> &inputs,
+        std::uint32_t tickCount, std::uint32_t observeEvery,
+        std::vector<float> *poses, std::string *diagnostic) {
+    const auto fail = [&](std::string why) {
+        if (diagnostic != nullptr) *diagnostic = std::move(why);
+        return false;
+    };
+    if (!sandbox.impl_ || !sandbox.impl_->loaded || !sandbox.impl_->session ||
+        tickCount == 0u || observeEvery == 0u || inputs.empty())
+        return fail("the batch is invalid");
+    const std::size_t cursor = sandbox.impl_->cursor;
+    std::vector<std::vector<ReplayControlTick>> ticks(inputs.size());
+    for (std::size_t candidate = 0u; candidate < inputs.size(); ++candidate) {
+        PhysicsSandboxResult<ReplayControlPlan> plan =
+                sandbox.impl_->BuildControlPlan(inputs[candidate]);
+        if (!plan) return fail("a run's controls could not be planned");
+        const auto storage = SandboxControlPlanStorage::Full(std::move(plan).Value());
+        if (cursor + tickCount > storage->Size()) return fail("a run's plan is shorter than asked");
+        ticks[candidate] = storage->CopyRange(cursor, tickCount);
+        for (std::size_t tick = 0u; tick < ticks[candidate].size(); ++tick)
+            ticks[candidate][tick].observe = (tick + 1u) % observeEvery == 0u;
+    }
+    const auto result = sandbox.impl_->session->ExecuteCudaTimelines(ticks, cursor);
+    if (result.status != forevervalidator::simulation::CudaTimelineStatus::Success ||
+        result.candidates.size() != inputs.size())
+        return fail("the CUDA batch failed: " + result.diagnostic);
+    const std::uint32_t observations = tickCount / observeEvery;
+    poses->assign(inputs.size() * observations * 7u, 0.0f);
+    for (std::size_t candidate = 0u; candidate < inputs.size(); ++candidate) {
+        const auto &output = result.candidates[candidate];
+        if (output.observations.empty()) return fail("run " + std::to_string(candidate) + " made no pose");
+        for (std::uint32_t k = 0u; k < observations; ++k) {
+            // (A run that stopped early keeps its last pose.)
+            const auto &o = output.observations[std::min<std::size_t>(k, output.observations.size() - 1u)];
+            float *out = &(*poses)[(candidate * observations + k) * 7u];
+            out[0] = o.simulatedPosition.x; out[1] = o.simulatedPosition.y; out[2] = o.simulatedPosition.z;
+            out[3] = o.simulatedRotation.w; out[4] = o.simulatedRotation.x;
+            out[5] = o.simulatedRotation.y; out[6] = o.simulatedRotation.z;
+        }
+    }
+    return true;
 }
 
 ReplayCudaVehiclePrefixDifferential

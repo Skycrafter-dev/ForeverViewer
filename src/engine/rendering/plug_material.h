@@ -139,7 +139,8 @@ private:
     u32 surfaceFlags_ = 0x800e0000u;
     u32 legacyArchiveField_ = 0u;
     std::vector<u32> archiveFormats_;
-    MaterialRenderDefinition replayRenderDefinition_;
+    // One definition, shared with the material's shaders and bitmaps (they hold it, not copies).
+    std::shared_ptr<const MaterialRenderDefinition> replayRenderDefinition_;
     CMwNodRef<CPlugShader> replayArchiveShader_;
     void CommonConstructor(void);
 };
