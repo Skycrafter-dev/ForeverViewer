@@ -91,6 +91,36 @@ const char *CacheDirectory() {
     return cache != nullptr ? cache : "ftrm-cache";
 }
 
+// FTRM_PROBE_LIST_SKINS=VEHICLE: prints the profile's skin and the installed
+// ones for that car (FTRM_VEHICLE_*); FTRM_PROBE_SKIN=SKIN: sets the car's
+// skin (a game path or a zip on disk). After the map is prepared.
+bool ApplyProbeSkin(Library library, FtrmModule *module) {
+    if (const char *vehicleText = std::getenv("FTRM_PROBE_LIST_SKINS")) {
+        const auto profile = reinterpret_cast<FtrmProfileVehicleSkinFunction>(Symbol(library, "ftrm_profile_vehicle_skin"));
+        const auto list = reinterpret_cast<FtrmVehicleSkinsFunction>(Symbol(library, "ftrm_vehicle_skins"));
+        if (profile == nullptr || list == nullptr) {
+            std::fprintf(stderr, "the module has no skin calls\n");
+            return false;
+        }
+        const int vehicle = std::atoi(vehicleText);
+        char skin[512] = {};
+        std::printf("profile skin: %d '%s'\n", profile(module, vehicle, skin, static_cast<int>(sizeof skin)), skin);
+        const int count = list(module, vehicle, [](void *, const char *each) { std::printf("installed skin: %s\n", each); },
+                               nullptr);
+        std::printf("installed skins: %d\n", count);
+    }
+    if (const char *skin = std::getenv("FTRM_PROBE_SKIN")) {
+        const auto set = reinterpret_cast<FtrmSetVehicleSkinFunction>(Symbol(library, "ftrm_set_vehicle_skin"));
+        char error[512] = {};
+        if (set == nullptr || !set(module, skin, error, static_cast<int>(sizeof error))) {
+            std::fprintf(stderr, "skin: %s\n", set == nullptr ? "the module has no skin calls" : error);
+            return false;
+        }
+        std::printf("skin set: %s\n", skin);
+    }
+    return true;
+}
+
 #if defined(__linux__)
 // The OpenGL a host uses to show shared frames.
 using GLenum = unsigned int;
@@ -223,36 +253,6 @@ bool MakeContext() {
         }
     }
     return false;
-}
-
-// FTRM_PROBE_LIST_SKINS=VEHICLE: prints the profile's skin and the installed
-// ones for that car (FTRM_VEHICLE_*); FTRM_PROBE_SKIN=SKIN: sets the car's
-// skin (a game path or a zip on disk). After the map is prepared.
-bool ApplyProbeSkin(Library library, FtrmModule *module) {
-    if (const char *vehicleText = std::getenv("FTRM_PROBE_LIST_SKINS")) {
-        const auto profile = reinterpret_cast<FtrmProfileVehicleSkinFunction>(Symbol(library, "ftrm_profile_vehicle_skin"));
-        const auto list = reinterpret_cast<FtrmVehicleSkinsFunction>(Symbol(library, "ftrm_vehicle_skins"));
-        if (profile == nullptr || list == nullptr) {
-            std::fprintf(stderr, "the module has no skin calls\n");
-            return false;
-        }
-        const int vehicle = std::atoi(vehicleText);
-        char skin[512] = {};
-        std::printf("profile skin: %d '%s'\n", profile(module, vehicle, skin, static_cast<int>(sizeof skin)), skin);
-        const int count = list(module, vehicle, [](void *, const char *each) { std::printf("installed skin: %s\n", each); },
-                               nullptr);
-        std::printf("installed skins: %d\n", count);
-    }
-    if (const char *skin = std::getenv("FTRM_PROBE_SKIN")) {
-        const auto set = reinterpret_cast<FtrmSetVehicleSkinFunction>(Symbol(library, "ftrm_set_vehicle_skin"));
-        char error[512] = {};
-        if (set == nullptr || !set(module, skin, error, static_cast<int>(sizeof error))) {
-            std::fprintf(stderr, "skin: %s\n", set == nullptr ? "the module has no skin calls" : error);
-            return false;
-        }
-        std::printf("skin set: %s\n", skin);
-    }
-    return true;
 }
 
 int ProbeFrame(Library library, const char *packs, const char *map, const char *out,
